@@ -42,6 +42,10 @@ import {
   subscribeDriveUploadProgress
 } from '../services/driveUploadQueue';
 import { DriveUploadProgressBar } from './DriveUploadProgressBar';
+import {
+  formatCompactDriveBannerSummaryVi,
+  shouldShowCompactDriveProgress
+} from '../utils/contextBuilder';
 
 export interface ChannelDriveStructureBannerProps {
   channel: Channel;
@@ -333,265 +337,76 @@ export function ChannelDriveStructureBanner({
     }
   };
 
+  const compactSummaryText = formatCompactDriveBannerSummaryVi({
+    channelFolderName: overview.channelFolderName,
+    activeDateFolderName: overview.activeDateFolderName,
+    statusPrefix: overview.enableMetadataPrefix
+      ? overview.statusPrefix
+      : overview.statusPrefix.replace(/^0[1-3]_/, ''),
+    syncedCount: overview.syncedCount,
+    totalAssetsCount: overview.totalAssetsCount,
+    formattedTotalSizeVi: overview.formattedTotalSizeVi,
+    formattedStorageQuotaVi: overview.formattedStorageQuotaVi
+  });
+
+  const showProgressBar = shouldShowCompactDriveProgress({
+    isExpanded,
+    isUploading: Boolean(uploadSnapshot && uploadSnapshot.phase === 'uploading'),
+    pendingCount: overview.pendingCount,
+    isSyncing
+  });
+
   return (
     <section
       data-testid={`channel-drive-structure-banner-${viewContext}`}
       aria-label={`Cấu trúc thư mục Google Drive của kênh ${channel.name}`}
-      className="bg-white border border-indigo-200/80 rounded-xl px-4 py-3 space-y-2.5 shadow-2xs"
+      className="bg-white border border-slate-200 rounded-xl px-3.5 py-2.5 space-y-2.5 shadow-2xs"
     >
-      {/* Hàng 1: Đường dẫn Breadcrumb trực quan + Nhãn Metadata + Tổng dung lượng & Hạn mức lưu trữ */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5">
-        <div className="flex flex-wrap items-center gap-2 min-w-0">
+      {/* Dòng trạng thái gọn 1 dòng mặc định (Progressive Disclosure) */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
           <span className="inline-flex items-center justify-center w-7 h-7 rounded-lg bg-indigo-50 border border-indigo-200 text-indigo-700 shrink-0">
             <FolderGit2 className="w-4 h-4" />
           </span>
 
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-xs font-bold text-slate-900">
-                Thư mục Google Drive hiện tại:
-              </span>
-              <span
-                data-testid={`channel-drive-status-prefix-pill-${viewContext}`}
-                title={`Nhãn metadata trạng thái nội dung tự động gán cho thư mục con: ${overview.statusLabelVi}`}
-                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-mono font-bold border ${getStatusBadgeStyle(
-                  overview.statusPrefix
-                )}`}
-              >
-                <Tag className="w-3 h-3 shrink-0" />
-                <span>
-                  Metadata:{' '}
-                  {overview.enableMetadataPrefix
-                    ? overview.statusShortLabelVi
-                    : overview.statusShortLabelVi.replace(/^0[1-3]_/, '')}
-                </span>
-              </span>
+          <span className="text-xs font-semibold text-slate-900 shrink-0">
+            Google Drive:
+          </span>
 
-              {/* Chỉ báo Tổng dung lượng sử dụng & Hạn mức lưu trữ của Dự án Kênh */}
-              <span
-                data-testid={`channel-drive-storage-quota-pill-${viewContext}`}
-                title={`Tổng dung lượng thư mục kênh "${overview.channelFolderName}": ${overview.formattedTotalSizeVi} / Hạn mức dự án ${overview.formattedStorageQuotaVi} (Còn trống ${overview.formattedRemainingStorageQuotaVi} · Gói Google Drive ${overview.cloudDriveProQuotaVi})`}
-                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-mono font-bold border ${channelQuotaStyles.pill}`}
-              >
-                <HardDrive className="w-3 h-3 shrink-0 text-indigo-600" />
-                <span>
-                  Dung lượng: {overview.formattedTotalSizeVi} / {overview.formattedStorageQuotaVi} (
-                  {overview.formattedQuotaUsagePercentVi}) · Drive {overview.cloudDriveProQuotaVi}
-                </span>
-              </span>
+          <span
+            data-testid={`channel-drive-connection-pill-${viewContext}`}
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold border shrink-0 ${
+              driveStatus.connected
+                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                : 'bg-slate-100 text-slate-600 border-slate-200'
+            }`}
+          >
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${
+                driveStatus.connected ? 'bg-emerald-600' : 'bg-slate-400'
+              }`}
+            />
+            <span>{driveStatus.connected ? 'Đã kết nối Drive' : 'Chưa kết nối Drive'}</span>
+          </span>
 
-              <span
-                data-testid={`channel-drive-connection-pill-${viewContext}`}
-                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold border ${
-                  driveStatus.connected
-                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                    : 'bg-slate-100 text-slate-600 border-slate-200'
-                }`}
-              >
-                <span
-                  className={`w-1.5 h-1.5 rounded-full ${
-                    driveStatus.connected ? 'bg-emerald-600' : 'bg-slate-400'
-                  }`}
-                />
-                <span>{driveStatus.connected ? 'Đã kết nối Drive' : 'Chưa kết nối Drive'}</span>
-              </span>
-              <span
-                data-testid={`channel-drive-assets-pill-${viewContext}`}
-                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold border ${
-                  overview.totalAssetsCount === 0
-                    ? 'bg-slate-50 text-slate-600 border-slate-200'
-                    : overview.allSynced
-                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                      : 'bg-amber-50 text-amber-900 border-amber-200'
-                }`}
-              >
-                {overview.totalAssetsCount === 0 ? (
-                  <span>Chưa có tệp tải lên</span>
-                ) : overview.allSynced ? (
-                  <>
-                    <CheckCircle2 className="w-3 h-3 text-emerald-600" />
-                    <span>
-                      Đã lưu Drive {overview.syncedCount}/{overview.totalAssetsCount} tệp (
-                      {overview.formattedSyncedSizeVi})
-                    </span>
-                  </>
-                ) : (
-                  <span>
-                    Đã lưu Drive {overview.syncedCount}/{overview.totalAssetsCount} (
-                    {overview.formattedSyncedSizeVi}) · Chờ tải lên{' '}
-                    {overview.pendingCount + overview.failedCount} ({overview.formattedPendingSizeVi})
-                  </span>
-                )}
-              </span>
-            </div>
-
-            {/* Thanh Breadcrumb cấu trúc kèm dung lượng từng tầng thư mục */}
-            <div
-              data-testid={`channel-drive-breadcrumb-${viewContext}`}
-              className="mt-1 flex flex-wrap items-center gap-1 text-[11px] font-mono text-slate-700"
-            >
-              <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-700 font-semibold">
-                📁 {overview.rootFolderName}{' '}
-                <span className="text-[10px] text-slate-500 font-normal">
-                  ({overview.cloudDriveProQuotaVi})
-                </span>
-              </span>
-              <span className="text-slate-400 font-bold">/</span>
-              <span
-                data-testid={`channel-drive-project-folder-${viewContext}`}
-                className="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-900 font-bold inline-flex items-center gap-1"
-                title={`Thư mục Dự án Kênh chuẩn hóa của "${channel.name}" · Đã dùng ${overview.formattedTotalSizeVi} / ${overview.formattedStorageQuotaVi}`}
-              >
-                <span>📁 {overview.channelFolderName}</span>
-                <span
-                  data-testid={`channel-drive-project-folder-size-${viewContext}`}
-                  className="px-1 py-0.2 rounded bg-white/90 border border-indigo-200 text-[10px] font-semibold text-indigo-700"
-                >
-                  {overview.formattedTotalSizeVi} / {overview.formattedStorageQuotaVi}
-                </span>
-              </span>
-              <span className="text-slate-400 font-bold">/</span>
-              <span
-                data-testid={`channel-drive-date-folder-${viewContext}`}
-                className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-900 font-bold inline-flex items-center gap-1"
-                title={`Thư mục Ngày chuẩn hóa (${overview.prefixedActiveDateFolderName}) · Dung lượng: ${overview.formattedActiveDateTotalSizeVi}`}
-              >
-                <span>📁 {overview.activeDateFolderName}</span>
-                <span
-                  data-testid={`channel-drive-date-folder-size-${viewContext}`}
-                  className="px-1 py-0.2 rounded bg-white/90 border border-emerald-200 text-[10px] font-semibold text-emerald-800"
-                >
-                  {overview.formattedActiveDateTotalSizeVi}
-                </span>
-              </span>
-              <span className="text-slate-400 font-bold">/</span>
-              <span
-                data-testid={`channel-drive-type-folder-badge-${viewContext}`}
-                className="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-900 font-semibold"
-                title="Thư mục con được tự động gán nhãn tiền tố trạng thái (01_Idea / 02_Draft / 03_Final) kèm loại tệp và hạn mức dung lượng riêng"
-              >
-                {overview.enableMetadataPrefix ? (
-                  <>
-                    📁 [{overview.statusPrefix}] · Loại_Tệp (01_Hinh_Anh · 02_Video · 03_Am_Thanh · 04_Phu_De)
-                  </>
-                ) : (
-                  <>
-                    📁 [{overview.statusPrefix.replace(/^0[1-3]_/, '')}] · Loại_Tệp (Hinh_Anh · Video · Am_Thanh · Phu_De)
-                  </>
-                )}
-              </span>
-            </div>
-          </div>
+          <span
+            data-testid={`channel-drive-compact-summary-${viewContext}`}
+            title={`Thư mục kênh: ${overview.rootFolderName} / ${overview.channelFolderName} / ${overview.activeDateFolderName} · Hạn mức Drive ${overview.cloudDriveProQuotaVi}`}
+            className="text-xs font-mono text-slate-700 tabular-nums truncate max-w-full sm:max-w-[540px] lg:max-w-[760px]"
+          >
+            📁 {compactSummaryText}
+          </span>
         </div>
 
-        {/* Cụm nút thao tác bên phải */}
+        {/* Cụm nút hành động chính (1 CTA chính + nút Mở rộng chi tiết) */}
         <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-          {/* Bộ chọn nhanh tiền tố trạng thái nội dung (01_Idea / 02_Draft / 03_Final hoặc Idea / Draft / Final) */}
-          <div
-            data-testid={`channel-drive-status-selector-${viewContext}`}
-            className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-slate-100 border border-slate-200"
-            title="Chuyển tiền tố trạng thái nội dung (metadata) gán cho thư mục con Google Drive"
-          >
-            {DRIVE_CONTENT_STATUS_PREFIXES.map((st) => {
-              const isSelected = overview.statusPrefix === st.prefix;
-              const buttonLabel = overview.enableMetadataPrefix
-                ? st.prefix
-                : st.baseFolderName;
-              return (
-                <button
-                  key={st.prefix}
-                  type="button"
-                  data-testid={`channel-drive-status-btn-${viewContext}-${st.prefix}`}
-                  onClick={() => setStatusOverride(st.prefix)}
-                  className={`px-2 py-0.5 rounded-md text-[10px] font-mono font-bold transition-colors ${
-                    isSelected
-                      ? 'bg-slate-900 text-white shadow-2xs'
-                      : 'text-slate-600 hover:text-slate-900 hover:bg-white/70'
-                  }`}
-                  title={st.descriptionVi}
-                >
-                  {buttonLabel}
-                </button>
-              );
-            })}
-          </div>
-
-          {overview.dateFolders.length > 1 && (
-            <select
-              aria-label="Chọn ngày xem đường dẫn Google Drive"
-              data-testid={`channel-drive-date-select-${viewContext}`}
-              value={overview.activeDateFolderName}
-              onChange={(e) => setActiveDateOverride(e.target.value)}
-              className="px-2 py-1 text-xs font-mono bg-slate-50 border border-slate-300 rounded-lg text-slate-800"
-            >
-              {overview.dateFolders.map((d) => (
-                <option key={d.dateFolderName} value={d.dateFolderName}>
-                  {d.dateFolderName} [{d.statusPrefix}] ({d.dayLabelVi} · {d.totalCount} tệp ·{' '}
-                  {d.formattedTotalSizeVi})
-                </option>
-              ))}
-            </select>
-          )}
-
-          <button
-            type="button"
-            data-testid={`copy-channel-drive-path-btn-${viewContext}`}
-            onClick={() =>
-              void handleCopyPath(
-                'main_formula',
-                `${overview.rootFolderName} / ${overview.statusPrefixedFormula}`
-              )
-            }
-            title="Sao chép đường dẫn cấu trúc thư mục kèm tiền tố trạng thái"
-            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-lg transition-colors"
-          >
-            {copiedKey === 'main_formula' ? (
-              <>
-                <Check className="w-3.5 h-3.5 text-emerald-600" />
-                <span className="text-emerald-700 font-semibold">Đã chép đường dẫn</span>
-              </>
-            ) : (
-              <>
-                <Copy className="w-3.5 h-3.5 text-slate-500" />
-                <span>Chép đường dẫn</span>
-              </>
-            )}
-          </button>
-
-          {overview.channelFolderWebViewLink && (
-            <a
-              href={overview.channelFolderWebViewLink}
-              target="_blank"
-              rel="noopener noreferrer"
-              data-testid={`open-channel-drive-folder-link-${viewContext}`}
-              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-lg transition-colors"
-            >
-              <ExternalLink className="w-3.5 h-3.5" />
-              <span>Mở thư mục Kênh</span>
-            </a>
-          )}
-
-          {overview.syncedCount > 0 && (
-            <button
-              type="button"
-              disabled={isVerifyingRemote || isSyncing}
-              data-testid={`verify-channel-drive-btn-${viewContext}`}
-              onClick={() => void handleVerifyRemoteDrive()}
-              title="Kiểm tra xem các tệp & thư mục đã lưu còn tồn tại trên Google Drive hay đã bị xóa"
-              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-60 border border-slate-200 rounded-lg transition-colors"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 text-indigo-600 ${isVerifyingRemote ? 'animate-spin' : ''}`} />
-              <span>{isVerifyingRemote ? 'Đang kiểm tra...' : 'Kiểm tra Drive'}</span>
-            </button>
-          )}
-
           {(!driveStatus.connected || overview.pendingCount > 0 || overview.failedCount > 0) && (
             <button
               type="button"
               disabled={isSyncing}
               data-testid={`sync-channel-drive-btn-${viewContext}`}
               onClick={() => void handleConnectOrSyncDrive()}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 rounded-lg transition-colors"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[38px] sm:min-h-[32px] text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
             >
               {isSyncing ? (
                 <>
@@ -619,97 +434,325 @@ export function ChannelDriveStructureBanner({
             data-testid={`toggle-channel-drive-details-${viewContext}`}
             aria-expanded={isExpanded}
             onClick={() => setIsExpanded((prev) => !prev)}
-            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-indigo-900 bg-indigo-50/80 hover:bg-indigo-100 border border-indigo-200 rounded-lg transition-colors"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[38px] sm:min-h-[32px] text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
           >
             <FolderOpen className="w-3.5 h-3.5 text-indigo-600" />
-            <span>{isExpanded ? 'Thu gọn cây thư mục' : 'Xem 4 thư mục & Metadata'}</span>
+            <span>{isExpanded ? 'Thu gọn cây thư mục' : 'Chi tiết Drive (4 thư mục)'}</span>
             {isExpanded ? (
-              <ChevronUp className="w-3.5 h-3.5 text-indigo-600" />
+              <ChevronUp className="w-3.5 h-3.5 text-slate-600" />
             ) : (
-              <ChevronDown className="w-3.5 h-3.5 text-indigo-600" />
+              <ChevronDown className="w-3.5 h-3.5 text-slate-600" />
             )}
           </button>
         </div>
       </div>
 
-      {/* Hàng 1B: Dải theo dõi nhanh Dung lượng sử dụng & Hạn mức lưu trữ của từng thư mục con */}
-      <div
-        data-testid={`channel-drive-folders-storage-strip-${viewContext}`}
-        aria-label="Dung lượng sử dụng và hạn mức lưu trữ của từng thư mục con Google Drive"
-        className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 pt-0.5"
-      >
-        {overview.typeFolders.map((tf) => {
-          const hasData = tf.totalSizeBytes > 0;
-          const colors = getQuotaHealthColors(tf.quotaHealth, hasData);
-          const barWidthPercent = hasData
-            ? Math.max(6, Math.min(100, tf.quotaUsagePercent || 6))
-            : 0;
-          return (
-            <div
-              key={tf.meta.key}
-              data-testid={`channel-drive-folder-storage-chip-${viewContext}-${tf.meta.key}`}
-              className="px-2.5 py-1.5 rounded-lg border border-slate-200/90 bg-slate-50/70 flex flex-col justify-between gap-1"
-            >
-              <div className="flex items-center justify-between gap-1.5 min-w-0">
-                <div className="flex items-center gap-1.5 min-w-0">
-                  {renderFolderTypeIcon(tf.meta.key)}
-                  <span
-                    className="text-[11px] font-mono font-bold text-slate-900 truncate"
-                    title={`Thư mục: ${tf.prefixedTypeFolderName}`}
-                  >
-                    {tf.prefixedTypeFolderName}
-                  </span>
-                </div>
+      {/* Chỉ hiển thị Breadcrumb đầy đủ, bộ chọn trạng thái và 4 thẻ dung lượng thư mục khi người dùng bấm mở rộng */}
+      {isExpanded && (
+        <div className="pt-2 border-t border-slate-100 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0 space-y-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <span
-                  data-testid={`channel-drive-folder-size-label-${viewContext}-${tf.meta.key}`}
-                  className={`px-1.5 py-0.2 rounded text-[10px] font-mono font-bold border shrink-0 ${colors.pill}`}
-                  title={`Đã dùng ${tf.formattedTotalSizeVi} trên hạn mức thư mục ${tf.formattedFolderQuotaVi} (${tf.formattedQuotaUsagePercentVi})`}
+                  data-testid={`channel-drive-status-prefix-pill-${viewContext}`}
+                  title={`Nhãn metadata trạng thái nội dung tự động gán cho thư mục con: ${overview.statusLabelVi}`}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-mono font-bold border ${getStatusBadgeStyle(
+                    overview.statusPrefix
+                  )}`}
                 >
-                  {tf.formattedTotalSizeVi} / {tf.formattedFolderQuotaVi}
+                  <Tag className="w-3 h-3 shrink-0" />
+                  <span>
+                    Metadata:{' '}
+                    {overview.enableMetadataPrefix
+                      ? overview.statusShortLabelVi
+                      : overview.statusShortLabelVi.replace(/^0[1-3]_/, '')}
+                  </span>
+                </span>
+
+                <span
+                  data-testid={`channel-drive-storage-quota-pill-${viewContext}`}
+                  title={`Tổng dung lượng thư mục kênh "${overview.channelFolderName}": ${overview.formattedTotalSizeVi} / Hạn mức dự án ${overview.formattedStorageQuotaVi} (Còn trống ${overview.formattedRemainingStorageQuotaVi} · Gói Google Drive ${overview.cloudDriveProQuotaVi})`}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-mono font-bold border ${channelQuotaStyles.pill}`}
+                >
+                  <HardDrive className="w-3 h-3 shrink-0 text-indigo-600" />
+                  <span>
+                    Dung lượng: {overview.formattedTotalSizeVi} / {overview.formattedStorageQuotaVi} (
+                    {overview.formattedQuotaUsagePercentVi}) · Drive {overview.cloudDriveProQuotaVi}
+                  </span>
+                </span>
+
+                <span
+                  data-testid={`channel-drive-assets-pill-${viewContext}`}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold border ${
+                    overview.totalAssetsCount === 0
+                      ? 'bg-slate-50 text-slate-600 border-slate-200'
+                      : overview.allSynced
+                        ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                        : 'bg-amber-50 text-amber-900 border-amber-200'
+                  }`}
+                >
+                  {overview.totalAssetsCount === 0 ? (
+                    <span>Chưa có tệp tải lên</span>
+                  ) : overview.allSynced ? (
+                    <>
+                      <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                      <span>
+                        Đã lưu Drive {overview.syncedCount}/{overview.totalAssetsCount} tệp (
+                        {overview.formattedSyncedSizeVi})
+                      </span>
+                    </>
+                  ) : (
+                    <span>
+                      Đã lưu Drive {overview.syncedCount}/{overview.totalAssetsCount} (
+                      {overview.formattedSyncedSizeVi}) · Chờ tải lên{' '}
+                      {overview.pendingCount + overview.failedCount} ({overview.formattedPendingSizeVi})
+                    </span>
+                  )}
                 </span>
               </div>
 
+              {/* Thanh Breadcrumb cấu trúc kèm dung lượng từng tầng thư mục */}
               <div
-                role="progressbar"
-                aria-label={`Hạn mức dung lượng thư mục ${tf.prefixedTypeFolderName}`}
-                aria-valuenow={Math.round(tf.quotaUsagePercent)}
-                aria-valuemin={0}
-                aria-valuemax={100}
-                className="w-full h-1.5 rounded-full bg-slate-200/80 overflow-hidden"
+                data-testid={`channel-drive-breadcrumb-${viewContext}`}
+                className="flex flex-wrap items-center gap-1 text-[11px] font-mono text-slate-700"
               >
-                <div
-                  className={`h-full rounded-full transition-all duration-300 ${colors.bar}`}
-                  style={{ width: `${barWidthPercent}%` }}
-                />
-              </div>
-
-              <div className="flex items-center justify-between gap-1 text-[10px] text-slate-500">
-                <span>
-                  {tf.totalCount} tệp · Đã dùng{' '}
-                  <strong className="font-mono text-slate-700">
-                    {tf.formattedQuotaUsagePercentVi}
-                  </strong>{' '}
-                  hạn mức
+                <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-700 font-semibold">
+                  📁 {overview.rootFolderName}{' '}
+                  <span className="text-[10px] text-slate-500 font-normal">
+                    ({overview.cloudDriveProQuotaVi})
+                  </span>
                 </span>
-                <span className="font-mono text-slate-600">
-                  {hasData ? `${tf.shareOfChannelPercent}% kênh` : `Còn ${tf.formattedRemainingQuotaVi}`}
+                <span className="text-slate-400 font-bold">/</span>
+                <span
+                  data-testid={`channel-drive-project-folder-${viewContext}`}
+                  className="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-900 font-bold inline-flex items-center gap-1"
+                  title={`Thư mục Dự án Kênh chuẩn hóa của "${channel.name}" · Đã dùng ${overview.formattedTotalSizeVi} / ${overview.formattedStorageQuotaVi}`}
+                >
+                  <span>📁 {overview.channelFolderName}</span>
+                  <span
+                    data-testid={`channel-drive-project-folder-size-${viewContext}`}
+                    className="px-1 py-0.2 rounded bg-white/90 border border-indigo-200 text-[10px] font-semibold text-indigo-700"
+                  >
+                    {overview.formattedTotalSizeVi} / {overview.formattedStorageQuotaVi}
+                  </span>
+                </span>
+                <span className="text-slate-400 font-bold">/</span>
+                <span
+                  data-testid={`channel-drive-date-folder-${viewContext}`}
+                  className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-900 font-bold inline-flex items-center gap-1"
+                  title={`Thư mục Ngày chuẩn hóa (${overview.prefixedActiveDateFolderName}) · Dung lượng: ${overview.formattedActiveDateTotalSizeVi}`}
+                >
+                  <span>📁 {overview.activeDateFolderName}</span>
+                  <span
+                    data-testid={`channel-drive-date-folder-size-${viewContext}`}
+                    className="px-1 py-0.2 rounded bg-white/90 border border-emerald-200 text-[10px] font-semibold text-emerald-800"
+                  >
+                    {overview.formattedActiveDateTotalSizeVi}
+                  </span>
+                </span>
+                <span className="text-slate-400 font-bold">/</span>
+                <span
+                  data-testid={`channel-drive-type-folder-badge-${viewContext}`}
+                  className="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-900 font-semibold"
+                  title="Thư mục con được tự động gán nhãn tiền tố trạng thái (01_Idea / 02_Draft / 03_Final) kèm loại tệp và hạn mức dung lượng riêng"
+                >
+                  {overview.enableMetadataPrefix ? (
+                    <>
+                      📁 [{overview.statusPrefix}] · Loại_Tệp (01_Hinh_Anh · 02_Video · 03_Am_Thanh · 04_Phu_De)
+                    </>
+                  ) : (
+                    <>
+                      📁 [{overview.statusPrefix.replace(/^0[1-3]_/, '')}] · Loại_Tệp (Hinh_Anh · Video · Am_Thanh · Phu_De)
+                    </>
+                  )}
                 </span>
               </div>
             </div>
-          );
-        })}
-      </div>
 
-      {/* Hàng 2: Thanh tiến trình (Progress Bar) & Thời gian hoàn tất dự kiến (ETA) trực quan */}
-      <DriveUploadProgressBar
-        channelId={channel.id}
-        channelName={channel.name}
-        context={viewContext}
-        assets={channelAssets}
-        onTriggerRealSync={() => void handleConnectOrSyncDrive()}
-        isExternalSyncing={isSyncing}
-        compact
-      />
+            {/* Bộ điều khiển phụ khi mở rộng */}
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              <div
+                data-testid={`channel-drive-status-selector-${viewContext}`}
+                className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-slate-100 border border-slate-200"
+                title="Chuyển tiền tố trạng thái nội dung (metadata) gán cho thư mục con Google Drive"
+              >
+                {DRIVE_CONTENT_STATUS_PREFIXES.map((st) => {
+                  const isSelected = overview.statusPrefix === st.prefix;
+                  const buttonLabel = overview.enableMetadataPrefix
+                    ? st.prefix
+                    : st.baseFolderName;
+                  return (
+                    <button
+                      key={st.prefix}
+                      type="button"
+                      data-testid={`channel-drive-status-btn-${viewContext}-${st.prefix}`}
+                      onClick={() => setStatusOverride(st.prefix)}
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-mono font-bold transition-colors ${
+                        isSelected
+                          ? 'bg-slate-900 text-white shadow-2xs'
+                          : 'text-slate-600 hover:text-slate-900 hover:bg-white/70'
+                      }`}
+                      title={st.descriptionVi}
+                    >
+                      {buttonLabel}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {overview.dateFolders.length > 1 && (
+                <select
+                  aria-label="Chọn ngày xem đường dẫn Google Drive"
+                  data-testid={`channel-drive-date-select-${viewContext}`}
+                  value={overview.activeDateFolderName}
+                  onChange={(e) => setActiveDateOverride(e.target.value)}
+                  className="px-2 py-1 text-xs font-mono bg-slate-50 border border-slate-300 rounded-lg text-slate-800"
+                >
+                  {overview.dateFolders.map((d) => (
+                    <option key={d.dateFolderName} value={d.dateFolderName}>
+                      {d.dateFolderName} [{d.statusPrefix}] ({d.dayLabelVi} · {d.totalCount} tệp ·{' '}
+                      {d.formattedTotalSizeVi})
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              <button
+                type="button"
+                data-testid={`copy-channel-drive-path-btn-${viewContext}`}
+                onClick={() =>
+                  void handleCopyPath(
+                    'main_formula',
+                    `${overview.rootFolderName} / ${overview.statusPrefixedFormula}`
+                  )
+                }
+                title="Sao chép đường dẫn cấu trúc thư mục kèm tiền tố trạng thái"
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-lg transition-colors"
+              >
+                {copiedKey === 'main_formula' ? (
+                  <>
+                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                    <span className="text-emerald-700 font-semibold">Đã chép đường dẫn</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5 text-slate-500" />
+                    <span>Chép đường dẫn</span>
+                  </>
+                )}
+              </button>
+
+              {overview.channelFolderWebViewLink && (
+                <a
+                  href={overview.channelFolderWebViewLink}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-testid={`open-channel-drive-folder-link-${viewContext}`}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-lg transition-colors"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Mở thư mục Kênh</span>
+                </a>
+              )}
+
+              {overview.syncedCount > 0 && (
+                <button
+                  type="button"
+                  disabled={isVerifyingRemote || isSyncing}
+                  data-testid={`verify-channel-drive-btn-${viewContext}`}
+                  onClick={() => void handleVerifyRemoteDrive()}
+                  title="Kiểm tra xem các tệp & thư mục đã lưu còn tồn tại trên Google Drive hay đã bị xóa"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-60 border border-slate-200 rounded-lg transition-colors"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 text-indigo-600 ${isVerifyingRemote ? 'animate-spin' : ''}`} />
+                  <span>{isVerifyingRemote ? 'Đang kiểm tra...' : 'Kiểm tra Drive'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Dải theo dõi nhanh Dung lượng sử dụng & Hạn mức lưu trữ của từng thư mục con */}
+          <div
+            data-testid={`channel-drive-folders-storage-strip-${viewContext}`}
+            aria-label="Dung lượng sử dụng và hạn mức lưu trữ của từng thư mục con Google Drive"
+            className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 pt-0.5"
+          >
+            {overview.typeFolders.map((tf) => {
+              const hasData = tf.totalSizeBytes > 0;
+              const colors = getQuotaHealthColors(tf.quotaHealth, hasData);
+              const barWidthPercent = hasData
+                ? Math.max(6, Math.min(100, tf.quotaUsagePercent || 6))
+                : 0;
+              return (
+                <div
+                  key={tf.meta.key}
+                  data-testid={`channel-drive-folder-storage-chip-${viewContext}-${tf.meta.key}`}
+                  className="px-2.5 py-1.5 rounded-lg border border-slate-200/90 bg-slate-50/70 flex flex-col justify-between gap-1"
+                >
+                  <div className="flex items-center justify-between gap-1.5 min-w-0">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      {renderFolderTypeIcon(tf.meta.key)}
+                      <span
+                        className="text-[11px] font-mono font-bold text-slate-900 truncate"
+                        title={`Thư mục: ${tf.prefixedTypeFolderName}`}
+                      >
+                        {tf.prefixedTypeFolderName}
+                      </span>
+                    </div>
+                    <span
+                      data-testid={`channel-drive-folder-size-label-${viewContext}-${tf.meta.key}`}
+                      className={`px-1.5 py-0.2 rounded text-[10px] font-mono font-bold border shrink-0 ${colors.pill}`}
+                      title={`Đã dùng ${tf.formattedTotalSizeVi} trên hạn mức thư mục ${tf.formattedFolderQuotaVi} (${tf.formattedQuotaUsagePercentVi})`}
+                    >
+                      {tf.formattedTotalSizeVi} / {tf.formattedFolderQuotaVi}
+                    </span>
+                  </div>
+
+                  <div
+                    role="progressbar"
+                    aria-label={`Hạn mức dung lượng thư mục ${tf.prefixedTypeFolderName}`}
+                    aria-valuenow={Math.round(tf.quotaUsagePercent)}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    className="w-full h-1.5 rounded-full bg-slate-200/80 overflow-hidden"
+                  >
+                    <div
+                      className={`h-full rounded-full transition-all duration-300 ${colors.bar}`}
+                      style={{ width: `${barWidthPercent}%` }}
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-1 text-[10px] text-slate-500">
+                    <span>
+                      {tf.totalCount} tệp · Đã dùng{' '}
+                      <strong className="font-mono text-slate-700">
+                        {tf.formattedQuotaUsagePercentVi}
+                      </strong>{' '}
+                      hạn mức
+                    </span>
+                    <span className="font-mono text-slate-600">
+                      {hasData ? `${tf.shareOfChannelPercent}% kênh` : `Còn ${tf.formattedRemainingQuotaVi}`}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Thanh tiến trình tải tệp (chỉ hiện khi đang tải thực tế hoặc khi người dùng mở rộng chi tiết) */}
+      {showProgressBar && (
+        <DriveUploadProgressBar
+          channelId={channel.id}
+          channelName={channel.name}
+          context={viewContext}
+          assets={channelAssets}
+          onTriggerRealSync={() => void handleConnectOrSyncDrive()}
+          isExternalSyncing={isSyncing}
+          compact
+        />
+      )}
 
       {syncNotice && (
         <div

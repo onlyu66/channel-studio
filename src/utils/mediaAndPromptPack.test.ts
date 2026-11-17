@@ -23,7 +23,10 @@ import {
   renderVietnameseCanvasComposition,
   resolveDownloadableCanvasAsset,
   resolveLightboxNavigation,
+  resolveMobileNavigationTabs,
   sanitizeScriptForTts,
+  shouldShowCompactDriveProgress,
+  formatCompactDriveBannerSummaryVi,
   wrapVietnameseText
 } from './contextBuilder';
 import { DEFAULT_AGENTS_CONFIG } from '../config/agents.config';
@@ -5063,4 +5066,78 @@ test('U39 — Upload file mới ghi đè sạch sẽ lên file cũ trên Google 
     }
   }
 });
+
+test('U40: Responsive UI/UX helpers split 11 navigation tabs into 4 primary + 7 overflow tabs and govern compact Drive banner visibility', () => {
+  const navTabs = [
+    { id: 'overview', label: 'Tổng quan' },
+    { id: 'channel_profile', label: 'Hồ sơ kênh' },
+    { id: 'pipeline', label: 'Pipeline' },
+    { id: 'calendar', label: 'Lịch nội dung' },
+    { id: 'winning', label: 'Thư viện thắng' },
+    { id: 'analytics', label: 'Analytics' },
+    { id: 'convert', label: 'Chuyển đổi' },
+    { id: 'platforms', label: 'Nền tảng' },
+    { id: 'agent_settings', label: 'Cài đặt agent' },
+    { id: 'status', label: 'Tình trạng' },
+    { id: 'backup', label: 'Sao lưu' }
+  ] as const;
+
+  const whenPrimaryActive = resolveMobileNavigationTabs(navTabs, 'pipeline');
+  assert.deepEqual(
+    whenPrimaryActive.primaryTabs.map((t) => t.id),
+    ['pipeline', 'calendar', 'overview', 'channel_profile']
+  );
+  assert.equal(whenPrimaryActive.overflowTabs.length, 7);
+  assert.equal(whenPrimaryActive.isOverflowActive, false);
+  assert.equal(whenPrimaryActive.activeOverflowTab, null);
+
+  const whenOverflowActive = resolveMobileNavigationTabs(navTabs, 'analytics');
+  assert.equal(whenOverflowActive.isOverflowActive, true);
+  assert.equal(whenOverflowActive.activeOverflowTab?.id, 'analytics');
+  assert.equal(whenOverflowActive.activeOverflowTab?.label, 'Analytics');
+
+  // Compact Drive Banner progress bar visibility
+  assert.equal(
+    shouldShowCompactDriveProgress({
+      isExpanded: false,
+      isUploading: false,
+      pendingCount: 0,
+      isSyncing: false
+    }),
+    false
+  );
+  assert.equal(
+    shouldShowCompactDriveProgress({
+      isExpanded: false,
+      isUploading: true,
+      pendingCount: 1,
+      isSyncing: false
+    }),
+    true
+  );
+  assert.equal(
+    shouldShowCompactDriveProgress({
+      isExpanded: true,
+      isUploading: false,
+      pendingCount: 0,
+      isSyncing: false
+    }),
+    true
+  );
+
+  const summary = formatCompactDriveBannerSummaryVi({
+    channelFolderName: 'Kenh_Review_Sach',
+    activeDateFolderName: '2026-11-17',
+    statusPrefix: '02_Draft',
+    syncedCount: 4,
+    totalAssetsCount: 5,
+    formattedTotalSizeVi: '12.4 MB',
+    formattedStorageQuotaVi: '50 GB'
+  });
+  assert.equal(
+    summary,
+    'Kenh_Review_Sach / 2026-11-17 · [02_Draft] · 4/5 tệp (12.4 MB / 50 GB)'
+  );
+});
+
 

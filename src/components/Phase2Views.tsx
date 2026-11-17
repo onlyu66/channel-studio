@@ -2416,7 +2416,7 @@ export function CalendarAndProductionView({
                       type="button"
                       data-testid="close-production-drawer-btn"
                       onClick={closeProductionDrawer}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[36px] sm:min-h-[30px] text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                     >
                       <X className="w-3.5 h-3.5" />
                       <span>Đóng (Esc)</span>
@@ -2474,10 +2474,10 @@ export function CalendarAndProductionView({
                         </div>
                       </div>
 
-                      {/* Thanh chuyển Tab ngang cho các Agent sản xuất (vô hiệu hóa nút 6b Video bằng disabled kèm nhãn Không hỗ trợ video khi nội dung là Ảnh/Văn bản) */}
+                      {/* Thanh chuyển Tab ngang cho các Agent sản xuất (cuộn ngang mượt trên điện thoại, tự động giãn đều trên màn hình lớn) */}
                       <div
                         data-testid="production-studio-step-tabs"
-                        className="flex flex-wrap items-center gap-1 p-0.5 bg-slate-100 rounded-lg"
+                        className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg overflow-x-auto sm:flex-wrap"
                       >
                         {ITEM_PIPELINE_AGENTS.map((agId, idx) => {
                           const stepOuts = itemOutputsForMedia.filter((o) => o.agentId === agId);
@@ -2509,10 +2509,10 @@ export function CalendarAndProductionView({
                                   : undefined
                               }
                               onClick={() => setActiveProductionStep(agId as typeof activeProductionStep)}
-                              className={`sm:flex-1 shrink-0 inline-flex items-center justify-center gap-1 px-2 py-1 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap disabled:opacity-55 disabled:cursor-not-allowed ${
+                              className={`sm:flex-1 shrink-0 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 min-h-[38px] sm:min-h-[32px] text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap disabled:opacity-55 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
                                 isTabActive
                                   ? 'bg-slate-900 text-white shadow-2xs'
-                                  : 'text-slate-700 hover:bg-white/70'
+                                  : 'bg-white/70 text-slate-700 hover:bg-white'
                               }`}
                             >
                               <span>{shortNames[agId] || `${idx + 4}. ${agId}`}</span>
@@ -2547,10 +2547,10 @@ export function CalendarAndProductionView({
                           type="button"
                           data-testid="production-step-tab-all"
                           onClick={() => setActiveProductionStep('all')}
-                          className={`shrink-0 px-2 py-1 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap ${
+                          className={`shrink-0 px-2.5 py-1.5 min-h-[38px] sm:min-h-[32px] text-[11px] font-medium rounded-md transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
                             activeProductionStep === 'all'
                               ? 'bg-slate-900 text-white shadow-2xs'
-                              : 'text-slate-600 hover:bg-white/70'
+                              : 'bg-white/60 text-slate-600 hover:bg-white'
                           }`}
                         >
                           Cả 7 bước

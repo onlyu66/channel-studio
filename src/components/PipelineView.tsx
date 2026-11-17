@@ -3,6 +3,8 @@ import {
   AlertCircle,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Code,
   Copy,
@@ -424,6 +426,7 @@ export function PipelineView({
     contextXml: string;
   } | null>(null);
   const [activeStepTab, setActiveStepTab] = useState<'all' | AgentId>('research');
+  const [showQuickNavSection, setShowQuickNavSection] = useState<boolean>(false);
   const runningBaseVersionRef = React.useRef<Record<string, number>>({});
   const prevLatestVersionRef = React.useRef<Record<string, number>>({});
 
@@ -667,7 +670,7 @@ export function PipelineView({
         {/* Thanh Stepper Ngang chuyển nhanh giữa 3 bước GĐ1 hoặc xem tất cả */}
         <div
           data-testid="pipeline-horizontal-stepper"
-          className="flex flex-wrap items-center gap-1.5 p-1 bg-slate-100 rounded-lg"
+          className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-1.5 p-1 bg-slate-100 rounded-lg"
         >
           {GD1_ACTIVE_AGENTS.map((agId) => {
             const cfg = DEFAULT_AGENTS_CONFIG[agId];
@@ -683,28 +686,30 @@ export function PipelineView({
                 type="button"
                 data-testid={`pipeline-step-tab-${agId}`}
                 onClick={() => setActiveStepTab(agId)}
-                className={`flex-1 min-w-[160px] flex items-center justify-between gap-2 px-3 py-2 rounded-md text-xs font-semibold transition-all ${
+                className={`flex items-center justify-between gap-2 px-3 py-2 min-h-[42px] sm:min-h-[38px] rounded-md text-xs font-semibold transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
                   isTabSelected
                     ? 'bg-slate-900 text-white shadow-2xs'
-                    : 'bg-white/70 text-slate-700 hover:bg-white'
+                    : 'bg-white/80 text-slate-700 hover:bg-white'
                 }`}
               >
                 <span className="truncate">{cfg.name}</span>
                 <span
-                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0 ${
+                  className={`inline-flex items-center gap-1 text-[11px] font-mono tabular-nums font-medium shrink-0 ${
                     isRun
-                      ? 'bg-blue-100 text-blue-800'
+                      ? isTabSelected
+                        ? 'text-blue-200'
+                        : 'text-blue-700'
                       : latest?.status === 'approved'
                         ? isTabSelected
-                          ? 'bg-emerald-500/20 text-emerald-200'
-                          : 'bg-emerald-50 text-emerald-700'
+                          ? 'text-emerald-300'
+                          : 'text-emerald-700'
                         : latest
                           ? isTabSelected
-                            ? 'bg-amber-500/20 text-amber-200'
-                            : 'bg-amber-50 text-amber-700'
+                            ? 'text-amber-300'
+                            : 'text-amber-700'
                           : isTabSelected
-                            ? 'bg-slate-800 text-slate-300'
-                            : 'bg-slate-100 text-slate-500'
+                            ? 'text-slate-300'
+                            : 'text-slate-500'
                   }`}
                 >
                   {isRun
@@ -722,10 +727,10 @@ export function PipelineView({
             type="button"
             data-testid="pipeline-step-tab-all"
             onClick={() => setActiveStepTab('all')}
-            className={`px-3 py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+            className={`px-3 py-2 min-h-[42px] sm:min-h-[38px] rounded-md text-xs font-medium transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
               activeStepTab === 'all'
                 ? 'bg-slate-900 text-white shadow-2xs'
-                : 'text-slate-600 hover:bg-white/70'
+                : 'bg-white/60 text-slate-600 hover:bg-white'
             }`}
           >
             Xem cả 3 bước
@@ -854,27 +859,33 @@ export function PipelineView({
 
                     {/* Nhóm nút điều khiển chính */}
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="inline-flex" title={videoTooltip}>
+                      <span
+                        className={result.type !== 'video' ? 'hidden xl:inline-flex' : 'inline-flex'}
+                        title={videoTooltip}
+                      >
                         <button
                           type="button"
                           disabled={result.type !== 'video'}
                           data-testid={`step-render-video-btn-${agentId}`}
                           title={videoTooltip}
                           onClick={() => onNavigateTab?.('calendar')}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed rounded-lg whitespace-nowrap shrink-0"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[38px] sm:min-h-[32px] text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed rounded-lg whitespace-nowrap shrink-0"
                         >
                           <Play className="w-3.5 h-3.5" />
                           <span>Render Video</span>
                         </button>
                       </span>
-                      <span className="inline-flex" title={videoTooltip}>
+                      <span
+                        className={result.type !== 'video' ? 'hidden xl:inline-flex' : 'inline-flex'}
+                        title={videoTooltip}
+                      >
                         <button
                           type="button"
                           disabled={result.type !== 'video'}
                           data-testid={`step-export-audio-video-btn-${agentId}`}
                           title={videoTooltip}
                           onClick={() => onNavigateTab?.('calendar')}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed rounded-lg whitespace-nowrap shrink-0"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[38px] sm:min-h-[32px] text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed rounded-lg whitespace-nowrap shrink-0"
                         >
                           <Play className="w-3.5 h-3.5" />
                           <span>Xuất Audio/Video</span>
@@ -885,7 +896,7 @@ export function PipelineView({
                         type="button"
                         onClick={() => openLiveContextPreview(agentId)}
                         aria-label={`Xem ngữ cảnh đã gửi của ${cfg.name}`}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[38px] sm:min-h-[32px] text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                       >
                         <Eye className="w-3.5 h-3.5" />
                         <span>Xem ngữ cảnh đã gửi</span>
@@ -1338,59 +1349,86 @@ export function PipelineView({
         })}
       </div>
 
-      {/* Điều hướng nhanh sang các không gian làm việc Giai đoạn B, C, D (thu gọn 1 hàng) */}
-      <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-2">
-        <span className="text-xs font-semibold text-slate-700">
-          Chuyển nhanh sang Agent Giai đoạn B · C · D:
-        </span>
-        <div className="flex flex-wrap items-center gap-1.5">
-          {GD2_PREVIEW_AGENTS.map((id) => {
-            const c = DEFAULT_AGENTS_CONFIG[id];
-            const targetTab =
-              id === 'analytics'
-                ? 'analytics'
-                : id === 'adapter'
-                ? 'convert'
-                : 'calendar';
-            const isVideoButtonDisabled =
-              id === 'video_gen' && !pipelineMediaSummary.hasVideoContent;
-            const navSupport = inspectAgentOutputVideoSupport({
-              agentId: id,
-              channelOutputs,
-              platformProfile
-            });
-            return (
-              <button
-                key={id}
-                type="button"
-                disabled={isVideoButtonDisabled}
-                data-testid={`pipeline-quick-nav-${id}`}
-                onClick={() => onNavigateTab?.(targetTab)}
-                title={
-                  isVideoButtonDisabled
-                    ? 'Tính năng này chỉ khả dụng cho các nội dung định dạng video'
-                    : c.shortDescription
-                }
-                className="inline-flex flex-col items-start gap-1 px-2.5 py-1.5 text-left text-xs font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed border border-slate-200 rounded-lg transition-colors"
-              >
-                <span className="inline-flex items-center gap-1">
-                  <span>{c.name}</span>
-                  {isVideoButtonDisabled ? (
-                    <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
-                      Không hỗ trợ video
-                    </span>
-                  ) : (
-                    <span className="text-blue-600 font-semibold">→</span>
-                  )}
-                </span>
-                <ContentTypeBadge
-                  category={navSupport.outputCategory}
-                  testId={`quick-nav-content-type-badge-${id}`}
-                />
-              </button>
-            );
-          })}
+      {/* Điều hướng nhanh sang các không gian làm việc Giai đoạn B, C, D (Thu gọn thành Accordion mặc định để không rối mắt) */}
+      <div className="bg-white border border-slate-200 rounded-xl px-4 py-2.5 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className="text-xs font-semibold text-slate-800">
+              Chuyển nhanh sang Agent Giai đoạn B · C · D ({GD2_PREVIEW_AGENTS.length} Agent)
+            </span>
+            <span className="hidden sm:inline text-[11px] text-slate-500">
+              · Kịch bản, Đóng gói, Ảnh/Canvas, Video/Audio, QA, Xuất bản, Analytics & Chuyển đổi
+            </span>
+          </div>
+          <button
+            type="button"
+            data-testid="toggle-pipeline-quick-nav-btn"
+            aria-expanded={showQuickNavSection}
+            onClick={() => setShowQuickNavSection((prev) => !prev)}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[36px] sm:min-h-[32px] text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+          >
+            <span>{showQuickNavSection ? 'Thu gọn danh sách' : 'Mở danh sách 9 Agent'}</span>
+            {showQuickNavSection ? (
+              <ChevronUp className="w-3.5 h-3.5 text-slate-600" />
+            ) : (
+              <ChevronDown className="w-3.5 h-3.5 text-slate-600" />
+            )}
+          </button>
         </div>
+
+        {showQuickNavSection && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 pt-2 border-t border-slate-100">
+            {GD2_PREVIEW_AGENTS.map((id) => {
+              const c = DEFAULT_AGENTS_CONFIG[id];
+              const targetTab =
+                id === 'analytics'
+                  ? 'analytics'
+                  : id === 'adapter'
+                  ? 'convert'
+                  : 'calendar';
+              const isVideoButtonDisabled =
+                id === 'video_gen' && !pipelineMediaSummary.hasVideoContent;
+              const navSupport = inspectAgentOutputVideoSupport({
+                agentId: id,
+                channelOutputs,
+                platformProfile
+              });
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  disabled={isVideoButtonDisabled}
+                  data-testid={`pipeline-quick-nav-${id}`}
+                  onClick={() => onNavigateTab?.(targetTab)}
+                  title={
+                    isVideoButtonDisabled
+                      ? 'Tính năng này chỉ khả dụng cho các nội dung định dạng video'
+                      : c.shortDescription
+                  }
+                  className="flex flex-col items-start justify-between gap-1.5 p-2.5 min-h-[44px] text-left text-xs font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed border border-slate-200 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                >
+                  <span className="w-full flex items-center justify-between gap-1.5 font-semibold text-slate-900">
+                    <span className="truncate">{c.name}</span>
+                    {isVideoButtonDisabled ? (
+                      <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200 shrink-0">
+                        Không hỗ trợ video
+                      </span>
+                    ) : (
+                      <span className="text-blue-600 font-semibold shrink-0">→</span>
+                    )}
+                  </span>
+                  <div className="flex items-center justify-between w-full gap-2">
+                    <ContentTypeBadge
+                      category={navSupport.outputCategory}
+                      testId={`quick-nav-content-type-badge-${id}`}
+                    />
+                    <span className="text-[11px] text-slate-500 truncate">{c.shortDescription}</span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Modal Xem ngữ cảnh đã gửi (Mục 8 & T3) */}

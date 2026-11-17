@@ -7255,6 +7255,90 @@ export function resolveMediaStudioSubTabVisibility(params: {
   };
 }
 
+export const MOBILE_PRIMARY_TAB_IDS = [
+  'pipeline',
+  'calendar',
+  'overview',
+  'channel_profile'
+] as const;
+
+export interface MobileNavigationResolution<T extends { id: string; label: string }> {
+  primaryTabs: T[];
+  overflowTabs: T[];
+  isOverflowActive: boolean;
+  activeOverflowTab: T | null;
+}
+
+/**
+ * Phân tách 11 tab điều hướng thành 4 tab chính trên thanh Bottom Nav cố định (Mobile < 768px)
+ * và 7 tab phụ nằm trong ngăn kéo "Mở thêm" (Bottom Sheet), đồng thời xác định trạng thái active.
+ */
+export function resolveMobileNavigationTabs<T extends { id: string; label: string }>(
+  tabs: readonly T[],
+  activeTab: string
+): MobileNavigationResolution<T> {
+  const primarySet = new Set<string>(MOBILE_PRIMARY_TAB_IDS);
+  const tabById = new Map<string, T>();
+  for (const t of tabs) {
+    tabById.set(t.id, t);
+  }
+
+  const primaryTabs: T[] = [];
+  for (const id of MOBILE_PRIMARY_TAB_IDS) {
+    const found = tabById.get(id);
+    if (found) {
+      primaryTabs.push(found);
+    }
+  }
+
+  const overflowTabs = tabs.filter((t) => !primarySet.has(t.id));
+  const activeOverflowTab = overflowTabs.find((t) => t.id === activeTab) ?? null;
+
+  return {
+    primaryTabs,
+    overflowTabs,
+    isOverflowActive: activeOverflowTab !== null,
+    activeOverflowTab
+  };
+}
+
+/**
+ * Quyết định có hiển thị thanh tiến trình tải tệp Google Drive khi Banner đang ở chế độ thu gọn 1 dòng hay không.
+ * Chỉ hiển thị khi người dùng đã bấm mở rộng chi tiết HOẶC khi đang có tiến trình tải/đồng bộ tệp thực tế.
+ */
+export function shouldShowCompactDriveProgress(params: {
+  isExpanded: boolean;
+  isUploading: boolean;
+  pendingCount: number;
+  isSyncing: boolean;
+}): boolean {
+  return Boolean(
+    params.isExpanded ||
+      params.isUploading ||
+      params.pendingCount > 0 ||
+      params.isSyncing
+  );
+}
+
+/**
+ * Định dạng chuỗi tóm tắt 1 dòng (tabular-nums) cho khối Google Drive khi thu gọn mặc định.
+ */
+export function formatCompactDriveBannerSummaryVi(params: {
+  channelFolderName: string;
+  activeDateFolderName: string;
+  statusPrefix: string;
+  syncedCount: number;
+  totalAssetsCount: number;
+  formattedTotalSizeVi: string;
+  formattedStorageQuotaVi: string;
+}): string {
+  const folderPath = `${params.channelFolderName} / ${params.activeDateFolderName}`;
+  const syncPart = `${params.syncedCount}/${params.totalAssetsCount} tệp`;
+  const sizePart = `${params.formattedTotalSizeVi} / ${params.formattedStorageQuotaVi}`;
+  return `${folderPath} · [${params.statusPrefix}] · ${syncPart} (${sizePart})`;
+}
+
+
 
 
 

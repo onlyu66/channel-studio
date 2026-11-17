@@ -22,6 +22,7 @@ import {
   Loader2,
   LogIn,
   LogOut,
+  MoreHorizontal,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
@@ -132,6 +133,7 @@ import {
   isChannelSearchShortcutEvent,
   reconcileCalendarItemsWithPlannerOutput,
   reconcileWorkspaceForAuthenticatedUser,
+  resolveMobileNavigationTabs,
   resolveRecentChannels,
   updateRecentChannelIds
 } from './utils/contextBuilder';
@@ -272,6 +274,7 @@ export default function App() {
       return false;
     }
   });
+  const [showMobileMoreSheet, setShowMobileMoreSheet] = useState<boolean>(false);
 
   const [platformProfiles, setPlatformProfiles] = useState<PlatformProfile[]>(() =>
     loadLocalWorkspace().platformProfiles
@@ -2915,9 +2918,9 @@ export default function App() {
       )}
 
       {/* Thanh trên cùng (Top Bar): Bộ chọn kênh tức thì + Nhãn nền tảng + Đăng nhập Google */}
-      <header className="sticky top-0 z-30 bg-white border-b border-slate-200 px-4 lg:px-5 py-2 flex flex-wrap items-center justify-between gap-3 shrink-0">
-        <div className="flex items-center gap-3">
-          <span className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
+      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200 px-3 sm:px-4 lg:px-5 py-1.5 sm:py-2 flex flex-wrap items-center justify-between gap-2 sm:gap-3 shrink-0">
+        <div className="flex items-center gap-2 sm:gap-3">
+          <span className="text-sm sm:text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
             Channel Studio
           </span>
         </div>
@@ -2925,15 +2928,15 @@ export default function App() {
         {/* Bộ chọn kênh có thanh tìm kiếm nhanh & nhãn nền tảng của kênh (Mục 6 & T1) */}
         <div
           data-testid="header-channel-selector-group"
-          className="flex flex-wrap items-center gap-2.5"
+          className="flex flex-wrap items-center gap-1.5 sm:gap-2.5"
         >
-          <div className="flex flex-wrap items-center gap-2">
-            <label htmlFor="top-channel-selector" className="text-xs font-medium text-slate-500 whitespace-nowrap">
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+            <label htmlFor="top-channel-selector" className="hidden sm:inline text-xs font-medium text-slate-500 whitespace-nowrap">
               Kênh:
             </label>
 
-            {/* Thanh tìm kiếm kênh nhanh trong Header */}
-            <div className="relative">
+            {/* Thanh tìm kiếm kênh nhanh trong Header (ẩn trên màn hình < 640px để giữ Header 1 dòng gọn gàng) */}
+            <div className="hidden sm:block relative">
               <div className="flex items-center bg-slate-100 hover:bg-slate-200/70 focus-within:bg-white border border-slate-300 focus-within:ring-2 focus-within:ring-slate-900 rounded-lg px-2.5 py-1 transition-colors">
                 {isChannelSearchBusy ? (
                   <Loader2
@@ -3500,7 +3503,7 @@ export default function App() {
                 setSelectedChannelId(e.target.value);
                 setAgentErrors({});
               }}
-              className="px-3 py-1.5 text-xs font-semibold text-slate-900 bg-slate-100 hover:bg-slate-200/80 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900 max-w-[220px] truncate"
+              className="px-2 sm:px-3 py-1 sm:py-1.5 text-xs font-semibold text-slate-900 bg-slate-100 hover:bg-slate-200/80 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900 max-w-[105px] sm:max-w-[200px] truncate"
             >
               {activeChannelsList.length === 0 ? (
                 <option value="">-- Chưa có kênh --</option>
@@ -3522,7 +3525,7 @@ export default function App() {
           {activeChannel && activePlatformProfile && (
             <div
               data-testid="active-platform-label"
-              className="text-xs text-slate-600 whitespace-nowrap"
+              className="hidden 2xl:block text-xs text-slate-600 whitespace-nowrap"
             >
               <span>Nền tảng: </span>
               <strong className="text-slate-900">{activePlatformProfile.name}</strong>
@@ -3541,15 +3544,16 @@ export default function App() {
               setShowQuickCreateModal(true);
             }}
             aria-label="Tạo kênh nhanh"
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            title="Tạo kênh nhanh"
+            className="inline-flex items-center gap-1 px-2 sm:px-2.5 py-1 sm:py-1.5 text-xs font-semibold text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
           >
             <Plus className="w-3.5 h-3.5" />
-            <span>Tạo kênh</span>
+            <span className="hidden sm:inline">Tạo kênh</span>
           </button>
         </div>
 
         {/* Khu vực chỉ báo hạn mức API Gemini, trạng thái phiên Google & tài khoản Firebase Auth */}
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 shrink-0">
           {(() => {
             const geminiQuotaSummary = computeGeminiDailyQuotaSummary({
               statusData,
@@ -3564,7 +3568,7 @@ export default function App() {
                   setActiveTab(activeTab === 'agent_settings' ? 'status' : 'agent_settings')
                 }
                 title={`${geminiQuotaSummary.labelVi} — Đã gọi ${geminiQuotaSummary.usedToday}/${geminiQuotaSummary.dailyRunLimit} lượt hôm nay (còn ${geminiQuotaSummary.remainingToday} lượt). Nhấn để mở Cài đặt Agent & quản lý hạn mức.`}
-                className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-lg border text-xs font-semibold transition-colors ${
+                className={`hidden sm:inline-flex items-center gap-2 px-2.5 py-1 rounded-lg border text-xs font-semibold transition-colors ${
                   geminiQuotaSummary.level === 'critical'
                     ? 'bg-rose-50 hover:bg-rose-100 text-rose-950 border-rose-300'
                     : geminiQuotaSummary.level === 'warning'
@@ -3582,7 +3586,7 @@ export default function App() {
                   }`}
                 />
                 <span className="whitespace-nowrap font-mono tabular-nums">
-                  Gemini API:{' '}
+                  <span className="hidden sm:inline">Gemini API: </span>
                   <strong data-testid="header-gemini-quota-fraction">
                     {geminiQuotaSummary.usedToday}/{geminiQuotaSummary.dailyRunLimit}
                   </strong>{' '}
@@ -3695,25 +3699,26 @@ export default function App() {
                   );
                 }
               }}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3.5 py-1 sm:py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
             >
               <LogIn className="w-3.5 h-3.5" />
-              <span>Đăng nhập Google</span>
+              <span className="hidden sm:inline">Đăng nhập Google</span>
+              <span className="sm:hidden">Đăng nhập</span>
             </button>
           )}
         </div>
       </header>
 
-      {/* Bố cục chính: Một thanh cuộn toàn trang duy nhất + Thanh điều hướng bên trái hỗ trợ thu gọn Icon Rail */}
-      <div className="flex-1 flex flex-col lg:flex-row max-w-[1600px] w-full mx-auto items-start">
+      {/* Bố cục chính: Một thanh cuộn toàn trang duy nhất + Thanh điều hướng bên trái hỗ trợ thu gọn Icon Rail từ Tablet (768px) trở lên */}
+      <div className="flex-1 flex flex-col md:flex-row max-w-[1760px] w-full mx-auto items-start">
         <aside
           data-testid="app-left-sidebar"
-          className={`hidden lg:flex lg:flex-col shrink-0 border-r border-slate-200 bg-white sticky top-12 min-h-[calc(100vh-3rem)] transition-all duration-150 ${
-            isSidebarCollapsed ? 'w-14 p-1.5' : 'w-56 p-2.5'
+          className={`hidden md:flex md:flex-col shrink-0 border-r border-slate-200 bg-white sticky top-12 min-h-[calc(100vh-3rem)] transition-all duration-150 ${
+            isSidebarCollapsed ? 'w-14 p-1.5' : 'md:w-14 md:p-1.5 lg:w-56 lg:p-2.5'
           }`}
         >
           <div
-            className={`flex items-center mb-1.5 pb-1.5 border-b border-slate-100 ${
+            className={`hidden lg:flex items-center mb-1.5 pb-1.5 border-b border-slate-100 ${
               isSidebarCollapsed ? 'justify-center' : 'justify-between px-1.5'
             }`}
           >
@@ -3764,12 +3769,14 @@ export default function App() {
                 <button
                   key={tab.id}
                   type="button"
-                  title={isSidebarCollapsed ? tab.label : undefined}
+                  title={tab.label}
                   aria-label={tab.label}
                   onClick={() => setActiveTab(tab.id)}
                   className={`w-full flex items-center ${
-                    isSidebarCollapsed ? 'justify-center px-2 py-2.5' : 'justify-between px-2.5 py-2'
-                  } text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
+                    isSidebarCollapsed
+                      ? 'justify-center px-2 py-2.5'
+                      : 'justify-center px-2 py-2.5 lg:justify-between lg:px-2.5 lg:py-2'
+                  } text-xs font-medium rounded-lg transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
                     isActive
                       ? 'bg-slate-900 text-white'
                       : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
@@ -3777,11 +3784,13 @@ export default function App() {
                 >
                   <span className="flex items-center gap-2">
                     <Icon className="w-4 h-4 shrink-0" />
-                    {!isSidebarCollapsed && <span>{tab.label}</span>}
+                    {!isSidebarCollapsed && (
+                      <span className="hidden lg:inline">{tab.label}</span>
+                    )}
                   </span>
                   {!isSidebarCollapsed && tab.phase === 2 && (
                     <span
-                      className={`text-[10px] ${
+                      className={`hidden lg:inline text-[10px] ${
                         isActive ? 'text-slate-300' : 'text-slate-400'
                       }`}
                     >
@@ -3795,7 +3804,7 @@ export default function App() {
         </aside>
 
         {/* Nội dung chính cuộn theo trang tự nhiên (không có scrollbar lồng nhau) */}
-        <main className="flex-1 p-3 lg:p-4 pb-20 lg:pb-8 space-y-4 min-w-0">
+        <main className="flex-1 p-3 sm:p-4 lg:p-5 pb-24 md:pb-8 space-y-4 min-w-0 w-full">
           {activeTab === 'overview' && (
             <OverviewView
               channel={activeChannel}
@@ -4032,29 +4041,120 @@ export default function App() {
         </main>
       </div>
 
-      {/* Thanh điều hướng dưới cùng trên điện thoại (Mục 10) */}
-      <nav
-        aria-label="Điều hướng di động"
-        className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white border-t border-slate-200 px-2 py-1.5 flex items-center overflow-x-auto gap-1"
-      >
-        {NAV_TABS.map((tab) => {
-          const Icon = tab.icon;
-          const isActive = activeTab === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setActiveTab(tab.id)}
-              className={`flex flex-col items-center justify-center px-2.5 py-1 rounded-lg text-[11px] font-medium whitespace-nowrap shrink-0 ${
-                isActive ? 'bg-slate-900 text-white' : 'text-slate-600'
-              }`}
+      {/* Thanh điều hướng dưới cùng trên điện thoại (< 768px): 4 Tab chính + Nút "Mở thêm" mở Bottom Sheet */}
+      {(() => {
+        const mobileNav = resolveMobileNavigationTabs(NAV_TABS, activeTab);
+        return (
+          <>
+            <nav
+              aria-label="Điều hướng di động"
+              data-testid="mobile-bottom-nav"
+              className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 px-1.5 pt-1 pb-[max(0.25rem,env(safe-area-inset-bottom))] grid grid-cols-5 gap-1 shadow-lg"
             >
-              <Icon className="w-4 h-4 mb-0.5" />
-              <span>{tab.label}</span>
-            </button>
-          );
-        })}
-      </nav>
+              {mobileNav.primaryTabs.map((tab) => {
+                const Icon = tab.icon;
+                const isActive = activeTab === tab.id && !showMobileMoreSheet;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    data-testid={`mobile-nav-tab-${tab.id}`}
+                    onClick={() => {
+                      setActiveTab(tab.id);
+                      setShowMobileMoreSheet(false);
+                    }}
+                    className={`flex flex-col items-center justify-center min-h-[44px] px-1 py-1 rounded-lg text-[11px] font-medium transition-colors truncate focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+                      isActive
+                        ? 'bg-slate-900 text-white font-semibold'
+                        : 'text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    <Icon className="w-4 h-4 mb-0.5 shrink-0" />
+                    <span className="truncate max-w-full">{tab.label}</span>
+                  </button>
+                );
+              })}
+
+              <button
+                type="button"
+                data-testid="mobile-nav-more-btn"
+                aria-expanded={showMobileMoreSheet}
+                aria-label="Mở thêm các mục điều hướng"
+                onClick={() => setShowMobileMoreSheet((prev) => !prev)}
+                className={`flex flex-col items-center justify-center min-h-[44px] px-1 py-1 rounded-lg text-[11px] font-medium transition-colors truncate focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+                  showMobileMoreSheet || mobileNav.isOverflowActive
+                    ? 'bg-indigo-600 text-white font-semibold'
+                    : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                <MoreHorizontal className="w-4 h-4 mb-0.5 shrink-0" />
+                <span className="truncate max-w-full">
+                  {mobileNav.activeOverflowTab ? mobileNav.activeOverflowTab.label : 'Mở thêm'}
+                </span>
+              </button>
+            </nav>
+
+            {showMobileMoreSheet && (
+              <div
+                data-testid="mobile-nav-more-sheet"
+                role="dialog"
+                aria-modal="true"
+                aria-label="Danh sách các mục điều hướng mở rộng"
+                className="md:hidden fixed inset-0 z-50 flex flex-col justify-end"
+              >
+                <div
+                  aria-hidden="true"
+                  onClick={() => setShowMobileMoreSheet(false)}
+                  className="fixed inset-0 bg-slate-900/40 backdrop-blur-[1px]"
+                />
+                <div className="relative bg-white rounded-t-2xl border-t border-slate-200 px-4 pt-3 pb-[max(1.25rem,env(safe-area-inset-bottom))] shadow-2xl space-y-3 z-10">
+                  <div className="w-10 h-1 bg-slate-300 rounded-full mx-auto" />
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold uppercase tracking-wider text-slate-700">
+                      Không gian làm việc & Cài đặt ({mobileNav.overflowTabs.length})
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="close-mobile-more-sheet-btn"
+                      onClick={() => setShowMobileMoreSheet(false)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 min-h-[36px] text-xs font-semibold text-slate-600 hover:text-slate-900 bg-slate-100 rounded-lg"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      <span>Đóng</span>
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    {mobileNav.overflowTabs.map((tab) => {
+                      const Icon = tab.icon;
+                      const isActive = activeTab === tab.id;
+                      return (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          data-testid={`mobile-more-tab-${tab.id}`}
+                          onClick={() => {
+                            setActiveTab(tab.id);
+                            setShowMobileMoreSheet(false);
+                          }}
+                          className={`flex items-center gap-2.5 px-3 py-2.5 min-h-[44px] rounded-xl text-xs font-medium text-left border transition-colors ${
+                            isActive
+                              ? 'bg-slate-900 text-white border-slate-900 font-semibold'
+                              : 'bg-slate-50 text-slate-800 border-slate-200 hover:bg-slate-100'
+                          }`}
+                        >
+                          <Icon className="w-4 h-4 shrink-0" />
+                          <span className="truncate">{tab.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            )}
+          </>
+        );
+      })()}
 
       {/* Hộp thoại Dùng lại kết quả theo inputHash / Bộ đệm Search 7 ngày (Mục 5 & O4) */}
       {reusePromptModal && (
