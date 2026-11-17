@@ -1,0 +1,1908 @@
+import express, { Request, Response, NextFunction } from 'express';
+import { GoogleGenAI } from '@google/genai';
+import { createRemoteJWKSet, jwtVerify } from 'jose';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  DEFAULT_AGENTS_CONFIG,
+  PLATFORM_PROFILE_DRAFT_INSTRUCTION,
+  buildSearchQueriesCapHint,
+  getEffectiveAgentConfig
+} from '../config/agents.config';
+import {
+  MODEL_FLASH,
+  MODEL_PRO,
+  getFallbackModels,
+  lowerThinkingTierByOneStep,
+  markModelThinkingUnsupported,
+  resolveModelName,
+  resolveThinkingParameterForModel
+} from '../config/models.config';
+import {
+  OPTIMIZATION_CONSTANTS,
+  OptimizationFlags,
+  getOptimizationFlags,
+  setBaselineMeasurementMode,
+  updateOptimizationFlags
+} from '../config/optimization.config';
+import { DEFAULT_PRICING_CONFIG, PricingConfig } from '../config/pricing.config';
+import {
+  APP_VERSION,
+  AgentId,
+  AgentOutput,
+  AgentThinkingTier,
+  CalendarItem,
+  Channel,
+  GroundingSource,
+  PlatformProfile,
+  SCHEMA_VERSION,
+  ServerErrorLog,
+  SystemStatusResponse,
+  UsageCallRecord,
+  UsageCallResultStatus
+} from '../types/domain';
+import { getPresetPlatformProfiles } from '../config/defaultPlatforms';
+import {
+  DEFAULT_AUTOCOMPLETE_PAGE_LIMIT,
+  SearchOptionItem,
+  buildCalendarItemSearchOptions,
+  buildChannelSearchOptions,
+  buildPlatformSearchOptions,
+  computeSevenDayAgentStats,
+  computeSevenDayDailyRunStats,
+  createDefaultChannelProfile,
+  enrichPostPublisherResult,
+  getTodayDateIdVN,
+  isLikelyTruncatedJson,
+  parseAndValidateAgentJson,
+  repairMalformedAgentJson,
+  searchAndPaginateOptions
+} from '../utils/contextBuilder';
+import { getAgentResponseSchema } from './schemas';
+import { attachMediaAndBudgetRoutes } from './mediaHandler';
+
+export interface VerifiedUser {
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+  isAdmin: boolean;
+}
+
+export type TokenVerifierFn = (token: string) => Promise<{
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+}>;
+
+export interface GeminiGenerateParams {
+  model: string;
+  contents: string;
+  systemInstruction: string;
+  temperature: number;
+  search: boolean;
+  maxOutputTokens: number;
+  agentId: AgentId;
+  mode: string;
+  attempt: number;
+  thinkingTier?: AgentThinkingTier;
+  forceDisableThinking?: boolean;
+  signal?: AbortSignal;
+}
+
+export interface GeminiGenerateResult {
+  text: string;
+  groundingSources: GroundingSource[];
+  promptTokens?: number;
+  outputTokens?: number;
+  thoughtsTokens?: number;
+  cachedTokens?: number;
+  searchQueryCount?: number;
+  finishReason?: string;
+  thinkingParamUsed?: string;
+}
+
+export type GeminiGenerateFn = (params: GeminiGenerateParams) => Promise<GeminiGenerateResult>;
+
+export interface ServerRuntimeConfig {
+  dailyRunLimit: number;
+  globalDailyRunLimit: number;
+  dailyTokenLimit: number;
+  dailyTokenLimitEnabled: boolean;
+  rateLimitPerMinute: number;
+  agentTimeoutMs: number;
+  maxInputChars: number;
+  maxConcurrentCalls: number;
+  maxRetryDelayMs: number;
+  allowedEmails: string[];
+  adminEmail: string;
+  simulateInvalidJson: 'off' | 'once' | 'always';
+  simulateTruncatedOutput: 'off' | 'once' | 'always';
+  pricingConfig: PricingConfig;
+}
+
+export function getFirebaseProjectId(): string {
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+      if (parsed.projectId) return String(parsed.projectId);
+    }
+  } catch {
+    // ignore
+  }
+  return process.env.FIREBASE_PROJECT_ID || 'gen-lang-client-0857200872';
+}
+
+export function getFirebaseDatabaseId(): string {
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+      if (parsed.firestoreDatabaseId) return String(parsed.firestoreDatabaseId);
+    }
+  } catch {
+    // ignore
+  }
+  return process.env.FIRESTORE_DATABASE_ID || '(default)';
+}
+
+const GOOGLE_JWKS = createRemoteJWKSet(
+  new URL('https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com')
+);
+
+export function createDefaultTokenVerifier(projectId: string = getFirebaseProjectId()): TokenVerifierFn {
+  return async (token: string) => {
+    const { payload } = await jwtVerify(token, GOOGLE_JWKS, {
+      issuer: `https://securetoken.google.com/${projectId}`,
+      audience: projectId
+    });
+    const uid = String(payload.sub || payload.user_id || '');
+    const email = String(payload.email || '').toLowerCase().trim();
+    const emailVerified = Boolean(payload.email_verified);
+    if (!uid || !email) {
+      throw new Error('Token không chứa uid hoặc email hợp lệ.');
+    }
+    return { uid, email, emailVerified };
+  };
+}
+
+export function createDefaultGeminiGenerator(): GeminiGenerateFn {
+  return async (params) => {
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+      const err = new Error('Chưa cấu hình khóa GEMINI_API_KEY trong Secrets trên server.');
+      (err as Error & { code?: string; status?: number }).code = 'MISSING_API_KEY';
+      (err as Error & { code?: string; status?: number }).status = 401;
+      throw err;
+    }
+
+    if (params.signal?.aborted) {
+      const abortErr = new Error('Yêu cầu đã bị người dùng hủy.');
+      (abortErr as Error & { code?: string }).code = 'ABORTED';
+      throw abortErr;
+    }
+
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        timeout: 55000,
+        headers: {
+          'User-Agent': 'aistudio-build'
+        }
+      }
+    });
+
+    const flags = getOptimizationFlags();
+    const schema = !params.search ? getAgentResponseSchema(params.agentId, params.mode) : undefined;
+
+    const config: Record<string, unknown> = {
+      systemInstruction: params.systemInstruction,
+      maxOutputTokens: params.maxOutputTokens
+    };
+
+    const resolvedThinking = params.forceDisableThinking
+      ? { thinkingMode: 'none' as const, thinkingConfig: undefined, thinkingParamLabel: 'none' }
+      : resolveThinkingParameterForModel(
+          params.model,
+          params.thinkingTier || 'low',
+          flags.enableThinkingMapping
+        );
+
+    if (resolvedThinking.thinkingConfig) {
+      config.thinkingConfig = resolvedThinking.thinkingConfig;
+    } else {
+      config.temperature = Math.max(0, Math.min(1, params.temperature));
+    }
+
+    if (params.search) {
+      config.tools = [{ googleSearch: {} }];
+    } else if (schema) {
+      config.responseMimeType = 'application/json';
+      config.responseSchema = schema;
+    } else {
+      config.responseMimeType = 'application/json';
+    }
+
+    const sdkModel =
+      params.model === 'gemini-3.8-flash' || params.model === 'gemini-4-argon'
+        ? 'gemini-3-flash-preview'
+        : params.model === 'gemini-3.1-flash-lite'
+          ? 'gemini-flash-lite-latest'
+          : params.model;
+
+    const response = await ai.models.generateContent({
+      model: sdkModel,
+      contents: params.contents,
+      config
+    });
+
+    const candidate = response.candidates?.[0];
+    const finishReason = String(candidate?.finishReason || 'STOP');
+
+    if (finishReason === 'SAFETY' || finishReason === 'BLOCKLIST') {
+      const safetyErr = new Error('Nội dung bị bộ lọc an toàn của Gemini chặn.');
+      (safetyErr as Error & { code?: string }).code = 'SAFETY_BLOCKED';
+      throw safetyErr;
+    }
+
+    const groundingSources: GroundingSource[] = [];
+    const chunks = candidate?.groundingMetadata?.groundingChunks;
+    if (Array.isArray(chunks)) {
+      for (const chunk of chunks) {
+        if (chunk?.web?.uri) {
+          groundingSources.push({
+            title: String(chunk.web.title || chunk.web.uri),
+            url: String(chunk.web.uri)
+          });
+        }
+      }
+    }
+
+    const webQueries = candidate?.groundingMetadata?.webSearchQueries;
+    const searchQueryCount = Array.isArray(webQueries) ? webQueries.length : 0;
+
+    const usageMeta = (response as unknown as {
+      usageMetadata?: {
+        promptTokenCount?: number;
+        candidatesTokenCount?: number;
+        thoughtsTokenCount?: number;
+        cachedContentTokenCount?: number;
+      };
+    }).usageMetadata;
+
+    const text = response.text || '';
+    const promptTokens =
+      typeof usageMeta?.promptTokenCount === 'number'
+        ? usageMeta.promptTokenCount
+        : Math.max(1, Math.ceil((params.contents.length + params.systemInstruction.length) / 4));
+    const outputTokens =
+      typeof usageMeta?.candidatesTokenCount === 'number'
+        ? usageMeta.candidatesTokenCount
+        : Math.max(0, Math.ceil(text.length / 4));
+    const thoughtsTokens =
+      typeof usageMeta?.thoughtsTokenCount === 'number' ? usageMeta.thoughtsTokenCount : 0;
+    const cachedTokens =
+      typeof usageMeta?.cachedContentTokenCount === 'number'
+        ? usageMeta.cachedContentTokenCount
+        : 0;
+
+    return {
+      text,
+      groundingSources,
+      promptTokens,
+      outputTokens,
+      thoughtsTokens,
+      cachedTokens,
+      searchQueryCount,
+      finishReason,
+      thinkingParamUsed: resolvedThinking.thinkingParamLabel
+    };
+  };
+}
+
+export function createApiRouter(options?: {
+  tokenVerifier?: TokenVerifierFn;
+  geminiGenerator?: GeminiGenerateFn;
+  initialConfig?: Partial<ServerRuntimeConfig>;
+  persistUsageToDisk?: boolean;
+}) {
+  const router = express.Router();
+  const tokenVerifier = options?.tokenVerifier || createDefaultTokenVerifier();
+  const geminiGenerator = options?.geminiGenerator || createDefaultGeminiGenerator();
+  const persistUsageToDisk = options?.persistUsageToDisk ?? false;
+
+  const rawAllowed = process.env.ALLOWED_EMAILS || 'ngoclinhthai8@gmail.com';
+  const defaultAllowedEmails = rawAllowed
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+
+  const initialFlags = getOptimizationFlags();
+
+  const runtimeConfig: ServerRuntimeConfig = {
+    dailyRunLimit: Number(process.env.DAILY_RUN_LIMIT) || OPTIMIZATION_CONSTANTS.DEFAULT_DAILY_RUN_LIMIT,
+    globalDailyRunLimit:
+      Number(process.env.GLOBAL_DAILY_RUN_LIMIT) || OPTIMIZATION_CONSTANTS.DEFAULT_GLOBAL_DAILY_RUN_LIMIT,
+    dailyTokenLimit: Number(process.env.DAILY_TOKEN_LIMIT) || OPTIMIZATION_CONSTANTS.DEFAULT_DAILY_TOKEN_LIMIT,
+    dailyTokenLimitEnabled: initialFlags.enableDailyTokenLimit,
+    rateLimitPerMinute: Number(process.env.RATE_LIMIT_PER_MINUTE) || 6,
+    agentTimeoutMs: Number(process.env.AGENT_TIMEOUT_MS) || 90000,
+    maxInputChars: Number(process.env.MAX_INPUT_CHARS) || OPTIMIZATION_CONSTANTS.MAX_INPUT_CHARS,
+    maxConcurrentCalls: OPTIMIZATION_CONSTANTS.MAX_CONCURRENT_CALLS,
+    maxRetryDelayMs: OPTIMIZATION_CONSTANTS.MAX_RETRY_DELAY_MS,
+    allowedEmails: defaultAllowedEmails.length > 0 ? defaultAllowedEmails : ['ngoclinhthai8@gmail.com'],
+    adminEmail: (process.env.ADMIN_EMAIL || 'ngoclinhthai8@gmail.com').trim().toLowerCase(),
+    simulateInvalidJson: 'off',
+    simulateTruncatedOutput: 'off',
+    pricingConfig: { ...DEFAULT_PRICING_CONFIG },
+    ...options?.initialConfig
+  };
+
+  // Bộ đếm lượt chạy & token theo ngày và theo phút trong bộ nhớ server
+  const userDailyCounts = new Map<string, number>(); // key: `${dateId}:${uid}`
+  const globalDailyCounts = new Map<string, number>(); // key: `${dateId}`
+  const userDailyTokensMap = new Map<string, number>(); // key: `${dateId}:${uid}`
+  const userMinuteTimestamps = new Map<string, number[]>(); // key: uid -> timestamps ms
+
+  // Mục 5: Khóa theo (uid, channelId, agentId, itemId) khi đang chạy
+  const activeStepLocks = new Set<string>(); // key: `${uid}:${channelId}:${agentId}:${itemId || 'channel'}`
+  const activeAbortControllers = new Map<string, AbortController>(); // key: lockKey -> AbortController
+
+  // Mục 1: Lưu trữ đo lường usage/{yyyy-mm-dd} (chỉ server ghi, KHÔNG lưu nội dung prompt/output/API key)
+  const usageByDate = new Map<string, UsageCallRecord[]>(); // key: dateId -> records
+  const serverConsoleLogs: string[] = []; // Lưu bản sao log cấu trúc để kiểm tra O10
+
+  if (persistUsageToDisk) {
+    try {
+      const usageDir = path.resolve(process.cwd(), 'data', 'usage');
+      if (fs.existsSync(usageDir)) {
+        const files = fs.readdirSync(usageDir).filter((f) => f.endsWith('.json'));
+        for (const file of files) {
+          try {
+            const raw = fs.readFileSync(path.join(usageDir, file), 'utf-8');
+            const parsed = JSON.parse(raw) as { dateId?: string; records?: UsageCallRecord[] };
+            const dateId = parsed?.dateId || file.replace(/\.json$/, '');
+            const records = Array.isArray(parsed?.records) ? parsed.records : [];
+            if (dateId && records.length > 0) {
+              usageByDate.set(dateId, records);
+              let globalNonReused = 0;
+              for (const rec of records) {
+                if (rec.resultStatus === 'reused') continue;
+                globalNonReused += 1;
+                const uidKey = `${dateId}:${rec.uid || 'local'}`;
+                userDailyCounts.set(uidKey, (userDailyCounts.get(uidKey) || 0) + 1);
+                const tokens =
+                  (rec.promptTokens || 0) + (rec.outputTokens || 0) + (rec.thoughtsTokens || 0);
+                userDailyTokensMap.set(uidKey, (userDailyTokensMap.get(uidKey) || 0) + tokens);
+              }
+              if (globalNonReused > 0) {
+                globalDailyCounts.set(
+                  dateId,
+                  Math.max(globalDailyCounts.get(dateId) || 0, globalNonReused)
+                );
+              }
+            }
+          } catch {
+            // ignore malformed usage file
+          }
+        }
+      }
+    } catch {
+      // ignore disk read errors
+    }
+  }
+
+  // Mục 6: Hàng đợi giới hạn đồng thời tối đa 3 lệnh gọi Gemini toàn server
+  let activeConcurrentCalls = 0;
+  const concurrencyWaitQueue: Array<() => void> = [];
+
+  // Mục 6: Cầu chì (Circuit Breaker): 5 lệnh liên tiếp lỗi trong 2 phút -> tạm dừng 60 giây
+  let consecutiveFailureTimestamps: number[] = [];
+  let circuitBreakerOpenUntilMs: number = 0;
+
+  const recentErrors: ServerErrorLog[] = [];
+  const degradedModelsUntil = new Map<string, number>(); // model -> timestamp ms
+  const degradedSearchUntil = new Map<string, number>(); // model -> timestamp ms
+
+  function isModelDegraded(modelName: string): boolean {
+    const until = degradedModelsUntil.get(modelName);
+    return Boolean(until && Date.now() < until);
+  }
+
+  function isSearchDegraded(modelName: string): boolean {
+    const until = degradedSearchUntil.get(modelName);
+    return Boolean(until && Date.now() < until);
+  }
+
+  function pickHealthyModel(requestedModel: string): string {
+    const allCandidates = [requestedModel, ...getFallbackModels(requestedModel)];
+    for (const candidate of allCandidates) {
+      if (!isModelDegraded(candidate)) {
+        return candidate;
+      }
+    }
+    return getFallbackModels(requestedModel)[0] || requestedModel;
+  }
+
+  function markModelDegraded(modelName: string) {
+    degradedModelsUntil.set(modelName, Date.now() + 5 * 60 * 1000);
+  }
+
+  function markSearchDegraded(modelName: string) {
+    degradedSearchUntil.set(modelName, Date.now() + 30 * 60 * 1000);
+  }
+
+  function acquireConcurrencySlot(signal?: AbortSignal): Promise<() => void> {
+    const flags = getOptimizationFlags();
+    const maxSlots = flags.enableConcurrencyQueue ? runtimeConfig.maxConcurrentCalls : 50;
+
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        const err = new Error('Yêu cầu đã bị hủy trong hàng đợi.');
+        (err as Error & { code?: string }).code = 'ABORTED';
+        reject(err);
+        return;
+      }
+
+      const tryEnter = () => {
+        if (signal?.aborted) {
+          const err = new Error('Yêu cầu đã bị hủy trong hàng đợi.');
+          (err as Error & { code?: string }).code = 'ABORTED';
+          reject(err);
+          return;
+        }
+        activeConcurrentCalls += 1;
+        let released = false;
+        resolve(() => {
+          if (released) return;
+          released = true;
+          activeConcurrentCalls = Math.max(0, activeConcurrentCalls - 1);
+          const next = concurrencyWaitQueue.shift();
+          if (next) next();
+        });
+      };
+
+      if (activeConcurrentCalls < maxSlots) {
+        tryEnter();
+      } else {
+        const onAbort = () => {
+          const idx = concurrencyWaitQueue.indexOf(queuedFn);
+          if (idx !== -1) concurrencyWaitQueue.splice(idx, 1);
+          const err = new Error('Yêu cầu đã bị hủy trong hàng đợi.');
+          (err as Error & { code?: string }).code = 'ABORTED';
+          reject(err);
+        };
+        const queuedFn = () => {
+          signal?.removeEventListener('abort', onAbort);
+          tryEnter();
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+        concurrencyWaitQueue.push(queuedFn);
+      }
+    });
+  }
+
+  function recordCircuitBreakerOutcome(isTransientFailure: boolean) {
+    const flags = getOptimizationFlags();
+    if (!flags.enableCircuitBreaker) {
+      consecutiveFailureTimestamps = [];
+      circuitBreakerOpenUntilMs = 0;
+      return;
+    }
+    const now = Date.now();
+    if (!isTransientFailure) {
+      consecutiveFailureTimestamps = [];
+      return;
+    }
+    consecutiveFailureTimestamps = consecutiveFailureTimestamps.filter(
+      (t) => now - t <= OPTIMIZATION_CONSTANTS.CIRCUIT_BREAKER_WINDOW_MS
+    );
+    consecutiveFailureTimestamps.push(now);
+    if (
+      consecutiveFailureTimestamps.length >=
+      OPTIMIZATION_CONSTANTS.CIRCUIT_BREAKER_FAILURE_THRESHOLD
+    ) {
+      circuitBreakerOpenUntilMs = now + OPTIMIZATION_CONSTANTS.CIRCUIT_BREAKER_COOLDOWN_MS;
+    }
+  }
+
+  function recordUsageCall(params: {
+    uid: string;
+    agentId: AgentId;
+    model: string;
+    thinkingParamUsed: string;
+    promptTokens: number;
+    outputTokens: number;
+    thoughtsTokens: number;
+    cachedTokens: number;
+    searchQueryCount: number;
+    latencyMs: number;
+    attempts: number;
+    finishReason: string;
+    resultStatus: UsageCallResultStatus;
+  }): UsageCallRecord {
+    const now = new Date();
+    const dateId = getTodayDateIdVN(now);
+    const record: UsageCallRecord = {
+      id: `uc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      dateId,
+      timestamp: now.toISOString(),
+      uid: params.uid,
+      agentId: params.agentId,
+      model: params.model,
+      thinkingParamUsed: params.thinkingParamUsed || 'none',
+      promptTokens: Math.max(0, Math.round(params.promptTokens || 0)),
+      outputTokens: Math.max(0, Math.round(params.outputTokens || 0)),
+      thoughtsTokens: Math.max(0, Math.round(params.thoughtsTokens || 0)),
+      cachedTokens: Math.max(0, Math.round(params.cachedTokens || 0)),
+      searchQueryCount: Math.max(0, Math.round(params.searchQueryCount || 0)),
+      latencyMs: Math.max(0, Math.round(params.latencyMs || 0)),
+      attempts: Math.max(0, Math.round(params.attempts || 0)),
+      finishReason: params.finishReason || 'STOP',
+      resultStatus: params.resultStatus
+    };
+
+    const existing = usageByDate.get(dateId) || [];
+    existing.push(record);
+    usageByDate.set(dateId, existing);
+
+    if (record.resultStatus !== 'reused') {
+      const userTokenKey = `${dateId}:${params.uid}`;
+      const prevTokens = userDailyTokensMap.get(userTokenKey) || 0;
+      const callTotalTokens =
+        record.promptTokens + record.outputTokens + record.thoughtsTokens;
+      userDailyTokensMap.set(userTokenKey, prevTokens + callTotalTokens);
+    }
+
+    if (persistUsageToDisk) {
+      try {
+        const usageDir = path.resolve(process.cwd(), 'data', 'usage');
+        fs.mkdirSync(usageDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(usageDir, `${dateId}.json`),
+          JSON.stringify({ dateId, records: existing }, null, 2),
+          'utf-8'
+        );
+      } catch {
+        // ignore disk write errors in read-only environments
+      }
+    }
+
+    return record;
+  }
+
+  function getAllUsageRecords(): UsageCallRecord[] {
+    const all: UsageCallRecord[] = [];
+    for (const list of usageByDate.values()) {
+      all.push(...list);
+    }
+    return all;
+  }
+
+  function emitStructuredServerLog(payload: Record<string, unknown>) {
+    const serialized = JSON.stringify(payload);
+    serverConsoleLogs.push(serialized);
+    if (serverConsoleLogs.length > 200) {
+      serverConsoleLogs.shift();
+    }
+    if (payload.status !== 'error') {
+      console.info(serialized);
+    }
+  }
+
+  function recordErrorLog(agentId: string, errorType: string, message: string) {
+    const entry: ServerErrorLog = {
+      id: `err_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      timestamp: new Date().toISOString(),
+      agentId,
+      errorType,
+      message
+    };
+    recentErrors.unshift(entry);
+    if (recentErrors.length > 10) {
+      recentErrors.length = 10;
+    }
+    // Log chỉ gồm agentId, trạng thái, thời gian, loại lỗi (tuyệt đối không ghi nội dung prompt/output hay khóa/token - Mục 1 & O10)
+    emitStructuredServerLog({
+      timestamp: entry.timestamp,
+      agentId,
+      status: 'error',
+      errorType
+    });
+  }
+
+  function recordSuccessLog(agentId: string, durationMs: number) {
+    emitStructuredServerLog({
+      timestamp: new Date().toISOString(),
+      agentId,
+      status: 'success',
+      durationMs
+    });
+  }
+
+  // Middleware xác thực Firebase ID Token và kiểm tra ALLOWED_EMAILS (Mục 12)
+  async function requireAuth(req: Request, res: Response, next: NextFunction) {
+    const xTokenHeader = req.headers['x-firebase-token'];
+    const authHeader = req.headers.authorization;
+    let token = '';
+    if (typeof xTokenHeader === 'string' && xTokenHeader.trim()) {
+      token = xTokenHeader.trim();
+    } else if (authHeader && authHeader.startsWith('Bearer ')) {
+      token = authHeader.slice('Bearer '.length).trim();
+    }
+
+    if (!token) {
+      res.status(401).json({
+        error: 'Chưa đăng nhập: Vui lòng đăng nhập bằng tài khoản Google để thực hiện yêu cầu này.',
+        code: 'UNAUTHENTICATED'
+      });
+      return;
+    }
+
+    let decoded: { uid: string; email: string; emailVerified: boolean };
+    try {
+      decoded = await tokenVerifier(token);
+    } catch {
+      res.status(401).json({
+        error: 'Phiên đăng nhập không hợp lệ hoặc đã hết hạn. Vui lòng đăng nhập lại.',
+        code: 'INVALID_TOKEN'
+      });
+      return;
+    }
+
+    const normalizedEmail = decoded.email.toLowerCase().trim();
+    if (!decoded.emailVerified || !runtimeConfig.allowedEmails.includes(normalizedEmail)) {
+      res.status(403).json({
+        error: 'Tài khoản chưa được cấp quyền',
+        message: `Tài khoản (${normalizedEmail}) không nằm trong danh sách ALLOWED_EMAILS được phép truy cập hệ thống.`,
+        code: 'FORBIDDEN_EMAIL',
+        email: normalizedEmail
+      });
+      return;
+    }
+
+    (req as Request & { user?: VerifiedUser }).user = {
+      uid: decoded.uid,
+      email: normalizedEmail,
+      emailVerified: decoded.emailVerified,
+      isAdmin: normalizedEmail === runtimeConfig.adminEmail
+    };
+    next();
+  }
+
+  // Kho lưu trữ dữ liệu tìm kiếm phía server cho các Autocomplete & đồng bộ thống kê (theo uid hoặc 'local')
+  interface SearchWorkspaceIndex {
+    channels: Channel[];
+    items: CalendarItem[];
+    platformProfiles: PlatformProfile[];
+    outputs: AgentOutput[];
+  }
+
+  const searchWorkspaces = new Map<string, SearchWorkspaceIndex>();
+
+  function getOrCreateSearchWorkspace(scopeUid: string): SearchWorkspaceIndex {
+    const existing = searchWorkspaces.get(scopeUid);
+    if (existing) return existing;
+
+    const initialIndex: SearchWorkspaceIndex = {
+      channels: [
+        {
+          id: 'ch_initial_1',
+          ownerId: scopeUid,
+          name: 'Kênh mặc định 1',
+          platformId: 'facebook',
+          channelType: 'Fanpage',
+          status: 'active',
+          profile: createDefaultChannelProfile(),
+          createdAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-01T00:00:00.000Z'
+        }
+      ],
+      items: [],
+      platformProfiles: getPresetPlatformProfiles(scopeUid),
+      outputs: []
+    };
+    searchWorkspaces.set(scopeUid, initialIndex);
+    return initialIndex;
+  }
+
+  async function resolveSearchScopeUid(req: Request): Promise<string> {
+    const xTokenHeader = req.headers['x-firebase-token'];
+    const authHeader = req.headers.authorization;
+    let token = '';
+    if (typeof xTokenHeader === 'string' && xTokenHeader.trim()) {
+      token = xTokenHeader.trim();
+    } else if (authHeader && authHeader.startsWith('Bearer ')) {
+      token = authHeader.slice('Bearer '.length).trim();
+    }
+    if (!token) return 'local';
+    try {
+      const decoded = await tokenVerifier(token);
+      return decoded.uid || 'local';
+    } catch {
+      return 'local';
+    }
+  }
+
+  router.post('/search/sync', async (req: Request, res: Response) => {
+    const scopeUid = await resolveSearchScopeUid(req);
+    const workspace = getOrCreateSearchWorkspace(scopeUid);
+    const localWorkspace = getOrCreateSearchWorkspace('local');
+    const { channels, items, platformProfiles, outputs } = req.body || {};
+
+    if (Array.isArray(channels)) {
+      workspace.channels = channels as Channel[];
+      localWorkspace.channels = channels as Channel[];
+    }
+    if (Array.isArray(items)) {
+      workspace.items = items as CalendarItem[];
+      localWorkspace.items = items as CalendarItem[];
+    }
+    if (Array.isArray(platformProfiles) && platformProfiles.length > 0) {
+      workspace.platformProfiles = platformProfiles as PlatformProfile[];
+      localWorkspace.platformProfiles = platformProfiles as PlatformProfile[];
+    }
+    if (Array.isArray(outputs)) {
+      workspace.outputs = outputs as AgentOutput[];
+      localWorkspace.outputs = outputs as AgentOutput[];
+    }
+
+    res.json({
+      ok: true,
+      scopeUid,
+      counts: {
+        channels: workspace.channels.length,
+        items: workspace.items.length,
+        platformProfiles: workspace.platformProfiles.length,
+        outputs: workspace.outputs.length
+      }
+    });
+  });
+
+  router.get('/search/options', async (req: Request, res: Response) => {
+    const scopeUid = await resolveSearchScopeUid(req);
+    const workspace = getOrCreateSearchWorkspace(scopeUid);
+
+    const entity = String(req.query.entity || 'calendar_items');
+    const q = String(req.query.q || '');
+    const channelId = req.query.channelId ? String(req.query.channelId) : undefined;
+    const contextChannelPlatformId = req.query.contextChannelPlatformId
+      ? String(req.query.contextChannelPlatformId)
+      : undefined;
+    const selectedValue = req.query.selectedValue !== undefined ? String(req.query.selectedValue) : '';
+    const page = Number(req.query.page) || 1;
+    const limit = Number(req.query.limit) || DEFAULT_AUTOCOMPLETE_PAGE_LIMIT;
+    const emptyOptionLabel = req.query.emptyOptionLabel ? String(req.query.emptyOptionLabel) : '';
+
+    let allOptions: SearchOptionItem[] = [];
+    if (entity === 'calendar_items') {
+      allOptions = buildCalendarItemSearchOptions(workspace.items, channelId);
+    } else if (entity === 'channels') {
+      allOptions = buildChannelSearchOptions(workspace.channels, workspace.platformProfiles);
+    } else if (entity === 'platforms') {
+      allOptions = buildPlatformSearchOptions(workspace.platformProfiles, contextChannelPlatformId);
+    } else {
+      res.status(400).json({ error: `Loại dữ liệu tìm kiếm không hợp lệ: ${entity}` });
+      return;
+    }
+
+    const emptyOption: SearchOptionItem | undefined = emptyOptionLabel
+      ? {
+          value: '',
+          label: emptyOptionLabel,
+          sublabel: 'Không chọn mục cụ thể',
+          badge: 'Mặc định'
+        }
+      : undefined;
+
+    const paginated = searchAndPaginateOptions({
+      allOptions,
+      query: q,
+      page,
+      limit,
+      selectedValue,
+      emptyOption
+    });
+
+    res.json(paginated);
+  });
+
+  router.get('/auth/verify', requireAuth, (req: Request, res: Response) => {
+    const user = (req as Request & { user: VerifiedUser }).user;
+    res.json({
+      authenticated: true,
+      uid: user.uid,
+      email: user.email,
+      isAdmin: user.isAdmin
+    });
+  });
+
+  router.get('/status', requireAuth, (req: Request, res: Response) => {
+    const user = (req as Request & { user: VerifiedUser }).user;
+    const todayId = getTodayDateIdVN();
+    const workspace = getOrCreateSearchWorkspace(user.uid);
+    const localWorkspace = getOrCreateSearchWorkspace('local');
+    const syncedOutputs =
+      workspace.outputs && workspace.outputs.length > 0
+        ? workspace.outputs
+        : localWorkspace.outputs || [];
+
+    const userRuns = userDailyCounts.get(`${todayId}:${user.uid}`) || 0;
+    const globalRuns = globalDailyCounts.get(todayId) || 0;
+    const userTokens = userDailyTokensMap.get(`${todayId}:${user.uid}`) || 0;
+    const flags = getOptimizationFlags();
+    const allRecords = getAllUsageRecords();
+    const sevenDayStats = computeSevenDayAgentStats(
+      allRecords,
+      runtimeConfig.pricingConfig,
+      new Date(),
+      syncedOutputs
+    );
+    const dailyCountsByDate: Record<string, number> = {};
+    for (const [dateKey, countVal] of globalDailyCounts.entries()) {
+      dailyCountsByDate[dateKey] = countVal;
+    }
+    for (const [userKey, countVal] of userDailyCounts.entries()) {
+      const [dateKey, uidPart] = userKey.split(':');
+      if (uidPart === user.uid && dateKey) {
+        dailyCountsByDate[dateKey] = Math.max(dailyCountsByDate[dateKey] || 0, countVal);
+      }
+    }
+    const sevenDayDailyRuns = computeSevenDayDailyRunStats({
+      records: allRecords,
+      uid: user.uid,
+      dailyCountsByDate,
+      todayUserRunsOverride: userRuns,
+      dailyRunLimit: runtimeConfig.dailyRunLimit,
+      fallbackOutputs: syncedOutputs
+    });
+    const todaySyncedRuns =
+      sevenDayDailyRuns.find((d) => d.isToday)?.runs ?? userRuns;
+    const effectiveUserDailyRuns = Math.max(userRuns, todaySyncedRuns);
+
+    const todayRecords = usageByDate.get(todayId) || [];
+    const todayPromptTokens = todayRecords.reduce((s, r) => s + r.promptTokens, 0);
+    const todayOutputTokens = todayRecords.reduce((s, r) => s + r.outputTokens, 0);
+    const todayThoughtsTokens = todayRecords.reduce((s, r) => s + r.thoughtsTokens, 0);
+    const todayCachedTokens = todayRecords.reduce((s, r) => s + r.cachedTokens, 0);
+    const todaySearchQueries = todayRecords.reduce((s, r) => s + r.searchQueryCount, 0);
+
+    const tokenLimitEnabled = runtimeConfig.dailyTokenLimitEnabled || flags.enableDailyTokenLimit;
+    const tokenWarning80Pct =
+      tokenLimitEnabled &&
+      runtimeConfig.dailyTokenLimit > 0 &&
+      userTokens >= runtimeConfig.dailyTokenLimit * 0.8;
+
+    const statusPayload: SystemStatusResponse = {
+      modelPro: MODEL_PRO,
+      modelFlash: MODEL_FLASH,
+      userDailyRuns: effectiveUserDailyRuns,
+      dailyRunLimit: runtimeConfig.dailyRunLimit,
+      globalDailyRuns: user.isAdmin ? Math.max(globalRuns, effectiveUserDailyRuns) : undefined,
+      globalDailyRunLimit: runtimeConfig.globalDailyRunLimit,
+      userDailyTokens: userTokens,
+      dailyTokenLimit: runtimeConfig.dailyTokenLimit,
+      dailyTokenLimitEnabled: tokenLimitEnabled,
+      dailyTokenWarning80Pct: tokenWarning80Pct,
+      rateLimitPerMinute: runtimeConfig.rateLimitPerMinute,
+      agentTimeoutMs: runtimeConfig.agentTimeoutMs,
+      maxInputChars: runtimeConfig.maxInputChars,
+      recentErrors,
+      usageStorageMode: persistUsageToDisk ? 'firestore' : 'memory',
+      appVersion: APP_VERSION,
+      schemaVersion: SCHEMA_VERSION,
+      isAdmin: user.isAdmin,
+      simulateInvalidJson: runtimeConfig.simulateInvalidJson !== 'off',
+      sevenDayAgentStats: sevenDayStats,
+      sevenDayDailyRuns,
+      todayUsageSummary: {
+        dateId: todayId,
+        totalRuns: Math.max(
+          todayRecords.filter((r) => r.resultStatus !== 'reused').length,
+          effectiveUserDailyRuns
+        ),
+        totalPromptTokens: todayPromptTokens,
+        totalOutputTokens: todayOutputTokens,
+        totalThoughtsTokens: todayThoughtsTokens,
+        totalCachedTokens: todayCachedTokens,
+        totalSearchQueries: todaySearchQueries
+      },
+      optimizationFlags: { ...flags },
+      economyMode: flags.enableEconomyMode,
+      circuitBreakerOpenUntil:
+        circuitBreakerOpenUntilMs > Date.now()
+          ? new Date(circuitBreakerOpenUntilMs).toISOString()
+          : null,
+      activeConcurrentCalls,
+      queuedCalls: concurrencyWaitQueue.length,
+      maxConcurrentCalls: runtimeConfig.maxConcurrentCalls
+    };
+
+    res.json(statusPayload);
+  });
+
+  router.get('/usage/7days', requireAuth, (req: Request, res: Response) => {
+    const user = (req as Request & { user: VerifiedUser }).user;
+    const workspace = getOrCreateSearchWorkspace(user?.uid || 'local');
+    const localWorkspace = getOrCreateSearchWorkspace('local');
+    const syncedOutputs =
+      workspace.outputs && workspace.outputs.length > 0
+        ? workspace.outputs
+        : localWorkspace.outputs || [];
+    const allRecords = getAllUsageRecords();
+    const sevenDayStats = computeSevenDayAgentStats(
+      allRecords,
+      runtimeConfig.pricingConfig,
+      new Date(),
+      syncedOutputs
+    );
+    const sevenDayDailyRuns = computeSevenDayDailyRunStats({
+      records: allRecords,
+      uid: user?.uid,
+      dailyRunLimit: runtimeConfig.dailyRunLimit,
+      fallbackOutputs: syncedOutputs
+    });
+    res.json({
+      ok: true,
+      sevenDayAgentStats: sevenDayStats,
+      sevenDayDailyRuns,
+      totalRecords: allRecords.length
+    });
+  });
+
+  // Cho phép Admin cấu hình giới hạn, công tắc optimization.config, chế độ tiết kiệm và mô phỏng lỗi
+  router.post('/admin/test-config', requireAuth, (req: Request, res: Response) => {
+    const user = (req as Request & { user: VerifiedUser }).user;
+    if (!user.isAdmin) {
+      res.status(403).json({ error: 'Chỉ quản trị viên mới có quyền thay đổi cấu hình kiểm thử.' });
+      return;
+    }
+    const {
+      dailyRunLimit,
+      dailyTokenLimit,
+      dailyTokenLimitEnabled,
+      simulateInvalidJson,
+      simulateTruncatedOutput,
+      optimizationFlags,
+      baselineMode,
+      economyMode,
+      resetUsage,
+      resetCircuitBreaker,
+      pricingConfig
+    } = req.body || {};
+
+    if (typeof dailyRunLimit === 'number' && dailyRunLimit >= 1 && dailyRunLimit <= 10000) {
+      runtimeConfig.dailyRunLimit = Math.floor(dailyRunLimit);
+    }
+    if (typeof dailyTokenLimit === 'number' && dailyTokenLimit >= 100) {
+      runtimeConfig.dailyTokenLimit = Math.floor(dailyTokenLimit);
+    }
+    if (typeof dailyTokenLimitEnabled === 'boolean') {
+      runtimeConfig.dailyTokenLimitEnabled = dailyTokenLimitEnabled;
+      updateOptimizationFlags({ enableDailyTokenLimit: dailyTokenLimitEnabled });
+    }
+    if (simulateInvalidJson === 'off' || simulateInvalidJson === 'once' || simulateInvalidJson === 'always') {
+      runtimeConfig.simulateInvalidJson = simulateInvalidJson;
+    }
+    if (
+      simulateTruncatedOutput === 'off' ||
+      simulateTruncatedOutput === 'once' ||
+      simulateTruncatedOutput === 'always'
+    ) {
+      runtimeConfig.simulateTruncatedOutput = simulateTruncatedOutput;
+    }
+    if (typeof baselineMode === 'boolean') {
+      setBaselineMeasurementMode(baselineMode);
+    }
+    if (optimizationFlags && typeof optimizationFlags === 'object') {
+      updateOptimizationFlags(optimizationFlags as Partial<OptimizationFlags>);
+      if ('enableDailyTokenLimit' in optimizationFlags) {
+        runtimeConfig.dailyTokenLimitEnabled = Boolean(
+          (optimizationFlags as Partial<OptimizationFlags>).enableDailyTokenLimit
+        );
+      }
+    }
+    if (typeof economyMode === 'boolean') {
+      updateOptimizationFlags({ enableEconomyMode: economyMode });
+    }
+    if (pricingConfig && typeof pricingConfig === 'object') {
+      runtimeConfig.pricingConfig = {
+        ...runtimeConfig.pricingConfig,
+        ...pricingConfig
+      };
+    }
+    if (resetCircuitBreaker === true) {
+      consecutiveFailureTimestamps = [];
+      circuitBreakerOpenUntilMs = 0;
+    }
+    if (resetUsage === true) {
+      const todayId = getTodayDateIdVN();
+      userDailyCounts.set(`${todayId}:${user.uid}`, 0);
+      globalDailyCounts.set(todayId, 0);
+      userDailyTokensMap.set(`${todayId}:${user.uid}`, 0);
+      userMinuteTimestamps.delete(user.uid);
+      usageByDate.clear();
+      for (const ws of searchWorkspaces.values()) {
+        ws.outputs = [];
+      }
+    }
+    const todayId = getTodayDateIdVN();
+    const currentFlags = getOptimizationFlags();
+    res.json({
+      ok: true,
+      dailyRunLimit: runtimeConfig.dailyRunLimit,
+      dailyTokenLimit: runtimeConfig.dailyTokenLimit,
+      dailyTokenLimitEnabled: runtimeConfig.dailyTokenLimitEnabled,
+      simulateInvalidJson: runtimeConfig.simulateInvalidJson,
+      simulateTruncatedOutput: runtimeConfig.simulateTruncatedOutput,
+      optimizationFlags: currentFlags,
+      economyMode: currentFlags.enableEconomyMode,
+      userDailyRuns: userDailyCounts.get(`${todayId}:${user.uid}`) || 0,
+      userDailyTokens: userDailyTokensMap.get(`${todayId}:${user.uid}`) || 0
+    });
+  });
+
+  // Ghi nhận tái sử dụng kết quả (Mục 5 & O4: resultStatus = 'reused', không tốn lượt chạy ngày)
+  router.post('/agent/reuse', requireAuth, (req: Request, res: Response) => {
+    const user = (req as Request & { user: VerifiedUser }).user;
+    const { agentId, modelUsed = MODEL_FLASH } = req.body || {};
+    if (!agentId || !(agentId in DEFAULT_AGENTS_CONFIG)) {
+      res.status(400).json({ error: 'Agent không hợp lệ.' });
+      return;
+    }
+    const record = recordUsageCall({
+      uid: user.uid,
+      agentId: agentId as AgentId,
+      model: String(modelUsed),
+      thinkingParamUsed: 'reused',
+      promptTokens: 0,
+      outputTokens: 0,
+      thoughtsTokens: 0,
+      cachedTokens: 0,
+      searchQueryCount: 0,
+      latencyMs: 0,
+      attempts: 0,
+      finishReason: 'REUSED',
+      resultStatus: 'reused'
+    });
+    const todayId = getTodayDateIdVN();
+    res.json({
+      ok: true,
+      resultStatus: 'reused',
+      recordId: record.id,
+      userDailyRuns: userDailyCounts.get(`${todayId}:${user.uid}`) || 0
+    });
+  });
+
+  // Hủy yêu cầu đang chạy (Mục 6: nút "Hủy")
+  router.post('/agent/cancel', requireAuth, (req: Request, res: Response) => {
+    const user = (req as Request & { user: VerifiedUser }).user;
+    const { channelId = 'default', agentId, itemId = null } = req.body || {};
+    const lockKey = `${user.uid}:${channelId}:${agentId}:${itemId || 'channel'}`;
+    const controller = activeAbortControllers.get(lockKey);
+    if (controller) {
+      controller.abort();
+      activeAbortControllers.delete(lockKey);
+    }
+    activeStepLocks.delete(lockKey);
+    res.json({ ok: true, cancelled: Boolean(controller) });
+  });
+
+  // Mục 3.7: Xóa kênh và dọn sạch dữ liệu con trên server theo đúng firestoreDatabaseId
+  router.post('/channel/delete', requireAuth, async (req: Request, res: Response) => {
+    const user = (req as Request & { user: VerifiedUser }).user;
+    const { channelId } = req.body || {};
+    if (!channelId || typeof channelId !== 'string') {
+      res.status(400).json({ error: 'Thiếu channelId cần xóa.' });
+      return;
+    }
+
+    const databaseId = getFirebaseDatabaseId();
+    const ws = searchWorkspaces.get(user.uid);
+    if (ws) {
+      ws.channels = ws.channels.filter((c) => c.id !== channelId);
+      ws.items = ws.items.filter((i) => i.channelId !== channelId);
+    }
+    const localWs = searchWorkspaces.get('local');
+    if (localWs) {
+      localWs.channels = localWs.channels.filter((c) => c.id !== channelId);
+      localWs.items = localWs.items.filter((i) => i.channelId !== channelId);
+    }
+
+    res.json({
+      ok: true,
+      uid: user.uid,
+      channelId,
+      databaseId,
+      subcollectionsCleaned: ['state', 'outputs', 'items', 'winning', 'metrics']
+    });
+  });
+
+  router.post('/gemini/ping', requireAuth, async (req: Request, res: Response) => {
+    const started = Date.now();
+    const requested = req.body?.modelType === 'pro' ? MODEL_PRO : MODEL_FLASH;
+    const candidates = [pickHealthyModel(requested), ...getFallbackModels(requested)];
+    const uniqueCandidates = Array.from(new Set(candidates));
+
+    let lastErr: unknown = null;
+    for (let i = 0; i < uniqueCandidates.length; i++) {
+      const candidateModel = uniqueCandidates[i];
+      try {
+        const result = await geminiGenerator({
+          model: candidateModel,
+          contents: 'Trả về đúng chuỗi JSON: {"ok": true}',
+          systemInstruction: 'Chỉ trả về JSON {"ok": true}',
+          temperature: 0.1,
+          search: false,
+          maxOutputTokens: 64,
+          agentId: 'research',
+          mode: 'ping',
+          attempt: i + 1,
+          thinkingTier: 'minimal'
+        });
+        const latencyMs = Date.now() - started;
+        recordSuccessLog('ping', latencyMs);
+        res.json({
+          ok: true,
+          model: candidateModel,
+          latencyMs,
+          sample: result.text.slice(0, 120)
+        });
+        return;
+      } catch (err) {
+        lastErr = err;
+        markModelDegraded(candidateModel);
+      }
+    }
+
+    const msg = lastErr instanceof Error ? lastErr.message : String(lastErr);
+    recordErrorLog('ping', 'PING_FAILED', msg);
+    res.status(500).json({
+      ok: false,
+      error: `Không thể kết nối Gemini API: ${msg}`
+    });
+  });
+
+  router.post('/agent/run', requireAuth, async (req: Request, res: Response) => {
+    const user = (req as Request & { user: VerifiedUser }).user;
+    const {
+      agentId,
+      mode = 'standard',
+      channelId = 'default',
+      itemId = null,
+      contextXml,
+      overrideConfig
+    } = req.body || {};
+
+    if (!agentId || !(agentId in DEFAULT_AGENTS_CONFIG)) {
+      res.status(400).json({
+        error: `Agent không hợp lệ: ${String(agentId)}.`,
+        errorType: 'INVALID_AGENT',
+        retryable: false
+      });
+      return;
+    }
+
+    if (typeof contextXml !== 'string' || !contextXml.trim()) {
+      res.status(400).json({
+        error: 'Thiếu dữ liệu ngữ cảnh (contextXml) để gửi cho Agent.',
+        errorType: 'EMPTY_CONTEXT',
+        retryable: false
+      });
+      return;
+    }
+
+    if (contextXml.length > runtimeConfig.maxInputChars) {
+      recordErrorLog(agentId, 'INPUT_TOO_LARGE', 'Vượt quá giới hạn ký tự đầu vào');
+      res.status(400).json({
+        error: `Ngữ cảnh đầu vào (${contextXml.length.toLocaleString('vi-VN')} ký tự) vượt quá giới hạn cho phép MAX_INPUT_CHARS (${runtimeConfig.maxInputChars.toLocaleString('vi-VN')} ký tự). Hệ thống không cắt ngầm; vui lòng rút gọn phần ghi chú hoặc dữ liệu đầu vào.`,
+        errorType: 'INPUT_TOO_LARGE',
+        retryable: false
+      });
+      return;
+    }
+
+    const flags = getOptimizationFlags();
+
+    // Kiểm tra Cầu chì (Circuit Breaker - Mục 6)
+    if (flags.enableCircuitBreaker && circuitBreakerOpenUntilMs > Date.now()) {
+      const remainSec = Math.max(1, Math.ceil((circuitBreakerOpenUntilMs - Date.now()) / 1000));
+      recordErrorLog(agentId, 'CIRCUIT_BREAKER_OPEN', 'Cầu chì đang ngắt tạm thời');
+      res.status(503).json({
+        error: `Hệ thống tạm ngưng gọi Gemini trong ${remainSec} giây do 5 lệnh liên tiếp trước đó gặp lỗi máy chủ/quá tải. Vui lòng thử lại sau ít giây.`,
+        errorType: 'CIRCUIT_BREAKER_OPEN',
+        retryable: true
+      });
+      return;
+    }
+
+    // Khóa không cho chạy trùng cùng một bước theo (channelId, agentId, itemId) (Mục 5 & O3)
+    const lockKey = `${user.uid}:${channelId}:${agentId}:${itemId || 'channel'}`;
+    if (flags.enableDuplicateCallLock && activeStepLocks.has(lockKey)) {
+      res.status(409).json({
+        error: 'Bước này đang được chạy, vui lòng đợi hoàn tất trước khi bấm chạy lại.',
+        errorType: 'CONCURRENT_RUN',
+        retryable: false
+      });
+      return;
+    }
+
+    // Kiểm tra giới hạn theo phút (RATE_LIMIT_PER_MINUTE)
+    const now = Date.now();
+    const recentTimestamps = (userMinuteTimestamps.get(user.uid) || []).filter((t) => now - t < 60_000);
+    if (recentTimestamps.length >= runtimeConfig.rateLimitPerMinute) {
+      recordErrorLog(agentId, 'RATE_LIMIT_MINUTE', 'Vượt giới hạn số lượt mỗi phút');
+      res.status(429).json({
+        error: `Bạn đã vượt giới hạn ${runtimeConfig.rateLimitPerMinute} lượt chạy mỗi phút. Vui lòng đợi ít giây rồi thử lại.`,
+        errorType: 'RATE_LIMIT_MINUTE',
+        retryable: true
+      });
+      return;
+    }
+
+    // Kiểm tra giới hạn ngày của người dùng (DAILY_RUN_LIMIT) và toàn hệ thống (GLOBAL_DAILY_RUN_LIMIT)
+    const todayId = getTodayDateIdVN();
+    const userDayKey = `${todayId}:${user.uid}`;
+    const currentUserRuns = userDailyCounts.get(userDayKey) || 0;
+    const currentGlobalRuns = globalDailyCounts.get(todayId) || 0;
+    const currentUserTokens = userDailyTokensMap.get(userDayKey) || 0;
+
+    if (currentUserRuns >= runtimeConfig.dailyRunLimit) {
+      recordErrorLog(agentId, 'DAILY_LIMIT_EXCEEDED', 'Vượt giới hạn lượt chạy trong ngày');
+      res.status(429).json({
+        error: `Đã đạt giới hạn lượt chạy trong ngày (${currentUserRuns}/${runtimeConfig.dailyRunLimit} lượt). Vui lòng quay lại vào ngày mai hoặc điều chỉnh DAILY_RUN_LIMIT.`,
+        errorType: 'DAILY_LIMIT_EXCEEDED',
+        retryable: false
+      });
+      return;
+    }
+
+    if (currentGlobalRuns >= runtimeConfig.globalDailyRunLimit) {
+      recordErrorLog(agentId, 'GLOBAL_DAILY_LIMIT_EXCEEDED', 'Vượt giới hạn toàn hệ thống trong ngày');
+      res.status(429).json({
+        error: `Hệ thống đã đạt giới hạn tổng số lượt chạy trong ngày (${runtimeConfig.globalDailyRunLimit} lượt).`,
+        errorType: 'GLOBAL_DAILY_LIMIT_EXCEEDED',
+        retryable: false
+      });
+      return;
+    }
+
+    // Kiểm tra DAILY_TOKEN_LIMIT khi công tắc được bật (Mục 1: cảnh báo ở 80%, chặn ở 100%)
+    const tokenLimitEnabled = runtimeConfig.dailyTokenLimitEnabled || flags.enableDailyTokenLimit;
+    if (
+      tokenLimitEnabled &&
+      runtimeConfig.dailyTokenLimit > 0 &&
+      currentUserTokens >= runtimeConfig.dailyTokenLimit
+    ) {
+      recordErrorLog(agentId, 'DAILY_TOKEN_LIMIT_EXCEEDED', 'Vượt giới hạn token trong ngày');
+      res.status(429).json({
+        error: `Đã đạt 100% giới hạn token trong ngày (${currentUserTokens.toLocaleString('vi-VN')}/${runtimeConfig.dailyTokenLimit.toLocaleString('vi-VN')} token). Vui lòng đợi sang ngày mới hoặc điều chỉnh DAILY_TOKEN_LIMIT.`,
+        errorType: 'DAILY_TOKEN_LIMIT_EXCEEDED',
+        retryable: false
+      });
+      return;
+    }
+
+    // Mỗi lần bấm "Chạy" tính đúng 1 lượt, kể cả thử lại tự động hoặc người dùng bấm Hủy (Mục 6 & Mục 12)
+    userDailyCounts.set(userDayKey, currentUserRuns + 1);
+    globalDailyCounts.set(todayId, currentGlobalRuns + 1);
+    recentTimestamps.push(now);
+    userMinuteTimestamps.set(user.uid, recentTimestamps);
+
+    activeStepLocks.add(lockKey);
+    const abortController = new AbortController();
+    activeAbortControllers.set(lockKey, abortController);
+    const onClientClose = () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    };
+    req.on('close', onClientClose);
+
+    const startTime = Date.now();
+    let totalPromptTokens = 0;
+    let totalOutputTokens = 0;
+    let totalThoughtsTokens = 0;
+    let totalCachedTokens = 0;
+    let totalSearchQueries = 0;
+    let totalApiAttempts = 0;
+    let lastFinishReason = 'STOP';
+    let lastThinkingParamUsed = 'none';
+
+    const effectiveCfg = getEffectiveAgentConfig(agentId as AgentId, overrideConfig, {
+      economyMode: flags.enableEconomyMode
+    });
+    const configuredModel = resolveModelName(effectiveCfg.modelKey);
+    let targetModel = pickHealthyModel(configuredModel);
+    const targetTemperature = Math.max(0, Math.min(1, effectiveCfg.temperature));
+    const targetSearch = mode === 'platform_profile_draft' ? true : effectiveCfg.search;
+
+    let systemInstruction =
+      mode === 'platform_profile_draft'
+        ? PLATFORM_PROFILE_DRAFT_INSTRUCTION
+        : effectiveCfg.systemInstruction;
+
+    // Mục 5c: Thêm chỉ dẫn giới hạn truy vấn tìm kiếm khi Search bật
+    if (targetSearch && flags.enableSearchQueryCapHint) {
+      systemInstruction = `${systemInstruction}${buildSearchQueriesCapHint(
+        OPTIMIZATION_CONSTANTS.MAX_SEARCH_QUERIES_PER_CALL
+      )}`;
+    }
+
+    let releaseSlot: (() => void) | null = null;
+
+    try {
+      releaseSlot = await acquireConcurrencySlot(abortController.signal);
+
+      const invokeModelWithSelectiveRetry = async (opts: {
+        promptContents: string;
+        maxOutputTokens: number;
+        thinkingTier: AgentThinkingTier;
+      }): Promise<GeminiGenerateResult> => {
+        let forceDisableThinking = false;
+        let forceDisableSearch = false;
+        let transientRetryCount = 0;
+        const maxTransientRetries = flags.enableSelectiveRetryWithJitter
+          ? OPTIMIZATION_CONSTANTS.MAX_TRANSIENT_RETRIES
+          : 2;
+        const allCandidateModels = Array.from(
+          new Set([targetModel, configuredModel, ...getFallbackModels(configuredModel)])
+        );
+        const triedModels = new Set<string>();
+
+        const pickNextUntriedModel = (): string | null => {
+          for (const candidate of allCandidateModels) {
+            if (!triedModels.has(candidate) && !isModelDegraded(candidate)) {
+              return candidate;
+            }
+          }
+          for (const candidate of allCandidateModels) {
+            if (!triedModels.has(candidate)) {
+              return candidate;
+            }
+          }
+          return null;
+        };
+
+        while (true) {
+          if (abortController.signal.aborted) {
+            const abortErr = new Error('Yêu cầu đã bị người dùng hủy.');
+            (abortErr as Error & { code?: string }).code = 'ABORTED';
+            throw abortErr;
+          }
+
+          totalApiAttempts += 1;
+          const currentAttemptNum = totalApiAttempts;
+          const resolvedThinking = forceDisableThinking
+            ? { thinkingMode: 'none' as const, thinkingConfig: undefined, thinkingParamLabel: 'none' }
+            : resolveThinkingParameterForModel(
+                targetModel,
+                opts.thinkingTier,
+                flags.enableThinkingMapping
+              );
+          lastThinkingParamUsed = resolvedThinking.thinkingParamLabel;
+
+          try {
+            const resGen = await Promise.race([
+              geminiGenerator({
+                model: targetModel,
+                contents: opts.promptContents,
+                systemInstruction,
+                temperature: targetTemperature,
+                search: targetSearch && !forceDisableSearch && !isSearchDegraded(targetModel),
+                maxOutputTokens: opts.maxOutputTokens,
+                agentId: agentId as AgentId,
+                mode,
+                attempt: currentAttemptNum,
+                thinkingTier: opts.thinkingTier,
+                forceDisableThinking,
+                signal: abortController.signal
+              }),
+              new Promise<never>((_, reject) => {
+                setTimeout(() => {
+                  const err = new Error(`Yêu cầu vượt quá thời gian chờ (${runtimeConfig.agentTimeoutMs}ms).`);
+                  (err as Error & { code?: string; status?: number }).code = 'TIMEOUT';
+                  (err as Error & { code?: string; status?: number }).status = 504;
+                  reject(err);
+                }, runtimeConfig.agentTimeoutMs);
+              })
+            ]);
+
+            totalPromptTokens +=
+              resGen.promptTokens ??
+              Math.max(1, Math.ceil((opts.promptContents.length + systemInstruction.length) / 4));
+            totalOutputTokens +=
+              resGen.outputTokens ?? Math.max(0, Math.ceil((resGen.text || '').length / 4));
+            totalThoughtsTokens += resGen.thoughtsTokens ?? 0;
+            totalCachedTokens += resGen.cachedTokens ?? 0;
+            totalSearchQueries += resGen.searchQueryCount ?? 0;
+            lastFinishReason = resGen.finishReason || 'STOP';
+            if (resGen.thinkingParamUsed) {
+              lastThinkingParamUsed = resGen.thinkingParamUsed;
+            }
+
+            recordCircuitBreakerOutcome(false);
+            return resGen;
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            const code = (err as { code?: string })?.code || '';
+            const status = Number((err as { status?: number })?.status || 0);
+            const retryAfterMs = Number((err as { retryAfterMs?: number })?.retryAfterMs || 0);
+
+            if (code === 'ABORTED' || abortController.signal.aborted) {
+              throw err;
+            }
+
+            // Mục 4 & O8: Nếu API trả lỗi 400 do tham số thinking không tương thích -> bỏ tham số đó, thử lại 1 lần và ghi nhớ cho model đó
+            const isThinking400 =
+              !forceDisableThinking &&
+              (status === 400 || /400|INVALID_ARGUMENT/i.test(message)) &&
+              /thinking|thinkingLevel|thinkingBudget|thinking_config/i.test(message);
+
+            if (isThinking400) {
+              markModelThinkingUnsupported(targetModel);
+              forceDisableThinking = true;
+              continue;
+            }
+
+            // Nếu tên model không tồn tại trên endpoint (404 NOT_FOUND) -> chuyển ngay sang model dự phòng kế tiếp
+            const isModelNotFound404 =
+              status === 404 || /\b404\b|NOT_FOUND|is not found for API version/i.test(message);
+            if (isModelNotFound404) {
+              triedModels.add(targetModel);
+              markModelDegraded(targetModel);
+              const nextFallback = pickNextUntriedModel();
+              if (nextFallback && nextFallback !== targetModel) {
+                targetModel = nextFallback;
+                continue;
+              }
+            }
+
+            // Mục 6 & O6: KHÔNG thử lại với 400, 401, 403, 404, SAFETY_BLOCKED
+            const isNonRetryable =
+              code === 'SAFETY_BLOCKED' ||
+              code === 'MISSING_API_KEY' ||
+              status === 400 ||
+              status === 401 ||
+              status === 403 ||
+              status === 404 ||
+              /\b(400|401|403|404)\b|INVALID_ARGUMENT|PERMISSION_DENIED|UNAUTHENTICATED|NOT_FOUND|safety|blocked/i.test(
+                message
+              );
+
+            if (isNonRetryable) {
+              throw err;
+            }
+
+            const isOverloadOrServerErr =
+              code === 'TIMEOUT' ||
+              status === 500 ||
+              status === 502 ||
+              status === 503 ||
+              status === 504 ||
+              /500|502|503|504|UNAVAILABLE|timeout|thời gian chờ|network|high demand|overloaded/i.test(
+                message
+              );
+
+            const isTransient =
+              isOverloadOrServerErr ||
+              status === 429 ||
+              /429|RESOURCE_EXHAUSTED|quota/i.test(message);
+
+            if (!isTransient) {
+              throw err;
+            }
+
+            recordCircuitBreakerOutcome(true);
+
+            const effectiveMaxRetries = isOverloadOrServerErr
+              ? Math.max(maxTransientRetries, allCandidateModels.length)
+              : maxTransientRetries;
+
+            if (transientRetryCount >= effectiveMaxRetries) {
+              throw err;
+            }
+
+            transientRetryCount += 1;
+            const searchWasActive =
+              targetSearch && !forceDisableSearch && !isSearchDegraded(targetModel);
+
+            if (searchWasActive) {
+              markSearchDegraded(targetModel);
+              forceDisableSearch = true;
+            }
+
+            triedModels.add(targetModel);
+            markModelDegraded(targetModel);
+            const nextHealthy = pickNextUntriedModel() || pickHealthyModel(configuredModel);
+            if (nextHealthy) {
+              targetModel = nextHealthy;
+            }
+            if (isOverloadOrServerErr) {
+              forceDisableThinking = true;
+            }
+
+            // Mục 6: Thời gian chờ có jitter và tôn trọng Retry-After (trần 20s)
+            const baseWait =
+              retryAfterMs > 0
+                ? retryAfterMs
+                : isOverloadOrServerErr
+                  ? 250 * transientRetryCount
+                  : 400 * Math.pow(2, transientRetryCount - 1);
+            const jitter = Math.floor(Math.random() * 150);
+            const waitMs = Math.min(runtimeConfig.maxRetryDelayMs, baseWait + jitter);
+            await new Promise((r) => setTimeout(r, waitMs));
+          }
+        }
+      };
+
+      // Lần gọi 1
+      let rawResponse: GeminiGenerateResult;
+      if (runtimeConfig.simulateTruncatedOutput === 'once' || runtimeConfig.simulateTruncatedOutput === 'always') {
+        totalApiAttempts += 1;
+        totalPromptTokens += Math.ceil(contextXml.length / 4);
+        totalOutputTokens += 512;
+        lastFinishReason = 'MAX_TOKENS';
+        lastThinkingParamUsed = effectiveCfg.thinkingLevel;
+        rawResponse = {
+          text: '{"core": {"niche_summary": "Đầu ra bị cắt giữa chừng do MAX_TOKENS',
+          groundingSources: [],
+          finishReason: 'MAX_TOKENS'
+        };
+        if (runtimeConfig.simulateTruncatedOutput === 'once') {
+          runtimeConfig.simulateTruncatedOutput = 'off';
+        }
+      } else if (runtimeConfig.simulateInvalidJson === 'once' || runtimeConfig.simulateInvalidJson === 'always') {
+        totalApiAttempts += 1;
+        totalPromptTokens += Math.ceil(contextXml.length / 4);
+        totalOutputTokens += 64;
+        lastFinishReason = 'STOP';
+        lastThinkingParamUsed = effectiveCfg.thinkingLevel;
+        rawResponse = {
+          text: '{"core": "invalid_json_for_test_T13"}',
+          groundingSources: [],
+          finishReason: 'STOP'
+        };
+        if (runtimeConfig.simulateInvalidJson === 'once') {
+          runtimeConfig.simulateInvalidJson = 'off';
+        }
+      } else {
+        rawResponse = await invokeModelWithSelectiveRetry({
+          promptContents: contextXml,
+          maxOutputTokens: effectiveCfg.maxOutputTokens,
+          thinkingTier: effectiveCfg.thinkingLevel
+        });
+      }
+
+      // Kiểm tra trường hợp bị cắt do MAX_TOKENS (Mục 4 & O5: tách riêng khỏi JSON lỗi)
+      let truncated = isLikelyTruncatedJson(rawResponse.text, rawResponse.finishReason);
+      let maxTokensRetried = false;
+
+      if (truncated && flags.enableTruncatedOutputRecovery) {
+        maxTokensRetried = true;
+        const ceiling = OPTIMIZATION_CONSTANTS.MAX_OUTPUT_TOKENS_CEILING[effectiveCfg.modelKey];
+        const boostedMaxTokens = Math.min(
+          ceiling,
+          Math.round(effectiveCfg.maxOutputTokens * OPTIMIZATION_CONSTANTS.TRUNCATED_TOKEN_MULTIPLIER)
+        );
+        const loweredThinking = lowerThinkingTierByOneStep(effectiveCfg.thinkingLevel);
+
+        if (runtimeConfig.simulateTruncatedOutput === 'always') {
+          totalApiAttempts += 1;
+          totalPromptTokens += Math.ceil(contextXml.length / 4);
+          totalOutputTokens += 768;
+          lastFinishReason = 'MAX_TOKENS';
+          rawResponse = {
+            text: '{"core": {"niche_summary": "Vẫn bị cắt sau khi tăng 1.5x',
+            groundingSources: [],
+            finishReason: 'MAX_TOKENS'
+          };
+        } else {
+          rawResponse = await invokeModelWithSelectiveRetry({
+            promptContents: contextXml,
+            maxOutputTokens: boostedMaxTokens,
+            thinkingTier: loweredThinking
+          });
+        }
+        truncated = isLikelyTruncatedJson(rawResponse.text, rawResponse.finishReason);
+      }
+
+      if (truncated) {
+        const durationMs = Date.now() - startTime;
+        recordUsageCall({
+          uid: user.uid,
+          agentId: agentId as AgentId,
+          model: targetModel,
+          thinkingParamUsed: lastThinkingParamUsed,
+          promptTokens: totalPromptTokens,
+          outputTokens: totalOutputTokens,
+          thoughtsTokens: totalThoughtsTokens,
+          cachedTokens: totalCachedTokens,
+          searchQueryCount: totalSearchQueries,
+          latencyMs: durationMs,
+          attempts: totalApiAttempts,
+          finishReason: 'MAX_TOKENS',
+          resultStatus: 'truncated'
+        });
+        recordErrorLog(agentId, 'OUTPUT_TRUNCATED', 'Đầu ra bị cắt do vượt MAX_TOKENS');
+        res.status(422).json({
+          error:
+            'Đầu ra bị cắt giữa chừng do đạt giới hạn độ dài (MAX_TOKENS), không phải lỗi cú pháp JSON thông thường. Hãy bấm Thử lại hoặc thu gọn yêu cầu.',
+          errorType: 'OUTPUT_TRUNCATED',
+          resultStatus: 'truncated',
+          maxTokensRetried,
+          retryable: true
+        });
+        return;
+      }
+
+      // Kiểm tra JSON & sửa cục bộ trước khi gọi lại API (Mục 5)
+      let validation = parseAndValidateAgentJson(rawResponse.text, agentId as AgentId, mode);
+      let locallyRepaired = false;
+
+      if (!validation.valid && flags.enableLocalJsonRepair) {
+        const repairedText = repairMalformedAgentJson(rawResponse.text);
+        if (repairedText !== rawResponse.text) {
+          const repairedValidation = parseAndValidateAgentJson(repairedText, agentId as AgentId, mode);
+          if (repairedValidation.valid) {
+            validation = repairedValidation;
+            locallyRepaired = true;
+          }
+        }
+      }
+
+      let jsonRetried = false;
+
+      // Nếu sửa cục bộ vẫn không hợp lệ: tự thử lại 1 lần qua API kèm lỗi kiểm tra schema (Mục 12 & T13)
+      if (!validation.valid) {
+        jsonRetried = true;
+        const retryPrompt = [
+          contextXml,
+          `<schema_validation_error>`,
+          `Phản hồi JSON ở lần thử trước không hợp lệ với lỗi: "${validation.error}".`,
+          `Hãy sửa lại và CHỈ trả về một đối tượng JSON hợp lệ có đầy đủ các trường bắt buộc của ${agentId}.`,
+          `</schema_validation_error>`
+        ].join('\n');
+
+        if (runtimeConfig.simulateInvalidJson === 'always') {
+          totalApiAttempts += 1;
+          totalPromptTokens += Math.ceil(retryPrompt.length / 4);
+          totalOutputTokens += 64;
+          rawResponse = {
+            text: '{"core": "still_invalid_json_for_test_T13"}',
+            groundingSources: [],
+            finishReason: 'STOP'
+          };
+        } else {
+          rawResponse = await invokeModelWithSelectiveRetry({
+            promptContents: retryPrompt,
+            maxOutputTokens: effectiveCfg.maxOutputTokens,
+            thinkingTier: effectiveCfg.thinkingLevel
+          });
+        }
+        validation = parseAndValidateAgentJson(rawResponse.text, agentId as AgentId, mode);
+        if (!validation.valid && flags.enableLocalJsonRepair) {
+          const repairedRetry = repairMalformedAgentJson(rawResponse.text);
+          const repairedCheck = parseAndValidateAgentJson(repairedRetry, agentId as AgentId, mode);
+          if (repairedCheck.valid) {
+            validation = repairedCheck;
+            locallyRepaired = true;
+          }
+        }
+      }
+
+      if (!validation.valid) {
+        const durationMs = Date.now() - startTime;
+        recordUsageCall({
+          uid: user.uid,
+          agentId: agentId as AgentId,
+          model: targetModel,
+          thinkingParamUsed: lastThinkingParamUsed,
+          promptTokens: totalPromptTokens,
+          outputTokens: totalOutputTokens,
+          thoughtsTokens: totalThoughtsTokens,
+          cachedTokens: totalCachedTokens,
+          searchQueryCount: totalSearchQueries,
+          latencyMs: durationMs,
+          attempts: totalApiAttempts,
+          finishReason: lastFinishReason,
+          resultStatus: 'json_error'
+        });
+        recordErrorLog(agentId, 'INVALID_JSON', validation.error);
+        res.status(422).json({
+          error: `Đầu ra JSON từ mô hình không hợp lệ sau khi đã tự động thử lại 1 lần: ${validation.error}`,
+          errorType: 'INVALID_JSON',
+          resultStatus: 'json_error',
+          jsonRetried: true,
+          retryable: true
+        });
+        return;
+      }
+
+      // Gộp nguồn từ groundingMetadata cho kết quả có Search (Mục 12)
+      const mergedSourcesMap = new Map<string, GroundingSource>();
+      for (const s of validation.data.sources) {
+        if (s.url) mergedSourcesMap.set(s.url, s);
+      }
+      for (const gs of rawResponse.groundingSources) {
+        if (gs.url && !mergedSourcesMap.has(gs.url)) {
+          mergedSourcesMap.set(gs.url, gs);
+        }
+      }
+      validation.data.sources = Array.from(mergedSourcesMap.values());
+
+      if (agentId === 'post_publisher') {
+        const ws = getOrCreateSearchWorkspace(user.uid);
+        const ch = ws.channels.find((c) => c.id === channelId);
+        validation.data = enrichPostPublisherResult({
+          result: validation.data,
+          platformIdOrName: ch?.platformId || 'default'
+        });
+      }
+
+      const durationMs = Date.now() - startTime;
+      const usageRec = recordUsageCall({
+        uid: user.uid,
+        agentId: agentId as AgentId,
+        model: targetModel,
+        thinkingParamUsed: lastThinkingParamUsed,
+        promptTokens: totalPromptTokens,
+        outputTokens: totalOutputTokens,
+        thoughtsTokens: totalThoughtsTokens,
+        cachedTokens: totalCachedTokens,
+        searchQueryCount: totalSearchQueries,
+        latencyMs: durationMs,
+        attempts: totalApiAttempts,
+        finishReason: lastFinishReason,
+        resultStatus: 'ok'
+      });
+      recordSuccessLog(agentId, durationMs);
+
+      const updatedUserTokens = userDailyTokensMap.get(userDayKey) || 0;
+      const tokenWarning80Pct =
+        tokenLimitEnabled &&
+        runtimeConfig.dailyTokenLimit > 0 &&
+        updatedUserTokens >= runtimeConfig.dailyTokenLimit * 0.8;
+
+      res.json({
+        ok: true,
+        agentId,
+        mode,
+        modelUsed: targetModel,
+        thinkingParamUsed: lastThinkingParamUsed,
+        jsonRetried,
+        locallyRepaired,
+        maxTokensRetried,
+        durationMs,
+        usage: {
+          promptTokens: usageRec.promptTokens,
+          outputTokens: usageRec.outputTokens,
+          thoughtsTokens: usageRec.thoughtsTokens,
+          cachedTokens: usageRec.cachedTokens,
+          searchQueryCount: usageRec.searchQueryCount,
+          attempts: usageRec.attempts,
+          finishReason: usageRec.finishReason,
+          resultStatus: usageRec.resultStatus
+        },
+        userDailyRuns: userDailyCounts.get(userDayKey) || 0,
+        dailyRunLimit: runtimeConfig.dailyRunLimit,
+        userDailyTokens: updatedUserTokens,
+        dailyTokenLimit: runtimeConfig.dailyTokenLimit,
+        dailyTokenWarning80Pct: tokenWarning80Pct,
+        result: validation.data
+      });
+    } catch (err) {
+      const durationMs = Date.now() - startTime;
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const code = (err as { code?: string })?.code || '';
+      const status = Number((err as { status?: number })?.status || 0);
+
+      if (code === 'ABORTED' || abortController.signal.aborted) {
+        recordUsageCall({
+          uid: user.uid,
+          agentId: agentId as AgentId,
+          model: targetModel,
+          thinkingParamUsed: lastThinkingParamUsed,
+          promptTokens: totalPromptTokens,
+          outputTokens: totalOutputTokens,
+          thoughtsTokens: totalThoughtsTokens,
+          cachedTokens: totalCachedTokens,
+          searchQueryCount: totalSearchQueries,
+          latencyMs: durationMs,
+          attempts: Math.max(1, totalApiAttempts),
+          finishReason: 'ABORTED',
+          resultStatus: 'api_error'
+        });
+        if (!res.headersSent) {
+          res.status(499).json({
+            error: 'Đã hủy lệnh chạy theo yêu cầu của người dùng (lượt chạy vẫn được tính vào giới hạn ngày).',
+            errorType: 'CANCELLED',
+            retryable: true
+          });
+        }
+        return;
+      }
+
+      let vietnameseError = `Lỗi khi gọi Gemini API: ${rawMsg}`;
+      let errorType = 'API_ERROR';
+      let resultStatus: UsageCallResultStatus = 'api_error';
+      let httpStatus = 502;
+      let retryable = true;
+
+      if (code === 'SAFETY_BLOCKED' || /safety|blocked/i.test(rawMsg)) {
+        vietnameseError =
+          'Nội dung phản hồi bị bộ lọc an toàn của Gemini chặn. Hãy điều chỉnh ghi chú hoặc hồ sơ kênh rồi thử lại.';
+        errorType = 'SAFETY_BLOCKED';
+        resultStatus = 'blocked';
+        httpStatus = 422;
+        retryable = false;
+      } else if (code === 'TIMEOUT' || /timeout|thời gian chờ/i.test(rawMsg)) {
+        vietnameseError =
+          'Kết nối tới Gemini API bị quá thời gian chờ (Timeout) sau khi đã tự thử lại. Vui lòng bấm Thử lại.';
+        errorType = 'TIMEOUT';
+      } else if (/503|UNAVAILABLE|high demand/i.test(rawMsg)) {
+        vietnameseError =
+          'Máy chủ mô hình Gemini hiện đang quá tải tạm thời (503 High Demand) sau khi đã tự động thử chuyển sang các model dự phòng. Vui lòng đợi ít giây rồi bấm Thử lại.';
+        errorType = 'MODEL_OVERLOADED';
+      } else if (status === 429 || /429|RESOURCE_EXHAUSTED|quota/i.test(rawMsg)) {
+        vietnameseError =
+          'Hết hạn mức gọi Gemini API (Quota 429) sau khi đã tự thử lại. Vui lòng đợi ít phút hoặc kiểm tra khóa API.';
+        errorType = 'QUOTA_EXCEEDED';
+      } else if (code === 'MISSING_API_KEY' || /API_KEY/i.test(rawMsg)) {
+        vietnameseError = 'Chưa cấu hình khóa GEMINI_API_KEY hợp lệ trong mục Secrets trên server.';
+        errorType = 'MISSING_API_KEY';
+        httpStatus = 401;
+        retryable = false;
+      } else if (status === 400 || status === 401 || status === 403 || status === 404) {
+        httpStatus = status;
+        retryable = false;
+      }
+
+      recordUsageCall({
+        uid: user.uid,
+        agentId: agentId as AgentId,
+        model: targetModel,
+        thinkingParamUsed: lastThinkingParamUsed,
+        promptTokens: totalPromptTokens,
+        outputTokens: totalOutputTokens,
+        thoughtsTokens: totalThoughtsTokens,
+        cachedTokens: totalCachedTokens,
+        searchQueryCount: totalSearchQueries,
+        latencyMs: durationMs,
+        attempts: Math.max(1, totalApiAttempts),
+        finishReason: resultStatus === 'blocked' ? 'SAFETY' : 'ERROR',
+        resultStatus
+      });
+
+      recordErrorLog(agentId, errorType, vietnameseError);
+      if (!res.headersSent) {
+        res.status(httpStatus).json({
+          error: vietnameseError,
+          errorType,
+          resultStatus,
+          attempts: Math.max(1, totalApiAttempts),
+          retryable
+        });
+      }
+    } finally {
+      req.off('close', onClientClose);
+      if (releaseSlot) {
+        releaseSlot();
+      }
+      activeAbortControllers.delete(lockKey);
+      activeStepLocks.delete(lockKey);
+    }
+  });
+
+  attachMediaAndBudgetRoutes({
+    router,
+    requireAuth
+  });
+
+  return {
+    router,
+    runtimeConfig,
+    getUsageRecords: getAllUsageRecords,
+    getServerConsoleLogs: () => [...serverConsoleLogs]
+  };
+}

@@ -1,0 +1,351 @@
+{
+  "entities": {
+    "Channel": {
+      "title": "Channel",
+      "description": "Content channel managed by a user on a target platform.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "platformId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channelType": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "enum": ["active", "archived"] },
+        "parentChannelId": { "type": "string", "maxLength": 128 },
+        "profile": { "type": "object" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "ownerId", "name", "platformId", "channelType", "status", "profile", "createdAt", "updatedAt"]
+    },
+    "AgentOutput": {
+      "title": "AgentOutput",
+      "description": "Versioned output of one of the 9 AI agents for a channel or calendar item.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channelId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "agentId": { "type": "string", "maxLength": 64 },
+        "itemId": { "type": "string", "maxLength": 128 },
+        "version": { "type": "number" },
+        "status": { "type": "string", "enum": ["draft", "awaiting_approval", "approved", "stale"] },
+        "inherited": { "type": "boolean" },
+        "notes": { "type": "string", "maxLength": 5000 },
+        "contextSent": { "type": "string", "maxLength": 100000 },
+        "result": { "type": "object" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "approvedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "ownerId", "channelId", "agentId", "version", "status", "inherited", "notes", "result", "createdAt"]
+    },
+    "CalendarItem": {
+      "title": "CalendarItem",
+      "description": "30-day content calendar item belonging to a channel.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channelId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "day": { "type": "number" },
+        "topic": { "type": "string", "maxLength": 500 },
+        "formatId": { "type": "string", "maxLength": 128 },
+        "goal": { "type": "string", "maxLength": 120 },
+        "pillar": { "type": "string", "maxLength": 200 },
+        "origin": { "type": "string", "enum": ["planner", "adapter"] },
+        "status": { "type": "string", "enum": ["idea", "in_progress", "ready", "published"] },
+        "publishedAt": { "type": "string", "maxLength": 64 },
+        "publishedUrl": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "ownerId", "channelId", "day", "topic", "formatId", "goal", "pillar", "origin", "status", "createdAt", "updatedAt"]
+    },
+    "WinningItem": {
+      "title": "WinningItem",
+      "description": "Winning hook and script summary in the channel core library.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channelId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "hook": { "type": "string", "maxLength": 1000 },
+        "summary": { "type": "string", "maxLength": 5000 },
+        "whyItWorked": { "type": "string", "maxLength": 2000 },
+        "metricsNote": { "type": "string", "maxLength": 2000 },
+        "sourceItemId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "ownerId", "channelId", "hook", "summary", "whyItWorked", "metricsNote", "createdAt"]
+    },
+    "MetricEntry": {
+      "title": "MetricEntry",
+      "description": "Pasted analytics metrics snapshot for a channel.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channelId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "date": { "type": "string", "maxLength": 64 },
+        "period": { "type": "string", "maxLength": 120 },
+        "values": { "type": "object" },
+        "notes": { "type": "string", "maxLength": 3000 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "ownerId", "channelId", "date", "period", "values", "notes", "createdAt"]
+    },
+    "PlatformProfile": {
+      "title": "PlatformProfile",
+      "description": "Swappable platform profile definition.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "icon": { "type": "string", "maxLength": 64 },
+        "isDefault": { "type": "boolean" },
+        "channelTypes": { "type": "array" },
+        "formats": { "type": "array" },
+        "distribution": { "type": "string", "maxLength": 3000 },
+        "hookGuidelines": { "type": "string", "maxLength": 3000 },
+        "keyMetrics": { "type": "array" },
+        "restrictions": { "type": "string", "maxLength": 3000 },
+        "ctaMechanisms": { "type": "string", "maxLength": 2000 },
+        "monetization": { "type": "string", "maxLength": 3000 },
+        "lastCheckedAt": { "type": "string", "maxLength": 64 },
+        "sources": { "type": "array" },
+        "needsVerification": { "type": "boolean" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "ownerId", "name", "icon", "channelTypes", "formats", "distribution", "hookGuidelines", "keyMetrics", "restrictions", "ctaMechanisms", "monetization", "sources", "needsVerification", "updatedAt"]
+    },
+    "AgentConfigOverride": {
+      "title": "AgentConfigOverride",
+      "description": "User override for an AI agent configuration.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "systemInstruction": { "type": "string", "maxLength": 15000 },
+        "model": { "type": "string", "maxLength": 64 },
+        "temperature": { "type": "number" },
+        "search": { "type": "boolean" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "ownerId", "systemInstruction", "model", "temperature", "search", "updatedAt"]
+    },
+    "DailyUsage": {
+      "title": "DailyUsage",
+      "description": "Read-only daily Gemini API usage count per user.",
+      "type": "object",
+      "properties": {
+        "date": { "type": "string", "maxLength": 16 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "count": { "type": "number" }
+      },
+      "required": ["date", "ownerId", "count"]
+    },
+    "DiagnosticLog": {
+      "title": "DiagnosticLog",
+      "description": "Diagnostic write interceptor log entry capturing document path, user UID, and payload hash.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "timestamp": { "type": "string", "maxLength": 64 },
+        "operation": { "type": "string", "enum": ["setDoc", "updateDoc", "deleteDoc"] },
+        "path": { "type": "string", "maxLength": 512 },
+        "pathUid": { "type": "string", "maxLength": 128 },
+        "authUid": { "type": "string", "maxLength": 128 },
+        "authEmail": { "type": "string", "maxLength": 200 },
+        "payloadHash": { "type": "string", "maxLength": 128 },
+        "payloadOwnerId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["pending", "success", "error"] },
+        "errorMessage": { "type": "string", "maxLength": 2000 },
+        "retryCount": { "type": "number" }
+      },
+      "required": ["id", "timestamp", "operation", "path", "payloadHash", "status"]
+    },
+    "PipelineState": {
+      "title": "PipelineState",
+      "description": "Lightweight channel pipeline summary document for fast channel switching.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channelId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "platformId": { "type": "string", "maxLength": 128 },
+        "steps": { "type": "object" },
+        "calendarSummary": { "type": "array" },
+        "calendarCounts": { "type": "object" },
+        "winningCount": { "type": "number" },
+        "metricsCount": { "type": "number" },
+        "schemaVersion": { "type": "number" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "ownerId", "channelId", "updatedAt"]
+    },
+    "DriveMediaAsset": {
+      "title": "DriveMediaAsset",
+      "description": "Metadata pointer for media asset stored in the user's Google Drive.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channelId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "itemId": { "type": "string", "maxLength": 128 },
+        "outputId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "agentId": { "type": "string", "enum": ["image_gen", "video_gen", "post_publisher"] },
+        "slotKey": { "type": "string", "maxLength": 128 },
+        "kind": { "type": "string", "enum": ["image", "video", "audio", "subtitle", "manifest"] },
+        "source": { "type": "string", "enum": ["api_generated", "manual_imported", "canvas_composite", "timeline_export"] },
+        "productionModeAtCreation": { "type": "string", "maxLength": 64 },
+        "fileName": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "driveFileName": { "type": "string", "maxLength": 300 },
+        "driveTypeFolderName": { "type": "string", "maxLength": 64 },
+        "driveRelativePath": { "type": "string", "maxLength": 600 },
+        "mimeType": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "sizeBytes": { "type": "number" },
+        "driveFileId": { "type": "string", "maxLength": 256 },
+        "driveFolderId": { "type": "string", "maxLength": 256 },
+        "driveChannelFolderId": { "type": "string", "maxLength": 256 },
+        "driveDayFolderId": { "type": "string", "maxLength": 256 },
+        "driveFolderWebViewLink": { "type": "string", "maxLength": 1000 },
+        "driveWebViewLink": { "type": "string", "maxLength": 1000 },
+        "driveSyncStatus": { "type": "string", "enum": ["local_only", "queued", "uploading", "synced", "failed"] },
+        "driveError": { "type": "string", "maxLength": 2000 },
+        "overlayTextVi": { "type": "string", "maxLength": 1000 },
+        "promptUsed": { "type": "string", "maxLength": 10000 },
+        "modelUsed": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "ownerId", "channelId", "outputId", "agentId", "kind", "source", "fileName", "mimeType", "sizeBytes", "createdAt", "updatedAt"]
+    },
+    "ChannelBudgetConfig": {
+      "title": "ChannelBudgetConfig",
+      "description": "Per-channel production mode and budget cap configuration.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channelId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "productionMode": { "type": "string", "enum": ["full_auto", "controlled_auto", "hybrid_no_video_api", "hybrid_minimal_api", "manual_all"] },
+        "monthlyBudgetCapUsd": { "type": "number" },
+        "singleVideoCapUsd": { "type": "number" },
+        "dailyBudgetCapUsd": { "type": "number" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "ownerId", "channelId", "productionMode", "monthlyBudgetCapUsd", "updatedAt"]
+    },
+    "UsageBudgetLedger": {
+      "title": "UsageBudgetLedger",
+      "description": "Server-managed monthly channel budget ledger.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 32 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "channelId": { "type": "string", "maxLength": 128 },
+        "monthId": { "type": "string", "maxLength": 16 },
+        "reservedUsd": { "type": "number" },
+        "spentUsd": { "type": "number" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "ownerId", "channelId", "monthId", "reservedUsd", "spentUsd"]
+    },
+    "MediaGenerationJob": {
+      "title": "MediaGenerationJob",
+      "description": "Server-managed media generation job record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "channelId": { "type": "string", "maxLength": 128 },
+        "itemId": { "type": "string", "maxLength": 128 },
+        "outputId": { "type": "string", "maxLength": 128 },
+        "slotKey": { "type": "string", "maxLength": 128 },
+        "mediaKind": { "type": "string", "enum": ["image", "voice", "music", "video"] },
+        "status": { "type": "string", "enum": ["queued", "running", "completed", "failed", "canceled"] },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "ownerId", "channelId", "outputId", "slotKey", "mediaKind", "status"]
+    },
+    "AccountBudgetLedger": {
+      "title": "AccountBudgetLedger",
+      "description": "Server-managed monthly account budget ledger.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 32 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "monthId": { "type": "string", "maxLength": 16 },
+        "reservedUsd": { "type": "number" },
+        "spentUsd": { "type": "number" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "ownerId", "monthId", "reservedUsd", "spentUsd"]
+    }
+  },
+  "firestore": {
+    "/users/{uid}/channels/{channelId}": {
+      "schema": { "$ref": "#/entities/Channel" },
+      "description": "User channels."
+    },
+    "/users/{uid}/channels/{channelId}/state/{stateId}": {
+      "schema": { "$ref": "#/entities/PipelineState" },
+      "description": "Lightweight pipeline state summary for a channel."
+    },
+    "/users/{uid}/channels/{channelId}/budgetConfig/{docId}": {
+      "schema": { "$ref": "#/entities/ChannelBudgetConfig" },
+      "description": "Channel production mode and budget configuration."
+    },
+    "/users/{uid}/channels/{channelId}/usageBudgets/{monthId}": {
+      "schema": { "$ref": "#/entities/UsageBudgetLedger" },
+      "description": "Monthly channel usage budget ledger (server write only)."
+    },
+    "/users/{uid}/channels/{channelId}/mediaJobs/{jobId}": {
+      "schema": { "$ref": "#/entities/MediaGenerationJob" },
+      "description": "Media generation jobs (server write only)."
+    },
+    "/users/{uid}/channels/{channelId}/outputs/{outputId}": {
+      "schema": { "$ref": "#/entities/AgentOutput" },
+      "description": "Agent outputs for a channel."
+    },
+    "/users/{uid}/channels/{channelId}/outputs/{outputId}/assets/{assetId}": {
+      "schema": { "$ref": "#/entities/DriveMediaAsset" },
+      "description": "Google Drive media asset metadata for an output."
+    },
+    "/users/{uid}/channels/{channelId}/items/{itemId}": {
+      "schema": { "$ref": "#/entities/CalendarItem" },
+      "description": "Calendar items for a channel."
+    },
+    "/users/{uid}/channels/{channelId}/winning/{winId}": {
+      "schema": { "$ref": "#/entities/WinningItem" },
+      "description": "Winning hooks/scripts for a channel."
+    },
+    "/users/{uid}/channels/{channelId}/metrics/{metricId}": {
+      "schema": { "$ref": "#/entities/MetricEntry" },
+      "description": "Analytics metrics snapshots for a channel."
+    },
+    "/users/{uid}/platformProfiles/{platformId}": {
+      "schema": { "$ref": "#/entities/PlatformProfile" },
+      "description": "User customizable platform profiles."
+    },
+    "/users/{uid}/agentConfigs/{agentId}": {
+      "schema": { "$ref": "#/entities/AgentConfigOverride" },
+      "description": "User agent config overrides."
+    },
+    "/users/{uid}/accountBudgets/{monthId}": {
+      "schema": { "$ref": "#/entities/AccountBudgetLedger" },
+      "description": "Monthly account budget ledger (server write only)."
+    },
+    "/users/{uid}/usage/{dateId}": {
+      "schema": { "$ref": "#/entities/DailyUsage" },
+      "description": "Daily usage tracking (read-only from client)."
+    },
+    "/logs_diagnostic/{logId}": {
+      "schema": { "$ref": "#/entities/DiagnosticLog" },
+      "description": "Hidden diagnostic logs for Firestore write interception."
+    }
+  }
+}

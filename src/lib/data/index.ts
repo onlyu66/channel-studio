@@ -1,0 +1,1287 @@
+import {
+  GoogleAuthProvider,
+  User,
+  onAuthStateChanged,
+  signInWithPopup,
+  signInWithRedirect,
+  signOut
+} from 'firebase/auth';
+import {
+  DocumentSnapshot,
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  setDoc,
+  startAfter,
+  updateDoc,
+  writeBatch
+} from 'firebase/firestore';
+import {
+  FIREBASE_BUDGET_CONSTANTS,
+  getFirebaseOptimizationFlags
+} from '../../config/firebase.config';
+import {
+  AgentConfigOverride,
+  AgentId,
+  AgentOutput,
+  CalendarItem,
+  Channel,
+  MetricEntry,
+  PipelineStateSummary,
+  PlatformProfile,
+  SCHEMA_VERSION,
+  WinningItem
+} from '../../types/domain';
+import {
+  deduplicateChannelCalendarItems,
+  reconcileCalendarItemsWithPlannerOutput
+} from '../../utils/contextBuilder';
+import {
+  clearAllTrackedListeners,
+  recordFirestoreDelete,
+  recordFirestoreRead,
+  recordFirestoreRealtimeUpdate,
+  recordFirestoreWrite,
+  registerActiveFirestoreListener,
+  unregisterActiveFirestoreListener
+} from '../../utils/firestoreMetrics';
+import {
+  FIREBASE_PROJECT_ID,
+  FIRESTORE_DATABASE_ID,
+   app,
+  auth,
+  clearFirestoreLocalCacheOnLogout,
+  db
+} from '../firebase';
+import {
+  getCachedAgentConfigs,
+  getCachedChannels,
+  getCachedPipelineState,
+  getCachedPlatformProfiles,
+  invalidateUserSessionCache,
+  removeCachedChannel,
+  setCachedAgentConfigs,
+  setCachedChannels,
+  setCachedPipelineState,
+  setCachedPlatformProfiles
+} from './cache';
+import {
+  FirestoreErrorInfo,
+  FirestoreHealthMode,
+  FirestoreHealthState,
+  OperationType,
+  clearUnsavedOutputsBuffer,
+  enqueueUnsavedAgentOutput,
+  extractFirestoreErrorCode,
+  getFirestoreHealthState,
+  getUnsavedOutputsBuffer,
+  handleFirestoreError,
+  markFirestoreDegraded,
+  markFirestoreHealthy,
+  removeUnsavedAgentOutput,
+  subscribeFirestoreHealth,
+  translateFirestoreErrorToVietnamese
+} from './errors';
+import {
+  UPSTREAM_DEPENDENCIES_BY_AGENT,
+  applyReadTimeStalenessToOutputs,
+  buildPipelineStateSummary,
+  computeChangedChannelFields,
+  computeExpireAtIso,
+  computeEffectiveOutputStatus,
+  computeOutputBasedOnVersions,
+  extractItemsFromPipelineStateSummary,
+  extractOutputsFromPipelineStateSummary,
+  migrateAgentOutputInMemory,
+  migrateCalendarItemInMemory,
+  migrateChannelInMemory
+} from './schemas';
+
+export {
+  app,
+  db,
+  auth,
+  FIREBASE_PROJECT_ID,
+  FIRESTORE_DATABASE_ID,
+  onAuthStateChanged,
+  OperationType,
+  handleFirestoreError,
+  translateFirestoreErrorToVietnamese,
+  extractFirestoreErrorCode,
+  getFirestoreHealthState,
+  subscribeFirestoreHealth,
+  markFirestoreDegraded,
+  markFirestoreHealthy,
+  getUnsavedOutputsBuffer,
+  enqueueUnsavedAgentOutput,
+  removeUnsavedAgentOutput,
+  clearUnsavedOutputsBuffer,
+  UPSTREAM_DEPENDENCIES_BY_AGENT,
+  computeOutputBasedOnVersions,
+  computeEffectiveOutputStatus,
+  applyReadTimeStalenessToOutputs,
+  buildPipelineStateSummary,
+  extractItemsFromPipelineStateSummary,
+  extractOutputsFromPipelineStateSummary,
+  migrateChannelInMemory,
+  migrateAgentOutputInMemory,
+  migrateCalendarItemInMemory,
+  computeChangedChannelFields,
+  computeExpireAtIso,
+  invalidateUserSessionCache,
+  getCachedChannels,
+  getCachedPlatformProfiles,
+  getCachedAgentConfigs,
+  getCachedPipelineState
+};
+
+export type {
+  User,
+  FirestoreErrorInfo,
+  FirestoreHealthMode,
+  FirestoreHealthState
+};
+
+import {
+  GOOGLE_DRIVE_SCOPE,
+  revokeCachedDriveToken,
+  setDriveAccessToken
+} from '../../services/googleDriveService';
+
+function stripUndefined<T extends object>(obj: T): T {
+  return JSON.parse(JSON.stringify(obj)) as T;
+}
+
+/**
+ * Mục 7: Đăng nhập Google ưu tiên Popup; tự động chuyển sang Redirect nếu trình duyệt chặn Popup
+ */
+export async function loginWithGoogleWithFallback(): Promise<{
+  user: User | null;
+  usedRedirect: boolean;
+  message?: string;
+}> {
+  const provider = new GoogleAuthProvider();
+  provider.addScope(GOOGLE_DRIVE_SCOPE);
+  provider.setCustomParameters({ prompt: 'select_account' });
+  try {
+    const result = await signInWithPopup(auth, provider);
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    if (credential?.accessToken) {
+      setDriveAccessToken(credential.accessToken, 3500);
+    }
+    return { user: result.user, usedRedirect: false };
+  } catch (err) {
+    const code = extractFirestoreErrorCode(err);
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    if (
+      code.includes('popup-blocked') ||
+      code.includes('cancelled-popup-request') ||
+      /popup-blocked|cancelled-popup-request/i.test(rawMsg)
+    ) {
+      await signInWithRedirect(auth, provider);
+      return {
+        user: null,
+        usedRedirect: true,
+        message:
+          'Trình duyệt đã chặn cửa sổ bật lên (Popup). Hệ thống đang chuyển sang đăng nhập chuyển hướng (Redirect)...'
+      };
+    }
+    throw err;
+  }
+}
+
+/**
+ * Mục 3.7 & Mục 7: Đăng xuất an toàn, hủy toàn bộ listener và dọn sạch bộ nhớ đệm nhạy cảm
+ */
+export async function logoutAndCleanCache(): Promise<void> {
+  unsubscribeAllRealtimeListeners();
+  invalidateUserSessionCache();
+  revokeCachedDriveToken();
+  await signOut(auth);
+  await clearFirestoreLocalCacheOnLogout();
+}
+
+/**
+ * Mục 7: Lấy header xác thực KHÔNG ép làm mới token (getIdToken(false));
+ * chỉ ép làm mới 1 lần duy nhất (getIdToken(true)) khi server trả về 401.
+ */
+export async function getFirebaseAuthHeaders(
+  forceRefresh = false
+): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json'
+  };
+  if (auth.currentUser) {
+    const token = await auth.currentUser.getIdToken(forceRefresh);
+    headers['X-Firebase-Token'] = token;
+    headers['Authorization'] = `Bearer ${token}`;
+  } else if (typeof window !== 'undefined' && window.__E2E_AUTH_TOKEN__) {
+    headers['X-Firebase-Token'] = window.__E2E_AUTH_TOKEN__;
+    headers['Authorization'] = `Bearer ${window.__E2E_AUTH_TOKEN__}`;
+  } else {
+    // Cho phép chạy toàn bộ 12 Agent (bao gồm 6a, 6b, 7b) ngay trong Chế độ cục bộ
+    // khi người dùng chưa bấm Đăng nhập Firebase Google hoặc popup bị chặn trong iframe
+    headers['X-Firebase-Token'] = 'local_studio_session';
+    headers['Authorization'] = 'Bearer local_studio_session';
+  }
+  return headers;
+}
+
+export async function fetchWithFirebaseAuth(
+  input: RequestInfo | URL,
+  init?: RequestInit
+): Promise<Response> {
+  const baseHeaders = await getFirebaseAuthHeaders(false);
+  const firstRes = await fetch(input, {
+    ...init,
+    headers: {
+      ...baseHeaders,
+      ...(init?.headers || {})
+    }
+  });
+
+  if (firstRes.status === 401 && auth.currentUser) {
+    const refreshedHeaders = await getFirebaseAuthHeaders(true);
+    return fetch(input, {
+      ...init,
+      headers: {
+        ...refreshedHeaders,
+        ...(init?.headers || {})
+      }
+    });
+  }
+
+  return firstRes;
+}
+
+/**
+ * Mục 3.1: Đọc tài liệu tóm tắt channels/{id}/state/pipeline (1 lần đọc duy nhất khi mở kênh)
+ */
+export async function loadChannelPipelineStateSummary(
+  uid: string,
+  channelOrId: Channel | string,
+  options?: { forceRefresh?: boolean }
+): Promise<{
+  summary: PipelineStateSummary;
+  outputs: AgentOutput[];
+  items: CalendarItem[];
+}> {
+  const channelId = typeof channelOrId === 'string' ? channelOrId : channelOrId.id;
+  const channelName = typeof channelOrId === 'string' ? channelOrId : channelOrId.name;
+  const channelPlatformId =
+    typeof channelOrId === 'string' ? 'default' : channelOrId.platformId;
+
+  if (!options?.forceRefresh) {
+    const cached = getCachedPipelineState(uid, channelId);
+    if (cached) {
+      return {
+        summary: cached,
+        outputs: applyReadTimeStalenessToOutputs(
+          extractOutputsFromPipelineStateSummary(cached, channelPlatformId),
+          channelPlatformId
+        ),
+        items: extractItemsFromPipelineStateSummary(cached, uid)
+      };
+    }
+  }
+
+  const stateDocPath = `users/${uid}/channels/${channelId}/state/pipeline`;
+  try {
+    const snap = await getDoc(doc(db, stateDocPath));
+    recordFirestoreRead(1, {
+      fromCache: snap.metadata?.fromCache,
+      operationLabel: `Đọc state/pipeline (${channelName})`
+    });
+
+    if (snap.exists()) {
+      const rawSummary = snap.data() as PipelineStateSummary;
+      const extractedItems = extractItemsFromPipelineStateSummary(rawSummary, uid);
+      const summary: PipelineStateSummary =
+        extractedItems.length > 0
+          ? {
+              ...rawSummary,
+              calendarSummary: extractedItems.slice(
+                0,
+                FIREBASE_BUDGET_CONSTANTS.CALENDAR_PAGE_LIMIT
+              ),
+              calendarCounts: {
+                idea: extractedItems.filter((i) => i.status === 'idea').length,
+                in_progress: extractedItems.filter((i) => i.status === 'in_progress').length,
+                ready: extractedItems.filter((i) => i.status === 'ready').length,
+                published: extractedItems.filter((i) => i.status === 'published').length,
+                total: extractedItems.length
+              }
+            }
+          : rawSummary;
+      setCachedPipelineState(uid, channelId, summary);
+      markFirestoreHealthy();
+      return {
+        summary,
+        outputs: applyReadTimeStalenessToOutputs(
+          extractOutputsFromPipelineStateSummary(summary, channelPlatformId),
+          channelPlatformId
+        ),
+        items: extractedItems
+      };
+    }
+  } catch (err) {
+    console.warn('Could not read state/pipeline directly, falling back:', err);
+  }
+
+  // Fallback tương thích ngược cho kênh cũ chưa có tài liệu state/pipeline:
+  const outPath = `users/${uid}/channels/${channelId}/outputs`;
+  const itemPath = `users/${uid}/channels/${channelId}/items`;
+  let existingOutputs: AgentOutput[] = [];
+  let existingItems: CalendarItem[] = [];
+
+  try {
+    const outSnap = await getDocs(
+      query(collection(db, outPath), limit(FIREBASE_BUDGET_CONSTANTS.DEFAULT_LIST_LIMIT))
+    );
+    recordFirestoreRead(Math.max(1, outSnap.docs.length), {
+      fromCache: outSnap.metadata?.fromCache
+    });
+    existingOutputs = outSnap.docs.map((d) =>
+      migrateAgentOutputInMemory(d.data() as Record<string, any>, uid)
+    );
+  } catch {
+    // ignore
+  }
+
+  try {
+    const itemSnap = await getDocs(
+      query(collection(db, itemPath), limit(FIREBASE_BUDGET_CONSTANTS.CALENDAR_PAGE_LIMIT))
+    );
+    recordFirestoreRead(Math.max(1, itemSnap.docs.length), {
+      fromCache: itemSnap.metadata?.fromCache
+    });
+    existingItems = itemSnap.docs.map((d) =>
+      migrateCalendarItemInMemory(d.data() as Record<string, any>, uid)
+    );
+  } catch {
+    // ignore
+  }
+
+  const builtSummary = buildPipelineStateSummary({
+    ownerId: uid,
+    channelId,
+    platformId: channelPlatformId,
+    outputs: existingOutputs,
+    items: existingItems
+  });
+
+  try {
+    await setDoc(doc(db, stateDocPath), stripUndefined(builtSummary));
+    recordFirestoreWrite(1, { operationLabel: 'Khởi tạo state/pipeline' });
+  } catch {
+    // ignore if rules not yet deployed
+  }
+
+  setCachedPipelineState(uid, channelId, builtSummary);
+  return {
+    summary: builtSummary,
+    outputs: applyReadTimeStalenessToOutputs(
+      existingOutputs.length > 0
+        ? existingOutputs
+        : extractOutputsFromPipelineStateSummary(builtSummary, channelPlatformId),
+      channelPlatformId
+    ),
+    items: existingItems.length > 0 ? existingItems : extractItemsFromPipelineStateSummary(builtSummary, uid)
+  };
+}
+
+/**
+ * Mục 3.1: Dựng lại tài liệu state/pipeline từ outputs và items (chỉ chạy khi người dùng bấm "Đồng bộ lại trạng thái")
+ */
+export async function rebuildPipelineStateSummaryFromCollections(params: {
+  uid: string;
+  channel: Channel;
+}): Promise<{
+  summary: PipelineStateSummary;
+  outputs: AgentOutput[];
+  items: CalendarItem[];
+}> {
+  const { uid, channel } = params;
+  const outPath = `users/${uid}/channels/${channel.id}/outputs`;
+  const itemPath = `users/${uid}/channels/${channel.id}/items`;
+
+  const outSnap = await getDocs(
+    query(collection(db, outPath), limit(FIREBASE_BUDGET_CONSTANTS.DEFAULT_LIST_LIMIT))
+  );
+  recordFirestoreRead(Math.max(1, outSnap.docs.length), {
+    fromCache: outSnap.metadata?.fromCache,
+    operationLabel: 'Đồng bộ lại trạng thái (đọc outputs)'
+  });
+  const loadedOutputs = outSnap.docs.map((d) =>
+    migrateAgentOutputInMemory(d.data() as Record<string, any>, uid)
+  );
+
+  const itemSnap = await getDocs(
+    query(collection(db, itemPath), limit(FIREBASE_BUDGET_CONSTANTS.CALENDAR_PAGE_LIMIT))
+  );
+  recordFirestoreRead(Math.max(1, itemSnap.docs.length), {
+    fromCache: itemSnap.metadata?.fromCache,
+    operationLabel: 'Đồng bộ lại trạng thái (đọc items)'
+  });
+  const rawLoadedItems = itemSnap.docs.map((d) =>
+    migrateCalendarItemInMemory(d.data() as Record<string, any>, uid)
+  );
+  const plannerCandidates = loadedOutputs
+    .filter((o) => o.channelId === channel.id && o.agentId === 'planner' && (o.itemId ?? null) === null)
+    .sort((a, b) => b.version - a.version);
+  const chosenPlanner =
+    plannerCandidates.find((o) => o.status === 'approved') || plannerCandidates[0] || null;
+
+  const {
+    items: reconciledItems,
+    itemsToPersist,
+    duplicateIdsToDelete
+  } = reconcileCalendarItemsWithPlannerOutput({
+    existingItems: rawLoadedItems,
+    plannerOutput: chosenPlanner,
+    ownerId: uid,
+    channelId: channel.id,
+    defaultFormatId: 'standard'
+  });
+
+  const summary = buildPipelineStateSummary({
+    ownerId: uid,
+    channelId: channel.id,
+    platformId: channel.platformId,
+    outputs: loadedOutputs,
+    items: reconciledItems
+  });
+
+  const finalItems =
+    reconciledItems.length > 0
+      ? reconciledItems
+      : extractItemsFromPipelineStateSummary(summary, uid);
+
+  const stateDocPath = `users/${uid}/channels/${channel.id}/state/pipeline`;
+  const batch = writeBatch(db);
+  let writeCount = 1;
+  batch.set(doc(db, stateDocPath), stripUndefined(summary));
+
+  for (const item of itemsToPersist) {
+    const normalizedItem = stripUndefined({
+      ...migrateCalendarItemInMemory(item as Record<string, any>, uid),
+      ownerId: uid,
+      channelId: channel.id,
+      platformIdAtCreation: item.platformIdAtCreation || channel.platformId,
+      schemaVersion: SCHEMA_VERSION
+    });
+    batch.set(
+      doc(db, `users/${uid}/channels/${channel.id}/items/${normalizedItem.id}`),
+      normalizedItem,
+      { merge: true }
+    );
+    writeCount += 1;
+  }
+
+  for (const dupId of duplicateIdsToDelete) {
+    batch.delete(doc(db, `users/${uid}/channels/${channel.id}/items/${dupId}`));
+  }
+
+  await batch.commit();
+  recordFirestoreWrite(writeCount, {
+    operationLabel: 'Đồng bộ lại trạng thái (ghi state/pipeline)'
+  });
+  if (duplicateIdsToDelete.length > 0) {
+    recordFirestoreDelete(duplicateIdsToDelete.length);
+  }
+
+  setCachedPipelineState(uid, channel.id, summary);
+  markFirestoreHealthy('Đã đồng bộ lại tài liệu trạng thái state/pipeline thành công.');
+
+  return {
+    summary,
+    outputs: applyReadTimeStalenessToOutputs(loadedOutputs, channel.platformId),
+    items: finalItems.sort((a, b) => a.day - b.day)
+  };
+}
+
+/**
+ * Mục 3.5: Phân trang danh sách Lịch nội dung bằng limit + startAfter (không dùng offset)
+ */
+export async function loadChannelCalendarItemsPaginated(params: {
+  uid: string;
+  channelId: string;
+  pageSize?: number;
+  afterDoc?: DocumentSnapshot | null;
+}): Promise<{
+  items: CalendarItem[];
+  lastDoc: DocumentSnapshot | null;
+  hasMore: boolean;
+}> {
+  const { uid, channelId, pageSize = FIREBASE_BUDGET_CONSTANTS.CALENDAR_PAGE_LIMIT, afterDoc } =
+    params;
+  const itemPath = `users/${uid}/channels/${channelId}/items`;
+  try {
+    const q = afterDoc
+      ? query(collection(db, itemPath), orderBy('day', 'asc'), startAfter(afterDoc), limit(pageSize))
+      : query(collection(db, itemPath), orderBy('day', 'asc'), limit(pageSize));
+    const snap = await getDocs(q);
+    recordFirestoreRead(Math.max(1, snap.docs.length), {
+      fromCache: snap.metadata?.fromCache,
+      operationLabel: '7. Mở Lịch nội dung'
+    });
+    const items = snap.docs.map((d) =>
+      migrateCalendarItemInMemory(d.data() as Record<string, any>, uid)
+    );
+    const lastDoc = snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null;
+    return {
+      items,
+      lastDoc,
+      hasMore: snap.docs.length === pageSize
+    };
+  } catch {
+    const fallbackSnap = await getDocs(query(collection(db, itemPath), limit(pageSize)));
+    recordFirestoreRead(Math.max(1, fallbackSnap.metadata ? fallbackSnap.docs.length : 1), {
+      fromCache: fallbackSnap.metadata?.fromCache,
+      operationLabel: '7. Mở Lịch nội dung'
+    });
+    const items = fallbackSnap.docs.map((d) =>
+      migrateCalendarItemInMemory(d.data() as Record<string, any>, uid)
+    );
+    return {
+      items,
+      lastDoc: fallbackSnap.docs[fallbackSnap.docs.length - 1] || null,
+      hasMore: fallbackSnap.docs.length === pageSize
+    };
+  }
+}
+
+/**
+ * Mục 3.1 & 3.5: Chỉ tải lịch sử phiên bản của một bước khi người dùng bấm mở "Lịch sử phiên bản"
+ */
+export async function loadStepVersionHistoryPaginated(params: {
+  uid: string;
+  channelId: string;
+  agentId?: AgentId;
+  itemId?: string | null;
+  pageSize?: number;
+  afterDoc?: DocumentSnapshot | null;
+}): Promise<{
+  outputs: AgentOutput[];
+  items: AgentOutput[];
+  lastDoc: DocumentSnapshot | null;
+  hasMore: boolean;
+}> {
+  const {
+    uid,
+    channelId,
+    agentId,
+    itemId,
+    pageSize = FIREBASE_BUDGET_CONSTANTS.VERSION_HISTORY_LIMIT,
+    afterDoc
+  } = params;
+  const outPath = `users/${uid}/channels/${channelId}/outputs`;
+  try {
+    const q = afterDoc
+      ? query(
+          collection(db, outPath),
+          orderBy('createdAt', 'desc'),
+          startAfter(afterDoc),
+          limit(pageSize)
+        )
+      : query(collection(db, outPath), orderBy('createdAt', 'desc'), limit(pageSize));
+    const snap = await getDocs(q);
+    recordFirestoreRead(Math.max(1, snap.docs.length), {
+      fromCache: snap.metadata?.fromCache,
+      operationLabel: '8. Mở lịch sử phiên bản của một bước'
+    });
+    const all = snap.docs.map((d) =>
+      migrateAgentOutputInMemory(d.data() as Record<string, any>, uid)
+    );
+    const filtered = all.filter((o) => {
+      if (agentId && o.agentId !== agentId) return false;
+      if (itemId !== undefined && (o.itemId ?? null) !== (itemId ?? null)) return false;
+      return true;
+    });
+    return {
+      outputs: filtered,
+      items: filtered,
+      lastDoc: snap.docs[snap.docs.length - 1] || null,
+      hasMore: snap.docs.length === pageSize
+    };
+  } catch {
+    const snap = await getDocs(query(collection(db, outPath), limit(pageSize)));
+    recordFirestoreRead(Math.max(1, snap.docs.length), {
+      fromCache: snap.metadata?.fromCache,
+      operationLabel: '8. Mở lịch sử phiên bản của một bước'
+    });
+    const all = snap.docs.map((d) =>
+      migrateAgentOutputInMemory(d.data() as Record<string, any>, uid)
+    );
+    const filtered = all.filter((o) => {
+      if (agentId && o.agentId !== agentId) return false;
+      if (itemId !== undefined && (o.itemId ?? null) !== (itemId ?? null)) return false;
+      return true;
+    });
+    return {
+      outputs: filtered,
+      items: filtered,
+      lastDoc: snap.docs[snap.docs.length - 1] || null,
+      hasMore: snap.docs.length === pageSize
+    };
+  }
+}
+
+function withFirestoreWriteTimeout<T>(promise: Promise<T>, timeoutMs = 2500): Promise<T | void> {
+  return Promise.race([
+    promise,
+    new Promise<void>((resolve) => {
+      setTimeout(() => resolve(), timeoutMs);
+    })
+  ]);
+}
+
+/**
+ * Mục 3.3, Mục 4 & Mục 5: Lưu kết quả Agent + cập nhật state/pipeline + dọn phiên bản nháp cũ trong 1 writeBatch.
+ * Nếu Firestore lỗi, tự động lưu vào Local Recovery Buffer để không bao giờ mất kết quả Gemini đã trả phí!
+ */
+export async function saveOutputAndSyncStateAtomically(params: {
+  uid: string;
+  output?: AgentOutput;
+  newOutput?: AgentOutput;
+  channel: Channel;
+  allChannelOutputs: AgentOutput[];
+  allChannelItems?: CalendarItem[];
+  allChannelItemsCount?: number;
+  winningCount?: number;
+  metricsCount?: number;
+}): Promise<{
+  savedToFirestore: boolean;
+  bufferedLocally: boolean;
+  prunedOutputIds: string[];
+  summary: PipelineStateSummary;
+}> {
+  const { uid, channel, allChannelOutputs } = params;
+  const cachedState = getCachedPipelineState(uid, channel.id);
+  const allChannelItems =
+    params.allChannelItems && params.allChannelItems.length > 0
+      ? params.allChannelItems
+      : cachedState?.calendarSummary || [];
+  const output = (params.output || params.newOutput)!;
+  const flags = getFirebaseOptimizationFlags();
+
+  const normalizedOutput: AgentOutput = stripUndefined({
+    ...migrateAgentOutputInMemory(output as Record<string, any>, uid),
+    ownerId: uid,
+    schemaVersion: SCHEMA_VERSION,
+    platformIdAtCreation: output.platformIdAtCreation || channel.platformId
+  });
+
+  const mergedOutputs = [
+    ...allChannelOutputs.filter((o) => o.id !== normalizedOutput.id),
+    normalizedOutput
+  ];
+
+  // Mục 5: Dọn phiên bản cũ chưa duyệt của cùng (channelId, agentId, itemId), giữ tối đa 5 bản gần nhất + bản đã duyệt
+  const sameStepUnapproved = mergedOutputs
+    .filter(
+      (o) =>
+        o.channelId === channel.id &&
+        o.agentId === normalizedOutput.agentId &&
+        (o.itemId ?? null) === (normalizedOutput.itemId ?? null) &&
+        o.status !== 'approved' &&
+        o.id !== normalizedOutput.id
+    )
+    .sort((a, b) => b.version - a.version);
+
+  const maxUnapproved = FIREBASE_BUDGET_CONSTANTS.MAX_VERSIONS_PER_AGENT_STEP;
+  const toPrune = sameStepUnapproved.slice(maxUnapproved);
+  const prunedOutputIds = toPrune.map((o) => o.id);
+
+  const remainingOutputs = mergedOutputs.filter((o) => !prunedOutputIds.includes(o.id));
+  const summary = buildPipelineStateSummary({
+    ownerId: uid,
+    channelId: channel.id,
+    platformId: channel.platformId,
+    outputs: remainingOutputs,
+    items: allChannelItems,
+    winningCount: params.winningCount ?? cachedState?.winningCount,
+    metricsCount: params.metricsCount ?? cachedState?.metricsCount
+  });
+
+  setCachedPipelineState(uid, channel.id, summary);
+
+  try {
+    if (flags.enableBatchWrites) {
+      const batch = writeBatch(db);
+      const outRef = doc(
+        db,
+        `users/${uid}/channels/${channel.id}/outputs/${normalizedOutput.id}`
+      );
+      batch.set(outRef, normalizedOutput);
+
+      let writeCount = 1;
+      if (flags.enablePipelineStateSummaryDoc && normalizedOutput.itemId === null) {
+        const stateRef = doc(db, `users/${uid}/channels/${channel.id}/state/pipeline`);
+        batch.set(stateRef, stripUndefined(summary));
+        writeCount += 1;
+      }
+
+      for (const oldOut of toPrune) {
+        batch.delete(doc(db, `users/${uid}/channels/${channel.id}/outputs/${oldOut.id}`));
+      }
+
+      await withFirestoreWriteTimeout(batch.commit());
+      recordFirestoreWrite(writeCount);
+      if (toPrune.length > 0) {
+        recordFirestoreDelete(toPrune.length);
+      }
+    } else {
+      await withFirestoreWriteTimeout(
+        setDoc(
+          doc(db, `users/${uid}/channels/${channel.id}/outputs/${normalizedOutput.id}`),
+          normalizedOutput
+        )
+      );
+      recordFirestoreWrite(1);
+    }
+
+    removeUnsavedAgentOutput(normalizedOutput.id);
+    markFirestoreHealthy();
+    return {
+      savedToFirestore: true,
+      bufferedLocally: false,
+      prunedOutputIds,
+      summary
+    };
+  } catch (err) {
+    // Mục 4: Giữ kết quả Gemini trong bộ đệm cục bộ để người dùng không mất tiền/lượt chạy
+    enqueueUnsavedAgentOutput(normalizedOutput, err);
+    return {
+      savedToFirestore: false,
+      bufferedLocally: true,
+      prunedOutputIds: [],
+      summary
+    };
+  }
+}
+
+/**
+ * Mục 3.2 & 3.3: Duyệt một phiên bản đầu ra Agent (và đồng bộ các mục lịch nếu là Planner) + cập nhật state/pipeline trong 1 writeBatch duy nhất.
+ * Khi enableReadTimeStaleness = true, KHÔNG ghi đè hàng loạt tài liệu phụ thuộc sang 'stale' (tiết kiệm N lệnh ghi)!
+ */
+export async function approveOutputAndSyncStateAtomically(params: {
+  uid: string;
+  targetOutput?: AgentOutput;
+  approvedOutput?: AgentOutput;
+  previousApprovedSameStep?: AgentOutput[];
+  previousApprovedSameAgent?: AgentOutput[];
+  staleDownstreamOutputs?: AgentOutput[];
+  channel: Channel;
+  updatedOutputs?: AgentOutput[];
+  allChannelOutputs?: AgentOutput[];
+  allChannelOutputsAfterApproval?: AgentOutput[];
+  allChannelItems?: CalendarItem[];
+  itemsToSave?: CalendarItem[];
+  allChannelItemsCount?: number;
+  winningCount?: number;
+  metricsCount?: number;
+}): Promise<PipelineStateSummary> {
+  const { uid, channel, itemsToSave = [] } = params;
+  const cachedState = getCachedPipelineState(uid, channel.id);
+  const allChannelItems =
+    params.allChannelItems && params.allChannelItems.length > 0
+      ? params.allChannelItems
+      : itemsToSave.length > 0
+        ? itemsToSave
+        : cachedState?.calendarSummary || [];
+  const previousApprovedSameStep =
+    params.previousApprovedSameStep || params.previousApprovedSameAgent || [];
+  const targetOutput = (params.targetOutput || params.approvedOutput)!;
+  const updatedOutputs =
+    params.updatedOutputs ||
+    params.allChannelOutputsAfterApproval ||
+    params.allChannelOutputs ||
+    [targetOutput];
+  const flags = getFirebaseOptimizationFlags();
+  const nowIso = targetOutput.approvedAt || new Date().toISOString();
+
+  const normalizedApprovedOutput: AgentOutput = stripUndefined({
+    ...migrateAgentOutputInMemory(targetOutput as Record<string, any>, uid),
+    ownerId: uid,
+    status: 'approved',
+    approvedAt: nowIso,
+    ...(targetOutput.basedOn ? { basedOn: targetOutput.basedOn } : {}),
+    platformIdAtCreation: targetOutput.platformIdAtCreation || channel.platformId,
+    schemaVersion: SCHEMA_VERSION
+  });
+
+  const outputsForSummary = [
+    ...updatedOutputs.filter((o) => o.id !== normalizedApprovedOutput.id),
+    normalizedApprovedOutput
+  ];
+
+  const { items: dedupedChannelItems, duplicateIdsToDelete } =
+    deduplicateChannelCalendarItems(allChannelItems);
+
+  const summary = buildPipelineStateSummary({
+    ownerId: uid,
+    channelId: channel.id,
+    platformId: channel.platformId,
+    outputs: outputsForSummary,
+    items: dedupedChannelItems,
+    winningCount: params.winningCount ?? cachedState?.winningCount,
+    metricsCount: params.metricsCount ?? cachedState?.metricsCount
+  });
+
+  setCachedPipelineState(uid, channel.id, summary);
+
+  if (flags.enableBatchWrites) {
+    const batch = writeBatch(db);
+    let writeCount = 0;
+
+    // 1. Ghi/cập nhật bản được chọn sang approved (dùng set merge để an toàn kể cả khi tài liệu chưa từng lưu)
+    const targetRef = doc(
+      db,
+      `users/${uid}/channels/${channel.id}/outputs/${normalizedApprovedOutput.id}`
+    );
+    batch.set(targetRef, normalizedApprovedOutput, { merge: true });
+    writeCount += 1;
+
+    // 2. Hạ bản approved cũ của CÙNG bước (cùng agentId & itemId) về draft
+    for (const prev of previousApprovedSameStep) {
+      if (prev.id === normalizedApprovedOutput.id) continue;
+      const normalizedPrev: AgentOutput = stripUndefined({
+        ...migrateAgentOutputInMemory(prev as Record<string, any>, uid),
+        ownerId: uid,
+        status: 'draft',
+        schemaVersion: SCHEMA_VERSION
+      });
+      batch.set(
+        doc(db, `users/${uid}/channels/${channel.id}/outputs/${prev.id}`),
+        normalizedPrev,
+        { merge: true }
+      );
+      writeCount += 1;
+    }
+
+    // 3. Nếu đang duyệt Planner kèm danh sách mục lịch 30 ngày cần đồng bộ -> ghi chung trong cùng 1 writeBatch nguyên tử!
+    for (const item of itemsToSave) {
+      const normalizedItem = stripUndefined({
+        ...migrateCalendarItemInMemory(item as Record<string, any>, uid),
+        ownerId: uid,
+        channelId: channel.id,
+        platformIdAtCreation: item.platformIdAtCreation || channel.platformId,
+        schemaVersion: SCHEMA_VERSION
+      });
+      const itemRef = doc(db, `users/${uid}/channels/${channel.id}/items/${normalizedItem.id}`);
+      batch.set(itemRef, normalizedItem, { merge: true });
+      writeCount += 1;
+    }
+
+    for (const dupId of duplicateIdsToDelete) {
+      batch.delete(doc(db, `users/${uid}/channels/${channel.id}/items/${dupId}`));
+    }
+
+    // 4. Cập nhật tài liệu tóm tắt state/pipeline
+    if (flags.enablePipelineStateSummaryDoc && normalizedApprovedOutput.itemId === null) {
+      const stateRef = doc(db, `users/${uid}/channels/${channel.id}/state/pipeline`);
+      batch.set(stateRef, stripUndefined(summary));
+      writeCount += 1;
+    }
+
+    await withFirestoreWriteTimeout(batch.commit());
+    recordFirestoreWrite(writeCount);
+    if (duplicateIdsToDelete.length > 0) {
+      recordFirestoreDelete(duplicateIdsToDelete.length);
+    }
+  } else {
+    // Chế độ Baseline (không gộp batch)
+    await withFirestoreWriteTimeout(
+      setDoc(
+        doc(db, `users/${uid}/channels/${channel.id}/outputs/${normalizedApprovedOutput.id}`),
+        normalizedApprovedOutput,
+        { merge: true }
+      )
+    );
+    recordFirestoreWrite(1);
+    for (const item of itemsToSave) {
+      const normalizedItem = stripUndefined({
+        ...migrateCalendarItemInMemory(item as Record<string, any>, uid),
+        ownerId: uid,
+        channelId: channel.id,
+        platformIdAtCreation: item.platformIdAtCreation || channel.platformId,
+        schemaVersion: SCHEMA_VERSION
+      });
+      await withFirestoreWriteTimeout(
+        setDoc(
+          doc(db, `users/${uid}/channels/${channel.id}/items/${normalizedItem.id}`),
+          normalizedItem,
+          { merge: true }
+        )
+      );
+      recordFirestoreWrite(1);
+    }
+  }
+
+  markFirestoreHealthy();
+  return summary;
+}
+
+/**
+ * Mục 3.3: Đồng bộ 30 mục lịch từ Planner bằng 1 writeBatch duy nhất (thay vì 30 lệnh setDoc rời rạc)
+ */
+export async function syncPlannerItemsBatchAtomically(params: {
+  uid: string;
+  channel: Channel;
+  itemsToWrite?: CalendarItem[];
+  itemsToSave?: CalendarItem[];
+  allChannelOutputs: AgentOutput[];
+  allChannelItems?: CalendarItem[];
+  plannerOutput?: AgentOutput;
+  totalChannelItemsCount?: number;
+  winningCount?: number;
+  metricsCount?: number;
+}): Promise<PipelineStateSummary | void> {
+  const { uid, channel, allChannelOutputs, plannerOutput } = params;
+  const itemsToWrite = params.itemsToWrite || params.itemsToSave || [];
+  const cachedState = getCachedPipelineState(uid, channel.id);
+  const allChannelItems =
+    params.allChannelItems && params.allChannelItems.length > 0
+      ? params.allChannelItems
+      : itemsToWrite.length > 0
+        ? itemsToWrite
+        : cachedState?.calendarSummary || [];
+  if (itemsToWrite.length === 0 && allChannelItems.length === 0) return;
+
+  // Đảm bảo không bao giờ ghi đè trạng thái approved của Planner về awaiting_approval do closure cũ
+  const cachedOutputs = cachedState
+    ? extractOutputsFromPipelineStateSummary(cachedState, channel.platformId)
+    : [];
+  const mergedOutputsMap = new Map<string, AgentOutput>();
+  for (const co of cachedOutputs) {
+    mergedOutputsMap.set(co.id, co);
+  }
+  for (const ao of allChannelOutputs) {
+    const existing = mergedOutputsMap.get(ao.id);
+    if (existing && existing.status === 'approved' && ao.status !== 'approved') {
+      mergedOutputsMap.set(ao.id, existing);
+    } else {
+      mergedOutputsMap.set(ao.id, ao);
+    }
+  }
+  if (plannerOutput) {
+    const existingPlanner = mergedOutputsMap.get(plannerOutput.id);
+    const effectiveStatus =
+      plannerOutput.status === 'approved' || existingPlanner?.status === 'approved'
+        ? 'approved'
+        : plannerOutput.status;
+    mergedOutputsMap.set(plannerOutput.id, {
+      ...plannerOutput,
+      ownerId: uid,
+      status: effectiveStatus,
+      approvedAt:
+        effectiveStatus === 'approved'
+          ? plannerOutput.approvedAt || existingPlanner?.approvedAt || new Date().toISOString()
+          : plannerOutput.approvedAt
+    });
+  }
+
+  const { items: dedupedChannelItems, duplicateIdsToDelete } =
+    deduplicateChannelCalendarItems(allChannelItems);
+
+  const summary = buildPipelineStateSummary({
+    ownerId: uid,
+    channelId: channel.id,
+    platformId: channel.platformId,
+    outputs: Array.from(mergedOutputsMap.values()),
+    items: dedupedChannelItems,
+    winningCount: params.winningCount ?? cachedState?.winningCount,
+    metricsCount: params.metricsCount ?? cachedState?.metricsCount
+  });
+
+  setCachedPipelineState(uid, channel.id, summary);
+
+  const batch = writeBatch(db);
+  let writeCount = 0;
+
+  for (const item of itemsToWrite) {
+    const normalizedItem = stripUndefined({
+      ...migrateCalendarItemInMemory(item as Record<string, any>, uid),
+      ownerId: uid,
+      channelId: channel.id,
+      platformIdAtCreation: item.platformIdAtCreation || channel.platformId,
+      schemaVersion: SCHEMA_VERSION
+    });
+    const itemRef = doc(db, `users/${uid}/channels/${channel.id}/items/${normalizedItem.id}`);
+    batch.set(itemRef, normalizedItem, { merge: true });
+    writeCount += 1;
+  }
+
+  for (const dupId of duplicateIdsToDelete) {
+    batch.delete(doc(db, `users/${uid}/channels/${channel.id}/items/${dupId}`));
+  }
+
+  if (getFirebaseOptimizationFlags().enablePipelineStateSummaryDoc) {
+    const stateRef = doc(db, `users/${uid}/channels/${channel.id}/state/pipeline`);
+    batch.set(stateRef, stripUndefined(summary));
+    writeCount += 1;
+  }
+
+  if (writeCount > 0 || duplicateIdsToDelete.length > 0) {
+    await withFirestoreWriteTimeout(batch.commit());
+    if (writeCount > 0) {
+      recordFirestoreWrite(writeCount, { operationLabel: 'Đồng bộ Lịch 30 ngày (writeBatch)' });
+    }
+    if (duplicateIdsToDelete.length > 0) {
+      recordFirestoreDelete(duplicateIdsToDelete.length);
+    }
+  }
+  markFirestoreHealthy();
+  return summary;
+}
+
+/**
+ * Mục 4: Đồng bộ lại toàn bộ các AgentOutput đang nằm trong Local Recovery Buffer lên Firestore
+ */
+export async function flushUnsavedOutputsToFirestore(uid: string): Promise<{
+  syncedCount: number;
+  remainingCount: number;
+}> {
+  const buffered = getUnsavedOutputsBuffer();
+  if (buffered.length === 0) {
+    return { syncedCount: 0, remainingCount: 0 };
+  }
+
+  let syncedCount = 0;
+  const batch = writeBatch(db);
+  for (const out of buffered) {
+    const outRef = doc(db, `users/${uid}/channels/${out.channelId}/outputs/${out.id}`);
+    batch.set(
+      outRef,
+      stripUndefined({
+        ...out,
+        ownerId: uid,
+        schemaVersion: SCHEMA_VERSION
+      })
+    );
+    syncedCount += 1;
+  }
+
+  await batch.commit();
+  recordFirestoreWrite(syncedCount, { operationLabel: 'Đồng bộ lại kết quả từ Recovery Buffer' });
+  clearUnsavedOutputsBuffer();
+  markFirestoreHealthy('Đã đồng bộ toàn bộ kết quả lưu tạm lên Firestore.');
+  return { syncedCount, remainingCount: 0 };
+}
+
+/**
+ * Mục 3.6: Quản lý tối đa 2 Listener realtime (1 cho danh sách channels, 1 cho state/pipeline của kênh đang chọn)
+ */
+let activeChannelsUnsub: (() => void) | null = null;
+let activePipelineStateUnsub: (() => void) | null = null;
+
+export function unsubscribeAllRealtimeListeners(): void {
+  if (activeChannelsUnsub) {
+    activeChannelsUnsub();
+    activeChannelsUnsub = null;
+    unregisterActiveFirestoreListener('listener_channels');
+  }
+  if (activePipelineStateUnsub) {
+    activePipelineStateUnsub();
+    activePipelineStateUnsub = null;
+    unregisterActiveFirestoreListener('listener_pipeline_state');
+  }
+  clearAllTrackedListeners();
+}
+
+export function subscribeSelectiveWorkspaceListeners(params: {
+  uid: string;
+  activeChannelId: string | null;
+  onChannelsSnapshot?: (channels: Channel[]) => void;
+  onChannelsUpdate?: (channels: Channel[]) => void;
+  onPipelineStateSnapshot?: (summary: PipelineStateSummary) => void;
+  onPipelineStateUpdate?: (summary: PipelineStateSummary) => void;
+}): () => void {
+  const flags = getFirebaseOptimizationFlags();
+  if (!flags.enableSelectiveListeners || !auth.currentUser) {
+    unsubscribeAllRealtimeListeners();
+    return () => undefined;
+  }
+
+  const { uid, activeChannelId } = params;
+  const onChannelsSnapshot = params.onChannelsSnapshot || params.onChannelsUpdate;
+  const onPipelineStateSnapshot = params.onPipelineStateSnapshot || params.onPipelineStateUpdate;
+
+  // Listener 1: Danh sách kênh của người dùng (tối đa 50 kênh)
+  if (!activeChannelsUnsub && onChannelsSnapshot) {
+    const channelsPath = `users/${uid}/channels`;
+    const q = query(
+      collection(db, channelsPath),
+      limit(FIREBASE_BUDGET_CONSTANTS.DEFAULT_LIST_LIMIT)
+    );
+    registerActiveFirestoreListener('listener_channels', channelsPath);
+    activeChannelsUnsub = onSnapshot(
+      q,
+      (snap) => {
+        const changes = snap.docChanges().length;
+        recordFirestoreRealtimeUpdate(changes, {
+          fromCache: snap.metadata.fromCache,
+          operationLabel: 'Realtime: Danh sách kênh'
+        });
+        const list = snap.docs.map((d) =>
+          migrateChannelInMemory(d.data() as Record<string, any>, uid)
+        );
+        setCachedChannels(uid, list);
+        onChannelsSnapshot(list);
+      },
+      (err) => {
+        markFirestoreDegraded(err);
+      }
+    );
+  }
+
+  // Listener 2: Tài liệu state/pipeline của đúng kênh đang mở (hủy ngay listener kênh cũ khi đổi kênh)
+  if (activePipelineStateUnsub) {
+    activePipelineStateUnsub();
+    activePipelineStateUnsub = null;
+    unregisterActiveFirestoreListener('listener_pipeline_state');
+  }
+
+  if (activeChannelId && onPipelineStateSnapshot && flags.enablePipelineStateSummaryDoc) {
+    const statePath = `users/${uid}/channels/${activeChannelId}/state/pipeline`;
+    registerActiveFirestoreListener('listener_pipeline_state', statePath);
+    activePipelineStateUnsub = onSnapshot(
+      doc(db, statePath),
+      (snap) => {
+        if (!snap.exists()) return;
+        recordFirestoreRealtimeUpdate(1, {
+          fromCache: snap.metadata.fromCache,
+          operationLabel: 'Realtime: state/pipeline'
+        });
+        const summary = snap.data() as PipelineStateSummary;
+        setCachedPipelineState(uid, activeChannelId, summary);
+        onPipelineStateSnapshot(summary);
+      },
+      (err) => {
+        markFirestoreDegraded(err);
+      }
+    );
+  }
+
+  return () => {
+    unsubscribeAllRealtimeListeners();
+  };
+}
+
+/**
+ * Mục 4.2 & 4.3 (v2.3): Quản lý siêu dữ liệu DriveMediaAsset (outputs/{outputId}/assets/{assetId})
+ * và Cấu hình Chế độ Sản xuất & Ngân sách (budgetConfig/current)
+ */
+export async function loadOutputDriveMediaAssets(params: {
+  uid: string;
+  channelId: string;
+  outputId: string;
+}): Promise<import('../../types/domain').DriveMediaAsset[]> {
+  const { uid, channelId, outputId } = params;
+  if (!uid || !channelId || !outputId) return [];
+  const assetsPath = `users/${uid}/channels/${channelId}/outputs/${outputId}/assets`;
+  try {
+    const snap = await getDocs(query(collection(db, assetsPath), limit(100)));
+    recordFirestoreRead(Math.max(1, snap.docs.length), {
+      fromCache: snap.metadata?.fromCache,
+      operationLabel: 'Đọc danh sách tài sản Drive của Output'
+    });
+    return snap.docs.map((d) => d.data() as import('../../types/domain').DriveMediaAsset);
+  } catch {
+    return [];
+  }
+}
+
+export async function saveOutputDriveMediaAsset(params: {
+  uid: string;
+  channelId: string;
+  outputId: string;
+  asset: import('../../types/domain').DriveMediaAsset;
+}): Promise<void> {
+  const { uid, channelId, outputId, asset } = params;
+  const assetPath = `users/${uid}/channels/${channelId}/outputs/${outputId}/assets/${asset.id}`;
+  const payload = stripUndefined({
+    ...asset,
+    ownerId: uid,
+    channelId,
+    outputId,
+    schemaVersion: SCHEMA_VERSION,
+    updatedAt: new Date().toISOString()
+  });
+  try {
+    await setDoc(doc(db, assetPath), payload, { merge: true });
+    recordFirestoreWrite(1, { operationLabel: 'Lưu siêu dữ liệu DriveMediaAsset' });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, assetPath);
+  }
+}
+
+export async function deleteOutputDriveMediaAssetDoc(params: {
+  uid: string;
+  channelId: string;
+  outputId: string;
+  assetId: string;
+}): Promise<void> {
+  const { uid, channelId, outputId, assetId } = params;
+  const assetPath = `users/${uid}/channels/${channelId}/outputs/${outputId}/assets/${assetId}`;
+  try {
+    await deleteDoc(doc(db, assetPath));
+    recordFirestoreDelete(1);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, assetPath);
+  }
+}
+
+export async function loadChannelBudgetConfigDoc(params: {
+  uid: string;
+  channelId: string;
+}): Promise<import('../../types/domain').ChannelBudgetConfig | null> {
+  const { uid, channelId } = params;
+  if (!uid || !channelId) return null;
+  const path = `users/${uid}/channels/${channelId}/budgetConfig/current`;
+  try {
+    const snap = await getDoc(doc(db, path));
+    recordFirestoreRead(1, {
+      fromCache: snap.metadata?.fromCache,
+      operationLabel: 'Đọc cấu hình Chế độ Sản xuất (budgetConfig/current)'
+    });
+    if (snap.exists()) {
+      return snap.data() as import('../../types/domain').ChannelBudgetConfig;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export async function saveChannelBudgetConfigDoc(params: {
+  uid: string;
+  channelId: string;
+  config: import('../../types/domain').ChannelBudgetConfig;
+}): Promise<void> {
+  const { uid, channelId, config } = params;
+  const path = `users/${uid}/channels/${channelId}/budgetConfig/current`;
+  const payload = stripUndefined({
+    ...config,
+    id: 'current',
+    ownerId: uid,
+    channelId,
+    schemaVersion: SCHEMA_VERSION,
+    updatedAt: new Date().toISOString()
+  });
+  try {
+    await setDoc(doc(db, path), payload, { merge: true });
+    recordFirestoreWrite(1, { operationLabel: 'Lưu Chế độ Sản xuất (budgetConfig/current)' });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+

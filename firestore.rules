@@ -1,0 +1,464 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Mặc định từ chối toàn bộ
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Endpoint kiểm tra kết nối nhẹ
+    match /test/connection {
+      allow get: if isAllowedEmail();
+      allow list, write: if false;
+    }
+
+    // 2. Hàm kiểm tra xác thực & danh sách email được phép (không dùng get/exists/getAfter -> 0 phát sinh đọc phụ)
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAllowedEmail() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email in ['ngoclinhthai8@gmail.com'];
+    }
+
+    function isOwner(uid) {
+      return isAllowedEmail()
+        && uid != 'local'
+        && request.auth.uid == uid;
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function isOptionalString(data, key, maxLen) {
+      return !(key in data) || data[key] == null || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptionalNumber(data, key) {
+      return !(key in data) || data[key] == null || data[key] is number;
+    }
+
+    function isUnchangedCreatedAt() {
+      return !('createdAt' in resource.data)
+        || !('createdAt' in incoming())
+        || incoming().createdAt == resource.data.createdAt;
+    }
+
+    function hasValidOwnerOnUpdate(data, uid) {
+      return data is map
+        && (!('ownerId' in data) || (data.ownerId == uid && data.ownerId != 'local'));
+    }
+
+    // 3. Kiểm tra lược đồ từng tài liệu (keys().hasOnly, kiểu dữ liệu, giới hạn độ dài, trường bất biến)
+    function isValidChannel(data, uid, channelId) {
+      return data is map
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'name', 'platformId', 'channelType',
+          'status', 'parentChannelId', 'profile', 'createdAt', 'updatedAt', 'schemaVersion'
+        ])
+        && data.id == channelId
+        && data.ownerId == uid
+        && data.ownerId != 'local'
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 200
+        && data.platformId is string && data.platformId.size() >= 1 && data.platformId.size() <= 128
+        && isOptionalString(data, 'channelType', 200)
+        && isOptionalString(data, 'parentChannelId', 128)
+        && data.status in ['active', 'archived']
+        && (!('profile' in data) || data.profile is map)
+        && isOptionalString(data, 'createdAt', 64)
+        && isOptionalString(data, 'updatedAt', 64)
+        && isOptionalNumber(data, 'schemaVersion');
+    }
+
+    function isValidChannelUpdate(data, uid, channelId) {
+      return data is map
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'name', 'platformId', 'channelType',
+          'status', 'parentChannelId', 'profile', 'createdAt', 'updatedAt', 'schemaVersion'
+        ])
+        && (!('id' in data) || data.id == channelId)
+        && hasValidOwnerOnUpdate(data, uid)
+        && isOptionalString(data, 'name', 200)
+        && isOptionalString(data, 'platformId', 128)
+        && isOptionalString(data, 'channelType', 200)
+        && isOptionalString(data, 'parentChannelId', 128)
+        && (!('status' in data) || data.status in ['active', 'archived'])
+        && (!('profile' in data) || data.profile is map)
+        && isOptionalString(data, 'createdAt', 64)
+        && isOptionalString(data, 'updatedAt', 64)
+        && isOptionalNumber(data, 'schemaVersion')
+        && isUnchangedCreatedAt();
+    }
+
+    function isValidPipelineState(data, uid, channelId, stateId) {
+      return data is map
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'channelId', 'platformId', 'schemaVersion',
+          'steps', 'calendarSummary', 'calendarCounts', 'winningCount', 'metricsCount',
+          'updatedAt', 'createdAt', 'channelSteps', 'itemSteps'
+        ])
+        && data.id == stateId
+        && data.ownerId == uid
+        && data.ownerId != 'local'
+        && data.channelId == channelId
+        && isOptionalString(data, 'platformId', 128)
+        && (!('steps' in data) || data.steps is map)
+        && (!('calendarSummary' in data) || (data.calendarSummary is list && data.calendarSummary.size() <= 200))
+        && (!('calendarCounts' in data) || data.calendarCounts is map)
+        && isOptionalNumber(data, 'winningCount')
+        && isOptionalNumber(data, 'metricsCount')
+        && isOptionalString(data, 'updatedAt', 64)
+        && isOptionalString(data, 'createdAt', 64)
+        && isOptionalNumber(data, 'schemaVersion');
+    }
+
+    function isValidOutput(data, uid, channelId, outputId) {
+      return data is map
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'channelId', 'agentId', 'itemId',
+          'version', 'status', 'inherited', 'notes', 'contextSent',
+          'inputHash', 'basedOn', 'platformIdAtCreation', 'result',
+          'createdAt', 'approvedAt', 'updatedAt', 'schemaVersion'
+        ])
+        && data.id == outputId
+        && data.ownerId == uid
+        && data.ownerId != 'local'
+        && data.channelId == channelId
+        && data.agentId in [
+          'research', 'strategy', 'planner', 'script',
+          'packaging', 'production', 'image_gen', 'video_gen',
+          'qa', 'post_publisher', 'analytics', 'adapter'
+        ]
+        && isOptionalString(data, 'itemId', 128)
+        && data.version is number && data.version >= 1
+        && data.status in ['draft', 'awaiting_approval', 'approved', 'stale']
+        && (!('inherited' in data) || data.inherited is bool)
+        && isOptionalString(data, 'notes', 20000)
+        && isOptionalString(data, 'contextSent', 250000)
+        && isOptionalString(data, 'inputHash', 128)
+        && (!('basedOn' in data) || data.basedOn == null || data.basedOn is map)
+        && isOptionalString(data, 'platformIdAtCreation', 128)
+        && data.result is map
+        && isOptionalString(data, 'createdAt', 64)
+        && isOptionalString(data, 'approvedAt', 64)
+        && isOptionalString(data, 'updatedAt', 64)
+        && isOptionalNumber(data, 'schemaVersion');
+    }
+
+    function isValidDriveMediaAsset(data, uid, channelId, outputId, assetId) {
+      return data is map
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'channelId', 'itemId', 'outputId',
+          'agentId', 'sceneNumber', 'slotKey', 'kind', 'source',
+          'productionModeAtCreation', 'fileName', 'driveFileName',
+          'driveTypeFolderName', 'driveRelativePath', 'mimeType', 'sizeBytes',
+          'width', 'height', 'durationSec', 'aspectRatio', 'fitMode',
+          'overlayTextVi', 'driveFileId', 'driveFolderId',
+          'driveChannelFolderId', 'driveDayFolderId', 'driveFolderWebViewLink',
+          'driveWebViewLink', 'driveSyncStatus', 'driveError', 'promptUsed',
+          'modelUsed', 'estimatedCostUsd', 'createdAt', 'updatedAt', 'schemaVersion'
+        ])
+        && data.id == assetId
+        && data.ownerId == uid
+        && data.ownerId != 'local'
+        && data.channelId == channelId
+        && data.outputId == outputId
+        && data.agentId in ['image_gen', 'video_gen', 'post_publisher']
+        && data.kind in ['image', 'video', 'audio', 'subtitle', 'manifest']
+        && data.source in ['api_generated', 'manual_imported', 'canvas_composite', 'timeline_export']
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 300
+        && isOptionalString(data, 'driveFileName', 300)
+        && isOptionalString(data, 'driveTypeFolderName', 64)
+        && isOptionalString(data, 'driveRelativePath', 600)
+        && data.mimeType is string && data.mimeType.size() >= 3 && data.mimeType.size() <= 128
+        && data.sizeBytes is number && data.sizeBytes >= 0 && data.sizeBytes <= 5368709120
+        && isOptionalString(data, 'driveFileId', 256)
+        && isOptionalString(data, 'driveFolderId', 256)
+        && isOptionalString(data, 'driveChannelFolderId', 256)
+        && isOptionalString(data, 'driveDayFolderId', 256)
+        && isOptionalString(data, 'driveFolderWebViewLink', 1000)
+        && isOptionalString(data, 'driveWebViewLink', 1000)
+        && isOptionalString(data, 'driveError', 2000)
+        && isOptionalString(data, 'overlayTextVi', 1000)
+        && isOptionalString(data, 'promptUsed', 10000)
+        && isOptionalString(data, 'modelUsed', 128)
+        && isOptionalString(data, 'createdAt', 64)
+        && isOptionalString(data, 'updatedAt', 64)
+        && isOptionalNumber(data, 'schemaVersion');
+    }
+
+    function isValidBudgetConfig(data, uid, channelId) {
+      return data is map
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'channelId', 'productionMode',
+          'allowHighRes', 'allowPremiumTts', 'monthlyBudgetCapUsd',
+          'singleVideoCapUsd', 'dailyBudgetCapUsd', 'effectiveFrom',
+          'updatedAt', 'schemaVersion'
+        ])
+        && data.ownerId == uid
+        && data.ownerId != 'local'
+        && data.channelId == channelId
+        && data.productionMode in [
+          'full_auto', 'controlled_auto', 'hybrid_no_video_api',
+          'hybrid_minimal_api', 'manual_all'
+        ]
+        && data.monthlyBudgetCapUsd is number && data.monthlyBudgetCapUsd >= 0 && data.monthlyBudgetCapUsd <= 10000;
+    }
+
+    function isValidItem(data, uid, channelId, itemId) {
+      return data is map
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'channelId', 'day', 'topic',
+          'formatId', 'goal', 'pillar', 'origin', 'status',
+          'basedOn', 'platformIdAtCreation', 'publishedAt', 'publishedUrl',
+          'createdAt', 'updatedAt', 'schemaVersion'
+        ])
+        && data.id == itemId
+        && data.ownerId == uid
+        && data.ownerId != 'local'
+        && data.channelId == channelId
+        && data.day is number && data.day >= 1 && data.day <= 366
+        && data.topic is string && data.topic.size() >= 1 && data.topic.size() <= 500
+        && isOptionalString(data, 'formatId', 128)
+        && isOptionalString(data, 'goal', 500)
+        && isOptionalString(data, 'pillar', 500)
+        && (!('origin' in data) || data.origin in ['planner', 'adapter', 'manual'])
+        && data.status in ['idea', 'in_progress', 'ready', 'published']
+        && (!('basedOn' in data) || data.basedOn == null || data.basedOn is map)
+        && isOptionalString(data, 'platformIdAtCreation', 128)
+        && isOptionalString(data, 'publishedAt', 64)
+        && isOptionalString(data, 'publishedUrl', 2000)
+        && isOptionalString(data, 'createdAt', 64)
+        && isOptionalString(data, 'updatedAt', 64)
+        && isOptionalNumber(data, 'schemaVersion');
+    }
+
+    function isValidWinning(data, uid, channelId, winId) {
+      return data is map
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'channelId', 'sourceItemId',
+          'hook', 'summary', 'whyItWorked', 'metricsNote',
+          'createdAt', 'updatedAt', 'schemaVersion'
+        ])
+        && data.id == winId
+        && data.ownerId == uid
+        && data.ownerId != 'local'
+        && data.channelId == channelId
+        && isOptionalString(data, 'sourceItemId', 128)
+        && isOptionalString(data, 'hook', 2000)
+        && isOptionalString(data, 'summary', 5000)
+        && isOptionalString(data, 'whyItWorked', 5000)
+        && isOptionalString(data, 'metricsNote', 2000)
+        && isOptionalString(data, 'createdAt', 64)
+        && isOptionalString(data, 'updatedAt', 64)
+        && isOptionalNumber(data, 'schemaVersion');
+    }
+
+    function isValidMetric(data, uid, channelId, metricId) {
+      return data is map
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'channelId', 'date', 'period',
+          'values', 'notes', 'createdAt', 'updatedAt', 'schemaVersion'
+        ])
+        && data.id == metricId
+        && data.ownerId == uid
+        && data.ownerId != 'local'
+        && data.channelId == channelId
+        && isOptionalString(data, 'date', 64)
+        && isOptionalString(data, 'period', 200)
+        && (!('values' in data) || data.values is map)
+        && isOptionalString(data, 'notes', 5000)
+        && isOptionalString(data, 'createdAt', 64)
+        && isOptionalString(data, 'updatedAt', 64)
+        && isOptionalNumber(data, 'schemaVersion');
+    }
+
+    function isValidPlatformProfile(data, uid, platformId) {
+      return data is map
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'name', 'icon', 'isDefault',
+          'channelTypes', 'formats', 'distribution', 'keyMetrics',
+          'metrics', 'algorithmPriorities', 'hookGuidelines',
+          'ctaMechanisms', 'restrictions', 'monetization',
+          'lastCheckedAt', 'sources', 'needsVerification',
+          'createdAt', 'updatedAt', 'schemaVersion'
+        ])
+        && data.id == platformId
+        && data.ownerId == uid
+        && data.ownerId != 'local'
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 200
+        && isOptionalString(data, 'icon', 128)
+        && (!('isDefault' in data) || data.isDefault is bool)
+        && (!('channelTypes' in data) || (data.channelTypes is list && data.channelTypes.size() <= 100))
+        && (!('formats' in data) || (data.formats is list && data.formats.size() <= 100))
+        && (!('keyMetrics' in data) || (data.keyMetrics is list && data.keyMetrics.size() <= 100))
+        && (!('metrics' in data) || (data.metrics is list && data.metrics.size() <= 100))
+        && isOptionalString(data, 'distribution', 10000)
+        && isOptionalString(data, 'algorithmPriorities', 10000)
+        && isOptionalString(data, 'hookGuidelines', 10000)
+        && isOptionalString(data, 'ctaMechanisms', 10000)
+        && isOptionalString(data, 'restrictions', 10000)
+        && isOptionalString(data, 'monetization', 10000)
+        && isOptionalString(data, 'lastCheckedAt', 64)
+        && (!('sources' in data) || (data.sources is list && data.sources.size() <= 100))
+        && (!('needsVerification' in data) || data.needsVerification is bool)
+        && isOptionalString(data, 'createdAt', 64)
+        && isOptionalString(data, 'updatedAt', 64)
+        && isOptionalNumber(data, 'schemaVersion');
+    }
+
+    function isValidAgentConfig(data, uid, agentId) {
+      return data is map
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'systemInstruction', 'model',
+          'thinkingLevel', 'temperature', 'search',
+          'createdAt', 'updatedAt', 'schemaVersion'
+        ])
+        && data.id == agentId
+        && data.ownerId == uid
+        && data.ownerId != 'local'
+        && isOptionalString(data, 'systemInstruction', 30000)
+        && isOptionalString(data, 'model', 128)
+        && isOptionalString(data, 'thinkingLevel', 32)
+        && (!('temperature' in data) || (data.temperature is number && data.temperature >= 0 && data.temperature <= 2))
+        && (!('search' in data) || data.search is bool)
+        && isOptionalString(data, 'createdAt', 64)
+        && isOptionalString(data, 'updatedAt', 64)
+        && isOptionalNumber(data, 'schemaVersion');
+    }
+
+    function isValidDiagnosticLog(data, logId) {
+      return data is map
+        && data.keys().hasOnly([
+          'id', 'timestamp', 'operation', 'path', 'pathUid',
+          'payloadHash', 'payloadOwnerId', 'payload', 'status', 'errorMessage',
+          'retryCount', 'authUid', 'authEmail', 'persistedToFirestore',
+          'expireAt', 'schemaVersion'
+        ])
+        && data.id == logId
+        && isOptionalString(data, 'timestamp', 64)
+        && data.operation in ['getDoc', 'getDocs', 'setDoc', 'updateDoc', 'deleteDoc', 'writeBatch']
+        && data.path is string && data.path.size() <= 500
+        && data.status in ['pending', 'success', 'error', 'retrying']
+        && isOptionalString(data, 'errorMessage', 5000)
+        && isOptionalString(data, 'expireAt', 64)
+        && isOptionalNumber(data, 'schemaVersion');
+    }
+
+    // 4. Phân quyền chi tiết theo đường dẫn
+    match /users/{uid}/channels/{channelId} {
+      allow get, list: if isOwner(uid);
+      allow create: if isOwner(uid) && isValidId(channelId) && isValidChannel(incoming(), uid, channelId);
+      allow update: if isOwner(uid) && isValidId(channelId) && isValidChannelUpdate(incoming(), uid, channelId);
+      allow delete: if isOwner(uid) && isValidId(channelId);
+
+      match /state/{stateId} {
+        allow get, list: if isOwner(uid);
+        allow create, update: if isOwner(uid) && isValidId(channelId) && isValidId(stateId) && isValidPipelineState(incoming(), uid, channelId, stateId);
+        allow delete: if isOwner(uid) && isValidId(channelId) && isValidId(stateId);
+      }
+
+      match /budgetConfig/{docId} {
+        allow get, list: if isOwner(uid);
+        allow create, update: if isOwner(uid) && docId == 'current' && isValidBudgetConfig(incoming(), uid, channelId);
+        allow delete: if false;
+      }
+
+      match /usageBudgets/{monthId} {
+        allow get, list: if isOwner(uid);
+        allow write: if false;
+      }
+
+      match /mediaJobs/{jobId} {
+        allow get, list: if isOwner(uid);
+        allow write: if false;
+      }
+
+      match /outputs/{outputId} {
+        allow get, list: if isOwner(uid);
+        allow create: if isOwner(uid) && isValidId(channelId) && isValidId(outputId) && isValidOutput(incoming(), uid, channelId, outputId);
+        allow update: if isOwner(uid) && isValidId(channelId) && isValidId(outputId) && isValidOutput(incoming(), uid, channelId, outputId);
+        allow delete: if isOwner(uid) && isValidId(channelId) && isValidId(outputId);
+
+        match /assets/{assetId} {
+          allow get, list: if isOwner(uid);
+          allow create, update: if isOwner(uid) && isValidId(assetId) && isValidDriveMediaAsset(incoming(), uid, channelId, outputId, assetId);
+          allow delete: if isOwner(uid) && isValidId(assetId);
+        }
+      }
+
+      match /items/{itemId} {
+        allow get, list: if isOwner(uid);
+        allow create: if isOwner(uid) && isValidId(channelId) && isValidId(itemId) && isValidItem(incoming(), uid, channelId, itemId);
+        allow update: if isOwner(uid) && isValidId(channelId) && isValidId(itemId) && isValidItem(incoming(), uid, channelId, itemId);
+        allow delete: if isOwner(uid) && isValidId(channelId) && isValidId(itemId);
+      }
+
+      match /winning/{winId} {
+        allow get, list: if isOwner(uid);
+        allow create: if isOwner(uid) && isValidId(channelId) && isValidId(winId) && isValidWinning(incoming(), uid, channelId, winId);
+        allow update: if isOwner(uid) && isValidId(channelId) && isValidId(winId) && isValidWinning(incoming(), uid, channelId, winId) && isUnchangedCreatedAt();
+        allow delete: if isOwner(uid) && isValidId(channelId) && isValidId(winId);
+      }
+
+      match /metrics/{metricId} {
+        allow get, list: if isOwner(uid);
+        allow create: if isOwner(uid) && isValidId(channelId) && isValidId(metricId) && isValidMetric(incoming(), uid, channelId, metricId);
+        allow update: if isOwner(uid) && isValidId(channelId) && isValidId(metricId) && isValidMetric(incoming(), uid, channelId, metricId) && isUnchangedCreatedAt();
+        allow delete: if isOwner(uid) && isValidId(channelId) && isValidId(metricId);
+      }
+    }
+
+    match /users/{uid}/platformProfiles/{platformId} {
+      allow get, list: if isOwner(uid);
+      allow create: if isOwner(uid) && isValidId(platformId) && isValidPlatformProfile(incoming(), uid, platformId);
+      allow update: if isOwner(uid) && isValidId(platformId) && isValidPlatformProfile(incoming(), uid, platformId);
+      allow delete: if isOwner(uid) && isValidId(platformId);
+    }
+
+    match /users/{uid}/agentConfigs/{agentId} {
+      allow get, list: if isOwner(uid);
+      allow create: if isOwner(uid) && isValidId(agentId) && isValidAgentConfig(incoming(), uid, agentId);
+      allow update: if isOwner(uid) && isValidId(agentId) && isValidAgentConfig(incoming(), uid, agentId);
+      allow delete: if isOwner(uid) && isValidId(agentId);
+    }
+
+    match /users/{uid}/accountBudgets/{monthId} {
+      allow get, list: if isOwner(uid);
+      allow write: if false;
+    }
+
+    match /system/{docId} {
+      allow get: if isAllowedEmail();
+      allow list, write: if false;
+    }
+
+    // Dữ liệu thống kê sử dụng AI: chỉ server (Admin SDK) được ghi, client chỉ đọc
+    match /users/{uid}/usage/{dateId} {
+      allow get, list: if isOwner(uid);
+      allow write: if false;
+    }
+
+    match /usage/{dateId} {
+      allow get, list: if isAllowedEmail();
+      allow write: if false;
+    }
+
+    // Nhật ký chẩn đoán lỗi hệ thống (TTL 14 ngày qua trường expireAt)
+    match /logs_diagnostic/{logId} {
+      allow get, list: if isAllowedEmail();
+      allow create, update: if isAllowedEmail() && isValidId(logId) && isValidDiagnosticLog(incoming(), logId);
+      allow delete: if isAllowedEmail() && isValidId(logId);
+    }
+  }
+}

@@ -1,0 +1,3236 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  CloudUpload,
+  Copy,
+  Download,
+  ExternalLink,
+  FileText,
+  Film,
+  FolderOpen,
+  FolderSync,
+  Image as ImageIcon,
+  Layers,
+  Loader2,
+  Maximize2,
+  Music,
+  Play,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
+  Square,
+  Trash2,
+  Type,
+  Upload,
+  Volume2,
+  Wand2
+} from 'lucide-react';
+import {
+  DEFAULT_PRODUCTION_MODE,
+  MANUAL_TOOL_LINKS,
+  PRODUCTION_MODES_CONFIG,
+  ProductionModeId,
+  SAFE_ZONES
+} from '../config/productionModes.config';
+import {
+  AgentOutput,
+  CalendarItem,
+  Channel,
+  ChannelBudgetConfig,
+  DriveMediaAsset
+} from '../types/domain';
+import {
+  MediaStudioSubTabId,
+  ScenePromptPackItem,
+  buildPreviewableImageVideoAssets,
+  buildPromptPack,
+  buildRenderedImageDownloadFileName,
+  renderVietnameseCanvasComposition,
+  resolveDownloadableCanvasAsset,
+  resolveItemContentMediaKind,
+  resolveLightboxNavigation,
+  resolveMediaStudioSubTabVisibility
+} from '../utils/contextBuilder';
+import {
+  SceneTimingSegment,
+  buildAssemblyManifestJson,
+  buildSrtFromSceneTimings,
+  measureWavDurationFromBytes,
+  resolveActiveTimelineSegment,
+  resolveSceneMediaAssetForTimeline
+} from '../utils/manifestAndSrtBuilder';
+import {
+  GoogleSessionStatusSnapshot,
+  buildDriveAssetHierarchyPreview,
+  getGoogleSessionStatus,
+  hasValidDriveToken,
+  loadDriveFileAsBlobUrl,
+  refreshGoogleDriveSession,
+  requestGoogleDriveAccessToken,
+  subscribeDriveConnectionState,
+  subscribeGoogleSessionStatus
+} from '../services/googleDriveService';
+import {
+  buildChannelItemDriveSyncSummary,
+  enqueueDriveMediaUpload,
+  flushSingleDriveUpload,
+  getItemMediaAssets,
+  getItemPreviewUrlsMap,
+  getLocalPreviewUrlForAsset,
+  hydrateItemMediaAssetsFromStorage,
+  mergeLoadedItemMediaAssets,
+  reconcileChannelDriveAssets,
+  removeItemMediaAsset,
+  reportManualFileImportProgress,
+  setExplicitPreviewUrlForAsset,
+  subscribeItemMediaAssets,
+  syncChannelItemAssetsToDrive,
+  upsertItemMediaAsset
+} from '../services/driveUploadQueue';
+import { DriveUploadProgressBar } from './DriveUploadProgressBar';
+import { MediaPreviewLightboxModal } from './MediaPreviewLightboxModal';
+import {
+  auth,
+  fetchWithFirebaseAuth,
+  loadChannelBudgetConfigDoc,
+  loadOutputDriveMediaAssets,
+  saveChannelBudgetConfigDoc
+} from '../firebase';
+
+export interface MediaStudioWorkspaceProps {
+  uid: string;
+  channel: Channel;
+  item: CalendarItem;
+  activeAgentId: 'image_gen' | 'video_gen' | 'post_publisher';
+  activeOutput: AgentOutput | null;
+  allItemOutputs: AgentOutput[];
+}
+
+export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
+  uid,
+  channel,
+  item,
+  activeAgentId,
+  activeOutput,
+  allItemOutputs
+}) => {
+  const [productionMode, setProductionMode] = useState<ProductionModeId>(DEFAULT_PRODUCTION_MODE);
+  const [monthlyCapUsd, setMonthlyCapUsd] = useState<number>(15);
+  const [spentThisMonthUsd, setSpentThisMonthUsd] = useState<number>(0);
+  const [assets, setAssets] = useState<DriveMediaAsset[]>(() =>
+    getItemMediaAssets(channel.id, item.id)
+  );
+  const [previewUrls, setPreviewUrls] = useState<Record<string, string>>(() =>
+    getItemPreviewUrlsMap(channel.id, item.id)
+  );
+  const [driveConnected, setDriveConnected] = useState<boolean>(() => hasValidDriveToken());
+  const [driveSessionStatus, setDriveSessionStatus] = useState<GoogleSessionStatusSnapshot>(() =>
+    getGoogleSessionStatus()
+  );
+  const [isRefreshingDriveSession, setIsRefreshingDriveSession] = useState<boolean>(false);
+  const [isSyncingAllToDrive, setIsSyncingAllToDrive] = useState<boolean>(false);
+  const [isVerifyingDriveRemote, setIsVerifyingDriveRemote] = useState<boolean>(false);
+  const [statusBanner, setStatusBanner] = useState<{
+    type: 'info' | 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [busySlotKey, setBusySlotKey] = useState<string | null>(null);
+  const [lightboxAssetId, setLightboxAssetId] = useState<string | null>(null);
+  const [isLoadingLightboxPreview, setIsLoadingLightboxPreview] = useState<boolean>(false);
+  const [lightboxPreviewError, setLightboxPreviewError] = useState<string | null>(null);
+
+  // Canvas Vietnamese Text Overlay & Fit Mode state
+  const [selectedSlotKey, setSelectedSlotKey] = useState<string>('cover_image');
+  const [overlayTextVi, setOverlayTextVi] = useState<string>('');
+  const [textPosition, setTextPosition] = useState<'top_safe' | 'center' | 'bottom_safe'>(
+    'top_safe'
+  );
+  const [fitMode, setFitMode] = useState<'blurred_pad' | 'center_crop'>('blurred_pad');
+  const [showSafeZoneGuide, setShowSafeZoneGuide] = useState<boolean>(true);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  // Multi-Track Timeline Previewer state
+  const [isPlayingTimeline, setIsPlayingTimeline] = useState<boolean>(false);
+  const [timelineCursorSec, setTimelineCursorSec] = useState<number>(0);
+  const [selectedTimelineScene, setSelectedTimelineScene] = useState<number | null>(1);
+  const [autoDuckingGain, setAutoDuckingGain] = useState<number>(0.18);
+  const voiceAudioRef = useRef<HTMLAudioElement | null>(null);
+  const musicAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  const imageOutput = useMemo(
+    () =>
+      allItemOutputs.find((o) => o.agentId === 'image_gen') ||
+      (activeAgentId === 'image_gen' ? activeOutput : null),
+    [allItemOutputs, activeAgentId, activeOutput]
+  );
+
+  const videoOutput = useMemo(
+    () =>
+      allItemOutputs.find((o) => o.agentId === 'video_gen') ||
+      (activeAgentId === 'video_gen' ? activeOutput : null),
+    [allItemOutputs, activeAgentId, activeOutput]
+  );
+
+  const promptPack = useMemo(
+    () =>
+      buildPromptPack({
+        imageGenResult: imageOutput?.result || null,
+        videoGenResult: videoOutput?.result || null,
+        defaultAspectRatio: '9:16'
+      }),
+    [imageOutput, videoOutput]
+  );
+
+  const mediaKind = useMemo(
+    () =>
+      resolveItemContentMediaKind({
+        item,
+        itemOutputs: allItemOutputs
+      }),
+    [item, allItemOutputs]
+  );
+
+  const allowVideoRender = mediaKind.needsVideoGen || activeAgentId === 'video_gen';
+
+  const modeRules = PRODUCTION_MODES_CONFIG[productionMode] || PRODUCTION_MODES_CONFIG.manual_all;
+
+  // Đồng bộ trạng thái kết nối Google Drive & thời hạn phiên khi khởi tạo / reload trang hoặc khi tab khác cập nhật
+  useEffect(() => {
+    setDriveConnected(hasValidDriveToken());
+    setDriveSessionStatus(getGoogleSessionStatus());
+    const unsubDrive = subscribeDriveConnectionState((connected) => {
+      setDriveConnected(connected);
+    });
+    const unsubStatus = subscribeGoogleSessionStatus((status) => {
+      setDriveSessionStatus(status);
+      setDriveConnected(status.connected);
+    });
+    return () => {
+      unsubDrive();
+      unsubStatus();
+    };
+  }, []);
+
+  // Đồng bộ thời gian thực danh sách tài sản (Ảnh, Âm thanh, Video), khôi phục từ IndexedDB/LocalStorage
+  // và tự động đối soát với Google Drive (nếu đang kết nối) để phát hiện tệp/thư mục đã bị xóa trên Drive.
+  useEffect(() => {
+    const runItemReconcile = () => {
+      if (!hasValidDriveToken()) return;
+      void reconcileChannelDriveAssets({ channelId: channel.id, itemId: item.id }).then((res) => {
+        if (res.deletedCount > 0) {
+          setAssets(getItemMediaAssets(channel.id, item.id));
+          setStatusBanner({
+            type: 'info',
+            text: `Phát hiện ${res.deletedCount} tệp/thư mục đã bị xóa trên Google Drive. Trạng thái đã được cập nhật về Chờ đồng bộ — bấm "Đồng bộ Drive" để tạo lại thư mục và tải lên lại.`
+          });
+        }
+      });
+    };
+
+    const unsub = subscribeItemMediaAssets(
+      channel.id,
+      item.id,
+      (sharedAssets, sharedPreviewUrls) => {
+        setAssets(sharedAssets);
+        setPreviewUrls(sharedPreviewUrls);
+      }
+    );
+    void hydrateItemMediaAssetsFromStorage(channel.id, item.id).then(() => {
+      runItemReconcile();
+    });
+
+    const handleWindowFocus = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      runItemReconcile();
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', handleWindowFocus);
+      document.addEventListener('visibilitychange', handleWindowFocus);
+    }
+
+    return () => {
+      unsub();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', handleWindowFocus);
+        document.removeEventListener('visibilitychange', handleWindowFocus);
+      }
+    };
+  }, [channel.id, item.id]);
+
+  const resolveAssetPreviewUrl = useCallback(
+    (asset: DriveMediaAsset | null | undefined): string | null => {
+      if (!asset) return null;
+      return (
+        previewUrls[asset.id] ||
+        previewUrls[asset.slotKey] ||
+        getLocalPreviewUrlForAsset(asset.id, {
+          channelId: channel.id,
+          itemId: item.id,
+          slotKey: asset.slotKey
+        }) ||
+        null
+      );
+    },
+    [previewUrls, channel.id, item.id]
+  );
+
+  const itemOutputIdsKey = useMemo(
+    () =>
+      allItemOutputs
+        .filter(
+          (o) =>
+            o.agentId === 'image_gen' ||
+            o.agentId === 'video_gen' ||
+            o.agentId === 'post_publisher'
+        )
+        .map((o) => `${o.id}:${o.version}`)
+        .join('|'),
+    [allItemOutputs]
+  );
+
+  // Load budgetConfig & existing assets across all outputs of this item
+  useEffect(() => {
+    let cancelled = false;
+    async function loadInitial() {
+      const isCloudUid = Boolean(uid && uid !== 'local' && auth.currentUser);
+      if (isCloudUid) {
+        try {
+          const cfg = await loadChannelBudgetConfigDoc({ uid, channelId: channel.id });
+          if (!cancelled && cfg) {
+            if (cfg.productionMode && PRODUCTION_MODES_CONFIG[cfg.productionMode]) {
+              setProductionMode(cfg.productionMode);
+            }
+            if (typeof cfg.monthlyBudgetCapUsd === 'number') {
+              setMonthlyCapUsd(cfg.monthlyBudgetCapUsd);
+            }
+          }
+        } catch {
+          // ignore
+        }
+
+        const parsedItemOutIds = itemOutputIdsKey
+          ? itemOutputIdsKey
+              .split('|')
+              .map((entry) => entry.split(':')[0])
+              .filter(Boolean)
+          : [];
+
+        const outputIdsToLoad = Array.from(
+          new Set(
+            [
+              activeOutput?.id,
+              `local_image_gen_${item.id}`,
+              `local_video_gen_${item.id}`,
+              `local_post_publisher_${item.id}`,
+              ...parsedItemOutIds
+            ].filter(Boolean) as string[]
+          )
+        );
+
+        if (outputIdsToLoad.length > 0) {
+          try {
+            const loadedArrays = await Promise.all(
+              outputIdsToLoad.map((outId) =>
+                loadOutputDriveMediaAssets({
+                  uid,
+                  channelId: channel.id,
+                  outputId: outId
+                }).catch(() => [] as DriveMediaAsset[])
+              )
+            );
+            const allLoaded = loadedArrays.flat();
+            if (!cancelled && allLoaded.length > 0) {
+              mergeLoadedItemMediaAssets(channel.id, item.id, allLoaded);
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      try {
+        const res = await fetchWithFirebaseAuth(
+          `/api/media/budget/${encodeURIComponent(channel.id)}`
+        );
+        if (res.ok) {
+          const data = (await res.json()) as {
+            config?: ChannelBudgetConfig;
+            channelLedger?: { spentUsd?: number };
+          };
+          if (!cancelled && data.config?.productionMode) {
+            setProductionMode(data.config.productionMode);
+          }
+          if (!cancelled && typeof data.channelLedger?.spentUsd === 'number') {
+            setSpentThisMonthUsd(data.channelLedger.spentUsd);
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    void loadInitial();
+    return () => {
+      cancelled = true;
+    };
+  }, [uid, channel.id, item.id, activeOutput?.id, itemOutputIdsKey]);
+
+  // Sync overlayTextVi when selectedSlotKey changes
+  useEffect(() => {
+    const found = promptPack.items.find((it) => it.slotKey === selectedSlotKey);
+    if (found) {
+      setOverlayTextVi(found.overlayTextVi || item.topic);
+      setTextPosition(found.textPosition || 'top_safe');
+    }
+  }, [selectedSlotKey, promptPack.items, item.topic]);
+
+  const handleModeChange = async (newMode: ProductionModeId) => {
+    setProductionMode(newMode);
+    const nowIso = new Date().toISOString();
+    const docData: ChannelBudgetConfig = {
+      id: 'current',
+      ownerId: uid,
+      channelId: channel.id,
+      productionMode: newMode,
+      allowHighRes: newMode === 'full_auto',
+      allowPremiumTts: newMode === 'full_auto',
+      monthlyBudgetCapUsd: monthlyCapUsd,
+      singleVideoCapUsd: 2.5,
+      dailyBudgetCapUsd: 5,
+      effectiveFrom: nowIso,
+      updatedAt: nowIso
+    };
+    try {
+      if (uid && uid !== 'local' && auth.currentUser) {
+        await saveChannelBudgetConfigDoc({
+          uid,
+          channelId: channel.id,
+          config: docData
+        });
+      }
+      await fetchWithFirebaseAuth(`/api/media/budget/${encodeURIComponent(channel.id)}`, {
+        method: 'POST',
+        body: JSON.stringify({
+          productionMode: newMode,
+          monthlyBudgetCapUsd: monthlyCapUsd
+        })
+      });
+      setStatusBanner({
+        type: 'success',
+        text: `Đã chuyển sang chế độ "${PRODUCTION_MODES_CONFIG[newMode].nameVi}". Mọi tài sản đã tạo trước đó được giữ nguyên.`
+      });
+    } catch {
+      setStatusBanner({
+        type: 'info',
+        text: `Đã áp dụng chế độ "${PRODUCTION_MODES_CONFIG[newMode].nameVi}" cho phiên hiện tại.`
+      });
+    }
+  };
+
+  const handleCopyPrompt = async (key: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      setTimeout(() => {
+        setCopiedKey((prev) => (prev === key ? null : prev));
+      }, 2000);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleConnectGoogleDrive = async () => {
+    try {
+      await requestGoogleDriveAccessToken({ promptConsent: false });
+      setDriveConnected(true);
+      setDriveSessionStatus(getGoogleSessionStatus());
+      const recon = await reconcileChannelDriveAssets({
+        channelId: channel.id,
+        itemId: item.id,
+        force: true
+      });
+      if (recon.deletedCount > 0) {
+        setAssets(getItemMediaAssets(channel.id, item.id));
+        setStatusBanner({
+          type: 'info',
+          text: `Đã kết nối Google Drive và phát hiện ${recon.deletedCount} tệp/thư mục cũ đã bị xóa trên Drive. Trạng thái đã được đặt về Chờ đồng bộ.`
+        });
+      } else {
+        setStatusBanner({
+          type: 'success',
+          text: 'Đã kết nối Google Drive (phạm vi hẹp drive.file · 2 TB Google AI Pro).'
+        });
+      }
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Không thể kết nối Google Drive.'
+      });
+    }
+  };
+
+  const handleRefreshGoogleDriveSession = async () => {
+    setIsRefreshingDriveSession(true);
+    try {
+      if (auth.currentUser) {
+        await auth.currentUser.getIdToken(true).catch(() => undefined);
+      }
+      await refreshGoogleDriveSession();
+      setDriveConnected(true);
+      setDriveSessionStatus(getGoogleSessionStatus());
+      setStatusBanner({
+        type: 'success',
+        text: 'Đã gia hạn phiên Google thành công (60 phút) — Toàn bộ tài sản Media, Canvas & Timeline đang làm việc được giữ nguyên.'
+      });
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Không thể làm mới phiên Google Drive.'
+      });
+    } finally {
+      setIsRefreshingDriveSession(false);
+    }
+  };
+
+  const registerLocalAssetWithBlob = useCallback(
+    async (params: {
+      slotKey: string;
+      sceneNumber: number | null;
+      kind: DriveMediaAsset['kind'];
+      source: DriveMediaAsset['source'];
+      fileName: string;
+      mimeType: string;
+      blob: Blob;
+      durationSec?: number;
+      promptUsed?: string;
+      modelUsed?: string;
+      estimatedCostUsd?: number;
+    }) => {
+      const outputId = activeOutput?.id || `local_${activeAgentId}_${item.id}`;
+      const assetId = `asset_${params.slotKey}_${Date.now().toString(36)}`;
+      const nowIso = new Date().toISOString();
+
+      let measuredDur = params.durationSec;
+      if (params.kind === 'audio' && !measuredDur && params.mimeType.includes('wav')) {
+        const buf = new Uint8Array(await params.blob.arrayBuffer());
+        const m = measureWavDurationFromBytes(buf);
+        if (m.durationSec > 0) measuredDur = m.durationSec;
+      }
+
+      const itemDateRef = item.publishedAt || item.createdAt || nowIso;
+
+      const hierarchyPreview = buildDriveAssetHierarchyPreview({
+        channelId: channel.id,
+        channelName: channel.name,
+        date: itemDateRef,
+        day: item.day,
+        topic: item.topic,
+        kind: params.kind,
+        slotKey: params.slotKey,
+        originalFileName: params.fileName,
+        contentStatus: item.status
+      });
+
+      const newAsset: DriveMediaAsset = {
+        id: assetId,
+        ownerId: uid,
+        channelId: channel.id,
+        itemId: item.id,
+        outputId,
+        agentId: activeAgentId,
+        sceneNumber: params.sceneNumber,
+        slotKey: params.slotKey,
+        kind: params.kind,
+        source: params.source,
+        productionModeAtCreation: productionMode,
+        fileName: params.fileName,
+        driveFileName: hierarchyPreview.driveFileName,
+        driveTypeFolderName: hierarchyPreview.typeFolderKey,
+        driveRelativePath: hierarchyPreview.relativePath,
+        mimeType: params.mimeType,
+        sizeBytes: params.blob.size,
+        durationSec: measuredDur,
+        aspectRatio: promptPack.aspectRatio,
+        fitMode,
+        overlayTextVi: params.kind === 'image' ? overlayTextVi : undefined,
+        driveFileId: null,
+        driveFolderId: null,
+        driveChannelFolderId: null,
+        driveDayFolderId: null,
+        driveFolderWebViewLink: null,
+        driveWebViewLink: null,
+        driveSyncStatus: 'local_only',
+        promptUsed: params.promptUsed,
+        modelUsed: params.modelUsed,
+        estimatedCostUsd: params.estimatedCostUsd,
+        createdAt: nowIso,
+        updatedAt: nowIso
+      };
+
+      const { previewUrl } = upsertItemMediaAsset(newAsset, params.blob);
+      if (previewUrl) {
+        setPreviewUrls((prev) => ({
+          ...prev,
+          [assetId]: previewUrl,
+          [params.slotKey]: previewUrl
+        }));
+      }
+
+      await enqueueDriveMediaUpload({
+        asset: newAsset,
+        blob: params.blob,
+        channelName: channel.name,
+        date: itemDateRef,
+        day: item.day,
+        topic: item.topic,
+        contentStatus: item.status,
+        syncImmediately: false
+      });
+
+      return newAsset;
+    },
+    [
+      activeOutput?.id,
+      activeAgentId,
+      item.id,
+      item.day,
+      item.topic,
+      item.status,
+      item.publishedAt,
+      item.createdAt,
+      uid,
+      channel.id,
+      channel.name,
+      productionMode,
+      promptPack.aspectRatio,
+      fitMode,
+      overlayTextVi
+    ]
+  );
+
+  // Manual file import handler (Drag & drop or file picker from Google AI Pro: Gemini Web / Google Flow / Google Whisk)
+  const handleManualFileSelect = async (
+    slotItem: {
+      slotKey: string;
+      sceneNumber: number | null;
+      kind: 'image' | 'video' | 'audio';
+      labelVi: string;
+    },
+    file: File
+  ) => {
+    setBusySlotKey(slotItem.slotKey);
+    const kind: DriveMediaAsset['kind'] = file.type.startsWith('video/')
+      ? 'video'
+      : file.type.startsWith('audio/')
+        ? 'audio'
+        : slotItem.kind;
+    try {
+      reportManualFileImportProgress({
+        channelId: channel.id,
+        itemId: item.id,
+        slotKey: slotItem.slotKey,
+        fileName: file.name,
+        kind,
+        sizeBytes: file.size || 1024,
+        phase: 'uploading',
+        percent: 45
+      });
+
+      const createdAsset = await registerLocalAssetWithBlob({
+        slotKey: slotItem.slotKey,
+        sceneNumber: slotItem.sceneNumber,
+        kind,
+        source: 'manual_imported',
+        fileName: file.name,
+        mimeType: file.type || 'application/octet-stream',
+        blob: file
+      });
+
+      reportManualFileImportProgress({
+        channelId: channel.id,
+        itemId: item.id,
+        slotKey: slotItem.slotKey,
+        fileName: file.name,
+        driveFileName: createdAsset.driveFileName || file.name,
+        targetFolderPath: createdAsset.driveTypeFolderName || kind,
+        kind,
+        sizeBytes: file.size || 1024,
+        phase: 'completed',
+        percent: 100
+      });
+
+      if (kind === 'image') {
+        setSelectedSlotKey(slotItem.slotKey);
+      } else if (kind === 'video') {
+        setSelectedSlotKey(slotItem.slotKey);
+      }
+
+      if (typeof slotItem.sceneNumber === 'number' && slotItem.sceneNumber >= 1) {
+        setSelectedTimelineScene(slotItem.sceneNumber);
+      }
+
+      setStatusBanner({
+        type: 'success',
+        text: `Đã nhập "${file.name}" vào ô "${slotItem.labelVi}" ($0 phí API) và lưu bền vững trên trình duyệt (IndexedDB — không mất khi tải lại trang).`
+      });
+    } catch (err) {
+      reportManualFileImportProgress({
+        channelId: channel.id,
+        itemId: item.id,
+        slotKey: slotItem.slotKey,
+        fileName: file.name,
+        kind,
+        sizeBytes: file.size || 1024,
+        phase: 'failed',
+        percent: 0,
+        error: err instanceof Error ? err.message : 'Lỗi nhập tệp thủ công.'
+      });
+      setStatusBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Lỗi nhập tệp thủ công.'
+      });
+    } finally {
+      setBusySlotKey(null);
+    }
+  };
+
+  // Optional API generation for Image / TTS / Music when mode allows it
+  const handleGenerateImageViaApi = async (packItem: ScenePromptPackItem) => {
+    setBusySlotKey(packItem.slotKey);
+    try {
+      const res = await fetchWithFirebaseAuth('/api/media/image', {
+        method: 'POST',
+        body: JSON.stringify({
+          channelId: channel.id,
+          itemId: item.id,
+          slotKey: packItem.slotKey,
+          sceneNumber: packItem.sceneNumber,
+          aspectRatio: packItem.aspectRatio,
+          promptEn: packItem.basePromptEn
+        })
+      });
+      const data = (await res.json()) as {
+        error?: string;
+        dataUrl?: string;
+        mimeType?: string;
+        modelUsed?: string;
+        promptUsed?: string;
+        estimatedCostUsd?: number;
+        channelLedger?: { spentUsd?: number };
+      };
+      if (!res.ok || !data.dataUrl) {
+        throw new Error(data.error || 'Không thể gọi Gemini Image API.');
+      }
+      const blob = await (await fetch(data.dataUrl)).blob();
+      await registerLocalAssetWithBlob({
+        slotKey: packItem.slotKey,
+        sceneNumber: packItem.sceneNumber,
+        kind: 'image',
+        source: 'api_generated',
+        fileName: `${packItem.slotKey}.png`,
+        mimeType: data.mimeType || 'image/png',
+        blob,
+        promptUsed: data.promptUsed,
+        modelUsed: data.modelUsed,
+        estimatedCostUsd: data.estimatedCostUsd
+      });
+      if (typeof data.channelLedger?.spentUsd === 'number') {
+        setSpentThisMonthUsd(data.channelLedger.spentUsd);
+      }
+      setSelectedSlotKey(packItem.slotKey);
+      setStatusBanner({
+        type: 'success',
+        text: `Đã tạo ảnh nền "${packItem.labelVi}" qua API ($${(
+          data.estimatedCostUsd || 0.0336
+        ).toFixed(4)}).`
+      });
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Lỗi gọi Image API.'
+      });
+    } finally {
+      setBusySlotKey(null);
+    }
+  };
+
+  const handleGenerateVoiceViaApi = async () => {
+    if (!promptPack.voiceoverCleanVi) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Chưa có văn bản lời thoại sạch trong kết quả Agent 6b. Hãy chạy Agent 6b trước hoặc nhập file âm thanh.'
+      });
+      return;
+    }
+    setBusySlotKey('master_voiceover');
+    try {
+      const res = await fetchWithFirebaseAuth('/api/media/tts', {
+        method: 'POST',
+        body: JSON.stringify({
+          channelId: channel.id,
+          itemId: item.id,
+          textVi: promptPack.voiceoverCleanVi,
+          voicePreset: promptPack.voicePreset,
+          speakingStylePrompt: promptPack.speakingStylePrompt
+        })
+      });
+      const data = (await res.json()) as {
+        error?: string;
+        dataUrl?: string;
+        durationSec?: number;
+        modelUsed?: string;
+        estimatedCostUsd?: number;
+        channelLedger?: { spentUsd?: number };
+      };
+      if (!res.ok || !data.dataUrl) {
+        throw new Error(data.error || 'Không thể gọi Gemini TTS API.');
+      }
+      const blob = await (await fetch(data.dataUrl)).blob();
+      await registerLocalAssetWithBlob({
+        slotKey: 'master_voiceover',
+        sceneNumber: null,
+        kind: 'audio',
+        source: 'api_generated',
+        fileName: `voiceover_day_${item.day}.wav`,
+        mimeType: 'audio/wav',
+        blob,
+        durationSec: data.durationSec,
+        modelUsed: data.modelUsed,
+        estimatedCostUsd: data.estimatedCostUsd
+      });
+      if (typeof data.channelLedger?.spentUsd === 'number') {
+        setSpentThisMonthUsd(data.channelLedger.spentUsd);
+      }
+      setStatusBanner({
+        type: 'success',
+        text: `Đã tạo giọng đọc tiếng Việt (${data.durationSec}s · $${(
+          data.estimatedCostUsd || 0.003
+        ).toFixed(4)}).`
+      });
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Lỗi gọi TTS API.'
+      });
+    } finally {
+      setBusySlotKey(null);
+    }
+  };
+
+  // Render HTML5 Canvas with cross-browser blurred_pad / center_crop + Vietnamese Be Vietnam Pro typography
+  const selectedImageAsset = useMemo(
+    () => assets.find((a) => a.slotKey === selectedSlotKey && a.kind === 'image') || null,
+    [assets, selectedSlotKey]
+  );
+
+  const loadCanvasImageElement = useCallback(
+    (srcUrl: string): Promise<HTMLImageElement | null> =>
+      new Promise((resolve) => {
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        img.onload = () => resolve(img);
+        img.onerror = () => resolve(null);
+        img.src = srcUrl;
+      }),
+    []
+  );
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    let cancelled = false;
+    const spec = SAFE_ZONES[promptPack.aspectRatio] || SAFE_ZONES['9:16'];
+    const previewScale = 0.35;
+    const targetW = Math.round(spec.width * previewScale);
+    const targetH = Math.round(spec.height * previewScale);
+    canvas.width = targetW;
+    canvas.height = targetH;
+
+    const drawPreview = (imgEl: HTMLImageElement | null) => {
+      if (cancelled) return;
+      renderVietnameseCanvasComposition({
+        ctx,
+        spec,
+        scale: previewScale,
+        imgEl,
+        fitMode,
+        overlayTextVi,
+        textPosition,
+        includeSafeZoneGuide: showSafeZoneGuide
+      });
+    };
+
+    const assetUrl = resolveAssetPreviewUrl(selectedImageAsset);
+    if (assetUrl) {
+      void loadCanvasImageElement(assetUrl).then((imgEl) => {
+        drawPreview(imgEl);
+      });
+    } else {
+      drawPreview(null);
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    selectedImageAsset,
+    resolveAssetPreviewUrl,
+    loadCanvasImageElement,
+    promptPack.aspectRatio,
+    fitMode,
+    overlayTextVi,
+    textPosition,
+    showSafeZoneGuide
+  ]);
+
+  const handleBakeVietnameseOverlayToAsset = async () => {
+    if (typeof document === 'undefined') return;
+    setBusySlotKey(selectedSlotKey);
+    try {
+      if (document.fonts?.ready) {
+        await document.fonts.ready.catch(() => undefined);
+      }
+
+      const spec = SAFE_ZONES[promptPack.aspectRatio] || SAFE_ZONES['9:16'];
+      const exportScale = 1;
+      const exportCanvas = document.createElement('canvas');
+      exportCanvas.width = Math.round(spec.width * exportScale);
+      exportCanvas.height = Math.round(spec.height * exportScale);
+      const exportCtx = exportCanvas.getContext('2d');
+      if (!exportCtx) {
+        throw new Error('Không thể khởi tạo Canvas kết xuất ảnh.');
+      }
+
+      const assetUrl = resolveAssetPreviewUrl(selectedImageAsset);
+      const loadedImg = assetUrl ? await loadCanvasImageElement(assetUrl) : null;
+
+      // Luôn tắt khung đứt nét Safe Zone (includeSafeZoneGuide: false) khi kết xuất ảnh đầu ra
+      renderVietnameseCanvasComposition({
+        ctx: exportCtx,
+        spec,
+        scale: exportScale,
+        imgEl: loadedImg,
+        fitMode,
+        overlayTextVi,
+        textPosition,
+        includeSafeZoneGuide: false
+      });
+
+      const blob = await new Promise<Blob>((resolve, reject) => {
+        exportCanvas.toBlob(
+          (b) => (b ? resolve(b) : reject(new Error('Không thể xuất ảnh từ Canvas.'))),
+          'image/png',
+          0.95
+        );
+      });
+      const matchedPackItem = promptPack.items.find((it) => it.slotKey === selectedSlotKey);
+      const parsedSceneMatch = /^scene_(\d+)_/i.exec(selectedSlotKey);
+      const resolvedSceneNumber =
+        matchedPackItem?.sceneNumber ??
+        (selectedSlotKey === 'cover_image'
+          ? 0
+          : parsedSceneMatch
+            ? Number(parsedSceneMatch[1])
+            : 1);
+
+      await registerLocalAssetWithBlob({
+        slotKey: selectedSlotKey,
+        sceneNumber: resolvedSceneNumber,
+        kind: 'image',
+        source: 'canvas_composite',
+        fileName: `${selectedSlotKey}_vi_overlay.png`,
+        mimeType: 'image/png',
+        blob
+      });
+      setStatusBanner({
+        type: 'success',
+        text: `Đã kết xuất ảnh "${selectedSlotKey}" (${exportCanvas.width}×${exportCanvas.height}, không dính đường viền Safe Zone) kèm chữ tiếng Việt Be Vietnam Pro sắc nét.`
+      });
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Lỗi kết xuất Canvas.'
+      });
+    } finally {
+      setBusySlotKey(null);
+    }
+  };
+
+  const downloadableCanvasAsset = useMemo(
+    () =>
+      resolveDownloadableCanvasAsset({
+        assets,
+        selectedSlotKey,
+        day: item.day,
+        resolvePreviewUrl: resolveAssetPreviewUrl
+      }),
+    [assets, selectedSlotKey, item.day, resolveAssetPreviewUrl]
+  );
+
+  const handleDownloadMediaAsset = async (
+    asset: DriveMediaAsset,
+    explicitFileName?: string
+  ) => {
+    try {
+      let downloadUrl = resolveAssetPreviewUrl(asset);
+      if (!downloadUrl && asset.driveFileId && hasValidDriveToken()) {
+        downloadUrl = await loadDriveFileAsBlobUrl(asset.driveFileId);
+        setExplicitPreviewUrlForAsset(asset, downloadUrl);
+        setPreviewUrls((prev) => ({
+          ...prev,
+          [asset.id]: downloadUrl!,
+          [asset.slotKey]: downloadUrl!
+        }));
+      }
+      if (!downloadUrl) {
+        throw new Error('Chưa tìm thấy dữ liệu tệp cục bộ hoặc trên Drive để tải về.');
+      }
+
+      const fileName =
+        explicitFileName ||
+        buildRenderedImageDownloadFileName({
+          day: item.day,
+          slotKey: asset.slotKey,
+          fileName: asset.fileName,
+          driveFileName: asset.driveFileName
+        });
+
+      const link = document.createElement('a');
+      link.href = downloadUrl;
+      link.download = fileName;
+      link.style.display = 'none';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+
+      setStatusBanner({
+        type: 'success',
+        text: `Đã tải xuống "${fileName}" về máy.`
+      });
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Không thể tải ảnh về máy.'
+      });
+    }
+  };
+
+  // Multi-Track Timeline & .SRT + Assembly Manifest Builder
+  const voiceAsset = useMemo(
+    () => assets.find((a) => a.slotKey === 'master_voiceover' && a.kind === 'audio') || null,
+    [assets]
+  );
+  const musicAsset = useMemo(
+    () => assets.find((a) => a.slotKey === 'background_music' && a.kind === 'audio') || null,
+    [assets]
+  );
+
+  const srtAndTimings = useMemo(() => {
+    const rawScenes = promptPack.items
+      .filter((it) => it.kind === 'video' && it.sceneNumber && it.sceneNumber >= 1)
+      .map((it) => {
+        const scNum = it.sceneNumber || 1;
+        const distinctCaption =
+          it.overlayTextVi && it.overlayTextVi.trim()
+            ? it.overlayTextVi.trim()
+            : `Cảnh ${scNum}: ${item.topic}`;
+        return {
+          scene: scNum,
+          durationSec: it.durationSec || 6,
+          captionVi: distinctCaption,
+          spokenLineVi: it.overlayTextVi || distinctCaption
+        };
+      });
+
+    return buildSrtFromSceneTimings({
+      scenes: rawScenes,
+      masterVoiceoverDurationSec: voiceAsset?.durationSec || null
+    });
+  }, [promptPack.items, item.topic, voiceAsset?.durationSec]);
+
+  const activeTimelineSegment = useMemo(() => {
+    return (
+      resolveActiveTimelineSegment({
+        segments: srtAndTimings.segments,
+        cursorSec: timelineCursorSec,
+        selectedScene: selectedTimelineScene
+      }) || srtAndTimings.segments[0]
+    );
+  }, [srtAndTimings.segments, timelineCursorSec, selectedTimelineScene]);
+
+  const handleSelectTimelineScene = useCallback(
+    (seg: SceneTimingSegment) => {
+      setIsPlayingTimeline(false);
+      setSelectedTimelineScene(seg.scene);
+      setTimelineCursorSec(seg.startSec);
+      setSelectedSlotKey(
+        activeAgentId === 'image_gen' ? `scene_${seg.scene}_image` : `scene_${seg.scene}_video`
+      );
+      if (voiceAudioRef.current) {
+        voiceAudioRef.current.pause();
+        try {
+          voiceAudioRef.current.currentTime = seg.startSec;
+        } catch {
+          // ignore if metadata not loaded
+        }
+      }
+      if (musicAudioRef.current) {
+        musicAudioRef.current.pause();
+        try {
+          musicAudioRef.current.currentTime = seg.startSec;
+        } catch {
+          // ignore if metadata not loaded
+        }
+      }
+    },
+    [activeAgentId]
+  );
+
+  useEffect(() => {
+    if (!isPlayingTimeline) return;
+    const interval = setInterval(() => {
+      setSelectedTimelineScene(null);
+      setTimelineCursorSec((prev) => {
+        const next = Number((prev + 0.25).toFixed(2));
+        if (next >= srtAndTimings.totalDurationSec) {
+          setIsPlayingTimeline(false);
+          setSelectedTimelineScene(1);
+          return 0;
+        }
+        return next;
+      });
+    }, 250);
+    return () => clearInterval(interval);
+  }, [isPlayingTimeline, srtAndTimings.totalDurationSec]);
+
+  const handleToggleTimelinePlay = () => {
+    if (isPlayingTimeline) {
+      setIsPlayingTimeline(false);
+      voiceAudioRef.current?.pause();
+      musicAudioRef.current?.pause();
+      return;
+    }
+    const startFromSec =
+      timelineCursorSec >= srtAndTimings.totalDurationSec ? 0 : timelineCursorSec;
+    setSelectedTimelineScene(null);
+    setTimelineCursorSec(startFromSec);
+    setIsPlayingTimeline(true);
+    if (voiceAudioRef.current) {
+      try {
+        voiceAudioRef.current.currentTime = startFromSec;
+      } catch {
+        // ignore
+      }
+      void voiceAudioRef.current.play().catch(() => undefined);
+    }
+    if (musicAudioRef.current) {
+      musicAudioRef.current.volume = autoDuckingGain;
+      try {
+        musicAudioRef.current.currentTime = startFromSec;
+      } catch {
+        // ignore
+      }
+      void musicAudioRef.current.play().catch(() => undefined);
+    }
+  };
+
+  const handleDownloadSrtAndManifest = async (syncToDrive: boolean) => {
+    if (syncToDrive) {
+      setIsSyncingAllToDrive(true);
+    }
+    try {
+      const srtBlob = new Blob([srtAndTimings.srtContent], { type: 'text/plain;charset=utf-8' });
+      const manifestObj = buildAssemblyManifestJson({
+        channelId: channel.id,
+        itemId: item.id,
+        topic: item.topic,
+        productionMode,
+        aspectRatio: promptPack.aspectRatio,
+        segments: srtAndTimings.segments,
+        assets,
+        autoDuckingMusicGain: autoDuckingGain
+      });
+      const manifestBlob = new Blob([JSON.stringify(manifestObj, null, 2)], {
+        type: 'application/json;charset=utf-8'
+      });
+
+      await registerLocalAssetWithBlob({
+        slotKey: 'subtitles_srt',
+        sceneNumber: null,
+        kind: 'subtitle',
+        source: 'timeline_export',
+        fileName: `day_${item.day}_subtitles.srt`,
+        mimeType: 'text/plain',
+        blob: srtBlob,
+        durationSec: srtAndTimings.totalDurationSec
+      });
+
+      await registerLocalAssetWithBlob({
+        slotKey: 'assembly_manifest',
+        sceneNumber: null,
+        kind: 'manifest',
+        source: 'timeline_export',
+        fileName: `day_${item.day}_assembly_manifest.json`,
+        mimeType: 'application/json',
+        blob: manifestBlob,
+        durationSec: srtAndTimings.totalDurationSec
+      });
+
+      if (syncToDrive) {
+        await requestGoogleDriveAccessToken({ promptConsent: false });
+        setDriveConnected(true);
+        const res = await syncChannelItemAssetsToDrive({
+          channelId: channel.id,
+          itemId: item.id,
+          channelName: channel.name,
+          date: item.publishedAt || item.createdAt,
+          day: item.day,
+          topic: item.topic,
+          contentStatus: item.status
+        });
+        setStatusBanner({
+          type: res.failedCount > 0 ? 'error' : 'success',
+          text:
+            res.failedCount > 0
+              ? `Đã đồng bộ ${res.syncedCount} tệp, lỗi ${res.failedCount} tệp (${res.lastError || 'Vui lòng thử lại'}).`
+              : `Đã đóng gói & đồng bộ ${res.syncedCount + res.alreadySyncedCount} tệp (Ảnh, Video, Audio, .srt & assembly_manifest.json) vào cây thư mục chuẩn trên Google Drive!`
+        });
+      } else {
+        const srtUrl = URL.createObjectURL(srtBlob);
+        const a1 = document.createElement('a');
+        a1.href = srtUrl;
+        a1.download = `day_${item.day}_subtitles.srt`;
+        a1.click();
+        URL.revokeObjectURL(srtUrl);
+
+        const manUrl = URL.createObjectURL(manifestBlob);
+        const a2 = document.createElement('a');
+        a2.href = manUrl;
+        a2.download = `day_${item.day}_assembly_manifest.json`;
+        a2.click();
+        URL.revokeObjectURL(manUrl);
+
+        setStatusBanner({
+          type: 'success',
+          text: 'Đã tải xuống phụ đề .srt chuẩn UTF-8 và tệp assembly_manifest.json.'
+        });
+      }
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Lỗi xử lý tệp .SRT/Manifest hoặc đồng bộ Google Drive.'
+      });
+    } finally {
+      setAssets(getItemMediaAssets(channel.id, item.id));
+      if (syncToDrive) {
+        setIsSyncingAllToDrive(false);
+      }
+    }
+  };
+
+  const handleSyncSingleAssetToDrive = async (asset: DriveMediaAsset) => {
+    setBusySlotKey(asset.slotKey);
+    try {
+      await requestGoogleDriveAccessToken({ promptConsent: false });
+      setDriveConnected(true);
+      const synced = await flushSingleDriveUpload(asset.id, {
+        channelName: channel.name,
+        date: item.publishedAt || item.createdAt || asset.createdAt,
+        day: item.day,
+        topic: item.topic,
+        contentStatus: item.status
+      });
+      setAssets((prev) => prev.map((a) => (a.id === synced.id ? synced : a)));
+      setStatusBanner({
+        type: 'success',
+        text: `Đã lưu "${synced.driveFileName || synced.fileName}" vào thư mục Google Drive: ${synced.driveRelativePath || synced.driveTypeFolderName || 'Chuẩn 4 tầng'}.`
+      });
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Không thể tải tệp lên Google Drive.'
+      });
+    } finally {
+      setAssets(getItemMediaAssets(channel.id, item.id));
+      setBusySlotKey(null);
+    }
+  };
+
+  const handleSyncAllItemAssetsToDrive = async () => {
+    if (assets.length === 0) {
+      setStatusBanner({
+        type: 'info',
+        text: 'Chưa có tệp Media nào trong ngày lịch này. Hãy nhập Ảnh, Video, Âm thanh hoặc xuất .SRT/Manifest trước khi đồng bộ lên Google Drive.'
+      });
+      return;
+    }
+    setIsSyncingAllToDrive(true);
+    try {
+      await requestGoogleDriveAccessToken({ promptConsent: false });
+      setDriveConnected(true);
+      const res = await syncChannelItemAssetsToDrive({
+        channelId: channel.id,
+        itemId: item.id,
+        channelName: channel.name,
+        date: item.publishedAt || item.createdAt,
+        day: item.day,
+        topic: item.topic,
+        contentStatus: item.status
+      });
+      if (res.failedCount > 0) {
+        setStatusBanner({
+          type: 'error',
+          text: `Đồng bộ hoàn tất một phần: ${res.syncedCount} tệp thành công, ${res.failedCount} tệp lỗi (${res.lastError || 'Bấm "Thử lại" trên từng tệp'}).`
+        });
+      } else if (res.syncedCount === 0 && res.alreadySyncedCount > 0) {
+        setStatusBanner({
+          type: 'success',
+          text: `Toàn bộ ${res.alreadySyncedCount} tệp của Ngày ${item.day} đã được đồng bộ đầy đủ trên Google Drive.`
+        });
+      } else {
+        setStatusBanner({
+          type: 'success',
+          text: `Đã đồng bộ thành công ${res.syncedCount} tệp mới (tổng ${res.syncedCount + res.alreadySyncedCount} tệp) vào cấu trúc chuẩn trên Google Drive!`
+        });
+      }
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Không thể đồng bộ lên Google Drive.'
+      });
+    } finally {
+      setAssets(getItemMediaAssets(channel.id, item.id));
+      setIsSyncingAllToDrive(false);
+    }
+  };
+
+  const handleVerifyItemDriveFiles = async () => {
+    setIsVerifyingDriveRemote(true);
+    try {
+      const recon = await reconcileChannelDriveAssets({
+        channelId: channel.id,
+        itemId: item.id,
+        force: true,
+        promptConsent: true
+      });
+      setDriveConnected(hasValidDriveToken());
+      setDriveSessionStatus(getGoogleSessionStatus());
+      setAssets(getItemMediaAssets(channel.id, item.id));
+      if (recon.deletedCount > 0 || recon.invalidatedFoldersCount > 0) {
+        setStatusBanner({
+          type: 'info',
+          text:
+            recon.deletedCount > 0
+              ? `Phát hiện ${recon.deletedCount} tệp đã bị xóa trên Google Drive. App đã tự động cập nhật về trạng thái Chờ đồng bộ — bấm "Đồng bộ Drive" để tạo lại thư mục và tải lên lại.`
+              : 'Thư mục cache cũ đã bị xóa trên Google Drive và vừa được làm mới tự động.'
+        });
+      } else if (recon.checkedCount === 0) {
+        setStatusBanner({
+          type: 'info',
+          text: 'Chưa có tệp nào ở trạng thái đã đồng bộ để kiểm tra trên Google Drive.'
+        });
+      } else {
+        setStatusBanner({
+          type: 'success',
+          text: `Đã đối soát Google Drive: ${recon.stillSyncedCount}/${recon.checkedCount} tệp & thư mục của Ngày ${item.day} vẫn tồn tại đầy đủ.`
+        });
+      }
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Không thể kiểm tra trạng thái tệp trên Google Drive.'
+      });
+    } finally {
+      setIsVerifyingDriveRemote(false);
+    }
+  };
+
+  const handlePreviewFromDrive = async (asset: DriveMediaAsset) => {
+    if (!asset.driveFileId) return;
+    setBusySlotKey(asset.slotKey);
+    try {
+      const blobUrl = await loadDriveFileAsBlobUrl(asset.driveFileId);
+      setExplicitPreviewUrlForAsset(asset, blobUrl);
+      setPreviewUrls((prev) => ({
+        ...prev,
+        [asset.id]: blobUrl,
+        [asset.slotKey]: blobUrl
+      }));
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      if (status === 404) {
+        await reconcileChannelDriveAssets({
+          channelId: channel.id,
+          itemId: item.id,
+          force: true
+        });
+        setAssets(getItemMediaAssets(channel.id, item.id));
+      }
+      setStatusBanner({
+        type: 'error',
+        text:
+          status === 404
+            ? 'Tệp này đã bị xóa trên Google Drive (404). Trạng thái đã được đặt về Chờ đồng bộ.'
+            : err instanceof Error
+              ? err.message
+              : 'Không thể tải luồng phát từ Google Drive.'
+      });
+    } finally {
+      setBusySlotKey(null);
+    }
+  };
+
+  const handleRemoveMediaAsset = async (asset: DriveMediaAsset) => {
+    if (asset.slotKey === 'master_voiceover' || asset.slotKey === 'background_music') {
+      setIsPlayingTimeline(false);
+      if (voiceAudioRef.current) {
+        voiceAudioRef.current.pause();
+        try {
+          voiceAudioRef.current.currentTime = 0;
+        } catch {
+          // ignore
+        }
+      }
+      if (musicAudioRef.current) {
+        musicAudioRef.current.pause();
+        try {
+          musicAudioRef.current.currentTime = 0;
+        } catch {
+          // ignore
+        }
+      }
+    }
+    if (busySlotKey === asset.slotKey) {
+      setBusySlotKey(null);
+    }
+    if (lightboxAssetId === asset.id) {
+      setLightboxAssetId(null);
+      setLightboxPreviewError(null);
+    }
+    await removeItemMediaAsset(channel.id, item.id, asset.slotKey);
+    setStatusBanner({
+      type: 'info',
+      text: `Đã xóa tệp "${asset.fileName}" khỏi ô "${asset.slotKey}" và đồng bộ lại toàn bộ trạng thái.`
+    });
+  };
+
+  const lightboxItems = useMemo(() => buildPreviewableImageVideoAssets(assets), [assets]);
+
+  const lightboxNav = useMemo(
+    () =>
+      resolveLightboxNavigation({
+        items: lightboxItems,
+        activeAssetId: lightboxAssetId
+      }),
+    [lightboxItems, lightboxAssetId]
+  );
+
+  const handleOpenMediaPreviewLightbox = async (asset: DriveMediaAsset) => {
+    if (asset.kind !== 'image' && asset.kind !== 'video') return;
+    setLightboxPreviewError(null);
+    setLightboxAssetId(asset.id);
+
+    const existingUrl = resolveAssetPreviewUrl(asset);
+    if (!existingUrl && asset.driveFileId && hasValidDriveToken()) {
+      setIsLoadingLightboxPreview(true);
+      try {
+        const blobUrl = await loadDriveFileAsBlobUrl(asset.driveFileId);
+        setExplicitPreviewUrlForAsset(asset, blobUrl);
+        setPreviewUrls((prev) => ({
+          ...prev,
+          [asset.id]: blobUrl,
+          [asset.slotKey]: blobUrl
+        }));
+      } catch (err) {
+        setLightboxPreviewError(
+          err instanceof Error
+            ? err.message
+            : 'Không thể tải luồng xem trước từ Google Drive.'
+        );
+      } finally {
+        setIsLoadingLightboxPreview(false);
+      }
+    }
+  };
+
+  const driveSyncSummary = useMemo(
+    () =>
+      buildChannelItemDriveSyncSummary({
+        assets,
+        channelId: channel.id,
+        channelName: channel.name,
+        date: item.publishedAt || item.createdAt,
+        day: item.day,
+        topic: item.topic,
+        contentStatus: item.status
+      }),
+    [assets, channel.id, channel.name, item.publishedAt, item.createdAt, item.day, item.topic, item.status]
+  );
+
+  const previewableMediaAssets = useMemo(
+    () =>
+      assets.filter(
+        (a) => a.kind === 'image' || a.kind === 'video' || a.kind === 'audio'
+      ),
+    [assets]
+  );
+
+  const activeTimelineMediaAsset = useMemo(() => {
+    const sc = activeTimelineSegment?.scene || 1;
+    return resolveSceneMediaAssetForTimeline({
+      assets,
+      sceneNumber: sc,
+      fallbackCoverForScene1: true
+    });
+  }, [assets, activeTimelineSegment?.scene]);
+
+  const [activeSubTab, setActiveSubTab] = useState<MediaStudioSubTabId>('compact_all');
+  const [showDriveDetails, setShowDriveDetails] = useState<boolean>(false);
+
+  const subTabVis = useMemo(
+    () =>
+      resolveMediaStudioSubTabVisibility({
+        subTab: activeSubTab,
+        activeAgentId
+      }),
+    [activeSubTab, activeAgentId]
+  );
+
+  return (
+    <div
+      data-testid={`media-studio-workspace-${activeAgentId}`}
+      className="mt-3 border-t border-slate-200 pt-3 space-y-3"
+    >
+      {/* THANH CHUYỂN TAB CON TRONG XƯỞNG MEDIA (GIẢM CUỘN DỌC TRONG DRAWER) */}
+      <div
+        data-testid="media-studio-subtabs"
+        className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-100 border border-slate-200/90"
+      >
+        <div className="flex flex-wrap items-center gap-1">
+          <button
+            type="button"
+            data-testid="media-studio-subtab-compact_all"
+            onClick={() => setActiveSubTab('compact_all')}
+            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors ${
+              activeSubTab === 'compact_all'
+                ? 'bg-slate-900 text-white shadow-2xs'
+                : 'bg-white text-slate-700 border border-slate-200/80 hover:bg-slate-50'
+            }`}
+          >
+            <Layers className="w-3 h-3 shrink-0" />
+            <span>⚡ Bàn dựng gọn (Tất cả)</span>
+          </button>
+
+          {(activeAgentId === 'image_gen' || activeAgentId === 'video_gen') && (
+            <button
+              type="button"
+              data-testid="media-studio-subtab-slots_prompts"
+              onClick={() => setActiveSubTab('slots_prompts')}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors ${
+                activeSubTab === 'slots_prompts'
+                  ? 'bg-indigo-600 text-white shadow-2xs'
+                  : 'bg-white text-slate-700 border border-slate-200/80 hover:bg-slate-50'
+              }`}
+            >
+              <Sparkles className="w-3 h-3 shrink-0" />
+              <span>1. Prompt & Ô Tài sản ({assets.length})</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            data-testid="media-studio-subtab-studio_canvas_timeline"
+            onClick={() => setActiveSubTab('studio_canvas_timeline')}
+            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors ${
+              activeSubTab === 'studio_canvas_timeline'
+                ? 'bg-indigo-600 text-white shadow-2xs'
+                : 'bg-white text-slate-700 border border-slate-200/80 hover:bg-slate-50'
+            }`}
+          >
+            {activeAgentId === 'image_gen' ? (
+              <>
+                <Type className="w-3 h-3 shrink-0" />
+                <span>2. Canvas Chữ Tiếng Việt</span>
+              </>
+            ) : (
+              <>
+                <Film className="w-3 h-3 shrink-0" />
+                <span>2. Timeline & Xuất .SRT</span>
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
+            data-testid="media-studio-subtab-drive_storage"
+            onClick={() => setActiveSubTab('drive_storage')}
+            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors ${
+              activeSubTab === 'drive_storage'
+                ? 'bg-indigo-600 text-white shadow-2xs'
+                : 'bg-white text-slate-700 border border-slate-200/80 hover:bg-slate-50'
+            }`}
+          >
+            <FolderOpen className="w-3 h-3 shrink-0" />
+            <span>
+              3. Google Drive & Chế độ SX ({driveSyncSummary.syncedCount}/{driveSyncSummary.totalCount} ·{' '}
+              {driveSyncSummary.formattedTotalSizeVi})
+            </span>
+          </button>
+        </div>
+
+        <span className="text-[10px] font-mono text-slate-500 hidden sm:inline">
+          Mẹo: Chọn từng tab con để tập trung thao tác không cần cuộn
+        </span>
+      </div>
+
+      {/* 1. BỘ CHỌN 5 CHẾ ĐỘ SẢN XUẤT & CHI PHÍ (MẶC ĐỊNH: TẬN DỤNG 100% GÓI GOOGLE AI PRO - $0 MEDIA API) */}
+      {subTabVis.showModeAndToolsSection && (
+      <div className="rounded-xl border border-indigo-200 bg-indigo-50/60 p-2.5 space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <Sparkles className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+            <h4 className="text-[11px] font-bold uppercase tracking-wider text-indigo-950">
+              Chế độ Sản xuất & Tận dụng Gói Google AI Pro ($0 Media API)
+            </h4>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            <span className="px-2 py-0.5 rounded bg-white border border-indigo-200 text-[11px] font-semibold text-indigo-900">
+              Chi tháng này: ${spentThisMonthUsd.toFixed(3)} / ${monthlyCapUsd.toFixed(2)}
+            </span>
+            {driveSessionStatus.phase !== 'disconnected' && (
+              <span
+                data-testid="media-studio-drive-session-badge"
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-semibold ${
+                  driveSessionStatus.phase === 'expiring_soon'
+                    ? 'bg-amber-100 text-amber-900 border-amber-300 animate-pulse'
+                    : driveSessionStatus.phase === 'expired'
+                      ? 'bg-rose-100 text-rose-900 border-rose-300'
+                      : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    driveSessionStatus.phase === 'expiring_soon'
+                      ? 'bg-amber-600'
+                      : driveSessionStatus.phase === 'expired'
+                        ? 'bg-rose-600'
+                        : 'bg-emerald-600'
+                  }`}
+                />
+                <span>
+                  {driveSessionStatus.phase === 'expiring_soon'
+                    ? `Sắp hết hạn (${driveSessionStatus.formattedRemainingVi})`
+                    : driveSessionStatus.phase === 'expired'
+                      ? 'Phiên đã hết hạn'
+                      : driveSessionStatus.formattedRemainingVi}
+                </span>
+              </span>
+            )}
+            {(driveSessionStatus.expiringSoon || driveSessionStatus.expiredAfterConnect) && (
+              <button
+                type="button"
+                data-testid="media-studio-refresh-drive-btn"
+                disabled={isRefreshingDriveSession}
+                onClick={() => void handleRefreshGoogleDriveSession()}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-semibold bg-amber-600 hover:bg-amber-700 text-white transition-colors disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3 h-3 ${isRefreshingDriveSession ? 'animate-spin' : ''}`} />
+                <span>{isRefreshingDriveSession ? 'Đang gia hạn...' : 'Làm mới phiên ngay'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="connect-google-drive-btn"
+              onClick={() => void handleConnectGoogleDrive()}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors ${
+                driveConnected
+                  ? 'bg-emerald-600 text-white'
+                  : 'bg-slate-900 text-white hover:bg-slate-800'
+              }`}
+            >
+              <CloudUpload className="w-3.5 h-3.5" />
+              {driveConnected
+                ? 'Đã kết nối Google Drive (2TB)'
+                : 'Kết nối Google Drive (drive.file)'}
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-center">
+          <div className="md:col-span-6">
+            <label
+              htmlFor={`prod-mode-select-${activeAgentId}`}
+              className="sr-only"
+            >
+              Chế độ sản xuất của kênh "{channel.name}":
+            </label>
+            <select
+              id={`prod-mode-select-${activeAgentId}`}
+              data-testid="production-mode-select"
+              value={productionMode}
+              onChange={(e) => void handleModeChange(e.target.value as ProductionModeId)}
+              className="w-full px-2.5 py-1.5 text-xs font-semibold bg-white border border-indigo-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            >
+              {Object.values(PRODUCTION_MODES_CONFIG).map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.nameVi} (~${m.estimatedSingleVideoUsd.toFixed(3)}/video · ~$
+                  {m.estimatedMonthlyUsd30Videos.toFixed(2)}/30 video)
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="md:col-span-6 text-[11px] text-slate-700 bg-white/90 rounded-lg px-2.5 py-1.5 border border-indigo-100 flex flex-wrap items-center justify-between gap-1.5" title={modeRules.taglineVi}>
+            <div className="font-semibold text-slate-900 flex items-center gap-1">
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+              <span>Đường đi:</span>
+            </div>
+            <span className="px-1.5 py-0.5 rounded bg-slate-100 text-[10px] font-mono truncate">
+              {allowVideoRender ? (
+                <>
+                  Ảnh: {modeRules.paths.image === 'manual' ? 'AI Pro' : 'API'} · TTS:{' '}
+                  {modeRules.paths.voice === 'manual' ? 'Thủ công' : 'API'} · Nhạc:{' '}
+                  {modeRules.paths.music === 'manual' ? 'AI Pro' : 'API'} · Video:{' '}
+                  {modeRules.paths.video === 'manual' ? 'Google Flow' : 'API'}
+                </>
+              ) : (
+                <>
+                  Ảnh: {modeRules.paths.image === 'manual' ? 'Google AI Pro' : 'API'} · Nội dung{' '}
+                  {mediaKind.category === 'text' ? 'Văn bản' : 'Ảnh tĩnh'} (Đã ẩn Render Video)
+                </>
+              )}
+            </span>
+          </div>
+        </div>
+
+        {/* Nút mở nhanh bộ công cụ trong gói Google AI Pro (gọn 1 dòng 4 cột) */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+          {MANUAL_TOOL_LINKS.map((tool) => {
+            const isVideoToolDisabled = !allowVideoRender && tool.id === 'google_flow';
+            if (isVideoToolDisabled) {
+              return (
+                <button
+                  key={tool.id}
+                  type="button"
+                  disabled
+                  data-testid="disabled-video-tool-google-flow"
+                  title="Không hỗ trợ video: Kết quả Agent hiện tại thuộc định dạng văn bản hoặc ảnh"
+                  className="flex items-center justify-between gap-1 px-2 py-1 rounded-lg bg-slate-100 border border-slate-200 text-left opacity-60 cursor-not-allowed"
+                >
+                  <span className="text-[11px] font-bold text-slate-500 truncate">{tool.name}</span>
+                  <span className="px-1 py-0.2 rounded text-[9px] font-semibold bg-amber-100 text-amber-800 border border-amber-300 shrink-0">
+                    Không hỗ trợ video
+                  </span>
+                </button>
+              );
+            }
+            return (
+              <a
+                key={tool.id}
+                href={tool.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                title={tool.badgeVi}
+                className="group flex items-center justify-between gap-1 px-2 py-1 rounded-lg bg-white border border-slate-200 hover:border-indigo-400 transition-colors"
+              >
+                <span className="text-[11px] font-bold text-slate-900 group-hover:text-indigo-600 truncate">
+                  {tool.name}
+                </span>
+                <ExternalLink className="w-3 h-3 text-slate-400 group-hover:text-indigo-600 shrink-0" />
+              </a>
+            );
+          })}
+        </div>
+      </div>
+      )}
+
+      {statusBanner && (
+        <div
+          className={`p-2 rounded-lg border text-xs flex items-center justify-between gap-2 ${
+            statusBanner.type === 'error'
+              ? 'bg-rose-50 border-rose-200 text-rose-800'
+              : statusBanner.type === 'success'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                : 'bg-sky-50 border-sky-200 text-sky-900'
+          }`}
+        >
+          <span>{statusBanner.text}</span>
+          <button
+            type="button"
+            onClick={() => setStatusBanner(null)}
+            className="text-[11px] font-semibold underline shrink-0"
+          >
+            Đóng
+          </button>
+        </div>
+      )}
+
+      {/* 1A. BẢNG ĐỒNG BỘ & CÂY THƯ MỤC 4 TẦNG GOOGLE DRIVE (DỰ ÁN KÊNH -> NGÀY -> LOẠI FILE -> TỆP CHUẨN HÓA) */}
+      {subTabVis.showDriveHierarchySection && (
+      <div
+        data-testid="drive-sync-hierarchy-panel"
+        className="rounded-xl border border-slate-200 bg-white p-2.5 space-y-2 shadow-2xs"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <FolderOpen className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+            <h5 className="text-[11px] font-bold uppercase tracking-wider text-slate-900">
+              Cấu trúc & Đồng bộ Google Drive (4 Tầng)
+            </h5>
+            <span
+              data-testid="drive-sync-overall-badge"
+              className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border ${
+                driveSyncSummary.totalCount === 0
+                  ? 'bg-slate-100 text-slate-700 border-slate-200'
+                  : driveSyncSummary.allSynced
+                    ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
+                    : driveSyncSummary.failedCount > 0
+                      ? 'bg-rose-100 text-rose-900 border-rose-300'
+                      : 'bg-amber-100 text-amber-900 border-amber-300'
+              }`}
+            >
+              {driveSyncSummary.totalCount === 0
+                ? 'Chưa có tệp trong ngày này'
+                : driveSyncSummary.allSynced
+                  ? `Đã đồng bộ 100% lên Drive (${driveSyncSummary.syncedCount}/${driveSyncSummary.totalCount})`
+                  : `Đã lưu Drive ${driveSyncSummary.syncedCount}/${driveSyncSummary.totalCount} · Chờ đồng bộ ${driveSyncSummary.pendingCount + driveSyncSummary.failedCount}`}
+            </span>
+            <span
+              data-testid="drive-sync-status-prefix-badge"
+              title={driveSyncSummary.statusLabelVi}
+              className="px-2 py-0.5 rounded-md text-[10px] font-mono font-semibold border bg-indigo-50 text-indigo-900 border-indigo-200"
+            >
+              🏷️ {driveSyncSummary.statusShortLabelVi}
+            </span>
+            <span
+              data-testid="drive-sync-storage-quota-badge"
+              title={`Tổng dung lượng ngày này: ${driveSyncSummary.formattedTotalSizeVi} / Hạn mức dự án ${driveSyncSummary.formattedStorageQuotaVi} (Còn trống ${driveSyncSummary.formattedRemainingStorageQuotaVi})`}
+              className="px-2 py-0.5 rounded-md text-[10px] font-mono font-bold border bg-slate-100 text-slate-800 border-slate-300"
+            >
+              💾 Dung lượng: {driveSyncSummary.formattedTotalSizeVi} / {driveSyncSummary.formattedStorageQuotaVi} (
+              {driveSyncSummary.formattedQuotaUsagePercentVi}) · Drive {driveSyncSummary.cloudDriveProQuotaVi}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              data-testid="toggle-drive-details-btn"
+              onClick={() => setShowDriveDetails((prev) => !prev)}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 text-[11px] font-semibold transition-colors"
+            >
+              <span>{showDriveDetails ? 'Thu gọn đường dẫn' : 'Chi tiết đường dẫn'}</span>
+              {showDriveDetails ? (
+                <ChevronUp className="w-3 h-3" />
+              ) : (
+                <ChevronDown className="w-3 h-3" />
+              )}
+            </button>
+            {driveSyncSummary.channelFolderWebViewLink && (
+              <a
+                href={driveSyncSummary.channelFolderWebViewLink}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-testid="open-drive-channel-folder-link"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 text-[11px] font-semibold transition-colors"
+              >
+                <FolderOpen className="w-3 h-3 text-indigo-600" />
+                <span>Folder Kênh</span>
+                <ExternalLink className="w-2.5 h-2.5 text-slate-400" />
+              </a>
+            )}
+            {driveSyncSummary.dayFolderWebViewLink && (
+              <a
+                href={driveSyncSummary.dayFolderWebViewLink}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-testid="open-drive-day-folder-link"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-900 border border-indigo-200 text-[11px] font-semibold transition-colors"
+              >
+                <FolderOpen className="w-3 h-3 text-indigo-600" />
+                <span>Folder Ngày ({driveSyncSummary.dateFolderName})</span>
+                <ExternalLink className="w-2.5 h-2.5 text-indigo-500" />
+              </a>
+            )}
+            {driveSyncSummary.syncedCount > 0 && (
+              <button
+                type="button"
+                data-testid="verify-item-drive-btn"
+                disabled={isVerifyingDriveRemote || isSyncingAllToDrive}
+                onClick={() => void handleVerifyItemDriveFiles()}
+                title="Kiểm tra xem các tệp & thư mục của ngày này còn tồn tại trên Google Drive hay đã bị xóa"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 disabled:opacity-60 text-slate-700 border border-slate-200 text-[11px] font-semibold transition-colors"
+              >
+                <RefreshCw className={`w-3 h-3 text-indigo-600 ${isVerifyingDriveRemote ? 'animate-spin' : ''}`} />
+                <span>{isVerifyingDriveRemote ? 'Đang kiểm tra...' : 'Kiểm tra Drive'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="sync-all-drive-btn"
+              disabled={isSyncingAllToDrive || driveSyncSummary.totalCount === 0}
+              onClick={() => void handleSyncAllItemAssetsToDrive()}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white text-[11px] font-semibold transition-colors"
+            >
+              {isSyncingAllToDrive ? (
+                <Loader2 className="w-3 h-3 animate-spin" />
+              ) : (
+                <FolderSync className="w-3 h-3" />
+              )}
+              <span>
+                {isSyncingAllToDrive
+                  ? 'Đang đồng bộ...'
+                  : driveSyncSummary.pendingCount + driveSyncSummary.failedCount > 0
+                    ? `Đồng bộ Drive (${driveSyncSummary.pendingCount + driveSyncSummary.failedCount} chờ)`
+                    : `Đồng bộ tất cả (${driveSyncSummary.totalCount})`}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        {/* Thanh tiến trình tải tệp lên (Progress Bar) & Thời gian hoàn tất dự kiến (ETA) */}
+        <DriveUploadProgressBar
+          channelId={channel.id}
+          channelName={channel.name}
+          itemId={item.id}
+          context="media_studio"
+          assets={assets}
+          onTriggerRealSync={() => void handleSyncAllItemAssetsToDrive()}
+          isExternalSyncing={isSyncingAllToDrive || Boolean(busySlotKey)}
+        />
+
+        {/* Sơ đồ Đường dẫn Chuẩn hóa: Tên_Dự_Án_Kênh / YYYY-MM-DD / Loại_Tệp (1 dòng gọn) */}
+        <div
+          data-testid="drive-hierarchy-breadcrumb"
+          className="rounded-lg bg-slate-50 border border-slate-200 px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-1.5 text-xs"
+        >
+          <div className="flex flex-wrap items-center gap-1 font-mono text-[10px] text-slate-700">
+            <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-slate-600">
+              📁 {driveSyncSummary.rootFolderName} ({driveSyncSummary.cloudDriveProQuotaVi})
+            </span>
+            <span className="text-slate-400">/</span>
+            <span
+              data-testid="drive-hierarchy-channel-folder"
+              className="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 font-bold text-indigo-950"
+            >
+              📁 {driveSyncSummary.channelFolderName} ({driveSyncSummary.formattedTotalSizeVi} /{' '}
+              {driveSyncSummary.formattedStorageQuotaVi})
+            </span>
+            <span className="text-slate-400">/</span>
+            <span
+              data-testid="drive-hierarchy-day-folder"
+              className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 font-bold text-emerald-950"
+            >
+              📁 {driveSyncSummary.dateFolderName} ({driveSyncSummary.statusPrefix} ·{' '}
+              {driveSyncSummary.formattedTotalSizeVi})
+            </span>
+            {showDriveDetails && (
+              <>
+                <span className="text-slate-400">/</span>
+                <span className="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 font-semibold text-amber-900">
+                  📁 {driveSyncSummary.statusPrefix}_Loại_Tệp
+                </span>
+                <span className="text-slate-400">/</span>
+                <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-300 font-semibold text-slate-800">
+                  📄 Ngay{String(item.day).padStart(2, '0')}_...
+                </span>
+              </>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-[10px] font-semibold">
+            <span className="text-slate-700">
+              Tổng: <strong>{driveSyncSummary.totalCount}</strong> ({driveSyncSummary.formattedTotalSizeVi})
+            </span>
+            <span className="text-emerald-700">
+              Đã lưu: <strong>{driveSyncSummary.syncedCount}</strong> ({driveSyncSummary.formattedSyncedSizeVi})
+            </span>
+            <span className="text-amber-700">
+              Chờ tải: <strong>{driveSyncSummary.pendingCount}</strong> ({driveSyncSummary.formattedPendingSizeVi})
+            </span>
+            {driveSyncSummary.uploadingCount > 0 && (
+              <span className="text-indigo-700">
+                Đang tải: <strong>{driveSyncSummary.uploadingCount}</strong>
+              </span>
+            )}
+            {driveSyncSummary.failedCount > 0 && (
+              <span className="text-rose-700">
+                Lỗi: <strong>{driveSyncSummary.failedCount}</strong>
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* Lưới 4 Thư mục Loại tệp (Tầng 3 & Tầng 4) — bố cục 4 cột ngang cực gọn để giảm cuộn dọc */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2">
+          {driveSyncSummary.folders.map((folderGroup) => (
+            <div
+              key={folderGroup.meta.key}
+              data-testid={`drive-type-folder-card-${folderGroup.meta.key}`}
+              className={`rounded-lg border p-2 flex flex-col justify-between space-y-1.5 ${
+                folderGroup.totalCount > 0
+                  ? 'border-indigo-200 bg-indigo-50/25'
+                  : 'border-slate-200 bg-slate-50/60'
+              }`}
+            >
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-900 min-w-0">
+                    <FolderOpen className="w-3 h-3 text-indigo-600 shrink-0" />
+                    <span className="truncate" title={folderGroup.meta.labelVi}>
+                      {folderGroup.meta.shortLabelVi}
+                    </span>
+                  </span>
+                  <span
+                    className={`px-1.5 py-0.2 rounded text-[9px] font-semibold shrink-0 border ${
+                      folderGroup.totalCount === 0
+                        ? 'bg-slate-100 text-slate-600 border-slate-200'
+                        : folderGroup.syncedCount === folderGroup.totalCount
+                          ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
+                          : 'bg-amber-100 text-amber-900 border-amber-300'
+                    }`}
+                  >
+                    {folderGroup.syncedCount}/{folderGroup.totalCount} Drive
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-1">
+                  <code
+                    data-testid={`drive-type-folder-prefixed-${folderGroup.meta.key}`}
+                    title={`statusPrefix=${folderGroup.statusPrefix}`}
+                    className="px-1 py-0.2 rounded bg-indigo-50 border border-indigo-200 font-mono text-[9px] font-bold text-indigo-900 truncate max-w-full"
+                  >
+                    📁 {folderGroup.prefixedTypeFolderName}
+                  </code>
+                  <span
+                    data-testid={`drive-type-folder-storage-${folderGroup.meta.key}`}
+                    className="px-1 py-0.2 rounded bg-white border border-slate-200 font-mono text-[9px] font-bold text-indigo-950"
+                    title={`Dung lượng thư mục ${folderGroup.prefixedTypeFolderName}: ${folderGroup.formattedTotalSizeVi} / Hạn mức ${folderGroup.formattedFolderQuotaVi} (${folderGroup.formattedQuotaUsagePercentVi})`}
+                  >
+                    💾 {folderGroup.formattedTotalSizeVi} / {folderGroup.formattedFolderQuotaVi} (
+                    {folderGroup.formattedQuotaUsagePercentVi})
+                  </span>
+                </div>
+
+                {/* Thanh hạn mức lưu trữ của từng thư mục con */}
+                <div className="space-y-0.5">
+                  <div className="w-full h-1 rounded-full bg-slate-200/80 overflow-hidden">
+                    <div
+                      className={`h-full rounded-full transition-all duration-300 ${
+                        folderGroup.totalSizeBytes === 0
+                          ? 'bg-slate-300'
+                          : folderGroup.quotaHealth === 'critical'
+                            ? 'bg-rose-600'
+                            : folderGroup.quotaHealth === 'warning'
+                              ? 'bg-amber-500'
+                              : 'bg-indigo-600'
+                      }`}
+                      style={{
+                        width: `${
+                          folderGroup.totalSizeBytes > 0
+                            ? Math.max(6, Math.min(100, folderGroup.quotaUsagePercent || 6))
+                            : 0
+                        }%`
+                      }}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between gap-1 text-[9px] font-mono text-slate-500">
+                    <span>
+                      Drive: {folderGroup.formattedSyncedSizeVi} · Chờ: {folderGroup.formattedPendingSizeVi}
+                    </span>
+                    <span>
+                      {folderGroup.totalSizeBytes > 0
+                        ? `${folderGroup.shareOfChannelPercent}%`
+                        : `Trống ${folderGroup.formattedRemainingQuotaVi}`}
+                    </span>
+                  </div>
+                </div>
+
+                {showDriveDetails && (
+                  <p className="text-[10px] text-slate-500 leading-snug">
+                    {folderGroup.meta.descriptionVi}
+                  </p>
+                )}
+
+                {folderGroup.assets.length > 0 ? (
+                  <div className="space-y-1 pt-0.5">
+                    {folderGroup.assets.map((asset) => {
+                      const isUploadingThis =
+                        busySlotKey === asset.slotKey || asset.driveSyncStatus === 'uploading';
+                      return (
+                        <div
+                          key={asset.id}
+                          data-testid={`drive-folder-file-row-${asset.slotKey}`}
+                          className="rounded border border-slate-200 bg-white p-1 text-[10px] space-y-0.5"
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <span
+                              className="font-mono font-semibold text-slate-900 truncate leading-tight"
+                              title={asset.driveFileName || asset.fileName}
+                            >
+                              📄 {asset.driveFileName || asset.fileName}
+                            </span>
+                            <span
+                              data-testid={`drive-file-status-${asset.slotKey}`}
+                              className={`px-1 py-0.2 rounded text-[9px] font-semibold shrink-0 border ${
+                                asset.driveSyncStatus === 'synced'
+                                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                  : isUploadingThis
+                                    ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                                    : asset.driveSyncStatus === 'failed'
+                                      ? 'bg-rose-50 text-rose-800 border-rose-200'
+                                      : 'bg-amber-50 text-amber-800 border-amber-200'
+                              }`}
+                            >
+                              {asset.driveSyncStatus === 'synced'
+                                ? 'Đã lưu Drive'
+                                : isUploadingThis
+                                  ? 'Đang tải...'
+                                  : asset.driveSyncStatus === 'failed'
+                                    ? 'Lỗi đồng bộ'
+                                    : 'Chờ đồng bộ'}
+                            </span>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-1 text-[9px] text-slate-500">
+                            <span className="truncate" title={`Ô: ${asset.slotKey} · Gốc: ${asset.fileName}`}>
+                              {asset.slotKey} ({(asset.sizeBytes / 1024).toFixed(1)} KB)
+                            </span>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {(asset.kind === 'image' || asset.kind === 'video') && (
+                                <button
+                                  type="button"
+                                  data-testid={`drive-preview-file-btn-${asset.slotKey}`}
+                                  aria-label={`Xem trước ${asset.fileName}`}
+                                  onClick={() => void handleOpenMediaPreviewLightbox(asset)}
+                                  className="text-sky-700 font-semibold hover:underline shrink-0"
+                                >
+                                  Xem trước
+                                </button>
+                              )}
+                              {asset.driveSyncStatus === 'synced' && asset.driveWebViewLink ? (
+                                <a
+                                  href={asset.driveWebViewLink}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  data-testid={`drive-open-file-link-${asset.slotKey}`}
+                                  className="inline-flex items-center gap-0.5 text-indigo-600 font-semibold hover:underline shrink-0"
+                                >
+                                  <span>Mở file</span>
+                                  <ExternalLink className="w-2.5 h-2.5" />
+                                </a>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={isUploadingThis}
+                                  data-testid={`drive-sync-single-btn-${asset.slotKey}`}
+                                  onClick={() => void handleSyncSingleAssetToDrive(asset)}
+                                  className="text-indigo-700 font-semibold hover:underline disabled:opacity-50 shrink-0"
+                                >
+                                  {asset.driveSyncStatus === 'failed' ? 'Thử lại' : 'Lưu lên Drive'}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {asset.driveError && (
+                            <div className="text-[9px] text-rose-700 flex items-center gap-1">
+                              <AlertCircle className="w-2.5 h-2.5 shrink-0" />
+                              <span className="truncate" title={asset.driveError}>
+                                {asset.driveError}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  showDriveDetails && (
+                    <div className="rounded border border-dashed border-slate-200 bg-white/70 p-1 text-center text-[9px] text-slate-400">
+                      Trống ({folderGroup.meta.shortLabelVi})
+                    </div>
+                  )
+                )}
+              </div>
+
+              {folderGroup.folderWebViewLink && (
+                <div className="pt-1 border-t border-slate-200/80 flex justify-end">
+                  <a
+                    href={folderGroup.folderWebViewLink}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-[9px] font-semibold text-indigo-700 hover:underline"
+                  >
+                    <span>Mở thư mục {folderGroup.meta.shortLabelVi}</span>
+                    <ExternalLink className="w-2.5 h-2.5" />
+                  </a>
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      </div>
+      )}
+
+      {/* 1B. THANH PREVIEW ĐỒNG NHẤT TÀI SẢN MEDIA ĐÃ NHẬP (ẢNH · ÂM THANH · VIDEO) HIỂN THỊ TỨC THÌ TẠI MỌI NƠI (6a, 6b, 7b) & BỀN VỮNG QUA RELOAD */}
+      {subTabVis.showUnifiedPreviewSection && previewableMediaAssets.length > 0 && (
+        <div
+          data-testid={`unified-media-preview-strip-${activeAgentId}`}
+          className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-2.5 space-y-2"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+              <h5 className="text-[11px] font-bold uppercase tracking-wider text-emerald-950">
+                Preview Tài sản Media đã nhập ({previewableMediaAssets.length} tệp)
+              </h5>
+              <span
+                data-testid="media-persistence-badge"
+                className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-emerald-100 text-emerald-900 border border-emerald-300"
+              >
+                Đã lưu bền vững (IndexedDB)
+              </span>
+            </div>
+            <span className="text-[10px] text-emerald-800 font-medium hidden sm:inline">
+              Đồng bộ tức thì giữa 6a · 6b · 7b
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+            {previewableMediaAssets.map((asset) => {
+              const pUrl = resolveAssetPreviewUrl(asset);
+              const hierarchyPreview = buildDriveAssetHierarchyPreview({
+                channelName: channel.name,
+                day: item.day,
+                topic: item.topic,
+                kind: asset.kind,
+                slotKey: asset.slotKey,
+                originalFileName: asset.fileName
+              });
+              const targetFolderKey = asset.driveTypeFolderName || hierarchyPreview.typeFolderKey;
+              const targetDriveFileName = asset.driveFileName || hierarchyPreview.driveFileName;
+              const isUploadingCard =
+                busySlotKey === asset.slotKey || asset.driveSyncStatus === 'uploading';
+
+              return (
+                <div
+                  key={asset.id}
+                  data-testid={`unified-preview-card-${asset.slotKey}`}
+                  className="rounded-lg border border-slate-200 bg-white p-2 space-y-1.5 shadow-2xs"
+                >
+                  <div className="flex items-center justify-between gap-1 text-xs">
+                    <span className="inline-flex items-center gap-1 font-bold text-slate-900 truncate">
+                      {asset.kind === 'image' ? (
+                        <ImageIcon className="w-3.5 h-3.5 text-purple-600 shrink-0" />
+                      ) : asset.kind === 'video' ? (
+                        <Film className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                      ) : (
+                        <Volume2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                      )}
+                      <span className="truncate">{asset.slotKey}</span>
+                    </span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <span
+                        data-testid={`unified-preview-drive-badge-${asset.slotKey}`}
+                        className={`px-1.5 py-0.2 rounded text-[9px] font-semibold border ${
+                          asset.driveSyncStatus === 'synced'
+                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                            : isUploadingCard
+                              ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                              : asset.driveSyncStatus === 'failed'
+                                ? 'bg-rose-50 text-rose-800 border-rose-200'
+                                : 'bg-amber-50 text-amber-800 border-amber-200'
+                        }`}
+                      >
+                        {asset.driveSyncStatus === 'synced'
+                          ? 'Đã lưu Drive'
+                          : isUploadingCard
+                            ? 'Đang tải...'
+                            : asset.driveSyncStatus === 'failed'
+                              ? 'Lỗi Drive'
+                              : 'Chờ lưu Drive'}
+                      </span>
+                      <span className="px-1.5 py-0.2 rounded text-[9px] font-semibold bg-slate-100 text-slate-700 border border-slate-200">
+                        {asset.kind === 'image'
+                          ? 'Ảnh'
+                          : asset.kind === 'video'
+                            ? 'Video'
+                            : 'Âm thanh'}
+                      </span>
+                      <button
+                        type="button"
+                        data-testid={`remove-media-asset-${asset.slotKey}`}
+                        aria-label={`Xóa tệp ${asset.fileName} khỏi ô ${asset.slotKey}`}
+                        title="Xóa tệp media khỏi ô này"
+                        onClick={() => void handleRemoveMediaAsset(asset)}
+                        className="p-0.5 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {pUrl ? (
+                    asset.kind === 'image' ? (
+                      <div className="relative rounded-md overflow-hidden bg-slate-900 flex items-center justify-center h-24 group">
+                        <button
+                          type="button"
+                          aria-label={`Phóng to xem trước ảnh ${asset.fileName}`}
+                          onClick={() => void handleOpenMediaPreviewLightbox(asset)}
+                          className="w-full h-full flex items-center justify-center focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                        >
+                          <img
+                            src={pUrl}
+                            alt={asset.fileName}
+                            data-testid={`unified-preview-img-${asset.slotKey}`}
+                            className="max-h-24 w-auto object-contain"
+                          />
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`open-media-preview-btn-${asset.slotKey}`}
+                          aria-label={`Xem lớn ảnh ${asset.fileName}`}
+                          onClick={() => void handleOpenMediaPreviewLightbox(asset)}
+                          className="absolute bottom-1 right-1 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-slate-950/80 hover:bg-indigo-600 text-white text-[9px] font-semibold border border-slate-700 transition-colors"
+                        >
+                          <Maximize2 className="w-2.5 h-2.5" />
+                          <span>Xem lớn</span>
+                        </button>
+                      </div>
+                    ) : asset.kind === 'video' ? (
+                      <div className="relative rounded-md overflow-hidden bg-slate-900">
+                        <video
+                          src={pUrl}
+                          controls
+                          playsInline
+                          preload="metadata"
+                          data-testid={`unified-preview-video-${asset.slotKey}`}
+                          className="w-full max-h-28 object-contain"
+                        />
+                        <button
+                          type="button"
+                          data-testid={`open-media-preview-btn-${asset.slotKey}`}
+                          aria-label={`Xem lớn video ${asset.fileName}`}
+                          onClick={() => void handleOpenMediaPreviewLightbox(asset)}
+                          className="absolute top-1 right-1 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-slate-950/80 hover:bg-indigo-600 text-white text-[9px] font-semibold border border-slate-700 transition-colors"
+                        >
+                          <Maximize2 className="w-2.5 h-2.5" />
+                          <span>Xem lớn</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="pt-0.5">
+                        <audio
+                          src={pUrl}
+                          controls
+                          preload="metadata"
+                          data-testid={`unified-preview-audio-${asset.slotKey}`}
+                          className="w-full h-7"
+                        />
+                      </div>
+                    )
+                  ) : (
+                    <div className="text-[10px] text-slate-500 italic py-1">
+                      Đang khôi phục luồng phát...
+                    </div>
+                  )}
+
+                  <div className="text-[9px] font-mono text-slate-500 bg-slate-50 px-1.5 py-0.5 rounded border border-slate-100 truncate" title={hierarchyPreview.relativePath}>
+                    📁 {targetFolderKey} / {targetDriveFileName}
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 text-[10px] text-slate-600 pt-1 border-t border-slate-100">
+                    <span className="truncate" title={asset.fileName}>
+                      {asset.fileName} ({(asset.sizeBytes / 1024).toFixed(1)} KB)
+                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {asset.driveSyncStatus === 'synced' && asset.driveWebViewLink ? (
+                        <a
+                          href={asset.driveWebViewLink}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-emerald-700 font-semibold hover:underline"
+                        >
+                          Mở trên Drive
+                        </a>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={isUploadingCard}
+                          onClick={() => void handleSyncSingleAssetToDrive(asset)}
+                          className="text-indigo-700 font-semibold hover:underline disabled:opacity-50"
+                        >
+                          {asset.driveSyncStatus === 'failed' ? 'Thử lại Drive' : 'Lưu lên Drive'}
+                        </button>
+                      )}
+                      {(pUrl || (asset.driveFileId && driveConnected)) && (
+                        <button
+                          type="button"
+                          data-testid={`download-media-asset-${asset.slotKey}`}
+                          aria-label={`Tải tệp ${asset.fileName} về máy`}
+                          onClick={() => void handleDownloadMediaAsset(asset)}
+                          className="inline-flex items-center gap-0.5 text-emerald-700 font-semibold hover:underline shrink-0"
+                        >
+                          <Download className="w-2.5 h-2.5" />
+                          <span>Tải về</span>
+                        </button>
+                      )}
+                      {asset.kind === 'image' && activeAgentId === 'image_gen' && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedSlotKey(asset.slotKey)}
+                          className="text-slate-700 font-semibold hover:underline shrink-0"
+                        >
+                          Mở trên Canvas
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* 2. BẢNG PROMPT PACK 1-CLICK & Ô KÉO THẢ TÀI SẢN TỪ GOOGLE AI PRO (GEMINI WEB / FLOW / WHISK) */}
+      {subTabVis.showPromptPackSection && (activeAgentId === 'image_gen' || activeAgentId === 'video_gen') && (
+        <div
+          id="output-field-media_prompt_pack"
+          data-output-field="media_prompt_pack"
+          data-output-card="media_prompt_pack"
+          className="rounded-xl border border-slate-200 bg-white p-2.5 space-y-2 transition-all duration-300"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h5 className="text-[11px] font-bold uppercase tracking-wider text-slate-900 flex items-center gap-1.5">
+                <Layers className="w-3.5 h-3.5 text-indigo-600" />
+                Prompt Pack 1-Click & Nhập File từ Gói Google AI Pro
+              </h5>
+              <p className="text-[10px] text-slate-500">
+                Tự động gắn hậu tố <code className="text-indigo-700">no text, no typography</code>. Sao chép sang Gemini Web / Flow / Whisk rồi chọn tệp vào đúng cảnh.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={isSyncingAllToDrive || driveSyncSummary.totalCount === 0}
+              onClick={() => void handleSyncAllItemAssetsToDrive()}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 disabled:text-slate-500 text-white text-[11px] font-semibold"
+            >
+              {isSyncingAllToDrive ? (
+                <Loader2 className="w-3 h-3 animate-spin" />
+              ) : (
+                <FolderSync className="w-3 h-3" />
+              )}
+              Đồng bộ tất cả lên Google Drive
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+            {promptPack.items
+              .filter((it) =>
+                activeAgentId === 'image_gen' || !allowVideoRender
+                  ? it.kind === 'image'
+                  : true
+              )
+              .map((packItem) => {
+                const matchedAsset = assets.find((a) => a.slotKey === packItem.slotKey);
+                const slotPreviewUrl = resolveAssetPreviewUrl(matchedAsset);
+                const promptToCopy =
+                  packItem.kind === 'video' && packItem.motionPromptEn
+                    ? `${packItem.basePromptEn} | Motion: ${packItem.motionPromptEn}`
+                    : packItem.basePromptEn;
+                const canCallApi =
+                  packItem.kind === 'image' && modeRules.paths.image === 'api';
+
+                return (
+                  <div
+                    key={packItem.slotKey}
+                    data-output-field={packItem.slotKey}
+                    data-output-card={packItem.slotKey}
+                    className={`rounded-lg border p-2 space-y-1.5 transition-colors ${
+                      selectedSlotKey === packItem.slotKey
+                        ? 'border-indigo-500 bg-indigo-50/20'
+                        : 'border-slate-200 bg-slate-50/60'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {packItem.kind === 'image' ? (
+                          <ImageIcon className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                        ) : (
+                          <Film className="w-3.5 h-3.5 text-violet-600 shrink-0" />
+                        )}
+                        <span className="text-xs font-bold text-slate-900 truncate">
+                          {packItem.labelVi}
+                        </span>
+                      </div>
+                      <span className="text-[10px] font-mono text-slate-500 shrink-0">
+                        {packItem.aspectRatio}
+                      </span>
+                    </div>
+
+                    <p
+                      className="text-[10px] text-slate-700 font-mono bg-white px-2 py-1 rounded border border-slate-200 line-clamp-1"
+                      title={promptToCopy}
+                    >
+                      {promptToCopy}
+                    </p>
+
+                    {packItem.overlayTextVi && (
+                      <div className="text-[10px] text-slate-600 flex items-center gap-1 truncate">
+                        <Type className="w-3 h-3 text-slate-400 shrink-0" />
+                        <span>Chữ phủ:</span>
+                        <strong className="text-slate-900 truncate">{packItem.overlayTextVi}</strong>
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-1">
+                      <button
+                        type="button"
+                        data-copy-btn="true"
+                        data-testid={`copy-prompt-${packItem.slotKey}`}
+                        onClick={() => void handleCopyPrompt(packItem.slotKey, promptToCopy)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white border border-slate-300 hover:bg-slate-100 text-[10px] font-semibold text-slate-800 transition-all"
+                      >
+                        <Copy className="w-2.5 h-2.5" />
+                        {copiedKey === packItem.slotKey ? 'Đã chép!' : 'Chép Prompt'}
+                      </button>
+
+                      <label className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-semibold cursor-pointer">
+                        <Upload className="w-2.5 h-2.5" />
+                        <span>Nhập file từ AI Pro</span>
+                        <input
+                          type="file"
+                          data-testid={`file-input-${packItem.slotKey}`}
+                          accept={
+                            packItem.kind === 'image'
+                              ? 'image/png,image/jpeg,image/webp'
+                              : 'video/mp4,video/webm,image/png,image/jpeg'
+                          }
+                          className="hidden"
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            if (f) void handleManualFileSelect(packItem, f);
+                            e.target.value = '';
+                          }}
+                        />
+                      </label>
+
+                      {packItem.kind === 'image' && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedSlotKey(packItem.slotKey)}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 text-white text-[10px] font-semibold"
+                        >
+                          <Type className="w-2.5 h-2.5" />
+                          Chèn chữ TV
+                        </button>
+                      )}
+
+                      {canCallApi && (
+                        <button
+                          type="button"
+                          disabled={busySlotKey === packItem.slotKey}
+                          onClick={() => void handleGenerateImageViaApi(packItem)}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-semibold disabled:opacity-50"
+                        >
+                          {busySlotKey === packItem.slotKey ? (
+                            <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                          ) : (
+                            <Wand2 className="w-2.5 h-2.5" />
+                          )}
+                          Gọi API ($0.034)
+                        </button>
+                      )}
+                    </div>
+
+                    {matchedAsset && (
+                      <div className="pt-1.5 border-t border-slate-200 space-y-1.5">
+                        {/* Preview trực quan ngay tại ô vừa nhập (Ảnh / Video / Âm thanh) */}
+                        {slotPreviewUrl && (
+                          <div className="relative rounded-md overflow-hidden bg-slate-900 flex items-center justify-center p-1">
+                            {matchedAsset.kind === 'image' ? (
+                              <>
+                                <button
+                                  type="button"
+                                  aria-label={`Phóng to ảnh ${matchedAsset.fileName}`}
+                                  onClick={() => void handleOpenMediaPreviewLightbox(matchedAsset)}
+                                  className="w-full flex items-center justify-center"
+                                >
+                                  <img
+                                    src={slotPreviewUrl}
+                                    alt={matchedAsset.fileName}
+                                    data-testid={`slot-preview-image-${packItem.slotKey}`}
+                                    className="max-h-24 w-auto rounded object-contain"
+                                  />
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid={`slot-expand-preview-${packItem.slotKey}`}
+                                  aria-label={`Xem lớn ảnh ${matchedAsset.fileName}`}
+                                  onClick={() => void handleOpenMediaPreviewLightbox(matchedAsset)}
+                                  className="absolute bottom-1.5 right-1.5 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-slate-950/80 hover:bg-indigo-600 text-white text-[9px] font-semibold border border-slate-700"
+                                >
+                                  <Maximize2 className="w-2.5 h-2.5" />
+                                  <span>Xem lớn</span>
+                                </button>
+                              </>
+                            ) : matchedAsset.kind === 'video' ? (
+                              <>
+                                <video
+                                  src={slotPreviewUrl}
+                                  controls
+                                  playsInline
+                                  preload="metadata"
+                                  data-testid={`slot-preview-video-${packItem.slotKey}`}
+                                  className="w-full max-h-28 rounded object-contain"
+                                />
+                                <button
+                                  type="button"
+                                  data-testid={`slot-expand-preview-${packItem.slotKey}`}
+                                  aria-label={`Xem lớn video ${matchedAsset.fileName}`}
+                                  onClick={() => void handleOpenMediaPreviewLightbox(matchedAsset)}
+                                  className="absolute top-1.5 right-1.5 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-slate-950/80 hover:bg-indigo-600 text-white text-[9px] font-semibold border border-slate-700"
+                                >
+                                  <Maximize2 className="w-2.5 h-2.5" />
+                                  <span>Xem lớn</span>
+                                </button>
+                              </>
+                            ) : (
+                              <audio
+                                src={slotPreviewUrl}
+                                controls
+                                preload="metadata"
+                                data-testid={`slot-preview-audio-${packItem.slotKey}`}
+                                className="w-full h-7"
+                              />
+                            )}
+                          </div>
+                        )}
+
+                        <div className="flex items-center justify-between gap-2 text-[10px]">
+                          <span className="inline-flex items-center gap-1 text-emerald-700 font-semibold truncate">
+                            <CheckCircle2 className="w-3 h-3 shrink-0" />
+                            {matchedAsset.fileName} (
+                            {(matchedAsset.sizeBytes / 1024).toFixed(1)} KB)
+                          </span>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {matchedAsset.driveSyncStatus === 'synced' &&
+                            matchedAsset.driveWebViewLink ? (
+                              <a
+                                href={matchedAsset.driveWebViewLink}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="text-indigo-600 font-semibold underline"
+                              >
+                                Mở trên Drive
+                              </a>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => void handleSyncSingleAssetToDrive(matchedAsset)}
+                                className="text-indigo-700 font-semibold underline"
+                              >
+                                Lưu lên Drive
+                              </button>
+                            )}
+                            {matchedAsset.driveFileId && !slotPreviewUrl && (
+                              <button
+                                type="button"
+                                onClick={() => void handlePreviewFromDrive(matchedAsset)}
+                                className="text-slate-600 underline"
+                              >
+                                Tải luồng phát
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+          </div>
+        </div>
+      )}
+
+      {/* 3. STUDIO CANVAS CHÈN CHỮ TIẾNG VIỆT (BE VIETNAM PRO) + SAFE ZONE & BLURRED PAD */}
+      {subTabVis.showCanvasOrTimelineSection && activeAgentId === 'image_gen' && (
+        <div
+          id="output-field-media_canvas_overlay"
+          data-output-field="media_canvas_overlay"
+          data-output-card="media_canvas_overlay"
+          className="rounded-xl border border-slate-200 bg-white p-3 grid grid-cols-1 md:grid-cols-12 gap-3 items-start transition-all duration-300"
+        >
+          <div className="md:col-span-5 flex flex-col items-center bg-slate-900 rounded-xl p-2.5 space-y-1.5">
+            <canvas
+              ref={canvasRef}
+              data-testid="vietnamese-overlay-canvas"
+              className="max-w-full max-h-64 w-auto h-auto rounded-lg shadow-lg border border-slate-700"
+            />
+            <span className="text-[10px] text-slate-300">
+              {SAFE_ZONES[promptPack.aspectRatio]?.labelVi}
+            </span>
+            {selectedImageAsset && resolveAssetPreviewUrl(selectedImageAsset) && (
+              <div className="w-full pt-1.5 border-t border-slate-800 flex items-center justify-between gap-2 text-[10px] text-emerald-300">
+                <span className="truncate">
+                  Đang nạp ảnh gốc: <strong>{selectedImageAsset.fileName}</strong>
+                </span>
+                <img
+                  src={resolveAssetPreviewUrl(selectedImageAsset)!}
+                  alt={selectedImageAsset.fileName}
+                  data-testid="canvas-source-image-thumb"
+                  className="w-7 h-7 rounded object-cover border border-slate-600 shrink-0"
+                />
+              </div>
+            )}
+          </div>
+
+          <div className="md:col-span-7 space-y-2.5">
+            <h5 className="text-xs font-bold uppercase tracking-wider text-slate-900 flex items-center gap-1.5">
+              <Type className="w-4 h-4 text-indigo-600" />
+              Trình kết xuất Chữ Tiếng Việt Chuẩn Dấu (Be Vietnam Pro Canvas)
+            </h5>
+            <p className="text-[11px] text-slate-600">
+              Tách lớp chữ ra khỏi prompt ảnh và kết xuất trực tiếp bằng phông{' '}
+              <strong>Be Vietnam Pro</strong> ngay trên trình duyệt.
+            </p>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  Đang chỉnh ô ảnh:
+                </label>
+                <select
+                  value={selectedSlotKey}
+                  onChange={(e) => setSelectedSlotKey(e.target.value)}
+                  className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg"
+                >
+                  {promptPack.items
+                    .filter((i) => i.kind === 'image')
+                    .map((i) => (
+                      <option key={i.slotKey} value={i.slotKey}>
+                        {i.labelVi}
+                      </option>
+                    ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  Chế độ khớp khung hình (Fit Mode):
+                </label>
+                <select
+                  value={fitMode}
+                  onChange={(e) =>
+                    setFitMode(e.target.value as 'blurred_pad' | 'center_crop')
+                  }
+                  className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg"
+                >
+                  <option value="blurred_pad">
+                    Nền mờ 3-Pass Box Blur (Giữ trọn ảnh gốc · tương thích Safari iOS)
+                  </option>
+                  <option value="center_crop">Cắt lấp đầy tâm (Center Crop)</option>
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                Nội dung chữ tiếng Việt trên ảnh:
+              </label>
+              <textarea
+                rows={2}
+                value={overlayTextVi}
+                onChange={(e) => setOverlayTextVi(e.target.value)}
+                placeholder="Nhập tiêu đề / hook tiếng Việt có dấu..."
+                className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <select
+                  value={textPosition}
+                  onChange={(e) =>
+                    setTextPosition(
+                      e.target.value as 'top_safe' | 'center' | 'bottom_safe'
+                    )
+                  }
+                  className="px-2.5 py-1 text-xs bg-slate-50 border border-slate-300 rounded-lg"
+                >
+                  <option value="top_safe">Vùng an toàn trên (Top Safe)</option>
+                  <option value="center">Chính giữa khung hình</option>
+                  <option value="bottom_safe">Vùng an toàn dưới (né caption TikTok)</option>
+                </select>
+
+                <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    data-testid="safe-zone-guide-checkbox"
+                    checked={showSafeZoneGuide}
+                    onChange={(e) => setShowSafeZoneGuide(e.target.checked)}
+                  />
+                  <span>Hiện đường viền Safe Zone (chỉ xem trước)</span>
+                </label>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  data-testid="bake-canvas-overlay-btn"
+                  disabled={busySlotKey === selectedSlotKey}
+                  onClick={() => void handleBakeVietnameseOverlayToAsset()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-xs font-semibold"
+                >
+                  {busySlotKey === selectedSlotKey ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                  )}
+                  Kết xuất PNG Tiếng Việt & Đưa vào Hàng đợi Drive
+                </button>
+
+                {downloadableCanvasAsset.canDownload && downloadableCanvasAsset.asset && (
+                  <button
+                    type="button"
+                    data-testid="download-baked-canvas-btn"
+                    title={`Tải ảnh PNG đã kết xuất: ${downloadableCanvasAsset.downloadFileName}`}
+                    onClick={() =>
+                      void handleDownloadMediaAsset(
+                        downloadableCanvasAsset.asset!,
+                        downloadableCanvasAsset.downloadFileName
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition-colors"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Tải ảnh về máy (.png)</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 4. BỘ DỰNG TIMELINE ĐA KÊNH + VOICEOVER MASTER CLOCK + XUẤT .SRT & ASSEMBLY_MANIFEST.JSON */}
+      {subTabVis.showCanvasOrTimelineSection && (activeAgentId === 'video_gen' || activeAgentId === 'post_publisher') && (
+        <div
+          id="output-field-media_timeline_previewer"
+          data-output-field="media_timeline_previewer"
+          data-output-card="media_timeline_previewer"
+          className="rounded-xl border border-slate-200 bg-white p-3 space-y-2.5 transition-all duration-300"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h5 className="text-xs font-bold uppercase tracking-wider text-slate-900 flex items-center gap-1.5">
+                  <Volume2 className="w-4 h-4 text-indigo-600" />
+                  Multi-Track Timeline Previewer (Voiceover-as-Master-Clock · Auto-Ducking -14dB)
+                </h5>
+                {!allowVideoRender && (
+                  <span
+                    data-testid="media-studio-no-video-badge"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-300"
+                  >
+                    Không hỗ trợ video
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-slate-600">
+                {allowVideoRender ? (
+                  <>
+                    Tổng thời lượng chuẩn: <strong>{srtAndTimings.totalDurationSec}s</strong> (
+                    {srtAndTimings.segments.length} phân cảnh). Tự động căn khớp phụ đề{' '}
+                    <code>.srt</code> và <code>assembly_manifest.json</code> để dựng hoàn chỉnh trong
+                    CapCut / Premiere hoặc đăng bài.
+                  </>
+                ) : (
+                  <>
+                    Mục lịch này thuộc định dạng <strong>{mediaKind.formatDisplayName}</strong> (Ảnh / Văn bản) nên các nút render video, TTS và xuất phụ đề video bên dưới được vô hiệu hóa (<code>disabled</code>).
+                  </>
+                )}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {modeRules.paths.voice === 'api' && (
+                <button
+                  type="button"
+                  disabled={!allowVideoRender || busySlotKey === 'master_voiceover'}
+                  onClick={() => void handleGenerateVoiceViaApi()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {busySlotKey === 'master_voiceover' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Volume2 className="w-3.5 h-3.5" />
+                  )}
+                  Tạo Giọng đọc TTS API
+                </button>
+              )}
+
+              <label className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold cursor-pointer border border-slate-300">
+                <Upload className="w-3.5 h-3.5" />
+                <span>Nhập Voiceover (.wav/.mp3)</span>
+                <input
+                  type="file"
+                  data-testid="file-input-master_voiceover"
+                  accept="audio/wav,audio/mpeg,audio/mp4,audio/ogg"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) {
+                      void handleManualFileSelect(
+                        {
+                          slotKey: 'master_voiceover',
+                          sceneNumber: null,
+                          kind: 'audio',
+                          labelVi: 'Giọng đọc chính (Master Voiceover)'
+                        },
+                        f
+                      );
+                    }
+                    e.target.value = '';
+                  }}
+                />
+              </label>
+
+              <label className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold cursor-pointer border border-slate-300">
+                <Music className="w-3.5 h-3.5" />
+                <span>Nhập Nhạc nền</span>
+                <input
+                  type="file"
+                  data-testid="file-input-background_music"
+                  accept="audio/wav,audio/mpeg,audio/mp4,audio/ogg"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) {
+                      void handleManualFileSelect(
+                        {
+                          slotKey: 'background_music',
+                          sceneNumber: null,
+                          kind: 'audio',
+                          labelVi: 'Nhạc nền (Background Music)'
+                        },
+                        f
+                      );
+                    }
+                    e.target.value = '';
+                  }}
+                />
+              </label>
+            </div>
+          </div>
+
+          {/* Khu vực Preview trực tiếp Âm thanh vừa nhập (Voiceover & Nhạc nền) với trình phát hiển thị ngay */}
+          {(voiceAsset || musicAsset) && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              {voiceAsset && (
+                <div
+                  data-testid="preview-audio-card-master_voiceover"
+                  className="p-2.5 rounded-lg border border-emerald-200 bg-emerald-50/40 space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-950 truncate">
+                      <Volume2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                      <span className="truncate">Giọng đọc: {voiceAsset.fileName}</span>
+                    </span>
+                    <span className="text-[11px] font-mono text-emerald-800 shrink-0">
+                      {voiceAsset.durationSec ? `${voiceAsset.durationSec}s · ` : ''}
+                      {(voiceAsset.sizeBytes / 1024).toFixed(1)} KB
+                    </span>
+                  </div>
+                  {resolveAssetPreviewUrl(voiceAsset) && (
+                    <audio
+                      ref={voiceAudioRef}
+                      src={resolveAssetPreviewUrl(voiceAsset)!}
+                      controls
+                      preload="metadata"
+                      data-testid="preview-audio-master_voiceover"
+                      className="w-full h-8"
+                    />
+                  )}
+                </div>
+              )}
+
+              {musicAsset && (
+                <div
+                  data-testid="preview-audio-card-background_music"
+                  className="p-2.5 rounded-lg border border-indigo-200 bg-indigo-50/40 space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-indigo-950 truncate">
+                      <Music className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                      <span className="truncate">Nhạc nền: {musicAsset.fileName}</span>
+                    </span>
+                    <span className="text-[11px] font-mono text-indigo-800 shrink-0">
+                      {(musicAsset.sizeBytes / 1024).toFixed(1)} KB
+                    </span>
+                  </div>
+                  {resolveAssetPreviewUrl(musicAsset) && (
+                    <audio
+                      ref={musicAudioRef}
+                      src={resolveAssetPreviewUrl(musicAsset)!}
+                      controls
+                      preload="metadata"
+                      data-testid="preview-audio-background_music"
+                      className="w-full h-8"
+                    />
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Thanh điều khiển phát thử đồng bộ kèm Màn hình Preview Cảnh hiện tại (Video / Ảnh) */}
+          <div className="rounded-lg bg-slate-900 text-white p-3 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={!allowVideoRender}
+                  data-testid="timeline-play-toggle-btn"
+                  onClick={handleToggleTimelinePlay}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-500 hover:bg-indigo-600 disabled:bg-slate-700 disabled:text-slate-400 disabled:cursor-not-allowed text-white text-xs font-bold"
+                >
+                  {isPlayingTimeline ? (
+                    <>
+                      <Square className="w-3.5 h-3.5" />
+                      Dừng ({timelineCursorSec.toFixed(1)}s)
+                    </>
+                  ) : (
+                    <>
+                      <Play className="w-3.5 h-3.5" />
+                      Phát thử Timeline
+                    </>
+                  )}
+                </button>
+                <span className="text-xs text-slate-300">
+                  Cảnh hiện tại:{' '}
+                  <strong
+                    data-testid="timeline-active-scene-label"
+                    className="text-white"
+                  >
+                    Cảnh {activeTimelineSegment?.scene} ({activeTimelineSegment?.startSec}s →{' '}
+                    {activeTimelineSegment?.endSec}s)
+                  </strong>
+                </span>
+              </div>
+
+              <div className="flex items-center gap-2 text-xs text-slate-300">
+                <span>Auto-Ducking Nhạc nền:</span>
+                <input
+                  type="range"
+                  disabled={!allowVideoRender}
+                  min={0.05}
+                  max={0.5}
+                  step={0.02}
+                  value={autoDuckingGain}
+                  onChange={(e) => setAutoDuckingGain(Number(e.target.value))}
+                  className="w-24 disabled:opacity-50"
+                />
+                <span className="font-mono">{Math.round(autoDuckingGain * 100)}%</span>
+              </div>
+            </div>
+
+            {/* Màn hình Preview trực quan của đúng Cảnh đang chọn trên Timeline (Video hoặc Ảnh đã nhập của cảnh đó) */}
+            {activeTimelineMediaAsset && resolveAssetPreviewUrl(activeTimelineMediaAsset) ? (
+              <div
+                data-testid="timeline-active-media-preview"
+                className="rounded-lg bg-slate-950 border border-slate-800 p-2 flex flex-col items-center gap-1.5"
+              >
+                {activeTimelineMediaAsset.kind === 'video' ? (
+                  <video
+                    key={`scene_${activeTimelineSegment?.scene}_${activeTimelineMediaAsset.id}`}
+                    src={resolveAssetPreviewUrl(activeTimelineMediaAsset)!}
+                    controls
+                    playsInline
+                    preload="metadata"
+                    data-testid="timeline-stage-video"
+                    className="max-h-48 w-auto rounded object-contain"
+                  />
+                ) : (
+                  <img
+                    key={`scene_${activeTimelineSegment?.scene}_${activeTimelineMediaAsset.id}`}
+                    src={resolveAssetPreviewUrl(activeTimelineMediaAsset)!}
+                    alt={activeTimelineMediaAsset.fileName}
+                    data-testid="timeline-stage-image"
+                    className="max-h-48 w-auto rounded object-contain"
+                  />
+                )}
+                <div className="flex flex-wrap items-center justify-center gap-2 text-[11px] text-slate-400">
+                  <span data-testid="timeline-stage-asset-meta">
+                    Cảnh {activeTimelineSegment?.scene} · Đang hiển thị tài sản:{' '}
+                    <strong className="text-slate-200">{activeTimelineMediaAsset.fileName}</strong> (
+                    {activeTimelineMediaAsset.slotKey})
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="timeline-expand-preview-btn"
+                    onClick={() => void handleOpenMediaPreviewLightbox(activeTimelineMediaAsset)}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-indigo-600 text-slate-100 text-[10px] font-semibold border border-slate-700"
+                  >
+                    <Maximize2 className="w-3 h-3" />
+                    <span>Phóng to</span>
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div
+                data-testid="timeline-stage-empty-scene"
+                className="rounded-lg bg-slate-950/90 border border-dashed border-slate-700 p-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300"
+              >
+                <span>
+                  <strong>Cảnh {activeTimelineSegment?.scene}</strong> (
+                  {activeTimelineSegment?.startSec}s → {activeTimelineSegment?.endSec}s) chưa có
+                  Video hoặc Ảnh riêng được nhập.
+                </span>
+                {allowVideoRender && activeTimelineSegment && (
+                  <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold cursor-pointer shrink-0">
+                    <Upload className="w-3 h-3" />
+                    <span>Nhập Video/Ảnh cho Cảnh {activeTimelineSegment.scene}</span>
+                    <input
+                      type="file"
+                      data-testid={`timeline-quick-file-input-scene_${activeTimelineSegment.scene}`}
+                      accept="video/mp4,video/webm,image/png,image/jpeg,image/webp"
+                      className="hidden"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (f) {
+                          const scNum = activeTimelineSegment.scene;
+                          const isImg = f.type.startsWith('image/');
+                          void handleManualFileSelect(
+                            {
+                              slotKey: isImg
+                                ? `scene_${scNum}_image`
+                                : `scene_${scNum}_video`,
+                              sceneNumber: scNum,
+                              kind: isImg ? 'image' : 'video',
+                              labelVi: isImg
+                                ? `Cảnh ${scNum} · Ảnh tĩnh (Keyframe)`
+                                : `Cảnh ${scNum} · Video Clip`
+                            },
+                            f
+                          );
+                        }
+                        e.target.value = '';
+                      }}
+                    />
+                  </label>
+                )}
+              </div>
+            )}
+
+            <div
+              data-testid="timeline-active-caption"
+              className="p-2 rounded bg-slate-800/90 border border-slate-700 text-center text-xs font-semibold text-amber-300"
+            >
+              {activeTimelineSegment?.captionVi || item.topic}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+              {srtAndTimings.segments.map((seg) => {
+                const isActive = activeTimelineSegment?.scene === seg.scene;
+                const sceneAsset = resolveSceneMediaAssetForTimeline({
+                  assets,
+                  sceneNumber: seg.scene,
+                  fallbackCoverForScene1: false
+                });
+                return (
+                  <button
+                    key={seg.scene}
+                    type="button"
+                    data-testid={`timeline-scene-btn-${seg.scene}`}
+                    aria-pressed={isActive}
+                    disabled={!allowVideoRender}
+                    onClick={() => handleSelectTimelineScene(seg)}
+                    className={`p-2 rounded text-left text-[11px] border transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
+                      isActive
+                        ? 'bg-indigo-600/40 border-indigo-400 text-white ring-1 ring-indigo-400'
+                        : 'bg-slate-800/60 border-slate-700 text-slate-300 hover:bg-slate-800'
+                    }`}
+                  >
+                    <div className="font-bold flex items-center justify-between gap-1">
+                      <span className="inline-flex items-center gap-1">
+                        <span>Cảnh {seg.scene}</span>
+                        {sceneAsset && (
+                          <span className="px-1 py-0.2 rounded text-[9px] font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                            {sceneAsset.kind === 'video' ? 'Video' : 'Ảnh'}
+                          </span>
+                        )}
+                      </span>
+                      <span className="font-mono text-[10px]">
+                        {seg.startSec}s - {seg.endSec}s
+                      </span>
+                    </div>
+                    <div className="truncate opacity-90 mt-0.5">{seg.captionVi}</div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div
+            id="output-field-media_srt_export"
+            data-output-field="media_srt_export"
+            data-output-card="media_srt_export"
+            className="flex flex-wrap items-center justify-between gap-2 pt-1 rounded-lg transition-all duration-300"
+          >
+            <button
+              type="button"
+              data-copy-btn="true"
+              disabled={!allowVideoRender}
+              data-testid="download-srt-manifest-btn"
+              onClick={() => void handleDownloadSrtAndManifest(false)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 disabled:opacity-50 disabled:cursor-not-allowed border border-slate-300 text-slate-900 text-xs font-semibold transition-all"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Tải .SRT (UTF-8) + assembly_manifest.json
+            </button>
+
+            <button
+              type="button"
+              disabled={!allowVideoRender}
+              data-testid="sync-package-drive-btn"
+              onClick={() => void handleDownloadSrtAndManifest(true)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold"
+            >
+              <CloudUpload className="w-3.5 h-3.5" />
+              Đóng gói & Lưu Trọn Bộ lên Google Drive (2TB)
+            </button>
+          </div>
+        </div>
+      )}
+      <MediaPreviewLightboxModal
+        isOpen={Boolean(lightboxNav.activeAsset)}
+        items={lightboxItems}
+        activeAsset={lightboxNav.activeAsset}
+        activeIndex={lightboxNav.activeIndex}
+        prevAsset={lightboxNav.prevAsset}
+        nextAsset={lightboxNav.nextAsset}
+        resolvePreviewUrl={resolveAssetPreviewUrl}
+        isLoadingPreview={isLoadingLightboxPreview}
+        previewError={lightboxPreviewError}
+        onSelectAsset={(target) => void handleOpenMediaPreviewLightbox(target)}
+        onClose={() => {
+          setLightboxAssetId(null);
+          setLightboxPreviewError(null);
+        }}
+        onDownloadAsset={(target) => void handleDownloadMediaAsset(target)}
+      />
+    </div>
+  );
+};

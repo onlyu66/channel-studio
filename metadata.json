@@ -1,0 +1,6 @@
+{
+  "name": "Channel Studio",
+  "description": "Hệ thống 12 agent AI giúp xây dựng, vận hành, tạo hình ảnh, video-âm thanh, xuất bản bài đăng và chuyển đổi đa kênh nội dung tích hợp Google AI Pro & Google Drive.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

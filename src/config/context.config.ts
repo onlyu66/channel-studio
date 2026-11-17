@@ -1,0 +1,230 @@
+import { AgentId } from '../types/domain';
+
+/**
+ * Cấu hình chiếu ngữ cảnh (Context Projection - Mục 2).
+ * Có thể chỉnh sửa để điều chỉnh các trường được phép gửi đi cho từng Agent.
+ *
+ * Lưu ý kiểm tra mâu thuẫn với systemInstruction:
+ * - Packaging Agent: systemInstruction nhắc tới "phù hợp với cơ chế phân phối của nền tảng của kênh",
+ *   nên bên cạnh {hookGuidelines, restrictions, ctaMechanisms}, ta giữ thêm trường `distribution` trong platformFields.
+ * - Production Agent: systemInstruction nhắc tới "khớp với spec định dạng trong hồ sơ nền tảng của kênh",
+ *   đã được truyền đầy đủ qua format của mục (id, name, spec) trong <task>.
+ */
+
+export interface AgentContextProjectionRule {
+  channelFields: string[] | 'all_non_empty' | 'none';
+  platformFields: string[] | 'all_except_meta';
+  upstreamProjections: Partial<Record<AgentId, {
+    coreFields?: string[];
+    platformFields?: string[];
+    nestedPick?: Record<string, string[]>;
+  }>>;
+  maxWinningItems: number;
+  taskFieldsDescription: string[];
+}
+
+export const CONTEXT_PROJECTION_CONFIG: Record<AgentId, AgentContextProjectionRule> = {
+  research: {
+    channelFields: ['niche', 'audience', 'competitors', 'contentLanguage', 'goals90d'],
+    platformFields: ['name', 'formats', 'distribution'],
+    upstreamProjections: {},
+    maxWinningItems: 0,
+    taskFieldsDescription: ['notes']
+  },
+  strategy: {
+    channelFields: 'all_non_empty',
+    // Trừ icon, channelTypes, lastCheckedAt, sources, needsVerification
+    platformFields: 'all_except_meta',
+    upstreamProjections: {
+      research: {
+        coreFields: ['niche_summary', 'audience_pain_points', 'content_angles'],
+        platformFields: ['competitors'],
+        nestedPick: {
+          content_angles: ['title', 'why_it_works'],
+          competitors: ['name', 'gap']
+        }
+      }
+    },
+    maxWinningItems: 0,
+    taskFieldsDescription: ['notes']
+  },
+  planner: {
+    channelFields: ['resources', 'goals90d', 'monetization'],
+    platformFields: ['formats'],
+    upstreamProjections: {
+      strategy: {
+        coreFields: ['pillars'],
+        platformFields: ['format_mix', 'roadmap'],
+        nestedPick: {
+          roadmap: ['goal']
+        }
+      },
+      research: {
+        coreFields: ['content_angles'],
+        platformFields: [],
+        nestedPick: {
+          content_angles: ['title', 'suggested_format_id']
+        }
+      }
+    },
+    maxWinningItems: 0,
+    taskFieldsDescription: ['notes']
+  },
+  script: {
+    channelFields: 'none',
+    platformFields: ['hookGuidelines', 'ctaMechanisms', 'restrictions'],
+    upstreamProjections: {
+      strategy: {
+        coreFields: ['positioning', 'tone_guide', 'audience_persona'],
+        platformFields: []
+      }
+    },
+    maxWinningItems: 3,
+    taskFieldsDescription: ['calendar_item', 'idea', 'pillar_detail', 'format_detail', 'notes']
+  },
+  packaging: {
+    channelFields: 'none',
+    // Giữ thêm `distribution` vì systemInstruction của packaging yêu cầu "phù hợp với cơ chế phân phối của nền tảng"
+    platformFields: ['hookGuidelines', 'restrictions', 'ctaMechanisms', 'distribution'],
+    upstreamProjections: {
+      script: {
+        coreFields: ['key_message'],
+        platformFields: ['script', 'hooks']
+      },
+      strategy: {
+        coreFields: ['tone_guide', 'positioning'],
+        platformFields: []
+      }
+    },
+    maxWinningItems: 0,
+    taskFieldsDescription: ['format_detail', 'notes']
+  },
+  production: {
+    channelFields: ['resources'],
+    platformFields: ['restrictions'],
+    upstreamProjections: {
+      script: {
+        coreFields: [],
+        platformFields: ['script', 'on_screen_captions']
+      },
+      packaging: {
+        coreFields: [],
+        platformFields: ['cover_text']
+      }
+    },
+    maxWinningItems: 0,
+    taskFieldsDescription: ['format_detail', 'notes']
+  },
+  image_gen: {
+    channelFields: ['niche', 'tone', 'contentLanguage'],
+    platformFields: ['formats', 'restrictions'],
+    upstreamProjections: {
+      strategy: {
+        coreFields: ['positioning', 'tone_guide'],
+        platformFields: []
+      },
+      script: {
+        coreFields: ['key_message', 'story_beats'],
+        platformFields: ['on_screen_captions', 'format_id']
+      },
+      packaging: {
+        coreFields: [],
+        platformFields: ['cover_text']
+      },
+      production: {
+        coreFields: [],
+        platformFields: ['shot_list', 'on_screen_text', 'aspect_ratio_and_length']
+      }
+    },
+    maxWinningItems: 0,
+    taskFieldsDescription: ['calendar_item', 'format_detail', 'safe_zone_spec', 'notes']
+  },
+  video_gen: {
+    channelFields: ['tone', 'contentLanguage', 'resources'],
+    platformFields: ['formats', 'restrictions'],
+    upstreamProjections: {
+      script: {
+        coreFields: ['key_message'],
+        platformFields: ['script', 'on_screen_captions']
+      },
+      production: {
+        coreFields: [],
+        platformFields: ['shot_list', 'aspect_ratio_and_length', 'music_notes']
+      },
+      image_gen: {
+        coreFields: ['visual_style_guide'],
+        platformFields: ['scene_images']
+      }
+    },
+    maxWinningItems: 0,
+    taskFieldsDescription: ['calendar_item', 'format_detail', 'production_mode', 'notes']
+  },
+  qa: {
+    channelFields: 'none',
+    platformFields: ['restrictions', 'hookGuidelines'],
+    upstreamProjections: {
+      strategy: {
+        coreFields: ['positioning', 'tone_guide'],
+        platformFields: []
+      },
+      image_gen: {
+        coreFields: ['visual_style_guide'],
+        platformFields: ['cover_image', 'scene_images']
+      },
+      video_gen: {
+        coreFields: ['pacing_plan'],
+        platformFields: ['voiceover', 'scene_clips', 'assembly_notes']
+      }
+    },
+    maxWinningItems: 0,
+    taskFieldsDescription: ['review_package', 'pillar_detail', 'format_detail', 'notes']
+  },
+  post_publisher: {
+    channelFields: ['niche', 'tone', 'contentLanguage', 'monetization'],
+    platformFields: ['name', 'hookGuidelines', 'ctaMechanisms', 'restrictions', 'distribution'],
+    upstreamProjections: {
+      script: {
+        coreFields: ['key_message'],
+        platformFields: ['hooks', 'script']
+      },
+      packaging: {
+        coreFields: [],
+        platformFields: [
+          'caption_options',
+          'cover_text',
+          'hashtags_or_keywords',
+          'pinned_or_first_comment',
+          'discussion_question'
+        ]
+      },
+      qa: {
+        coreFields: [],
+        platformFields: ['pass', 'scores', 'issues']
+      }
+    },
+    maxWinningItems: 0,
+    taskFieldsDescription: ['calendar_item', 'format_detail', 'platform_policy_spec', 'notes']
+  },
+  analytics: {
+    channelFields: ['scaleConditions'],
+    platformFields: ['keyMetrics'],
+    upstreamProjections: {
+      strategy: {
+        coreFields: [],
+        platformFields: ['roadmap'],
+        nestedPick: {
+          roadmap: ['kpis']
+        }
+      }
+    },
+    maxWinningItems: 3,
+    taskFieldsDescription: ['current_period_metrics', 'previous_period_metrics', 'notes']
+  },
+  adapter: {
+    channelFields: 'all_non_empty',
+    platformFields: 'all_except_meta',
+    upstreamProjections: {},
+    maxWinningItems: 3,
+    taskFieldsDescription: ['targetPlatformId', 'targetPlatformName', 'calendar_item', 'notes']
+  }
+};

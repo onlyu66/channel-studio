@@ -1,0 +1,4569 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  ArrowRight,
+  BarChart3,
+  BookMarked,
+  Calendar,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
+  Code,
+  Copy,
+  Download,
+  ExternalLink,
+  Eye,
+  Film,
+  Filter,
+  GripVertical,
+  History,
+  Lock,
+  Maximize2,
+  Minimize2,
+  Play,
+  Plus,
+  RefreshCw,
+  Repeat,
+  Sparkles,
+  Trash2,
+  X
+} from 'lucide-react';
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Cell,
+  ComposedChart,
+  Legend,
+  Line,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis
+} from 'recharts';
+import { DEFAULT_AGENTS_CONFIG } from '../config/agents.config';
+import {
+  AgentId,
+  AgentOutput,
+  CalendarItem,
+  CalendarItemStatus,
+  Channel,
+  MetricEntry,
+  PlatformProfile,
+  WinningItem
+} from '../types/domain';
+import {
+  buildAgentContextXml,
+  buildCalendarItemsCsvContent,
+  buildCalendarItemSearchOptions,
+  buildDayIdeaSuggestionTaskPrompt,
+  buildGoalFulfillmentChartData,
+  buildPlatformSearchOptions,
+  buildPostStatusChartData,
+  CalendarItemOriginKind,
+  canRunAgentStep,
+  classifyCalendarItemFormatMediaRequirement,
+  computeCalendarPaginationState,
+  computeDrawerNavigationState,
+  computeDrawerTransitionClasses,
+  DayIdeaSuggestion,
+  deduplicateChannelCalendarItems,
+  detectCalendarItemConflicts,
+  DRAWER_TRANSITION_DURATION_MS,
+  DrawerStepSubViewMode,
+  extractSuggestedDayIdeasFromPlannerResult,
+  findEmptyCalendarDays,
+  formatDateTimeVN,
+  formatDateVN,
+  getLatestApprovedOutputForAgent,
+  getLatestOutputForAgent,
+  getTodayDateIdVN,
+  inspectAgentOutputVideoSupport,
+  reconcileCalendarItemsWithPlannerOutput,
+  reorderCalendarItemsByDragDrop,
+  resolveCalendarItemOriginMeta,
+  resolveItemContentMediaKind,
+  shouldSuggestQaDeepSearch
+} from '../utils/contextBuilder';
+import { useDebouncedSearch } from '../hooks/useDebounce';
+import { AsyncAutocomplete } from './AsyncAutocomplete';
+import { UniversalOutputViewer } from './UniversalOutputViewer';
+import { AgentOutputUsageGuide } from './AgentOutputUsageGuide';
+import { MediaStudioWorkspace } from './MediaStudioWorkspace';
+import { ChannelDriveStructureBanner } from './ChannelDriveStructureBanner';
+import { fetchWithFirebaseAuth } from '../firebase';
+import { hasValidDriveToken } from '../services/googleDriveService';
+import { reconcileChannelDriveAssets } from '../services/driveUploadQueue';
+
+const ITEM_PIPELINE_AGENTS: AgentId[] = [
+  'script',
+  'packaging',
+  'production',
+  'image_gen',
+  'video_gen',
+  'qa',
+  'post_publisher'
+];
+
+const EMPTY_AGENT_OUTPUTS: AgentOutput[] = [];
+
+const CALENDAR_STATUS_LABELS: Record<CalendarItemStatus, string> = {
+  idea: 'Ý tưởng (Idea)',
+  in_progress: 'Đang sản xuất',
+  ready: 'Sẵn sàng đăng',
+  published: 'Đã đăng'
+};
+
+function getAgentStatusMeta(status?: AgentOutput['status'], isRunning?: boolean): {
+  label: string;
+  colorClass: string;
+} {
+  if (isRunning) {
+    return { label: 'Đang chạy...', colorClass: 'text-blue-700 font-semibold' };
+  }
+  switch (status) {
+    case 'approved':
+      return { label: 'Đã duyệt', colorClass: 'text-emerald-700 font-semibold' };
+    case 'awaiting_approval':
+      return { label: 'Chờ duyệt', colorClass: 'text-amber-700 font-semibold' };
+    case 'stale':
+      return { label: 'Có thể lỗi thời (Stale)', colorClass: 'text-orange-700 font-semibold' };
+    case 'draft':
+      return { label: 'Bản nháp', colorClass: 'text-slate-600' };
+    default:
+      return { label: 'Chưa chạy', colorClass: 'text-slate-500' };
+  }
+}
+
+export interface CalendarAndProductionViewProps {
+  channel?: Channel;
+  platformProfile?: PlatformProfile;
+  items: CalendarItem[];
+  outputs: AgentOutput[];
+  winning: WinningItem[];
+  runningAgents: Record<string, boolean>;
+  agentErrors: Record<string, { message: string; retryable: boolean } | null>;
+  onSaveCalendarItem: (item: CalendarItem) => Promise<void>;
+  onDeleteCalendarItem: (itemId: string) => Promise<void>;
+  onSyncPlannerToCalendar: (plannerOutput: AgentOutput) => Promise<void>;
+  onRebuildPipelineState?: () => Promise<void>;
+  onSuggestDayIdeas?: (day: number) => Promise<DayIdeaSuggestion[]>;
+  onRunItemAgent: (
+    item: CalendarItem,
+    agentId: AgentId,
+    notes: string,
+    options?: { forceSearch?: boolean }
+  ) => Promise<void>;
+  onCancelAgent?: (agentId: AgentId, itemId?: string | null) => void;
+  onApproveOutput: (output: AgentOutput) => Promise<void>;
+  onSaveWinningItem: (win: WinningItem) => Promise<void>;
+  onNavigateTab: (tab: string) => void;
+}
+
+export function CalendarAndProductionView({
+  channel,
+  platformProfile,
+  items,
+  outputs,
+  winning,
+  runningAgents,
+  agentErrors,
+  onSaveCalendarItem,
+  onDeleteCalendarItem,
+  onSyncPlannerToCalendar,
+  onRebuildPipelineState,
+  onSuggestDayIdeas,
+  onRunItemAgent,
+  onCancelAgent,
+  onApproveOutput,
+  onSaveWinningItem,
+  onNavigateTab
+}: CalendarAndProductionViewProps) {
+  const [statusFilter, setStatusFilter] = useState<'all' | CalendarItemStatus>('all');
+  const [originFilter, setOriginFilter] = useState<'all' | CalendarItemOriginKind>('all');
+  const [showOnlyConflicts, setShowOnlyConflicts] = useState(false);
+  const {
+    inputValue: searchQuery,
+    debouncedQuery: debouncedSearchQuery,
+    setInputValue: setSearchQuery,
+    handleSearchKeyDown: handleCalendarSearchKeyDown
+  } = useDebouncedSearch('');
+  const drawerPersistenceKey = `channel_studio_calendar_drawer_state_v1_${channel?.id || 'default'}`;
+  const initialDrawerPrefs = useMemo(() => {
+    try {
+      const raw = window.localStorage.getItem(drawerPersistenceKey);
+      if (!raw) return null;
+      return JSON.parse(raw) as {
+        selectedItemId?: string | null;
+        activeProductionStep?:
+          | 'all'
+          | 'script'
+          | 'packaging'
+          | 'production'
+          | 'image_gen'
+          | 'video_gen'
+          | 'qa'
+          | 'post_publisher';
+        isDrawerOpen?: boolean;
+      };
+    } catch {
+      return null;
+    }
+  }, [drawerPersistenceKey]);
+
+  const [selectedItemId, setSelectedItemId] = useState<string | null>(
+    () => initialDrawerPrefs?.selectedItemId ?? null
+  );
+  const [showAddForm, setShowAddForm] = useState(false);
+
+  // Form thêm mục lịch thủ công
+  const [newDay, setNewDay] = useState<number>(1);
+  const [newTopic, setNewTopic] = useState('');
+  const [newPillar, setNewPillar] = useState('Giáo dục & Giải pháp thực tế');
+  const [newGoal, setNewGoal] = useState<'tiếp cận' | 'giữ chân' | 'chuyển đổi'>('tiếp cận');
+  const [newFormatId, setNewFormatId] = useState('');
+
+  // State cho Xưởng sản xuất từng mục lịch (Phase B)
+  const [selectedVersionMap, setSelectedVersionMap] = useState<Record<string, number>>({});
+  const runningBaseVersionRef = useRef<Record<string, number>>({});
+  const prevLatestVersionRef = useRef<Record<string, number>>({});
+  const [redoNotesMap, setRedoNotesMap] = useState<Record<string, string>>({});
+  const [showRedoInputMap, setShowRedoInputMap] = useState<Record<string, boolean>>({});
+  const [showJsonMap, setShowJsonMap] = useState<Record<string, boolean>>({});
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [contextModalData, setContextModalData] = useState<{
+    title: string;
+    contextXml: string;
+  } | null>(null);
+  const [winSavedBanner, setWinSavedBanner] = useState<string | null>(null);
+  const [syncingFromPlanner, setSyncingFromPlanner] = useState(false);
+  const [rebuildingCalendarState, setRebuildingCalendarState] = useState(false);
+
+  // State quản lý ngày chưa có mục lịch & gợi ý 3 tiêu đề từ Planner Agent
+  const [deletedDaysMap, setDeletedDaysMap] = useState<Record<string, boolean>>({});
+  const [selectedEmptyDay, setSelectedEmptyDay] = useState<number>(1);
+  const [suggestingDay, setSuggestingDay] = useState<number | null>(null);
+  const [activeSuggestionDay, setActiveSuggestionDay] = useState<number | null>(null);
+  const [daySuggestionsMap, setDaySuggestionsMap] = useState<Record<number, DayIdeaSuggestion[]>>(
+    {}
+  );
+  const [daySuggestionError, setDaySuggestionError] = useState<{
+    day: number;
+    message: string;
+  } | null>(null);
+
+  // State cho Kéo & Thả (Drag-and-Drop) đổi thứ tự hoặc ngày xuất bản của mục lịch
+  const [draggedItemId, setDraggedItemId] = useState<string | null>(null);
+  const [dragOverItemId, setDragOverItemId] = useState<string | null>(null);
+  const [dragOverDay, setDragOverDay] = useState<number | null>(null);
+  const [showDndDayGrid, setShowDndDayGrid] = useState<boolean>(false);
+
+  // State tối ưu không gian hiển thị (Lọc theo Tuần, Ẩn/Hiện dòng ngày trống, Tab từng bước trong Xưởng sản xuất, Phân trang, Popover & Right Drawer)
+  const [weekFilter, setWeekFilter] = useState<'all' | 'w1' | 'w2' | 'w3' | 'w4'>('all');
+  const [showEmptyDayRows, setShowEmptyDayRows] = useState<boolean>(false);
+  const [activeProductionStep, setActiveProductionStep] = useState<
+    | 'all'
+    | 'script'
+    | 'packaging'
+    | 'production'
+    | 'image_gen'
+    | 'video_gen'
+    | 'qa'
+    | 'post_publisher'
+  >(() => initialDrawerPrefs?.activeProductionStep || 'script');
+  const [pageSize, setPageSize] = useState<7 | 10 | 30>(10);
+  const [currentPage, setCurrentPage] = useState<number>(1);
+  const [showSourceFilterPopover, setShowSourceFilterPopover] = useState<boolean>(false);
+  const [showEmptyDayPopover, setShowEmptyDayPopover] = useState<boolean>(false);
+  const [isDrawerOpen, setIsDrawerOpen] = useState<boolean>(
+    () => Boolean(initialDrawerPrefs?.isDrawerOpen && initialDrawerPrefs?.selectedItemId)
+  );
+  const [isDrawerEntered, setIsDrawerEntered] = useState<boolean>(
+    () => Boolean(initialDrawerPrefs?.isDrawerOpen && initialDrawerPrefs?.selectedItemId)
+  );
+  const [isDrawerExpanded, setIsDrawerExpanded] = useState<boolean>(false);
+  const drawerCloseTimerRef = useRef<number | null>(null);
+  const drawerOpenRafRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        drawerPersistenceKey,
+        JSON.stringify({
+          selectedItemId,
+          activeProductionStep,
+          isDrawerOpen
+        })
+      );
+    } catch {
+      // ignore
+    }
+  }, [drawerPersistenceKey, selectedItemId, activeProductionStep, isDrawerOpen]);
+
+  const openProductionDrawerForItem = (itemId: string) => {
+    if (drawerCloseTimerRef.current !== null) {
+      window.clearTimeout(drawerCloseTimerRef.current);
+      drawerCloseTimerRef.current = null;
+    }
+    if (drawerOpenRafRef.current !== null) {
+      window.cancelAnimationFrame(drawerOpenRafRef.current);
+      drawerOpenRafRef.current = null;
+    }
+    setSelectedItemId(itemId);
+    if (!isDrawerOpen) {
+      setIsDrawerEntered(false);
+      setIsDrawerOpen(true);
+      drawerOpenRafRef.current = window.requestAnimationFrame(() => {
+        drawerOpenRafRef.current = window.requestAnimationFrame(() => {
+          setIsDrawerEntered(true);
+          drawerOpenRafRef.current = null;
+        });
+      });
+    } else {
+      setIsDrawerEntered(true);
+    }
+  };
+
+  const closeProductionDrawer = () => {
+    if (drawerOpenRafRef.current !== null) {
+      window.cancelAnimationFrame(drawerOpenRafRef.current);
+      drawerOpenRafRef.current = null;
+    }
+    setIsDrawerEntered(false);
+    if (drawerCloseTimerRef.current !== null) {
+      window.clearTimeout(drawerCloseTimerRef.current);
+    }
+    drawerCloseTimerRef.current = window.setTimeout(() => {
+      setIsDrawerOpen(false);
+      drawerCloseTimerRef.current = null;
+    }, DRAWER_TRANSITION_DURATION_MS);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (drawerCloseTimerRef.current !== null) {
+        window.clearTimeout(drawerCloseTimerRef.current);
+      }
+      if (drawerOpenRafRef.current !== null) {
+        window.cancelAnimationFrame(drawerOpenRafRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isDrawerOpen || !isDrawerEntered) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !contextModalData) {
+        closeProductionDrawer();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isDrawerOpen, isDrawerEntered, contextModalData]);
+
+  const [stepViewModeMap, setStepViewModeMap] = useState<Record<string, DrawerStepSubViewMode>>({});
+  const channelIdSafe = channel?.id || '';
+  const channelOutputsMemo = useMemo(
+    () => (channelIdSafe ? outputs.filter((o) => o.channelId === channelIdSafe) : EMPTY_AGENT_OUTPUTS),
+    [outputs, channelIdSafe]
+  );
+  const itemOutputsByIdMap = useMemo(() => {
+    const map = new Map<string, AgentOutput[]>();
+    for (const out of channelOutputsMemo) {
+      if (!out.itemId) continue;
+      const arr = map.get(out.itemId);
+      if (arr) {
+        arr.push(out);
+      } else {
+        map.set(out.itemId, [out]);
+      }
+    }
+    return map;
+  }, [channelOutputsMemo]);
+
+  if (!channel || !platformProfile) {
+    return (
+      <div className="bg-white border border-slate-200 rounded-xl p-8 text-center">
+        <p className="text-sm text-slate-600">
+          Vui lòng chọn hoặc tạo một kênh trước khi quản lý Lịch nội dung.
+        </p>
+      </div>
+    );
+  }
+
+  const channelOutputs = channelOutputsMemo;
+  const channelLevelOutputs = channelOutputs.filter((o) => (o.itemId ?? null) === null);
+  const plannerLatest = getLatestOutputForAgent(channelLevelOutputs, 'planner', null);
+  const plannerApproved = getLatestApprovedOutputForAgent(channelLevelOutputs, 'planner', null);
+  const activePlanner = plannerApproved || plannerLatest;
+  const strategyApproved = getLatestApprovedOutputForAgent(channelLevelOutputs, 'strategy', null);
+
+  const rawChannelItems = items.filter((i) => i.channelId === channel.id);
+  const reconciledAllItems = reconcileCalendarItemsWithPlannerOutput({
+    existingItems: rawChannelItems,
+    plannerOutput: activePlanner,
+    ownerId: channel.ownerId,
+    channelId: channel.id,
+    defaultFormatId: platformProfile.formats[0]?.id || 'standard',
+    availableFormatIds: platformProfile.formats.map((f) => f.id)
+  }).items;
+
+  // Nếu người dùng vừa chủ động xóa một mục lịch của ngày d (và chưa tạo lại mục mới trong rawChannelItems), giữ ngày d ở trạng thái trống
+  const channelItems = reconciledAllItems
+    .filter((item) => {
+      const deletedKey = `${channel.id}:${item.day}`;
+      if (!deletedDaysMap[deletedKey]) return true;
+      return rawChannelItems.some((raw) => raw.id === item.id && raw.day === item.day);
+    })
+    .sort(
+      (a, b) => a.day - b.day || String(a.createdAt || '').localeCompare(String(b.createdAt || ''))
+    );
+
+  // Tìm các ngày trong chu kỳ 1..30 hiện chưa có mục lịch
+  const emptyDaysIn30 = findEmptyCalendarDays(channelItems, 30);
+  const maxExistingDay = channelItems.reduce((m, i) => Math.max(m, i.day), 0);
+  const nextUnscheduledDay =
+    emptyDaysIn30[0] || Math.min(365, Math.max(31, maxExistingDay + 1));
+  const candidateEmptyDays =
+    emptyDaysIn30.length > 0 ? emptyDaysIn30 : [nextUnscheduledDay];
+  const effectiveEmptyDay = candidateEmptyDays.includes(selectedEmptyDay)
+    ? selectedEmptyDay
+    : candidateEmptyDays[0];
+
+  // Ánh xạ ngày -> { ideaId, coreIdea } từ kết quả Planner đang áp dụng để hiển thị khớp 100% với bảng Planner Agent
+  const plannerDayMetaMap = new Map<number, { ideaId: string; coreIdea: string }>();
+  if (activePlanner?.result) {
+    const coreObj = (activePlanner.result.core || {}) as Record<string, unknown>;
+    const platformObj = (activePlanner.result.platform || {}) as Record<string, unknown>;
+    const ideasRaw = Array.isArray(coreObj.ideas) ? coreObj.ideas : [];
+    const calendarRaw = Array.isArray(platformObj.calendar) ? platformObj.calendar : [];
+
+    const exactIdeaMap = new Map<string, string>();
+    const numericIdeaMap = new Map<string, string>();
+    ideasRaw.forEach((raw, idx) => {
+      if (raw && typeof raw === 'object') {
+        const obj = raw as Record<string, unknown>;
+        const rawId = String(obj.id || `idea_${idx + 1}`).trim();
+        const ideaText = String(obj.idea || obj.topic || obj.title || '').trim();
+        exactIdeaMap.set(rawId.toLowerCase(), ideaText);
+        const numMatches = rawId.match(/\d+/g);
+        if (numMatches && numMatches.length > 0) {
+          numericIdeaMap.set(String(Number(numMatches[numMatches.length - 1])), ideaText);
+        }
+        if (!numericIdeaMap.has(String(idx + 1))) {
+          numericIdeaMap.set(String(idx + 1), ideaText);
+        }
+      }
+    });
+
+    calendarRaw.forEach((raw, idx) => {
+      if (raw && typeof raw === 'object') {
+        const obj = raw as Record<string, unknown>;
+        const dayNum = Number(obj.day) || idx + 1;
+        const day = Math.max(1, Math.min(30, dayNum));
+        const ideaId = String(obj.idea_id || obj.ideaId || `idea_${day}`).trim();
+        const numMatches = ideaId.match(/\d+/g);
+        const numKey =
+          numMatches && numMatches.length > 0
+            ? String(Number(numMatches[numMatches.length - 1]))
+            : '';
+        const coreIdea =
+          exactIdeaMap.get(ideaId.toLowerCase()) ||
+          (numKey ? numericIdeaMap.get(numKey) : undefined) ||
+          numericIdeaMap.get(String(day)) ||
+          '';
+        plannerDayMetaMap.set(day, { ideaId, coreIdea });
+      }
+    });
+  }
+
+  const resolvePlannerMetaForItem = (item: CalendarItem) => {
+    const origMatch = String(item.id || '').match(
+      new RegExp(`^item_${channel.id}_d(\\d+)(?:_|$)`)
+    );
+    if (origMatch) {
+      const origDay = Number(origMatch[1]);
+      const byOrig = plannerDayMetaMap.get(origDay);
+      if (byOrig) return byOrig;
+    }
+    return plannerDayMetaMap.get(item.day);
+  };
+
+  const plannerOriginCount = channelItems.filter(
+    (i) => resolveCalendarItemOriginMeta(i).kind === 'planner'
+  ).length;
+  const manualOriginCount = channelItems.filter(
+    (i) => resolveCalendarItemOriginMeta(i).kind === 'manual'
+  ).length;
+  const adapterOriginCount = channelItems.filter(
+    (i) => resolveCalendarItemOriginMeta(i).kind === 'adapter'
+  ).length;
+
+  const conflictMap = detectCalendarItemConflicts(channelItems);
+  const totalConflictItemsCount = conflictMap.size;
+
+  const filteredItems = channelItems.filter((item) => {
+    const originMeta = resolveCalendarItemOriginMeta(item);
+    const conflictWarning = conflictMap.get(item.id);
+    if (statusFilter !== 'all' && item.status !== statusFilter) return false;
+    if (originFilter !== 'all' && originMeta.kind !== originFilter) return false;
+    if (showOnlyConflicts && !conflictWarning) return false;
+    if (weekFilter === 'w1' && (item.day < 1 || item.day > 7)) return false;
+    if (weekFilter === 'w2' && (item.day < 8 || item.day > 14)) return false;
+    if (weekFilter === 'w3' && (item.day < 15 || item.day > 21)) return false;
+    if (weekFilter === 'w4' && item.day < 22) return false;
+    if (debouncedSearchQuery.trim()) {
+      const q = debouncedSearchQuery.trim().toLowerCase();
+      const dayMeta = originMeta.kind === 'planner' ? plannerDayMetaMap.get(item.day) : undefined;
+      return (
+        item.topic.toLowerCase().includes(q) ||
+        item.pillar.toLowerCase().includes(q) ||
+        item.goal.toLowerCase().includes(q) ||
+        originMeta.label.toLowerCase().includes(q) ||
+        Boolean(conflictWarning && conflictWarning.tooltipText.toLowerCase().includes(q)) ||
+        Boolean(dayMeta?.coreIdea && dayMeta.coreIdea.toLowerCase().includes(q)) ||
+        Boolean(dayMeta?.ideaId && dayMeta.ideaId.toLowerCase().includes(q))
+      );
+    }
+    return true;
+  });
+
+  const { totalPages, safeCurrentPage, paginatedItems } = computeCalendarPaginationState({
+    items: filteredItems,
+    pageSize,
+    currentPage
+  });
+
+  const {
+    activeItem,
+    navigationList: drawerNavigationList,
+    activeIndex: activeDrawerIndex,
+    prevItem: prevDrawerItem,
+    nextItem: nextDrawerItem,
+    targetPageForItem
+  } = computeDrawerNavigationState({
+    channelItems,
+    filteredItems,
+    paginatedItems,
+    selectedItemId,
+    isDrawerOpen,
+    pageSize
+  });
+  const activeItemOriginMeta = activeItem ? resolveCalendarItemOriginMeta(activeItem) : null;
+  const activeItemConflict = activeItem ? conflictMap.get(activeItem.id) || null : null;
+  const drawerTransition = computeDrawerTransitionClasses({
+    isEntered: isDrawerEntered,
+    isExpanded: isDrawerExpanded
+  });
+
+  const handleNavigateDrawerItem = (targetItem: CalendarItem | null) => {
+    if (!targetItem) return;
+    openProductionDrawerForItem(targetItem.id);
+    setCurrentPage((prevPage) => targetPageForItem(targetItem, prevPage));
+  };
+
+  const handleAddManualItem = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newTopic.trim()) return;
+    const nowIso = new Date().toISOString();
+    const formatId = newFormatId || platformProfile.formats[0]?.id || 'standard';
+    const targetDay = Math.max(1, Math.min(365, Number(newDay) || channelItems.length + 1));
+    const created: CalendarItem = {
+      id: `item_manual_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      ownerId: channel.ownerId,
+      channelId: channel.id,
+      day: targetDay,
+      topic: newTopic.trim(),
+      formatId,
+      goal: newGoal,
+      pillar: newPillar.trim() || 'Trụ cột chính',
+      origin: 'manual',
+      status: 'idea',
+      publishedAt: null,
+      publishedUrl: null,
+      createdAt: nowIso,
+      updatedAt: nowIso
+    };
+    setDeletedDaysMap((prev) => {
+      const next = { ...prev };
+      delete next[`${channel.id}:${targetDay}`];
+      return next;
+    });
+    await onSaveCalendarItem(created);
+    openProductionDrawerForItem(created.id);
+    setNewTopic('');
+    setNewDay(channelItems.length + 2);
+    setShowAddForm(false);
+  };
+
+  const handleRequestDaySuggestions = async (dayToSuggest: number) => {
+    const targetDay = Math.max(1, Math.min(365, Math.round(dayToSuggest || 1)));
+    setSuggestingDay(targetDay);
+    setActiveSuggestionDay(targetDay);
+    setDaySuggestionError(null);
+
+    try {
+      let suggestions: DayIdeaSuggestion[] = [];
+      if (onSuggestDayIdeas) {
+        suggestions = await onSuggestDayIdeas(targetDay);
+      } else {
+        const taskPrompt = buildDayIdeaSuggestionTaskPrompt({
+          day: targetDay,
+          channel,
+          platformProfile,
+          existingItems: channelItems
+        });
+        const built = buildAgentContextXml({
+          agentId: 'planner',
+          channel,
+          platformProfile,
+          approvedOutputs: channelOutputs.filter((o) => o.status === 'approved'),
+          notes: taskPrompt
+        });
+        const res = await fetchWithFirebaseAuth('/api/agent/run', {
+          method: 'POST',
+          body: JSON.stringify({
+            agentId: 'planner',
+            mode: 'standard',
+            channelId: channel.id,
+            itemId: `suggest_day_${targetDay}`,
+            contextXml: built.contextXml
+          })
+        });
+        const data = await res.json();
+        if (!res.ok || !data?.result) {
+          throw new Error(
+            String(data?.error || `Không thể gọi Planner Agent gợi ý ý tưởng cho Ngày ${targetDay}.`)
+          );
+        }
+        suggestions = extractSuggestedDayIdeasFromPlannerResult({
+          result: data.result,
+          day: targetDay,
+          defaultFormatId: platformProfile.formats[0]?.id || 'standard',
+          availableFormatIds: platformProfile.formats.map((f) => f.id)
+        });
+      }
+
+      if (!suggestions || suggestions.length === 0) {
+        throw new Error(
+          `Planner Agent chưa trả về tiêu đề gợi ý hợp lệ cho Ngày ${targetDay}. Vui lòng thử lại.`
+        );
+      }
+
+      setDaySuggestionsMap((prev) => ({
+        ...prev,
+        [targetDay]: suggestions.slice(0, 3)
+      }));
+    } catch (err) {
+      setDaySuggestionError({
+        day: targetDay,
+        message:
+          err instanceof Error
+            ? err.message
+            : `Lỗi khi gọi Planner Agent gợi ý ý tưởng cho Ngày ${targetDay}.`
+      });
+    } finally {
+      setSuggestingDay(null);
+    }
+  };
+
+  const handleApplySuggestedIdea = async (suggestion: DayIdeaSuggestion) => {
+    const nowIso = new Date().toISOString();
+    const created: CalendarItem = {
+      id: `item_${channel.id}_d${suggestion.day}`,
+      ownerId: channel.ownerId,
+      channelId: channel.id,
+      day: suggestion.day,
+      topic: suggestion.title.trim(),
+      formatId: suggestion.formatId || platformProfile.formats[0]?.id || 'standard',
+      goal: suggestion.goal || 'tiếp cận',
+      pillar: suggestion.pillar || 'Giáo dục & Giải pháp thực tế',
+      origin: 'planner',
+      status: 'idea',
+      publishedAt: null,
+      publishedUrl: null,
+      createdAt: nowIso,
+      updatedAt: nowIso
+    };
+    setDeletedDaysMap((prev) => {
+      const next = { ...prev };
+      delete next[`${channel.id}:${suggestion.day}`];
+      return next;
+    });
+    await onSaveCalendarItem(created);
+    openProductionDrawerForItem(created.id);
+    setWinSavedBanner(
+      `Đã tạo mục lịch Ngày ${suggestion.day}: "${suggestion.title}" từ gợi ý của Planner Agent!`
+    );
+    setTimeout(() => setWinSavedBanner(null), 3500);
+  };
+
+  // Xử lý Kéo & Thả (Drag-and-Drop) để đổi thứ tự hoặc chuyển ngày xuất bản của mục lịch
+  const applyDragDropResult = async (
+    dndResult: ReturnType<typeof reorderCalendarItemsByDragDrop>
+  ) => {
+    if (!dndResult.changed || dndResult.modifiedItems.length === 0) return;
+
+    setDeletedDaysMap((prev) => {
+      const next = { ...prev };
+      if (dndResult.toDay !== null) {
+        delete next[`${channel.id}:${dndResult.toDay}`];
+      }
+      if (dndResult.targetItem && dndResult.fromDay !== null) {
+        delete next[`${channel.id}:${dndResult.fromDay}`];
+      } else if (
+        !dndResult.targetItem &&
+        dndResult.fromDay !== null &&
+        dndResult.toDay !== null &&
+        dndResult.fromDay !== dndResult.toDay
+      ) {
+        const remainingOnFromDay = dndResult.items.some((i) => i.day === dndResult.fromDay);
+        if (!remainingOnFromDay) {
+          next[`${channel.id}:${dndResult.fromDay}`] = true;
+        }
+      }
+      return next;
+    });
+
+    for (const modItem of dndResult.modifiedItems) {
+      await onSaveCalendarItem(modItem);
+    }
+
+    if (dndResult.sourceItem) {
+      setSelectedItemId(dndResult.sourceItem.id);
+    }
+    if (dndResult.summaryMessage) {
+      setWinSavedBanner(dndResult.summaryMessage);
+      setTimeout(() => setWinSavedBanner(null), 3500);
+    }
+  };
+
+  const handleDragStartItem = (e: React.DragEvent, item: CalendarItem) => {
+    setDraggedItemId(item.id);
+    setDragOverItemId(null);
+    setDragOverDay(null);
+    try {
+      e.dataTransfer.setData('text/plain', item.id);
+      e.dataTransfer.effectAllowed = 'move';
+    } catch {
+      // ignore dataTransfer errors in synthetic test environments
+    }
+  };
+
+  const handleDragEndItem = () => {
+    setDraggedItemId(null);
+    setDragOverItemId(null);
+    setDragOverDay(null);
+  };
+
+  const handleDropOnItem = async (e: React.DragEvent, targetItem: CalendarItem) => {
+    e.preventDefault();
+    e.stopPropagation();
+    let sourceId = draggedItemId;
+    if (!sourceId) {
+      try {
+        sourceId = e.dataTransfer.getData('text/plain');
+      } catch {
+        sourceId = null;
+      }
+    }
+    handleDragEndItem();
+    if (!sourceId || sourceId === targetItem.id) return;
+
+    const dndResult = reorderCalendarItemsByDragDrop({
+      items: channelItems,
+      sourceItemId: sourceId,
+      targetItemId: targetItem.id,
+      mode: 'swap'
+    });
+    await applyDragDropResult(dndResult);
+  };
+
+  const handleDropOnDaySlot = async (e: React.DragEvent, targetDay: number) => {
+    e.preventDefault();
+    e.stopPropagation();
+    let sourceId = draggedItemId;
+    if (!sourceId) {
+      try {
+        sourceId = e.dataTransfer.getData('text/plain');
+      } catch {
+        sourceId = null;
+      }
+    }
+    handleDragEndItem();
+    if (!sourceId) return;
+
+    const dndResult = reorderCalendarItemsByDragDrop({
+      items: channelItems,
+      sourceItemId: sourceId,
+      targetDay,
+      mode: 'swap'
+    });
+    await applyDragDropResult(dndResult);
+  };
+
+  const handleStatusChange = async (item: CalendarItem, nextStatus: CalendarItemStatus) => {
+    const nowIso = new Date().toISOString();
+    const updated: CalendarItem = {
+      ...item,
+      status: nextStatus,
+      publishedAt: nextStatus === 'published' ? item.publishedAt || nowIso : item.publishedAt,
+      updatedAt: nowIso
+    };
+    await onSaveCalendarItem(updated);
+  };
+
+  const handlePublishedUrlChange = async (item: CalendarItem, url: string) => {
+    const nowIso = new Date().toISOString();
+    await onSaveCalendarItem({
+      ...item,
+      publishedUrl: url.trim() || null,
+      updatedAt: nowIso
+    });
+  };
+
+  const handleQuickSaveToWinning = async (item: CalendarItem) => {
+    const itemOutputs = channelOutputs.filter((o) => o.itemId === item.id);
+    const scriptOut = getLatestOutputForAgent(itemOutputs, 'script', item.id);
+    const hooksArr = Array.isArray(scriptOut?.result?.platform?.hooks)
+      ? (scriptOut!.result.platform.hooks as string[])
+      : [];
+    const scriptObj = (scriptOut?.result?.platform?.script || {}) as Record<string, unknown>;
+    const hookText =
+      String(scriptObj.hook || hooksArr[0] || item.topic).trim();
+    const summaryText = String(
+      scriptOut?.result?.core?.key_message ||
+        scriptObj.main ||
+        `Chủ đề Ngày ${item.day}: ${item.topic} (${item.pillar})`
+    ).trim();
+
+    const winItem: WinningItem = {
+      id: `win_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      ownerId: channel.ownerId,
+      channelId: channel.id,
+      hook: hookText,
+      summary: summaryText,
+      whyItWorked: `Mục tiêu "${item.goal}" thuộc trụ cột "${item.pillar}" trên định dạng ${item.formatId}.`,
+      metricsNote: item.publishedUrl ? `Đã xuất bản tại: ${item.publishedUrl}` : 'Lưu từ Lịch nội dung',
+      sourceItemId: item.id,
+      createdAt: new Date().toISOString()
+    };
+    await onSaveWinningItem(winItem);
+    setWinSavedBanner(`Đã lưu "${item.topic}" vào Thư viện thắng!`);
+    setTimeout(() => setWinSavedBanner(null), 2500);
+  };
+
+  const openItemContextPreview = (
+    item: CalendarItem,
+    agentId: AgentId,
+    displayedOutput?: AgentOutput
+  ) => {
+    const key = `${item.id}:${agentId}`;
+    const notes = redoNotesMap[key] || displayedOutput?.notes || '';
+    const built = buildAgentContextXml({
+      agentId,
+      channel,
+      platformProfile,
+      approvedOutputs: channelOutputs.filter((o) => o.status === 'approved'),
+      itemId: item.id,
+      calendarItem: item,
+      winningItems: winning.filter((w) => w.channelId === channel.id),
+      notes
+    });
+    setContextModalData({
+      title: `Ngữ cảnh gửi cho ${DEFAULT_AGENTS_CONFIG[agentId].name} — Ngày ${item.day}: ${item.topic}`,
+      contextXml: displayedOutput?.contextSent || built.contextXml
+    });
+  };
+
+  const handleExportCalendarCsv = () => {
+    if (filteredItems.length === 0) return;
+    const csvContent = buildCalendarItemsCsvContent({
+      items: filteredItems,
+      channelName: channel.name,
+      platformProfile,
+      outputs: channelOutputs,
+      plannerDayMetaMap,
+      conflictMap,
+      includeBom: true
+    });
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `lich-noi-dung-${channel.id}-${getTodayDateIdVN()}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+
+    setWinSavedBanner(
+      `Đã xuất file CSV gồm ${filteredItems.length} mục lịch hiện tại cho kênh "${channel.name}"!`
+    );
+    setTimeout(() => setWinSavedBanner(null), 3000);
+  };
+
+  return (
+    <div className="space-y-3" data-testid="calendar-production-view">
+      {/* Header Lịch nội dung gọn trên 1 thanh */}
+      <section className="bg-white border border-slate-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-base font-semibold text-slate-900">
+              Lịch Nội dung 30 Ngày & Xưởng Sản xuất: {channel.name}
+            </h2>
+            {activePlanner && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium bg-emerald-50 text-emerald-800 border border-emerald-200 rounded-md">
+                <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                <span>
+                  Khớp Planner v{activePlanner.version} (
+                  {activePlanner.status === 'approved' ? 'Đã duyệt' : 'Mới nhất'})
+                </span>
+              </span>
+            )}
+          </div>
+          <p className="text-[11px] text-slate-500 mt-0.5">
+            Bảng lịch toàn chiều rộng (100% Width) dễ nhìn & kéo-thả · Bấm vào dòng mục lịch hoặc nút <strong>Sản xuất</strong> để mở Ngăn kéo Xưởng sản xuất bên phải.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {onRebuildPipelineState && (
+            <button
+              type="button"
+              disabled={rebuildingCalendarState}
+              onClick={async () => {
+                setRebuildingCalendarState(true);
+                try {
+                  await onRebuildPipelineState();
+                  let driveSuffix = '';
+                  if (hasValidDriveToken()) {
+                    const recon = await reconcileChannelDriveAssets({
+                      channelId: channel.id,
+                      force: true
+                    });
+                    if (recon.deletedCount > 0) {
+                      driveSuffix = ` · Phát hiện ${recon.deletedCount} tệp đã xóa trên Google Drive (đã đặt về Chờ đồng bộ).`;
+                    }
+                  }
+                  setWinSavedBanner(
+                    `Đã đồng bộ lại trạng thái lịch & pipeline từ Firestore${driveSuffix}`
+                  );
+                  setTimeout(() => setWinSavedBanner(null), 4000);
+                } finally {
+                  setRebuildingCalendarState(false);
+                }
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 border border-slate-300 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${rebuildingCalendarState ? 'animate-spin' : ''}`} />
+              <span>{rebuildingCalendarState ? 'Đang đồng bộ...' : 'Đồng bộ lại trạng thái'}</span>
+            </button>
+          )}
+          {plannerLatest && (
+            <button
+              type="button"
+              disabled={syncingFromPlanner}
+              onClick={async () => {
+                setSyncingFromPlanner(true);
+                try {
+                  await onSyncPlannerToCalendar(plannerLatest);
+                  setWinSavedBanner(`Đã đồng bộ 30 mục lịch từ Kế hoạch 30 ngày (v${plannerLatest.version})!`);
+                  setTimeout(() => setWinSavedBanner(null), 3000);
+                } finally {
+                  setSyncingFromPlanner(false);
+                }
+              }}
+              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-blue-800 bg-blue-50 hover:bg-blue-100 disabled:opacity-60 border border-blue-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncingFromPlanner ? 'animate-spin' : ''}`} />
+              <span>
+                {syncingFromPlanner
+                  ? 'Đang đồng bộ 30 mục...'
+                  : `Đồng bộ 30 mục từ Planner (v${plannerLatest.version})`}
+              </span>
+            </button>
+          )}
+          <button
+            type="button"
+            data-testid="export-calendar-csv-btn"
+            disabled={filteredItems.length === 0}
+            onClick={handleExportCalendarCsv}
+            className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 border border-emerald-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Xuất CSV ({filteredItems.length} mục)</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setNewDay(channelItems.length + 1);
+              setNewFormatId(platformProfile.formats[0]?.id || 'standard');
+              setShowAddForm((prev) => !prev);
+            }}
+            className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Thêm mục lịch mới</span>
+          </button>
+        </div>
+      </section>
+
+      {/* Thanh hiển thị Cấu trúc Thư mục Google Drive hiện tại của Kênh đang chọn */}
+      <ChannelDriveStructureBanner
+        channel={channel}
+        viewContext="calendar"
+        calendarItems={channelItems}
+        selectedDate={activeItem?.publishedAt || activeItem?.createdAt}
+        selectedStatus={activeItem?.status}
+      />
+
+      {plannerLatest && plannerApproved && plannerLatest.version > plannerApproved.version && (
+        <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-amber-700 shrink-0" />
+            <span>
+              Lịch nội dung đang hiển thị theo <strong>Planner v{plannerApproved.version} (Đã duyệt)</strong>, trong khi bạn vừa chạy bản <strong>Planner v{plannerLatest.version} (Chờ duyệt)</strong> mới hơn trong Pipeline.
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={syncingFromPlanner}
+            onClick={async () => {
+              setSyncingFromPlanner(true);
+              try {
+                await onSyncPlannerToCalendar(plannerLatest);
+                setWinSavedBanner(
+                  `Đã duyệt & đồng bộ 30 mục lịch từ Kế hoạch 30 ngày (v${plannerLatest.version})!`
+                );
+                setTimeout(() => setWinSavedBanner(null), 3000);
+              } finally {
+                setSyncingFromPlanner(false);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-amber-700 hover:bg-amber-800 disabled:opacity-60 rounded-lg whitespace-nowrap shrink-0"
+          >
+            <Check className="w-3.5 h-3.5" />
+            <span>Duyệt & Đồng bộ theo bản v{plannerLatest.version} ngay</span>
+          </button>
+        </div>
+      )}
+
+      {winSavedBanner && (
+        <div
+          data-testid="calendar-dnd-feedback-banner"
+          className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-900 flex items-center justify-between"
+        >
+          <span>{winSavedBanner}</span>
+          {winSavedBanner.includes('Thư viện thắng') && (
+            <button
+              type="button"
+              onClick={() => onNavigateTab('winning')}
+              className="font-semibold underline"
+            >
+              Xem Thư viện thắng →
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Biểu mẫu thêm mục lịch thủ công */}
+      {showAddForm && (
+        <form
+          onSubmit={handleAddManualItem}
+          className="bg-white border border-slate-200 rounded-xl p-5 space-y-4"
+        >
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-semibold text-slate-900">Thêm Mục Lịch Nội dung Mới</h3>
+            <button
+              type="button"
+              onClick={() => setShowAddForm(false)}
+              className="text-xs text-slate-500 hover:text-slate-900"
+            >
+              Đóng
+            </button>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+            <div className="md:col-span-2">
+              <label htmlFor="cal-day-input" className="block text-xs font-medium text-slate-700 mb-1">
+                Ngày thứ
+              </label>
+              <input
+                id="cal-day-input"
+                type="number"
+                min={1}
+                max={365}
+                value={newDay}
+                onChange={(e) => setNewDay(Number(e.target.value) || 1)}
+                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg tabular-nums"
+              />
+            </div>
+            <div className="md:col-span-4">
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label htmlFor="cal-topic-input" className="block text-xs font-medium text-slate-700">
+                  Chủ đề / Ý tưởng triển khai *
+                </label>
+                {!channelItems.some((i) => i.day === Number(newDay)) && (
+                  <button
+                    type="button"
+                    data-testid="suggest-day-ideas-form-btn"
+                    disabled={suggestingDay !== null}
+                    onClick={() => void handleRequestDaySuggestions(Number(newDay) || 1)}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-50 border border-indigo-200 rounded transition-colors"
+                  >
+                    <Sparkles className="w-3 h-3" />
+                    <span>
+                      {suggestingDay === Number(newDay) ? 'Đang gợi ý...' : 'Gợi ý ý tưởng'}
+                    </span>
+                  </button>
+                )}
+              </div>
+              <input
+                id="cal-topic-input"
+                type="text"
+                required
+                placeholder="Nhập chủ đề cụ thể cho mục lịch..."
+                value={newTopic}
+                onChange={(e) => setNewTopic(e.target.value)}
+                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+              />
+            </div>
+            <div className="md:col-span-2">
+              <label htmlFor="cal-pillar-input" className="block text-xs font-medium text-slate-700 mb-1">
+                Trụ cột (Pillar)
+              </label>
+              <input
+                id="cal-pillar-input"
+                type="text"
+                value={newPillar}
+                onChange={(e) => setNewPillar(e.target.value)}
+                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+              />
+            </div>
+            <div className="md:col-span-2">
+              <label htmlFor="cal-goal-select" className="block text-xs font-medium text-slate-700 mb-1">
+                Mục tiêu
+              </label>
+              <select
+                id="cal-goal-select"
+                value={newGoal}
+                onChange={(e) =>
+                  setNewGoal(e.target.value as 'tiếp cận' | 'giữ chân' | 'chuyển đổi')
+                }
+                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+              >
+                <option value="tiếp cận">Tiếp cận</option>
+                <option value="giữ chân">Giữ chân</option>
+                <option value="chuyển đổi">Chuyển đổi</option>
+              </select>
+            </div>
+            <div className="md:col-span-2">
+              <label htmlFor="cal-format-select" className="block text-xs font-medium text-slate-700 mb-1">
+                Định dạng nền tảng
+              </label>
+              <select
+                id="cal-format-select"
+                value={newFormatId || platformProfile.formats[0]?.id || ''}
+                onChange={(e) => setNewFormatId(e.target.value)}
+                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+              >
+                {platformProfile.formats.map((f) => (
+                  <option key={f.id} value={f.id}>
+                    {f.name} ({f.id})
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setShowAddForm(false)}
+              className="px-3 py-1.5 text-xs font-medium text-slate-600 bg-slate-100 rounded-lg"
+            >
+              Hủy
+            </button>
+            <button
+              type="submit"
+              className="px-4 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg"
+            >
+              Lưu mục lịch
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Bảng Lịch Nội dung Toàn chiều rộng (100% Full-Width) — Không chia 2 cột song song */}
+      <section
+        data-testid="calendar-fullwidth-workspace"
+        className="w-full bg-white border border-slate-200 rounded-xl p-4 space-y-3"
+      >
+        {/* Hàng 1: Tab Trạng thái + Ô tìm kiếm */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
+            {(
+              [
+                { id: 'all', label: `Tất cả (${channelItems.length})` },
+                {
+                  id: 'idea',
+                  label: `Ý tưởng (${channelItems.filter((i) => i.status === 'idea').length})`
+                },
+                {
+                  id: 'in_progress',
+                  label: `Đang SX (${
+                    channelItems.filter((i) => i.status === 'in_progress').length
+                  })`
+                },
+                {
+                  id: 'ready',
+                  label: `Sẵn sàng (${
+                    channelItems.filter((i) => i.status === 'ready').length
+                  })`
+                },
+                {
+                  id: 'published',
+                  label: `Đã đăng (${
+                    channelItems.filter((i) => i.status === 'published').length
+                  })`
+                }
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => {
+                  setStatusFilter(tab.id);
+                  setCurrentPage(1);
+                }}
+                className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                  statusFilter === tab.id
+                    ? 'bg-white text-slate-900 shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+
+          <input
+            type="search"
+            aria-label="Tìm kiếm mục lịch"
+            placeholder="Tìm theo chủ đề, trụ cột, mục tiêu, nguồn..."
+            value={searchQuery}
+            onChange={(e) => {
+              setSearchQuery(e.target.value);
+              setCurrentPage(1);
+            }}
+            onKeyDown={(e) => handleCalendarSearchKeyDown(e)}
+            className="px-2.5 py-1 text-xs bg-white border border-slate-300 rounded-lg w-full sm:w-52"
+          />
+        </div>
+
+        {/* Hàng 2 gọn trên 1 dòng: Bộ lọc Tuần + Nút mở Popover Nguồn + Nút mở Popover Ngày trống + Lưới 30 ngày */}
+        <div className="flex flex-wrap items-center justify-between gap-1.5 pt-2 border-t border-slate-100">
+          <div className="flex flex-wrap items-center gap-1 text-xs" data-testid="calendar-week-filter-group">
+            <span className="text-slate-500 font-medium mr-0.5">Tuần:</span>
+            {(
+              [
+                { id: 'all', label: 'Cả tháng' },
+                { id: 'w1', label: 'T1 (1–7)' },
+                { id: 'w2', label: 'T2 (8–14)' },
+                { id: 'w3', label: 'T3 (15–21)' },
+                { id: 'w4', label: 'T4+ (22–30)' }
+              ] as const
+            ).map((w) => (
+              <button
+                key={w.id}
+                type="button"
+                data-testid={`calendar-week-filter-${w.id}`}
+                onClick={() => {
+                  setWeekFilter(w.id);
+                  setCurrentPage(1);
+                }}
+                className={`px-2 py-0.5 rounded border text-[11px] font-medium transition-colors ${
+                  weekFilter === w.id
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                }`}
+              >
+                {w.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {totalConflictItemsCount > 0 && (
+              <button
+                type="button"
+                data-testid="calendar-conflict-filter-btn"
+                onClick={() => {
+                  setShowOnlyConflicts((prev) => !prev);
+                  setCurrentPage(1);
+                }}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-semibold transition-colors ${
+                  showOnlyConflicts
+                    ? 'bg-amber-600 text-white border-amber-600'
+                    : 'bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100'
+                }`}
+              >
+                <AlertTriangle className="w-3 h-3 shrink-0" />
+                <span>
+                  {showOnlyConflicts
+                    ? `Đang lọc trùng (${totalConflictItemsCount})`
+                    : `Cảnh báo trùng (${totalConflictItemsCount})`}
+                </span>
+              </button>
+            )}
+
+            {/* Nút mở Popover Bộ lọc nguồn & Hiển thị dòng trống */}
+            <button
+              type="button"
+              data-testid="toggle-filters-popover-btn"
+              onClick={() => setShowSourceFilterPopover((prev) => !prev)}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-medium transition-colors ${
+                showSourceFilterPopover || originFilter !== 'all'
+                  ? 'bg-slate-900 text-white border-slate-900'
+                  : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+              }`}
+            >
+              <Filter className="w-3 h-3 shrink-0" />
+              <span>
+                {originFilter === 'all'
+                  ? 'Nguồn & Tuỳ chọn'
+                  : originFilter === 'planner'
+                    ? `Nguồn: Planner (${plannerOriginCount})`
+                    : originFilter === 'manual'
+                      ? `Nguồn: Thủ công (${manualOriginCount})`
+                      : `Nguồn: Adapter (${adapterOriginCount})`}
+              </span>
+              {showSourceFilterPopover ? (
+                <ChevronUp className="w-3 h-3" />
+              ) : (
+                <ChevronDown className="w-3 h-3" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              data-testid="toggle-empty-days-btn"
+              onClick={() => setShowEmptyDayRows((prev) => !prev)}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-medium transition-colors ${
+                showEmptyDayRows
+                  ? 'bg-indigo-600 text-white border-indigo-600'
+                  : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-50'
+              }`}
+            >
+              <span>
+                {showEmptyDayRows
+                  ? `Ẩn ngày trống (${emptyDaysIn30.length})`
+                  : `Hiện ngày trống (${emptyDaysIn30.length})`}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="toggle-dnd-day-grid-btn"
+              onClick={() => setShowDndDayGrid((prev) => !prev)}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-semibold transition-colors ${
+                showDndDayGrid || draggedItemId
+                  ? 'bg-indigo-600 text-white border-indigo-600'
+                  : 'bg-slate-50 text-slate-700 border-slate-300 hover:bg-slate-100'
+              }`}
+            >
+              <GripVertical className="w-3 h-3 shrink-0" />
+              <span>
+                {showDndDayGrid
+                  ? 'Ẩn lưới 30 ngày'
+                  : 'Lưới 30 ngày'}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        {/* Popover Bộ lọc nguồn mục lịch (chỉ mở khi người dùng bấm nút Nguồn & Tuỳ chọn) */}
+        {showSourceFilterPopover && (
+          <div
+            data-testid="calendar-source-filter-popover"
+            className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs"
+          >
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-slate-600 font-medium">Lọc theo nguồn gốc:</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setOriginFilter('all');
+                  setCurrentPage(1);
+                }}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-medium transition-colors ${
+                  originFilter === 'all'
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                }`}
+              >
+                <span>Tất cả nguồn ({channelItems.length})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setOriginFilter('planner');
+                  setCurrentPage(1);
+                }}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-medium transition-colors ${
+                  originFilter === 'planner'
+                    ? 'bg-blue-700 text-white border-blue-700'
+                    : 'bg-blue-50/70 text-blue-800 border-blue-200 hover:bg-blue-100/70'
+                }`}
+              >
+                <Sparkles className="w-3 h-3" />
+                <span>Đồng bộ từ Planner ({plannerOriginCount})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setOriginFilter('manual');
+                  setCurrentPage(1);
+                }}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-medium transition-colors ${
+                  originFilter === 'manual'
+                    ? 'bg-amber-700 text-white border-amber-700'
+                    : 'bg-amber-50/70 text-amber-800 border-amber-200 hover:bg-amber-100/70'
+                }`}
+              >
+                <Plus className="w-3 h-3" />
+                <span>Tạo thủ công ({manualOriginCount})</span>
+              </button>
+              {adapterOriginCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOriginFilter('adapter');
+                    setCurrentPage(1);
+                  }}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-medium transition-colors ${
+                    originFilter === 'adapter'
+                      ? 'bg-purple-700 text-white border-purple-700'
+                      : 'bg-purple-50/70 text-purple-800 border-purple-200 hover:bg-purple-100/70'
+                  }`}
+                >
+                  <Repeat className="w-3 h-3" />
+                  <span>Từ Adapter ({adapterOriginCount})</span>
+                </button>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowSourceFilterPopover(false)}
+              className="text-[11px] font-medium text-slate-500 hover:text-slate-900"
+            >
+              Đóng
+            </button>
+          </div>
+        )}
+
+        {/* Lưới Kéo & Thả 30 Ngày (hiện khi bật hoặc khi đang kéo một mục lịch) */}
+        {(showDndDayGrid || draggedItemId !== null) && (
+          <div
+            data-testid="calendar-dnd-day-grid"
+            className="p-3 bg-slate-50 border border-indigo-200 rounded-xl space-y-2"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-1.5 font-semibold text-slate-900">
+                <GripVertical className="w-4 h-4 text-indigo-600" />
+                <span>
+                  Lưới Kéo & Thả 30 Ngày — Kéo một mục lịch và thả vào ngày bất kỳ (1–30) để đổi ngày xuất bản hoặc hoán đổi vị trí
+                </span>
+              </div>
+              {draggedItemId && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold bg-indigo-100 text-indigo-900 rounded">
+                  Đang kéo mục lịch — Hãy thả vào ô Ngày đích bên dưới hoặc một hàng trong bảng
+                </span>
+              )}
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-5 md:grid-cols-6 lg:grid-cols-10 gap-1.5">
+              {Array.from({ length: 30 }, (_, idx) => idx + 1).map((dayNum) => {
+                const slotItem = channelItems.find((i) => i.day === dayNum);
+                const isDraggingThis = Boolean(slotItem && draggedItemId === slotItem.id);
+                const isDropTarget = dragOverDay === dayNum;
+                return (
+                  <div
+                    key={`dnd_slot_${dayNum}`}
+                    data-testid={`calendar-dnd-slot-${dayNum}`}
+                    draggable={Boolean(slotItem)}
+                    onDragStart={(e) => {
+                      if (slotItem) handleDragStartItem(e, slotItem);
+                    }}
+                    onDragEnd={handleDragEndItem}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = 'move';
+                      if (dragOverDay !== dayNum) setDragOverDay(dayNum);
+                    }}
+                    onDragLeave={() => {
+                      if (dragOverDay === dayNum) setDragOverDay(null);
+                    }}
+                    onDrop={(e) => void handleDropOnDaySlot(e, dayNum)}
+                    onClick={() => {
+                      if (slotItem) {
+                        openProductionDrawerForItem(slotItem.id);
+                      } else {
+                        setSelectedEmptyDay(dayNum);
+                      }
+                    }}
+                    className={`p-2 rounded-lg border text-left transition-all select-none ${
+                      isDraggingThis
+                        ? 'opacity-45 border-dashed border-indigo-400 bg-indigo-50/40'
+                        : isDropTarget
+                          ? 'ring-2 ring-indigo-600 border-indigo-600 bg-indigo-100/80 shadow-xs'
+                          : slotItem
+                            ? 'bg-white border-slate-200 hover:border-indigo-300 cursor-grab active:cursor-grabbing'
+                            : 'bg-slate-100/70 border-dashed border-slate-300 hover:border-indigo-300 cursor-pointer'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="font-mono text-[11px] font-bold text-slate-900 tabular-nums">
+                        Ngày {dayNum}
+                      </span>
+                      {slotItem ? (
+                        <GripVertical className="w-3 h-3 text-slate-400 shrink-0" />
+                      ) : (
+                        <span className="text-[10px] text-slate-400">Trống</span>
+                      )}
+                    </div>
+                    <div className="mt-1 text-[11px] leading-tight line-clamp-2 min-h-[26px]">
+                      {slotItem ? (
+                        <span className="font-medium text-slate-800">{slotItem.topic}</span>
+                      ) : (
+                        <span className="text-slate-400 italic">Thả vào đây</span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Thanh 1 dòng & Popover Gợi ý ý tưởng cho Ngày chưa có mục lịch */}
+        <div
+          data-testid="empty-day-suggestion-section"
+          className="px-3 py-1.5 bg-indigo-50/50 border border-indigo-200/80 rounded-lg space-y-2"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              <button
+                type="button"
+                data-testid="toggle-empty-day-popover-btn"
+                onClick={() => setShowEmptyDayPopover((prev) => !prev)}
+                className="inline-flex items-center gap-1 font-semibold text-indigo-950 hover:text-indigo-700"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                <span>
+                  {emptyDaysIn30.length > 0
+                    ? `${emptyDaysIn30.length} ngày trống:`
+                    : `Ngày trống kế tiếp:`}
+                </span>
+              </button>
+              <select
+                id="empty-day-select"
+                aria-label="Chọn ngày chưa có mục lịch"
+                value={effectiveEmptyDay}
+                onChange={(e) => {
+                  const nextD = Number(e.target.value) || 1;
+                  setSelectedEmptyDay(nextD);
+                  setActiveSuggestionDay(nextD);
+                }}
+                className="px-2 py-0.5 text-xs font-semibold text-indigo-950 bg-white border border-indigo-300 rounded-md tabular-nums"
+              >
+                {candidateEmptyDays.map((d) => (
+                  <option key={d} value={d}>
+                    Ngày {d} (Trống)
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                data-testid="suggest-day-ideas-btn"
+                disabled={suggestingDay !== null}
+                onClick={() => {
+                  setShowEmptyDayPopover(true);
+                  void handleRequestDaySuggestions(effectiveEmptyDay);
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 rounded-md shadow-2xs transition-colors whitespace-nowrap shrink-0"
+              >
+                {suggestingDay === effectiveEmptyDay ? (
+                  <>
+                    <RefreshCw className="w-3 h-3 animate-spin" />
+                    <span>Đang gợi ý Ngày {effectiveEmptyDay}...</span>
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-3 h-3" />
+                    <span>Gợi ý ý tưởng (Ngày {effectiveEmptyDay})</span>
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setNewDay(effectiveEmptyDay);
+                  setNewFormatId(platformProfile.formats[0]?.id || 'standard');
+                  setShowAddForm(true);
+                }}
+                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-indigo-900 bg-white hover:bg-indigo-100/70 border border-indigo-200 rounded-md transition-colors whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-3 h-3" />
+                <span>Tự nhập Ngày {effectiveEmptyDay}</span>
+              </button>
+            </div>
+          </div>
+
+          {showEmptyDayPopover && emptyDaysIn30.length > 0 && (
+            <div
+              data-testid="empty-day-quick-popover"
+              className="p-2.5 bg-white border border-indigo-200 rounded-lg space-y-1.5 text-xs"
+            >
+              <div className="flex items-center justify-between text-[11px] text-slate-600">
+                <span>Chọn nhanh ngày trống trong chu kỳ 30 ngày để gợi ý hoặc thêm mục lịch:</span>
+                <button
+                  type="button"
+                  onClick={() => setShowEmptyDayPopover(false)}
+                  className="text-slate-400 hover:text-slate-700"
+                >
+                  Đóng
+                </button>
+              </div>
+              <div className="flex flex-wrap gap-1">
+                {emptyDaysIn30.map((d) => (
+                  <button
+                    key={d}
+                    type="button"
+                    onClick={() => {
+                      setSelectedEmptyDay(d);
+                      setActiveSuggestionDay(d);
+                    }}
+                    className={`px-2 py-0.5 rounded border font-mono text-[11px] tabular-nums transition-colors ${
+                      effectiveEmptyDay === d
+                        ? 'bg-indigo-600 text-white border-indigo-600 font-semibold'
+                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-indigo-50'
+                    }`}
+                  >
+                    Ngày {d}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {daySuggestionError && (
+            <div
+              data-testid="day-idea-suggestion-error"
+              className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-900 flex flex-wrap items-center justify-between gap-2"
+            >
+              <div className="flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+                <span>{daySuggestionError.message}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleRequestDaySuggestions(daySuggestionError.day)}
+                className="px-2.5 py-1 text-xs font-semibold text-red-800 bg-white border border-red-300 hover:bg-red-100 rounded"
+              >
+                Thử lại
+              </button>
+            </div>
+          )}
+
+          {(() => {
+            const targetPanelDay = activeSuggestionDay ?? effectiveEmptyDay;
+            const suggestionsForDay = daySuggestionsMap[targetPanelDay];
+            if (!suggestionsForDay || suggestionsForDay.length === 0) return null;
+
+            return (
+              <div
+                data-testid="day-idea-suggestions-panel"
+                className="bg-white border border-indigo-200 rounded-lg p-3.5 space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold bg-indigo-100 text-indigo-900 rounded">
+                      <Sparkles className="w-3 h-3 text-indigo-700" />
+                      <span>Planner Agent đề xuất</span>
+                    </span>
+                    <h4 className="text-xs font-semibold text-slate-900">
+                      3 Tiêu đề Nội dung Tiềm năng cho Ngày {targetPanelDay}
+                    </h4>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={suggestingDay !== null}
+                      onClick={() => void handleRequestDaySuggestions(targetPanelDay)}
+                      className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-50 rounded"
+                    >
+                      <RefreshCw
+                        className={`w-3 h-3 ${
+                          suggestingDay === targetPanelDay ? 'animate-spin' : ''
+                        }`}
+                      />
+                      <span>Đề xuất lại</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveSuggestionDay(null)}
+                      className="text-[11px] text-slate-400 hover:text-slate-700"
+                    >
+                      Đóng
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  {suggestionsForDay.map((sug, idx) => {
+                    const fmtName =
+                      platformProfile.formats.find((f) => f.id === sug.formatId)?.name ||
+                      sug.formatId;
+                    return (
+                      <div
+                        key={sug.id || idx}
+                        data-testid={`day-idea-suggestion-card-${idx}`}
+                        className="border border-slate-200 hover:border-indigo-300 rounded-lg p-3 flex flex-col justify-between gap-2.5 bg-slate-50/60 transition-colors"
+                      >
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-1.5">
+                            <span className="text-[10px] font-mono font-semibold uppercase tracking-wider px-1.5 py-0.5 bg-indigo-50 text-indigo-800 border border-indigo-200 rounded">
+                              Phương án #{idx + 1}
+                            </span>
+                            <span className="text-[11px] font-medium text-slate-500">
+                              {fmtName}
+                            </span>
+                          </div>
+                          <p className="text-xs font-semibold text-slate-900 leading-snug">
+                            {sug.title}
+                          </p>
+                          {sug.coreIdea && sug.coreIdea !== sug.title && (
+                            <p className="text-[11px] text-slate-600 line-clamp-2">
+                              Ý tưởng cốt lõi: {sug.coreIdea}
+                            </p>
+                          )}
+                          <div className="text-[11px] text-slate-500 pt-0.5">
+                            <span className="font-medium text-slate-700">{sug.pillar}</span>
+                            <span aria-hidden="true"> · </span>
+                            <span>Mục tiêu: {sug.goal}</span>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 pt-2 border-t border-slate-200/80">
+                          <button
+                            type="button"
+                            data-testid={`apply-day-suggestion-btn-${idx}`}
+                            onClick={() => void handleApplySuggestedIdea(sug)}
+                            className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded transition-colors"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            <span>Chọn cho Ngày {sug.day}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setNewDay(sug.day);
+                              setNewTopic(sug.title);
+                              setNewPillar(sug.pillar);
+                              setNewGoal(sug.goal);
+                              setNewFormatId(sug.formatId);
+                              setShowAddForm(true);
+                            }}
+                            className="px-2 py-1.5 text-[11px] font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded"
+                          >
+                            Sửa trước
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
+        </div>
+
+        {filteredItems.length === 0 ? (
+          <div className="p-8 text-center bg-slate-50 border border-slate-200 rounded-lg space-y-3">
+            {channelItems.length > 0 ? (
+              <>
+                <p className="text-sm font-medium text-slate-800">
+                  Không có mục lịch nào khớp với bộ lọc hoặc từ khóa tìm kiếm hiện tại.
+                </p>
+                <p className="text-xs text-slate-500">
+                  Kênh này hiện có <strong>{channelItems.length}</strong> mục lịch. Hãy xóa bộ lọc để hiển thị lại toàn bộ danh sách.
+                </p>
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStatusFilter('all');
+                      setOriginFilter('all');
+                      setWeekFilter('all');
+                      setShowOnlyConflicts(false);
+                      setSearchQuery('');
+                    }}
+                    className="px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg"
+                  >
+                    Xóa bộ lọc để xem tất cả ({channelItems.length} mục)
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <p className="text-sm font-medium text-slate-800">
+                  Chưa có mục lịch nào trong danh sách Lịch nội dung của kênh này.
+                </p>
+                <p className="text-xs text-slate-500">
+                  {plannerLatest
+                    ? `Kênh đã có Kế hoạch 30 ngày (v${plannerLatest.version}). Bạn có thể bấm đồng bộ ngay 30 mục lịch từ kết quả Planner, gọi Planner gợi ý 3 tiêu đề cho Ngày 1, hoặc tạo mục lịch thủ công.`
+                    : 'Bạn có thể bấm "Gợi ý ý tưởng" để gọi Planner Agent đề xuất 3 tiêu đề tiềm năng cho Ngày 1, chạy toàn bộ 30 ngày trong tab Pipeline, hoặc tạo mục lịch thủ công.'}
+                </p>
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={suggestingDay !== null}
+                    onClick={() => void handleRequestDaySuggestions(1)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 rounded-lg"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>
+                      {suggestingDay === 1
+                        ? 'Đang gọi Planner gợi ý Ngày 1...'
+                        : 'Gợi ý ý tưởng (Ngày 1)'}
+                    </span>
+                  </button>
+                  {plannerLatest && (
+                    <button
+                      type="button"
+                      disabled={syncingFromPlanner}
+                      onClick={async () => {
+                        setSyncingFromPlanner(true);
+                        try {
+                          setDeletedDaysMap({});
+                          await onSyncPlannerToCalendar(plannerLatest);
+                          setWinSavedBanner(
+                            `Đã đồng bộ 30 mục lịch từ Kế hoạch 30 ngày (v${plannerLatest.version})!`
+                          );
+                          setTimeout(() => setWinSavedBanner(null), 3000);
+                        } finally {
+                          setSyncingFromPlanner(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${syncingFromPlanner ? 'animate-spin' : ''}`}
+                      />
+                      <span>
+                        {syncingFromPlanner
+                          ? 'Đang đồng bộ 30 mục...'
+                          : `Đồng bộ 30 mục từ Planner (v${plannerLatest.version})`}
+                      </span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onNavigateTab('pipeline')}
+                    className="px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg"
+                  >
+                    Mở Pipeline chạy Planner Agent
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowAddForm(true)}
+                    className="px-3.5 py-2 text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg"
+                  >
+                    + Tạo mục lịch thủ công
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        ) : (
+          <div
+            data-testid="calendar-table-scroll-container"
+            className="overflow-x-auto border border-slate-200 rounded-lg"
+          >
+            <table className="w-full text-left border-collapse text-xs">
+              <thead className="bg-slate-50">
+                <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                  <th className="py-2 px-2.5 font-medium w-20">Ngày</th>
+                  <th className="py-2 px-2.5 font-medium">Chủ đề & Phân loại</th>
+                  <th className="py-2 px-2.5 font-medium w-24">Tiến độ</th>
+                  <th className="py-2 px-2.5 font-medium w-32">Trạng thái</th>
+                  <th className="py-2 px-2.5 font-medium text-right w-36">Thao tác</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {paginatedItems.map((item) => {
+                  const isSelected = isDrawerOpen && isDrawerEntered && activeItem?.id === item.id;
+                  const itemOuts = channelOutputs.filter((o) => o.itemId === item.id);
+                  const approvedCount = ITEM_PIPELINE_AGENTS.filter((agId) =>
+                    Boolean(getLatestApprovedOutputForAgent(itemOuts, agId, item.id))
+                  ).length;
+                  const fmtName =
+                    platformProfile.formats.find((f) => f.id === item.formatId)?.name ||
+                    item.formatId;
+                  const originMeta = resolveCalendarItemOriginMeta(item);
+                  const conflictWarning = conflictMap.get(item.id);
+                  const dayMeta =
+                    originMeta.kind === 'planner' ? resolvePlannerMetaForItem(item) : undefined;
+                  const isBeingDragged = draggedItemId === item.id;
+                  const isDragOverRow =
+                    dragOverItemId === item.id && draggedItemId !== null && draggedItemId !== item.id;
+
+                  return (
+                    <tr
+                      key={item.id}
+                      data-testid={`calendar-item-row-${item.id}`}
+                      draggable
+                      onDragStart={(e) => handleDragStartItem(e, item)}
+                      onDragEnd={handleDragEndItem}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = 'move';
+                        if (dragOverItemId !== item.id) setDragOverItemId(item.id);
+                      }}
+                      onDragLeave={() => {
+                        if (dragOverItemId === item.id) setDragOverItemId(null);
+                      }}
+                      onDrop={(e) => void handleDropOnItem(e, item)}
+                      onClick={() => openProductionDrawerForItem(item.id)}
+                      className={`cursor-pointer transition-all ${
+                        isBeingDragged
+                          ? 'opacity-45 bg-indigo-50/40'
+                          : isDragOverRow
+                            ? 'ring-2 ring-inset ring-indigo-600 bg-indigo-50/90'
+                            : isSelected
+                              ? 'bg-blue-50/80 ring-1 ring-inset ring-blue-200'
+                              : conflictWarning
+                                ? 'bg-amber-50/35 hover:bg-amber-50/60'
+                                : 'hover:bg-slate-50'
+                      }`}
+                    >
+                      <td className="py-2.5 px-3 font-mono font-semibold text-slate-900 tabular-nums whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5">
+                          <span
+                            title="Kéo thả hàng này để đổi thứ tự hoặc chuyển ngày xuất bản"
+                            aria-label={`Kéo thả Ngày ${item.day}`}
+                            className="text-slate-400 hover:text-indigo-600 cursor-grab active:cursor-grabbing"
+                          >
+                            <GripVertical className="w-3.5 h-3.5 shrink-0" />
+                          </span>
+                          <span>Ngày {item.day}</span>
+                          {conflictWarning && (
+                            <span
+                              title={conflictWarning.tooltipText}
+                              aria-label={conflictWarning.tooltipText}
+                              className="text-amber-600"
+                            >
+                              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                            </span>
+                          )}
+                        </div>
+                        {isDragOverRow && (
+                          <div className="text-[10px] font-sans font-semibold text-indigo-700 mt-0.5">
+                            Thả để đổi sang Ngày {item.day}
+                          </div>
+                        )}
+                        {dayMeta?.ideaId && (
+                          <div className="text-[10px] font-mono text-slate-500 font-normal mt-0.5">
+                            {dayMeta.ideaId}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 font-medium text-slate-900">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span>{item.topic}</span>
+                          <span
+                            data-testid={`calendar-origin-badge-${item.id}`}
+                            title={originMeta.description}
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium border rounded-md whitespace-nowrap shrink-0 ${originMeta.badgeClass}`}
+                          >
+                            {originMeta.kind === 'planner' ? (
+                              <Sparkles className="w-3 h-3 shrink-0" />
+                            ) : originMeta.kind === 'adapter' ? (
+                              <Repeat className="w-3 h-3 shrink-0" />
+                            ) : (
+                              <Plus className="w-3 h-3 shrink-0" />
+                            )}
+                            <span>{originMeta.label}</span>
+                          </span>
+                          {conflictWarning && (
+                            <span
+                              data-testid={`calendar-conflict-warning-${item.id}`}
+                              title={conflictWarning.tooltipText}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold bg-amber-100 text-amber-900 border border-amber-300 rounded-md whitespace-nowrap shrink-0"
+                            >
+                              <AlertTriangle className="w-3 h-3 text-amber-700 shrink-0" />
+                              <span>{conflictWarning.summaryLabel}</span>
+                            </span>
+                          )}
+                        </div>
+                        {conflictWarning && conflictWarning.reasons.length > 0 && (
+                          <div
+                            title={conflictWarning.tooltipText}
+                            className="mt-0.5 flex items-center gap-1 text-[11px] font-normal text-amber-800"
+                          >
+                            <AlertTriangle className="w-3 h-3 text-amber-600 shrink-0" />
+                            <span className="truncate max-w-[360px]">
+                              {conflictWarning.reasons[0].message}
+                            </span>
+                            {conflictWarning.reasons.length > 1 && (
+                              <span className="text-[10px] font-semibold text-amber-900 bg-amber-100 px-1.5 py-0.5 rounded shrink-0">
+                                +{conflictWarning.reasons.length - 1} khác
+                              </span>
+                            )}
+                          </div>
+                        )}
+                        {dayMeta?.coreIdea && dayMeta.coreIdea !== item.topic && (
+                          <div className="text-[11px] font-normal text-slate-500 mt-0.5">
+                            Ý tưởng gốc ({dayMeta.ideaId}): {dayMeta.coreIdea}
+                          </div>
+                        )}
+                        {item.publishedUrl && (
+                          <a
+                            href={item.publishedUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={(e) => e.stopPropagation()}
+                            className="inline-flex items-center gap-1 text-[11px] text-blue-700 hover:underline mt-0.5"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                            <span>{item.publishedUrl}</span>
+                          </a>
+                        )}
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] font-normal text-slate-500">
+                          <span className="font-medium text-slate-700">{item.pillar}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>Mục tiêu: {item.goal}</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="px-1.5 py-0.5 bg-slate-100 text-slate-700 rounded text-[10px] font-medium">
+                            {fmtName}
+                          </span>
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-2.5 whitespace-nowrap tabular-nums text-slate-700">
+                        <span className="inline-flex items-center px-2 py-0.5 rounded bg-slate-100 text-slate-800 font-mono text-[11px] font-semibold">
+                          {approvedCount}/{ITEM_PIPELINE_AGENTS.length} bước
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-2.5 whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                        <select
+                          aria-label={`Trạng thái của Ngày ${item.day}`}
+                          value={item.status}
+                          onChange={(e) =>
+                            void handleStatusChange(item, e.target.value as CalendarItemStatus)
+                          }
+                          className="px-2 py-1 text-xs font-medium bg-white border border-slate-300 rounded"
+                        >
+                          <option value="idea">{CALENDAR_STATUS_LABELS.idea}</option>
+                          <option value="in_progress">{CALENDAR_STATUS_LABELS.in_progress}</option>
+                          <option value="ready">{CALENDAR_STATUS_LABELS.ready}</option>
+                          <option value="published">{CALENDAR_STATUS_LABELS.published}</option>
+                        </select>
+                      </td>
+                      <td
+                        className="py-2.5 px-3 whitespace-nowrap text-right"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            data-testid={`open-production-drawer-btn-${item.id}`}
+                            onClick={() => openProductionDrawerForItem(item.id)}
+                            className="px-2.5 py-1 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded"
+                          >
+                            Sản xuất
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleQuickSaveToWinning(item)}
+                            title="Lưu mục này vào Thư viện thắng"
+                            className="px-2 py-1 text-xs font-medium text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded"
+                          >
+                            + Thắng
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Xóa mục Ngày ${item.day}`}
+                            onClick={() => {
+                              setDeletedDaysMap((prev) => ({
+                                ...prev,
+                                [`${channel.id}:${item.day}`]: true
+                              }));
+                              setSelectedEmptyDay(item.day);
+                              void onDeleteCalendarItem(item.id);
+                            }}
+                            className="p-1 text-slate-400 hover:text-red-600 rounded"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+                {(showEmptyDayRows || draggedItemId !== null) &&
+                  statusFilter === 'all' &&
+                  originFilter === 'all' &&
+                  !showOnlyConflicts &&
+                  !debouncedSearchQuery.trim() &&
+                  candidateEmptyDays.slice(0, 5).map((emptyDay) => {
+                    const isDropOverEmptyRow = dragOverDay === emptyDay && draggedItemId !== null;
+                    return (
+                      <tr
+                        key={`empty_day_row_${emptyDay}`}
+                        data-testid={`empty-calendar-day-row-${emptyDay}`}
+                        onDragOver={(e) => {
+                          e.preventDefault();
+                          e.dataTransfer.dropEffect = 'move';
+                          if (dragOverDay !== emptyDay) setDragOverDay(emptyDay);
+                        }}
+                        onDragLeave={() => {
+                          if (dragOverDay === emptyDay) setDragOverDay(null);
+                        }}
+                        onDrop={(e) => void handleDropOnDaySlot(e, emptyDay)}
+                        className={`transition-all ${
+                          isDropOverEmptyRow
+                            ? 'ring-2 ring-inset ring-indigo-600 bg-indigo-100/80'
+                            : 'bg-indigo-50/30 hover:bg-indigo-50/60'
+                        }`}
+                      >
+                        <td className="py-2 px-2.5 font-mono font-semibold text-indigo-950 tabular-nums whitespace-nowrap">
+                          Ngày {emptyDay}
+                        </td>
+                        <td className="py-2 px-2.5 text-slate-600" colSpan={3}>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium bg-slate-100 text-slate-700 border border-slate-300 rounded-md">
+                              Chưa có mục lịch
+                            </span>
+                            <span className="text-xs text-slate-500">
+                              {isDropOverEmptyRow ? (
+                                <strong className="text-indigo-800">
+                                  Thả vào đây để chuyển mục lịch đang kéo sang Ngày {emptyDay}
+                                </strong>
+                              ) : (
+                                <>
+                                  Ngày {emptyDay} chưa có mục lịch. Kéo-thả mục lịch vào đây hoặc bấm{' '}
+                                  <strong className="text-indigo-800">Gợi ý ý tưởng</strong>.
+                                </>
+                              )}
+                            </span>
+                          </div>
+                        </td>
+                        <td className="py-2 px-2.5 whitespace-nowrap text-right">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              data-testid={`suggest-day-ideas-row-btn-${emptyDay}`}
+                              disabled={suggestingDay !== null}
+                              onClick={() => {
+                                setSelectedEmptyDay(emptyDay);
+                                void handleRequestDaySuggestions(emptyDay);
+                              }}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold text-indigo-800 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-50 border border-indigo-200 rounded transition-colors"
+                            >
+                              {suggestingDay === emptyDay ? (
+                                <>
+                                  <RefreshCw className="w-3 h-3 animate-spin" />
+                                  <span>Đang gợi ý...</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Sparkles className="w-3 h-3" />
+                                  <span>Gợi ý ý tưởng</span>
+                                </>
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setNewDay(emptyDay);
+                                setNewFormatId(platformProfile.formats[0]?.id || 'standard');
+                                setShowAddForm(true);
+                              }}
+                              className="px-2 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded"
+                            >
+                              + Tạo thủ công
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+              </tbody>
+            </table>
+
+            {/* Thanh Phân trang Bảng Lịch (7 / 10 / 30 dòng) giúp loại bỏ hoàn toàn scrollbar con */}
+            <div
+              data-testid="calendar-pagination-bar"
+              className="px-3 py-2 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs"
+            >
+              <div className="flex items-center gap-1.5">
+                <span className="text-slate-500">Hiển thị:</span>
+                {([7, 10, 30] as const).map((sz) => (
+                  <button
+                    key={sz}
+                    type="button"
+                    data-testid={`calendar-page-size-${sz}`}
+                    onClick={() => {
+                      setPageSize(sz);
+                      setCurrentPage(1);
+                    }}
+                    className={`px-2 py-0.5 rounded border text-[11px] font-medium tabular-nums transition-colors ${
+                      pageSize === sz
+                        ? 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-100'
+                    }`}
+                  >
+                    {sz === 30 ? 'Tất cả (30)' : `${sz} dòng`}
+                  </button>
+                ))}
+                <span className="text-slate-400 ml-1 tabular-nums">
+                  · Tổng {filteredItems.length} mục
+                </span>
+              </div>
+
+              {totalPages > 1 && (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="calendar-prev-page-btn"
+                    disabled={safeCurrentPage <= 1}
+                    onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                    className="inline-flex items-center gap-0.5 px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40 text-[11px] font-medium"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                    <span>Trước</span>
+                  </button>
+                  <span
+                    data-testid="calendar-page-indicator"
+                    className="px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-800 tabular-nums"
+                  >
+                    Trang {safeCurrentPage}/{totalPages}
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="calendar-next-page-btn"
+                    disabled={safeCurrentPage >= totalPages}
+                    onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                    className="inline-flex items-center gap-0.5 px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40 text-[11px] font-medium"
+                  >
+                    <span>Sau</span>
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* Ngăn kéo Trượt Bên phải (Right Slide-Over Drawer): Xưởng Sản xuất 4 Bước */}
+      {isDrawerOpen && activeItem && (
+        <div
+          data-testid="production-drawer-root"
+          data-drawer-state={drawerTransition.drawerState}
+          className="fixed inset-0 z-40 overflow-hidden"
+        >
+          {/* Lớp nền mờ nhẹ (Backdrop) — bấm ra ngoài để đóng nhanh */}
+          <div
+            data-testid="production-drawer-backdrop"
+            aria-hidden="true"
+            onClick={closeProductionDrawer}
+            className={drawerTransition.backdropClassName}
+          />
+
+          <div className="fixed inset-y-0 right-0 flex max-w-full pl-0 sm:pl-10">
+            <aside
+              role="dialog"
+              aria-modal="true"
+              aria-label={`Xưởng Sản xuất Ngày ${activeItem.day}: ${activeItem.topic}`}
+              data-testid="item-production-workbench"
+              data-drawer-state={drawerTransition.drawerState}
+              className={drawerTransition.panelClassName}
+            >
+              {/* HEADER CỐ ĐỊNH CỦA DRAWER (Pinned Header) */}
+              <div
+                data-testid="production-drawer-header"
+                className="shrink-0 px-4 py-2 bg-white border-b border-slate-200 space-y-1.5"
+              >
+                {/* Hàng điều hướng & điều khiển kích thước / đóng Drawer */}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-blue-700 font-semibold">
+                    <Film className="w-3.5 h-3.5 shrink-0" />
+                    <span>Xưởng Sản xuất · Ngày {activeItem.day}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{CALENDAR_STATUS_LABELS[activeItem.status]}</span>
+                    {activeItemOriginMeta && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span
+                          title={activeItemOriginMeta.description}
+                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium border rounded-md ${activeItemOriginMeta.badgeClass}`}
+                        >
+                          {activeItemOriginMeta.kind === 'planner' ? (
+                            <Sparkles className="w-3 h-3 shrink-0" />
+                          ) : activeItemOriginMeta.kind === 'adapter' ? (
+                            <Repeat className="w-3 h-3 shrink-0" />
+                          ) : (
+                            <Plus className="w-3 h-3 shrink-0" />
+                          )}
+                          <span>{activeItemOriginMeta.label}</span>
+                        </span>
+                      </>
+                    )}
+                    {activeItemConflict && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span
+                          title={activeItemConflict.tooltipText}
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold bg-amber-100 text-amber-900 border border-amber-300 rounded-md"
+                        >
+                          <AlertTriangle className="w-3 h-3 text-amber-700 shrink-0" />
+                          <span>{activeItemConflict.summaryLabel}</span>
+                        </span>
+                      </>
+                    )}
+                  </div>
+
+                  {/* Cụm tiện ích: Chuyển nhanh Ngày trước / Ngày tiếp + Mở rộng Drawer + Đóng (Esc) */}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5">
+                      <button
+                        type="button"
+                        data-testid="drawer-prev-item-btn"
+                        disabled={!prevDrawerItem}
+                        onClick={() => handleNavigateDrawerItem(prevDrawerItem)}
+                        title={
+                          prevDrawerItem
+                            ? `Chuyển sang Ngày ${prevDrawerItem.day}: ${prevDrawerItem.topic}`
+                            : 'Đang ở mục lịch đầu tiên'
+                        }
+                        className="inline-flex items-center gap-0.5 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-white rounded-md disabled:opacity-40 transition-colors whitespace-nowrap"
+                      >
+                        <ChevronLeft className="w-3.5 h-3.5" />
+                        <span>Ngày trước</span>
+                      </button>
+                      <span
+                        data-testid="drawer-item-position"
+                        className="px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-600 tabular-nums border-x border-slate-200"
+                      >
+                        {activeDrawerIndex >= 0
+                          ? `${activeDrawerIndex + 1}/${drawerNavigationList.length}`
+                          : `1/${drawerNavigationList.length}`}
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="drawer-next-item-btn"
+                        disabled={!nextDrawerItem}
+                        onClick={() => handleNavigateDrawerItem(nextDrawerItem)}
+                        title={
+                          nextDrawerItem
+                            ? `Chuyển sang Ngày ${nextDrawerItem.day}: ${nextDrawerItem.topic}`
+                            : 'Đang ở mục lịch cuối cùng'
+                        }
+                        className="inline-flex items-center gap-0.5 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-white rounded-md disabled:opacity-40 transition-colors whitespace-nowrap"
+                      >
+                        <span>Ngày tiếp</span>
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      data-testid="drawer-expand-toggle-btn"
+                      onClick={() => setIsDrawerExpanded((prev) => !prev)}
+                      title={
+                        isDrawerExpanded
+                          ? 'Thu hẹp về kích thước ngăn kéo tiêu chuẩn'
+                          : 'Mở rộng ngăn kéo gần toàn màn hình để đọc kịch bản rộng hơn'
+                      }
+                      className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                    >
+                      {isDrawerExpanded ? (
+                        <>
+                          <Minimize2 className="w-3.5 h-3.5" />
+                          <span>Thu hẹp</span>
+                        </>
+                      ) : (
+                        <>
+                          <Maximize2 className="w-3.5 h-3.5" />
+                          <span>Mở rộng</span>
+                        </>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="close-production-drawer-btn"
+                      onClick={closeProductionDrawer}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      <span>Đóng (Esc)</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Thông tin Chủ đề, Trụ cột, Mục tiêu, Định dạng */}
+                {(() => {
+                  const itemOutputsForMedia =
+                    itemOutputsByIdMap.get(activeItem.id) || EMPTY_AGENT_OUTPUTS;
+                  const formatMediaReq = resolveItemContentMediaKind({
+                    item: activeItem,
+                    itemOutputs: itemOutputsForMedia,
+                    platformProfile
+                  });
+
+                  return (
+                    <>
+                      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+                        <h3 className="text-sm font-semibold text-slate-900 leading-snug">
+                          {activeItem.topic}
+                        </h3>
+                        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-slate-500">
+                          <span>
+                            Trụ cột: <strong className="text-slate-800">{activeItem.pillar}</strong>
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            Mục tiêu: <strong className="text-slate-800">{activeItem.goal}</strong>
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            Định dạng: <strong className="text-slate-800">{activeItem.formatId}</strong>
+                          </span>
+                          <span
+                            data-testid="item-format-media-badge"
+                            className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium border ${
+                              formatMediaReq.category === 'video'
+                                ? 'bg-blue-50 text-blue-800 border-blue-200'
+                                : 'bg-slate-100 text-slate-700 border-slate-200'
+                            }`}
+                          >
+                            {formatMediaReq.badgeTextVi}
+                          </span>
+                          {!formatMediaReq.needsVideoGen && (
+                            <span
+                              data-testid="drawer-no-video-badge"
+                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-300"
+                            >
+                              <AlertCircle className="w-3 h-3 text-amber-600 shrink-0" />
+                              <span>Không hỗ trợ video</span>
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Thanh chuyển Tab ngang cho các Agent sản xuất (vô hiệu hóa nút 6b Video bằng disabled kèm nhãn Không hỗ trợ video khi nội dung là Ảnh/Văn bản) */}
+                      <div
+                        data-testid="production-studio-step-tabs"
+                        className="flex flex-wrap items-center gap-1 p-0.5 bg-slate-100 rounded-lg"
+                      >
+                        {ITEM_PIPELINE_AGENTS.map((agId, idx) => {
+                          const stepOuts = itemOutputsForMedia.filter((o) => o.agentId === agId);
+                          const isApproved = Boolean(
+                            getLatestApprovedOutputForAgent(stepOuts, agId, activeItem.id)
+                          );
+                          const hasAny = stepOuts.length > 0;
+                          const isTabActive = activeProductionStep === agId;
+                          const isVideoStepDisabled =
+                            agId === 'video_gen' && !formatMediaReq.needsVideoGen && !hasAny;
+                          const shortNames: Record<string, string> = {
+                            script: '4. Script',
+                            packaging: '5. Packaging',
+                            production: '6. Production',
+                            image_gen: '6a. Ảnh & Canvas',
+                            video_gen: '6b. Video & Audio',
+                            qa: '7. QA',
+                            post_publisher: '7b. Bài đăng'
+                          };
+                          return (
+                            <button
+                              key={agId}
+                              type="button"
+                              disabled={isVideoStepDisabled}
+                              data-testid={`production-step-tab-${agId}`}
+                              title={
+                                isVideoStepDisabled
+                                  ? `Không hỗ trợ video: ${formatMediaReq.skipReasonForVideoVi}`
+                                  : undefined
+                              }
+                              onClick={() => setActiveProductionStep(agId as typeof activeProductionStep)}
+                              className={`sm:flex-1 shrink-0 inline-flex items-center justify-center gap-1 px-2 py-1 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap disabled:opacity-55 disabled:cursor-not-allowed ${
+                                isTabActive
+                                  ? 'bg-slate-900 text-white shadow-2xs'
+                                  : 'text-slate-700 hover:bg-white/70'
+                              }`}
+                            >
+                              <span>{shortNames[agId] || `${idx + 4}. ${agId}`}</span>
+                              {agId === 'video_gen' && !formatMediaReq.needsVideoGen && (
+                                <span
+                                  className={`px-1 py-0.5 rounded text-[10px] font-semibold ${
+                                    isTabActive
+                                      ? 'bg-amber-400/20 text-amber-200'
+                                      : 'bg-amber-100 text-amber-800'
+                                  }`}
+                                >
+                                  Không hỗ trợ video
+                                </span>
+                              )}
+                              {isApproved ? (
+                                <CheckCircle2
+                                  className={`w-3 h-3 shrink-0 ${
+                                    isTabActive ? 'text-emerald-300' : 'text-emerald-600'
+                                  }`}
+                                />
+                              ) : hasAny ? (
+                                <span
+                                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                    isTabActive ? 'bg-amber-300' : 'bg-amber-500'
+                                  }`}
+                                />
+                              ) : null}
+                            </button>
+                          );
+                        })}
+                        <button
+                          type="button"
+                          data-testid="production-step-tab-all"
+                          onClick={() => setActiveProductionStep('all')}
+                          className={`shrink-0 px-2 py-1 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap ${
+                            activeProductionStep === 'all'
+                              ? 'bg-slate-900 text-white shadow-2xs'
+                              : 'text-slate-600 hover:bg-white/70'
+                          }`}
+                        >
+                          Cả 7 bước
+                        </button>
+                      </div>
+                    </>
+                  );
+                })()}
+              </div>
+
+              {/* THÂN GIỮA CUỘN MƯỢT ĐỘC LẬP CỦA DRAWER (Scrollable Body) */}
+              <div
+                data-testid="production-drawer-body"
+                className="flex-1 overflow-y-auto p-3.5 space-y-3 bg-slate-50/40"
+              >
+                {!strategyApproved && (
+                  <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950">
+                    <span>
+                      <strong>Cần duyệt Strategy Agent trước:</strong> Chuỗi sản xuất mục lịch yêu cầu bản <strong>2. Strategy Agent</strong> đã duyệt.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        closeProductionDrawer();
+                        onNavigateTab('pipeline');
+                      }}
+                      className="px-2.5 py-1 font-semibold text-white bg-slate-900 rounded-md whitespace-nowrap shrink-0"
+                    >
+                      Mở Pipeline →
+                    </button>
+                  </div>
+                )}
+
+                <div className="space-y-3">
+                  {ITEM_PIPELINE_AGENTS.filter(
+                    (agentId) => activeProductionStep === 'all' || activeProductionStep === agentId
+                  ).map((agentId) => {
+                    const cfg = DEFAULT_AGENTS_CONFIG[agentId];
+                    const stepKey = `${activeItem.id}:${agentId}`;
+                    const versions = channelOutputs
+                      .filter((o) => o.agentId === agentId && o.itemId === activeItem.id)
+                      .sort((a, b) => b.version - a.version);
+                    const latestVersion = versions[0];
+                    const curLatestVer = latestVersion?.version ?? 0;
+                    const prevLatestVer = prevLatestVersionRef.current[stepKey] ?? 0;
+                    if (curLatestVer > prevLatestVer) {
+                      prevLatestVersionRef.current[stepKey] = curLatestVer;
+                    }
+                    const selectedVerNum =
+                      curLatestVer > prevLatestVer && prevLatestVer > 0
+                        ? curLatestVer
+                        : selectedVersionMap[stepKey] || latestVersion?.version;
+                    const displayedOutput =
+                      versions.find((v) => v.version === selectedVerNum) || latestVersion;
+
+                    const rawRunning = Boolean(runningAgents[stepKey] || runningAgents[agentId]);
+                    if (!rawRunning) {
+                      delete runningBaseVersionRef.current[stepKey];
+                    } else if (runningBaseVersionRef.current[stepKey] === undefined) {
+                      runningBaseVersionRef.current[stepKey] = curLatestVer;
+                    }
+                    const isRunning =
+                      rawRunning && curLatestVer <= (runningBaseVersionRef.current[stepKey] ?? curLatestVer);
+                    const lockCheck = canRunAgentStep(agentId, channelOutputs, activeItem.id);
+                    const statusMeta = getAgentStatusMeta(displayedOutput?.status, isRunning);
+                    const errObj = agentErrors[stepKey] || agentErrors[agentId];
+                    const redoNotes = redoNotesMap[stepKey] || '';
+                    const showRedo = Boolean(showRedoInputMap[stepKey]);
+                    const showRawJson = Boolean(showJsonMap[stepKey]);
+
+                    const qaPass =
+                      agentId === 'qa' && displayedOutput
+                        ? Boolean(displayedOutput.result?.platform?.pass)
+                        : undefined;
+                    const qaAgentToRedo =
+                      agentId === 'qa' && displayedOutput
+                        ? (String(displayedOutput.result?.platform?.agent_to_redo || '') as AgentId)
+                        : undefined;
+                    const qaFixes =
+                      agentId === 'qa' && Array.isArray(displayedOutput?.result?.platform?.required_fixes)
+                        ? (displayedOutput!.result.platform.required_fixes as string[])
+                        : [];
+                    const qaDeepSearchHint =
+                      agentId === 'qa'
+                        ? shouldSuggestQaDeepSearch(
+                            displayedOutput?.result,
+                            channelOutputs,
+                            activeItem.id
+                          )
+                        : { suggest: false, reason: '' };
+
+                    const hasMediaStudio =
+                      agentId === 'image_gen' ||
+                      agentId === 'video_gen' ||
+                      agentId === 'post_publisher';
+                    const stepViewMode: DrawerStepSubViewMode =
+                      stepViewModeMap[stepKey] || 'compact_both';
+
+                    return (
+                      <article
+                        key={stepKey}
+                        data-testid={`item-step-card-${agentId}`}
+                        className="bg-white border border-slate-200 rounded-xl p-3 space-y-2 shadow-2xs"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-200/80 pb-2">
+                          <div className="space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <h4 className="text-sm font-semibold text-slate-900">{cfg.name}</h4>
+                              <span aria-hidden="true" className="text-slate-300">·</span>
+                              <span className={`text-xs ${statusMeta.colorClass}`}>
+                                {statusMeta.label}
+                              </span>
+                              {displayedOutput && (
+                                <>
+                                  <span aria-hidden="true" className="text-slate-300">·</span>
+                                  <span className="text-xs text-slate-500 tabular-nums">
+                                    v{displayedOutput.version} ({formatDateTimeVN(displayedOutput.createdAt)})
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                            <p className="text-xs text-slate-500">{cfg.shortDescription}</p>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                openItemContextPreview(activeItem, agentId, displayedOutput)
+                              }
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg whitespace-nowrap shrink-0"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              <span>Xem ngữ cảnh</span>
+                            </button>
+
+                            {versions.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setShowRedoInputMap((prev) => ({
+                                    ...prev,
+                                    [stepKey]: !prev[stepKey]
+                                  }))
+                                }
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg whitespace-nowrap shrink-0"
+                              >
+                                <RefreshCw className="w-3.5 h-3.5" />
+                                <span>Làm lại kèm ghi chú</span>
+                              </button>
+                            )}
+
+                            {agentId === 'qa' && (
+                              <button
+                                type="button"
+                                data-testid="qa-deep-search-button"
+                                disabled={!lockCheck.allowed || isRunning}
+                                onClick={() =>
+                                  void onRunItemAgent(activeItem, 'qa', redoNotes, {
+                                    forceSearch: true
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-blue-800 bg-blue-50 hover:bg-blue-100 disabled:opacity-50 border border-blue-200 rounded-lg whitespace-nowrap shrink-0"
+                              >
+                                <Sparkles className="w-3.5 h-3.5" />
+                                <span>Kiểm tra sâu (Search)</span>
+                              </button>
+                            )}
+
+                            {isRunning && onCancelAgent && (
+                              <button
+                                type="button"
+                                data-testid={`cancel-item-agent-${agentId}`}
+                                onClick={() => onCancelAgent(agentId, activeItem.id)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg whitespace-nowrap shrink-0"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                                <span>Hủy</span>
+                              </button>
+                            )}
+
+                            {(() => {
+                              const itemOutputsForMedia = channelOutputs.filter(
+                                (o) => o.itemId === activeItem.id
+                              );
+                              const formatMediaReq = resolveItemContentMediaKind({
+                                item: activeItem,
+                                itemOutputs: itemOutputsForMedia,
+                                platformProfile
+                              });
+                              const isVideoBlocked =
+                                agentId === 'video_gen' && !formatMediaReq.needsVideoGen;
+                              return (
+                                <>
+                                  {isVideoBlocked && (
+                                    <span
+                                      data-testid={`step-no-video-badge-${agentId}`}
+                                      className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-300 rounded-lg"
+                                    >
+                                      <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                                      <span>Không hỗ trợ video</span>
+                                    </span>
+                                  )}
+                                  <button
+                                    type="button"
+                                    data-testid={`run-item-agent-${agentId}`}
+                                    disabled={!lockCheck.allowed || isRunning || isVideoBlocked}
+                                    title={
+                                      isVideoBlocked
+                                        ? formatMediaReq.skipReasonForVideoVi
+                                        : undefined
+                                    }
+                                    onClick={() => void onRunItemAgent(activeItem, agentId, redoNotes)}
+                                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed rounded-lg whitespace-nowrap shrink-0"
+                                  >
+                                    {!lockCheck.allowed || isVideoBlocked ? (
+                                      <Lock className="w-3.5 h-3.5" />
+                                    ) : isRunning ? (
+                                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                                    ) : (
+                                      <Play className="w-3.5 h-3.5" />
+                                    )}
+                                    <span>
+                                      {isVideoBlocked
+                                        ? 'Không hỗ trợ video'
+                                        : isRunning
+                                        ? 'Đang chạy...'
+                                        : versions.length > 0
+                                        ? 'Chạy bản mới'
+                                        : 'Chạy Agent'}
+                                    </span>
+                                  </button>
+                                </>
+                              );
+                            })()}
+                          </div>
+                        </div>
+
+                        <AgentOutputUsageGuide
+                          agentId={agentId}
+                          hasOutput={Boolean(displayedOutput)}
+                          isApproved={displayedOutput?.status === 'approved'}
+                          compact
+                          onEnsureVisualView={() =>
+                            setShowJsonMap((prev) =>
+                              prev[stepKey] ? { ...prev, [stepKey]: false } : prev
+                            )
+                          }
+                        />
+
+                        {(() => {
+                          const formatMediaReq = classifyCalendarItemFormatMediaRequirement(
+                            activeItem.formatId,
+                            platformProfile
+                          );
+                          const skipReason =
+                            agentId === 'video_gen' && !formatMediaReq.needsVideoGen
+                              ? formatMediaReq.skipReasonForVideoVi
+                              : agentId === 'image_gen' && !formatMediaReq.needsImageGen
+                              ? formatMediaReq.skipReasonForImageVi
+                              : '';
+                          if (!skipReason) return null;
+                          return (
+                            <div
+                              data-testid={`optional-format-notice-${agentId}`}
+                              className="p-2.5 bg-amber-50/70 border border-amber-200/90 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950"
+                            >
+                              <span className="leading-relaxed">
+                                <strong>Không bắt buộc với định dạng này:</strong> {skipReason}
+                              </span>
+                              <button
+                                type="button"
+                                data-testid={`skip-to-qa-from-${agentId}`}
+                                onClick={() => setActiveProductionStep('qa')}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-slate-900 bg-white hover:bg-slate-100 border border-amber-300 rounded-md whitespace-nowrap shrink-0"
+                              >
+                                <span>Bỏ qua → Sang 7. QA</span>
+                                <ArrowRight className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          );
+                        })()}
+
+                        {agentId === 'qa' && lockCheck.allowed && qaDeepSearchHint.suggest && (
+                          <div
+                            data-testid="qa-deep-search-suggestion"
+                            className="p-2.5 bg-blue-50/80 border border-blue-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs text-blue-950"
+                          >
+                            <span>
+                              <strong>Gợi ý Kiểm tra sâu (Search):</strong> {qaDeepSearchHint.reason}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={isRunning}
+                              onClick={() =>
+                                void onRunItemAgent(activeItem, 'qa', redoNotes, {
+                                  forceSearch: true
+                                })
+                              }
+                              className="px-2.5 py-1 font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded shrink-0"
+                            >
+                              Chạy Kiểm tra sâu (Search) ngay
+                            </button>
+                          </div>
+                        )}
+
+                        {!lockCheck.allowed && (
+                          <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg flex items-center gap-2 text-xs text-slate-600">
+                            <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                            <span>{lockCheck.reason}</span>
+                          </div>
+                        )}
+
+                        {(showRedo || versions.length === 0) && lockCheck.allowed && (
+                          <div className="p-2 bg-slate-50 border border-slate-200 rounded-lg space-y-1.5">
+                            <label
+                              htmlFor={`item-notes-${stepKey}`}
+                              className="block text-[11px] font-medium text-slate-700"
+                            >
+                              Ghi chú hướng dẫn cho {cfg.name} (Mục Ngày {activeItem.day}):
+                            </label>
+                            <div className="flex flex-col sm:flex-row gap-2">
+                              <input
+                                id={`item-notes-${stepKey}`}
+                                type="text"
+                                placeholder="Nhập yêu cầu cụ thể cho kịch bản / đóng gói / sản xuất..."
+                                value={redoNotes}
+                                onChange={(e) =>
+                                  setRedoNotesMap((prev) => ({
+                                    ...prev,
+                                    [stepKey]: e.target.value
+                                  }))
+                                }
+                                className="flex-1 px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                              />
+                              {versions.length > 0 && (
+                                <button
+                                  type="button"
+                                  disabled={isRunning}
+                                  onClick={() => void onRunItemAgent(activeItem, agentId, redoNotes)}
+                                  className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg whitespace-nowrap shrink-0"
+                                >
+                                  Chạy lại (v{(latestVersion?.version || 0) + 1})
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        )}
+
+                        {errObj && (
+                          <div className="p-3 bg-red-50 border border-red-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs text-red-900">
+                            <div className="flex items-center gap-2">
+                              <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+                              <span>{errObj.message}</span>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={isRunning}
+                              onClick={() => void onRunItemAgent(activeItem, agentId, redoNotes)}
+                              className="px-3 py-1 font-semibold text-white bg-red-600 rounded"
+                            >
+                              Thử lại
+                            </button>
+                          </div>
+                        )}
+
+                        {hasMediaStudio && displayedOutput && (
+                          <div
+                            data-testid={`drawer-step-view-tabs-${agentId}`}
+                            className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 bg-slate-100/90 border border-slate-200 rounded-lg"
+                          >
+                            <span className="text-[11px] font-semibold text-slate-700">
+                              Chế độ hiển thị bước này:
+                            </span>
+                            <div className="inline-flex flex-wrap items-center gap-1">
+                              {(
+                                [
+                                  { id: 'compact_both', label: '⚡ Gọn cả 2 (Mặc định)' },
+                                  { id: 'studio_only', label: '🎬 Chỉ Xưởng Media & Drive' },
+                                  { id: 'output_only', label: '📄 Chỉ Kết quả & Prompt' }
+                                ] as Array<{ id: DrawerStepSubViewMode; label: string }>
+                              ).map((tab) => (
+                                <button
+                                  key={tab.id}
+                                  type="button"
+                                  data-testid={`drawer-step-view-btn-${agentId}-${tab.id}`}
+                                  onClick={() =>
+                                    setStepViewModeMap((prev) => ({
+                                      ...prev,
+                                      [stepKey]: tab.id
+                                    }))
+                                  }
+                                  className={`px-2 py-0.5 rounded-md text-[11px] font-semibold transition-colors ${
+                                    stepViewMode === tab.id
+                                      ? 'bg-slate-900 text-white shadow-2xs'
+                                      : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
+                                  }`}
+                                >
+                                  {tab.label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {displayedOutput && (!hasMediaStudio || stepViewMode !== 'studio_only') && (
+                          <div className="space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2 p-2 bg-slate-50 border border-slate-200 rounded-lg">
+                              <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                                <History className="w-3.5 h-3.5 text-slate-500" />
+                                <span className="font-medium text-slate-700">Phiên bản:</span>
+                                {versions.map((ver) => (
+                                  <button
+                                    key={ver.id}
+                                    type="button"
+                                    onClick={() =>
+                                      setSelectedVersionMap((prev) => ({
+                                        ...prev,
+                                        [stepKey]: ver.version
+                                      }))
+                                    }
+                                    className={`px-2 py-0.5 rounded text-xs font-medium tabular-nums ${
+                                      displayedOutput.version === ver.version
+                                        ? 'bg-slate-900 text-white'
+                                        : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
+                                    }`}
+                                  >
+                                    v{ver.version}
+                                    {ver.status === 'approved' ? ' ✓' : ''}
+                                  </button>
+                                ))}
+                                {(() => {
+                                  const itemOutputsForMedia =
+                                    itemOutputsByIdMap.get(activeItem.id) || EMPTY_AGENT_OUTPUTS;
+                                  const outSupport = inspectAgentOutputVideoSupport({
+                                    output: displayedOutput,
+                                    item: activeItem,
+                                    itemOutputs: itemOutputsForMedia,
+                                    platformProfile
+                                  });
+                                  if (outSupport.supportsVideo) return null;
+                                  return (
+                                    <span
+                                      data-testid={`item-output-no-video-badge-${agentId}`}
+                                      title={outSupport.disabledReasonVi}
+                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-300"
+                                    >
+                                      <AlertCircle className="w-3 h-3 text-amber-600 shrink-0" />
+                                      <span>{outSupport.warningBadgeVi}</span>
+                                    </span>
+                                  );
+                                })()}
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {(() => {
+                                  const itemOutputsForMedia =
+                                    itemOutputsByIdMap.get(activeItem.id) || EMPTY_AGENT_OUTPUTS;
+                                  const outSupport = inspectAgentOutputVideoSupport({
+                                    output: displayedOutput,
+                                    item: activeItem,
+                                    itemOutputs: itemOutputsForMedia,
+                                    platformProfile
+                                  });
+                                  const result = {
+                                    ...displayedOutput.result,
+                                    type: displayedOutput.result.type ?? outSupport.outputCategory
+                                  };
+                                  const isVideoDisabled = result.type !== 'video';
+                                  const tooltipText = isVideoDisabled
+                                    ? 'Tính năng này chỉ khả dụng cho các nội dung định dạng video'
+                                    : 'Mở bước 6b. Render Video / Xuất Audio/Video';
+                                  return (
+                                    <>
+                                      <span className="inline-flex" title={tooltipText}>
+                                        <button
+                                          type="button"
+                                          disabled={result.type !== 'video'}
+                                          data-testid={`item-output-render-video-btn-${agentId}`}
+                                          title={tooltipText}
+                                          onClick={() => setActiveProductionStep('video_gen')}
+                                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed rounded"
+                                        >
+                                          <Film className="w-3.5 h-3.5" />
+                                          <span>Render Video</span>
+                                        </button>
+                                      </span>
+                                      <span className="inline-flex" title={tooltipText}>
+                                        <button
+                                          type="button"
+                                          disabled={result.type !== 'video'}
+                                          data-testid={`item-output-export-audio-video-btn-${agentId}`}
+                                          title={tooltipText}
+                                          onClick={() => setActiveProductionStep('video_gen')}
+                                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed rounded"
+                                        >
+                                          <Play className="w-3.5 h-3.5" />
+                                          <span>Xuất Audio/Video</span>
+                                        </button>
+                                      </span>
+                                    </>
+                                  );
+                                })()}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setShowJsonMap((prev) => ({
+                                      ...prev,
+                                      [stepKey]: !prev[stepKey]
+                                    }))
+                                  }
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded"
+                                >
+                                  <Code className="w-3.5 h-3.5" />
+                                  <span>{showRawJson ? 'Ẩn JSON' : 'Xem JSON'}</span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    navigator.clipboard?.writeText(
+                                      JSON.stringify(displayedOutput.result, null, 2)
+                                    );
+                                    setCopiedId(displayedOutput.id);
+                                    setTimeout(() => setCopiedId(null), 1500);
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded"
+                                >
+                                  {copiedId === displayedOutput.id ? (
+                                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                  ) : (
+                                    <Copy className="w-3.5 h-3.5" />
+                                  )}
+                                  <span>Copy JSON</span>
+                                </button>
+
+                                {displayedOutput.status !== 'approved' ? (
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      await onApproveOutput(displayedOutput);
+                                      if (agentId === 'qa' && qaPass) {
+                                        await handleStatusChange(activeItem, 'ready');
+                                      } else if (activeItem.status === 'idea') {
+                                        await handleStatusChange(activeItem, 'in_progress');
+                                      }
+                                    }}
+                                    className="inline-flex items-center gap-1 px-3 py-1 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded"
+                                  >
+                                    <CheckCircle2 className="w-3.5 h-3.5" />
+                                    <span>Duyệt bước này</span>
+                                  </button>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded">
+                                    <CheckCircle2 className="w-3.5 h-3.5" />
+                                    <span>Đã duyệt</span>
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            {/* Thanh hành động thông minh từ QA Agent */}
+                            {agentId === 'qa' && (
+                              <div
+                                className={`p-3 rounded-lg border flex flex-wrap items-center justify-between gap-3 text-xs ${
+                                  qaPass
+                                    ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                                    : 'bg-amber-50 border-amber-200 text-amber-950'
+                                }`}
+                              >
+                                <div>
+                                  <strong>
+                                    Kết luận QA:{' '}
+                                    {qaPass ? 'ĐẠT CHUẨN XUẤT BẢN (PASS)' : 'CẦN CHỈNH SỬA TRƯỚC KHI ĐĂNG'}
+                                  </strong>
+                                  {qaAgentToRedo && !qaPass && (
+                                    <span className="ml-2">
+                                      · Đề xuất chạy lại: <code>{qaAgentToRedo}</code>
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  {!qaPass &&
+                                    qaAgentToRedo &&
+                                    (['script', 'packaging', 'production'] as AgentId[]).includes(
+                                      qaAgentToRedo
+                                    ) && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          void onRunItemAgent(
+                                            activeItem,
+                                            qaAgentToRedo,
+                                            `Khắc phục theo QA: ${qaFixes.join('; ')}`
+                                          )
+                                        }
+                                        className="px-3 py-1 font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded"
+                                      >
+                                        Chạy lại {qaAgentToRedo.toUpperCase()} kèm yêu cầu sửa của QA
+                                      </button>
+                                    )}
+                                  {qaPass && activeItem.status !== 'ready' && activeItem.status !== 'published' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleStatusChange(activeItem, 'ready')}
+                                      className="px-3 py-1 font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded"
+                                    >
+                                      Đánh dấu mục lịch "Sẵn sàng đăng"
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            )}
+
+                            {showRawJson ? (
+                              <pre className="p-3 bg-slate-900 text-slate-100 text-xs rounded-lg overflow-x-auto font-mono">
+                                {JSON.stringify(displayedOutput.result, null, 2)}
+                              </pre>
+                            ) : (
+                              <UniversalOutputViewer
+                                result={displayedOutput.result}
+                                platformName={platformProfile.name}
+                              />
+                            )}
+                          </div>
+                        )}
+
+                        {hasMediaStudio && stepViewMode !== 'output_only' && (
+                          <MediaStudioWorkspace
+                            uid={channel.ownerId}
+                            channel={channel}
+                            item={activeItem}
+                            activeAgentId={agentId}
+                            activeOutput={displayedOutput || null}
+                            allItemOutputs={
+                              itemOutputsByIdMap.get(activeItem.id) || EMPTY_AGENT_OUTPUTS
+                            }
+                          />
+                        )}
+                      </article>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* FOOTER CỐ ĐỊNH CỦA DRAWER (Pinned Footer) — Chỉ giữ tác vụ Trạng thái & Lưu Thư viện thắng, lược bỏ các nút điều hướng/đóng bị trùng với Header */}
+              <div
+                data-testid="production-drawer-footer"
+                className="shrink-0 px-4 py-2 bg-white border-t border-slate-200 flex flex-wrap items-center justify-between gap-2"
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <label
+                    htmlFor="drawer-item-status-select"
+                    className="text-xs font-medium text-slate-600"
+                  >
+                    Trạng thái Ngày {activeItem.day}:
+                  </label>
+                  <select
+                    id="drawer-item-status-select"
+                    data-testid="drawer-status-select"
+                    value={activeItem.status}
+                    onChange={(e) =>
+                      void handleStatusChange(activeItem, e.target.value as CalendarItemStatus)
+                    }
+                    className="px-2.5 py-1 text-xs font-semibold bg-slate-50 border border-slate-300 rounded-lg text-slate-900"
+                  >
+                    <option value="idea">{CALENDAR_STATUS_LABELS.idea}</option>
+                    <option value="in_progress">{CALENDAR_STATUS_LABELS.in_progress}</option>
+                    <option value="ready">{CALENDAR_STATUS_LABELS.ready}</option>
+                    <option value="published">{CALENDAR_STATUS_LABELS.published}</option>
+                  </select>
+
+                  {activeItem.status === 'published' && (
+                    <input
+                      type="url"
+                      aria-label="Liên kết bài đã đăng"
+                      placeholder="Dán URL bài đã đăng (https://...)"
+                      value={activeItem.publishedUrl || ''}
+                      onChange={(e) => void handlePublishedUrlChange(activeItem, e.target.value)}
+                      className="px-2.5 py-1 text-xs bg-white border border-slate-300 rounded-lg w-52"
+                    />
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  data-testid="drawer-save-winning-btn"
+                  onClick={() => void handleQuickSaveToWinning(activeItem)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg whitespace-nowrap shrink-0"
+                >
+                  <BookMarked className="w-3.5 h-3.5" />
+                  <span>+ Thư viện thắng</span>
+                </button>
+              </div>
+            </aside>
+          </div>
+        </div>
+      )}
+
+      {contextModalData && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={contextModalData.title}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+        >
+          <div className="bg-white border border-slate-200 rounded-xl max-w-4xl w-full max-h-[85vh] flex flex-col shadow-xl">
+            <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-200">
+              <h3 className="text-sm font-semibold text-slate-900">{contextModalData.title}</h3>
+              <button
+                type="button"
+                onClick={() => setContextModalData(null)}
+                className="p-1.5 text-slate-500 hover:text-slate-900 rounded-lg"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 overflow-y-auto flex-1">
+              <pre className="p-4 bg-slate-900 text-slate-100 text-xs rounded-lg overflow-x-auto whitespace-pre-wrap font-mono">
+                {contextModalData.contextXml}
+              </pre>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export interface WinningLibraryViewProps {
+  channel?: Channel;
+  winning: WinningItem[];
+  items: CalendarItem[];
+  onSaveWinningItem: (win: WinningItem) => Promise<void>;
+  onDeleteWinningItem: (winId: string) => Promise<void>;
+}
+
+export function WinningLibraryView({
+  channel,
+  winning,
+  items,
+  onSaveWinningItem,
+  onDeleteWinningItem
+}: WinningLibraryViewProps) {
+  const [hook, setHook] = useState('');
+  const [summary, setSummary] = useState('');
+  const [whyItWorked, setWhyItWorked] = useState('');
+  const [metricsNote, setMetricsNote] = useState('');
+  const [sourceItemId, setSourceItemId] = useState('');
+  const {
+    inputValue: searchQuery,
+    debouncedQuery: debouncedSearchQuery,
+    setInputValue: setSearchQuery,
+    handleSearchKeyDown: handleWinSearchKeyDown
+  } = useDebouncedSearch('');
+
+  const channelItems = useMemo(
+    () => (channel ? items.filter((i) => i.channelId === channel.id) : []),
+    [items, channel]
+  );
+  const calendarFallbackOptions = useMemo(
+    () => buildCalendarItemSearchOptions(channelItems, channel?.id),
+    [channelItems, channel?.id]
+  );
+
+  if (!channel) {
+    return (
+      <div className="bg-white border border-slate-200 rounded-xl p-8 text-center">
+        <p className="text-sm text-slate-600">Vui lòng chọn một kênh trước khi mở Thư viện thắng.</p>
+      </div>
+    );
+  }
+
+  const channelWins = winning
+    .filter((w) => w.channelId === channel.id)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+  const filteredWins = channelWins.filter((w) => {
+    if (!debouncedSearchQuery.trim()) return true;
+    const q = debouncedSearchQuery.trim().toLowerCase();
+    return (
+      w.hook.toLowerCase().includes(q) ||
+      w.summary.toLowerCase().includes(q) ||
+      w.whyItWorked.toLowerCase().includes(q)
+    );
+  });
+
+  const handleCreateWin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!hook.trim() || !summary.trim()) return;
+    const newWin: WinningItem = {
+      id: `win_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      ownerId: channel.ownerId,
+      channelId: channel.id,
+      hook: hook.trim(),
+      summary: summary.trim(),
+      whyItWorked: whyItWorked.trim() || 'Cấu trúc giữ chân tốt, chạm đúng nỗi đau khán giả.',
+      metricsNote: metricsNote.trim() || 'Vượt trung bình kênh',
+      sourceItemId: sourceItemId || null,
+      createdAt: new Date().toISOString()
+    };
+    await onSaveWinningItem(newWin);
+    setHook('');
+    setSummary('');
+    setWhyItWorked('');
+    setMetricsNote('');
+    setSourceItemId('');
+  };
+
+  return (
+    <div className="space-y-6" data-testid="winning-library-view">
+      <section className="bg-white border border-slate-200 rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h2 className="text-lg font-semibold text-slate-900">
+            Thư viện Nội dung Thắng (Winning Library): {channel.name}
+          </h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Lưu trữ các câu mở đầu (Hook), cấu trúc kịch bản và lý do thành công thực tế. Dữ liệu này được tự động đưa vào ngữ cảnh của Script Agent và Adapter Agent.
+          </p>
+        </div>
+        <span className="text-xs font-semibold text-slate-700 tabular-nums">
+          Tổng số mẫu thắng: {channelWins.length}
+        </span>
+      </section>
+
+      {/* Biểu mẫu lưu bài thắng mới */}
+      <form
+        onSubmit={handleCreateWin}
+        className="bg-white border border-slate-200 rounded-xl p-5 space-y-4"
+      >
+        <h3 className="text-sm font-semibold text-slate-900">Thêm Nội dung Thắng Mới vào Thư viện</h3>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div>
+            <label htmlFor="win-hook-input" className="block text-xs font-medium text-slate-700 mb-1">
+              Câu mở đầu (Hook) đã chứng minh hiệu quả *
+            </label>
+            <input
+              id="win-hook-input"
+              type="text"
+              required
+              placeholder="Ví dụ: 3 sai lầm khiến 90% người mới mất 2 giờ mỗi ngày..."
+              value={hook}
+              onChange={(e) => setHook(e.target.value)}
+              className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+            />
+          </div>
+          <div>
+            <label htmlFor="win-source-select" className="block text-xs font-medium text-slate-700 mb-1">
+              Liên kết với Mục lịch gốc (Tùy chọn)
+            </label>
+            <AsyncAutocomplete
+              id="win-source-select"
+              ariaLabel="Liên kết với Mục lịch gốc"
+              entity="calendar_items"
+              channelId={channel.id}
+              value={sourceItemId}
+              emptyOptionLabel="-- Nhập độc lập / Không chọn --"
+              searchPlaceholder="Tìm mục lịch theo ngày, chủ đề, trụ cột..."
+              fallbackOptions={calendarFallbackOptions}
+              dataVersion={channelItems.length}
+              onChange={(id) => {
+                setSourceItemId(id);
+                const found = channelItems.find((i) => i.id === id);
+                if (found && !hook.trim()) {
+                  setHook(found.topic);
+                }
+              }}
+            />
+          </div>
+          <div>
+            <label htmlFor="win-summary-input" className="block text-xs font-medium text-slate-700 mb-1">
+              Tóm tắt cấu trúc kịch bản & thông điệp cốt lõi *
+            </label>
+            <textarea
+              id="win-summary-input"
+              rows={2}
+              required
+              placeholder="Mô tả nhịp triển khai từ mở đầu, dẫn chứng đến CTA..."
+              value={summary}
+              onChange={(e) => setSummary(e.target.value)}
+              className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+            />
+          </div>
+          <div className="space-y-3">
+            <div>
+              <label htmlFor="win-why-input" className="block text-xs font-medium text-slate-700 mb-1">
+                Vì sao nội dung này thắng (Why it worked)
+              </label>
+              <input
+                id="win-why-input"
+                type="text"
+                placeholder="Ví dụ: Ví dụ trực quan ngay 3 giây đầu, giải pháp làm theo được ngay..."
+                value={whyItWorked}
+                onChange={(e) => setWhyItWorked(e.target.value)}
+                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+              />
+            </div>
+            <div>
+              <label htmlFor="win-metrics-input" className="block text-xs font-medium text-slate-700 mb-1">
+                Ghi chú số liệu thực tế đạt được
+              </label>
+              <input
+                id="win-metrics-input"
+                type="text"
+                placeholder="Ví dụ: Tỷ lệ giữ chân 65%, 420 lượt lưu, 85 bình luận hỏi thêm..."
+                value={metricsNote}
+                onChange={(e) => setMetricsNote(e.target.value)}
+                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+              />
+            </div>
+          </div>
+        </div>
+        <div className="flex justify-end">
+          <button
+            type="submit"
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Lưu vào Thư viện thắng</span>
+          </button>
+        </div>
+      </form>
+
+      {/* Danh sách các bài thắng */}
+      <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h3 className="text-sm font-semibold text-slate-900">
+            Danh sách Mẫu Nội dung Thắng ({filteredWins.length})
+          </h3>
+          <input
+            type="search"
+            aria-label="Tìm trong thư viện thắng"
+            placeholder="Tìm theo hook, tóm tắt, lý do..."
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            onKeyDown={(e) => handleWinSearchKeyDown(e)}
+            className="px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg w-full sm:w-64"
+          />
+        </div>
+
+        {filteredWins.length === 0 ? (
+          <p className="text-xs text-slate-500 py-4 text-center">
+            Chưa có nội dung thắng nào trong thư viện. Hãy lưu từ Lịch nội dung hoặc thêm bằng biểu mẫu phía trên.
+          </p>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {filteredWins.map((win) => (
+              <article
+                key={win.id}
+                className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-2 flex flex-col justify-between"
+              >
+                <div className="space-y-2">
+                  <div className="flex items-start justify-between gap-2">
+                    <h4 className="text-sm font-semibold text-slate-900">"{win.hook}"</h4>
+                    <button
+                      type="button"
+                      aria-label={`Xóa mẫu thắng ${win.hook}`}
+                      onClick={() => void onDeleteWinningItem(win.id)}
+                      className="p-1 text-slate-400 hover:text-red-600 rounded shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <p className="text-xs text-slate-700 leading-relaxed">{win.summary}</p>
+                  <div className="text-xs text-slate-600 space-y-1 pt-1 border-t border-slate-200/80">
+                    <div>
+                      <strong className="text-slate-800">Lý do hiệu quả:</strong> {win.whyItWorked}
+                    </div>
+                    <div>
+                      <strong className="text-slate-800">Số liệu ghi nhận:</strong> {win.metricsNote}
+                    </div>
+                  </div>
+                </div>
+                <div className="text-[11px] text-slate-400 pt-2 tabular-nums">
+                  Lưu ngày {formatDateVN(win.createdAt)}
+                </div>
+              </article>
+            ))}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
+
+export interface AnalyticsViewProps {
+  channel?: Channel;
+  platformProfile?: PlatformProfile;
+  items?: CalendarItem[];
+  metrics: MetricEntry[];
+  outputs: AgentOutput[];
+  winning: WinningItem[];
+  runningAgents: Record<string, boolean>;
+  agentErrors: Record<string, { message: string; retryable: boolean } | null>;
+  onSaveMetricEntry: (entry: MetricEntry) => Promise<void>;
+  onDeleteMetricEntry: (metricId: string) => Promise<void>;
+  onRunAnalyticsAgent: (notes: string) => Promise<void>;
+  onCancelAgent?: (agentId: AgentId, itemId?: string | null) => void;
+  onApproveOutput: (output: AgentOutput) => Promise<void>;
+  onSaveWinningItem: (win: WinningItem) => Promise<void>;
+}
+
+export function AnalyticsView({
+  channel,
+  platformProfile,
+  items = [],
+  metrics,
+  outputs,
+  winning,
+  runningAgents,
+  agentErrors,
+  onSaveMetricEntry,
+  onDeleteMetricEntry,
+  onRunAnalyticsAgent,
+  onCancelAgent,
+  onApproveOutput,
+  onSaveWinningItem
+}: AnalyticsViewProps) {
+  const [dateStr, setDateStr] = useState(() => getTodayDateIdVN());
+  const [periodStr, setPeriodStr] = useState('7 ngày gần nhất');
+  const [metricValues, setMetricValues] = useState<Record<string, string>>({});
+  const [metricNotes, setMetricNotes] = useState('');
+  const [agentNotes, setAgentNotes] = useState('');
+  const [selectedVer, setSelectedVer] = useState<number | null>(null);
+  const [showRawJson, setShowRawJson] = useState(false);
+  const analyticsRunningBaseVerRef = useRef<number | null>(null);
+  const analyticsPrevLatestVerRef = useRef<number>(0);
+
+  if (!channel || !platformProfile) {
+    return (
+      <div className="bg-white border border-slate-200 rounded-xl p-8 text-center">
+        <p className="text-sm text-slate-600">Vui lòng chọn một kênh trước khi mở Analytics.</p>
+      </div>
+    );
+  }
+
+  const channelMetrics = metrics
+    .filter((m) => m.channelId === channel.id)
+    .sort((a, b) => b.date.localeCompare(a.date));
+
+  const goalFulfillmentSummary = buildGoalFulfillmentChartData({
+    metricEntries: channelMetrics,
+    keyMetrics: platformProfile.keyMetrics,
+    windowDays: 30
+  });
+
+  const postStatusSummary = useMemo(
+    () =>
+      buildPostStatusChartData({
+        channelId: channel.id,
+        items,
+        outputs,
+        defaultFormatId: platformProfile.formats[0]?.id || 'short_video',
+        availableFormatIds: platformProfile.formats.map((f) => f.id)
+      }),
+    [channel.id, items, outputs, platformProfile.formats]
+  );
+
+  const analyticsVersions = outputs
+    .filter((o) => o.channelId === channel.id && o.agentId === 'analytics' && (o.itemId ?? null) === null)
+    .sort((a, b) => b.version - a.version);
+
+  const curAnalyticsVer = analyticsVersions[0]?.version ?? 0;
+  const prevAnalyticsVer = analyticsPrevLatestVerRef.current;
+  if (curAnalyticsVer > prevAnalyticsVer) {
+    analyticsPrevLatestVerRef.current = curAnalyticsVer;
+  }
+  const effectiveAnalyticsVer =
+    curAnalyticsVer > prevAnalyticsVer && prevAnalyticsVer > 0 ? curAnalyticsVer : selectedVer;
+  const rawAnalyticsRunning = Boolean(runningAgents['analytics']);
+  if (!rawAnalyticsRunning) {
+    analyticsRunningBaseVerRef.current = null;
+  } else if (analyticsRunningBaseVerRef.current === null) {
+    analyticsRunningBaseVerRef.current = curAnalyticsVer;
+  }
+  const isRunning =
+    rawAnalyticsRunning && curAnalyticsVer <= (analyticsRunningBaseVerRef.current ?? curAnalyticsVer);
+
+  const displayedOutput =
+    analyticsVersions.find((v) => v.version === effectiveAnalyticsVer) || analyticsVersions[0];
+  const errObj = agentErrors['analytics'];
+
+  const handleSaveSnapshot = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanedValues: Record<string, string | number> = {};
+    for (const km of platformProfile.keyMetrics) {
+      const raw = (metricValues[km.id] || '').trim();
+      if (raw !== '') {
+        const asNum = Number(raw);
+        cleanedValues[km.id] = !Number.isNaN(asNum) && raw !== '' ? asNum : raw;
+      } else {
+        cleanedValues[km.id] = 'Chưa nhập';
+      }
+    }
+    const entry: MetricEntry = {
+      id: `met_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      ownerId: channel.ownerId,
+      channelId: channel.id,
+      date: dateStr,
+      period: periodStr.trim() || 'Tuần hiện tại',
+      values: cleanedValues,
+      notes: metricNotes.trim(),
+      createdAt: new Date().toISOString()
+    };
+    await onSaveMetricEntry(entry);
+    setMetricValues({});
+    setMetricNotes('');
+  };
+
+  return (
+    <div className="space-y-6" data-testid="analytics-view">
+      <section className="bg-white border border-slate-200 rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h2 className="text-lg font-semibold text-slate-900">
+            Chẩn đoán Số liệu & Đánh giá Mở rộng (Analytics): {channel.name}
+          </h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Dán số liệu thực tế theo bộ chỉ số <code>keyMetrics</code> của <strong>{platformProfile.name}</strong> để 8. Analytics Agent chẩn đoán điểm nghẽn và đối chiếu điều kiện mở rộng (Scale Conditions).
+          </p>
+        </div>
+      </section>
+
+      {/* Biểu mẫu nhập số liệu theo keyMetrics của nền tảng */}
+      <form
+        onSubmit={handleSaveSnapshot}
+        className="bg-white border border-slate-200 rounded-xl p-5 space-y-4"
+      >
+        <h3 className="text-sm font-semibold text-slate-900">
+          Ghi nhận Bản chụp Số liệu Kỳ mới ({platformProfile.name})
+        </h3>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          <div>
+            <label htmlFor="metric-date" className="block text-xs font-medium text-slate-700 mb-1">
+              Ngày ghi nhận
+            </label>
+            <input
+              id="metric-date"
+              type="date"
+              value={dateStr}
+              onChange={(e) => setDateStr(e.target.value)}
+              className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg tabular-nums"
+            />
+          </div>
+          <div>
+            <label htmlFor="metric-period" className="block text-xs font-medium text-slate-700 mb-1">
+              Kỳ đo lường
+            </label>
+            <input
+              id="metric-period"
+              type="text"
+              placeholder="Ví dụ: Tuần 1 tháng 11 / 7 ngày qua"
+              value={periodStr}
+              onChange={(e) => setPeriodStr(e.target.value)}
+              className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+            />
+          </div>
+          {platformProfile.keyMetrics.map((km) => (
+            <div key={km.id}>
+              <label
+                htmlFor={`metric-field-${km.id}`}
+                className="block text-xs font-medium text-slate-700 mb-1"
+              >
+                {km.label} (<code>{km.id}</code>)
+              </label>
+              <input
+                id={`metric-field-${km.id}`}
+                type="text"
+                placeholder={km.hint || 'Nhập số liệu thực tế...'}
+                value={metricValues[km.id] || ''}
+                onChange={(e) =>
+                  setMetricValues((prev) => ({ ...prev, [km.id]: e.target.value }))
+                }
+                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg tabular-nums"
+              />
+            </div>
+          ))}
+        </div>
+
+        <div>
+          <label htmlFor="metric-notes" className="block text-xs font-medium text-slate-700 mb-1">
+            Ghi chú bối cảnh kỳ này (Bài đăng nổi bật, thay đổi tần suất, phản hồi khán giả...)
+          </label>
+          <input
+            id="metric-notes"
+            type="text"
+            placeholder="Ví dụ: Đã đăng 5 bài ngắn, bài về công cụ tự động hóa có tỷ lệ giữ chân cao nhất..."
+            value={metricNotes}
+            onChange={(e) => setMetricNotes(e.target.value)}
+            className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+          />
+        </div>
+
+        <div className="flex justify-end">
+          <button
+            type="submit"
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Lưu bản chụp số liệu</span>
+          </button>
+        </div>
+      </form>
+
+      {/* Biểu đồ Recharts: Số lượng bài đăng theo từng trạng thái (Đã duyệt, Đang chờ, Nháp) */}
+      <section
+        data-testid="post-status-chart-section"
+        className="bg-white border border-slate-200 rounded-xl p-5 space-y-4"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <BarChart3 className="w-4 h-4 text-emerald-700" />
+              <h3 className="text-sm font-semibold text-slate-900">
+                Biểu đồ Số lượng Bài đăng theo Trạng thái (Đã duyệt · Đang chờ · Nháp)
+              </h3>
+            </div>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Trực quan hóa phân bổ tiến độ bài đăng của kênh <strong>{channel.name}</strong> theo 3 nhóm trạng thái: <strong>Đã duyệt</strong> (Sẵn sàng / Đã đăng), <strong>Đang chờ</strong> (Đang sản xuất / Chờ duyệt) và <strong>Nháp</strong> (Ý tưởng / Bản nháp).
+            </p>
+          </div>
+          <span
+            data-testid="post-status-total-badge"
+            className="px-2.5 py-1 text-xs font-medium bg-slate-100 text-slate-700 rounded-md tabular-nums"
+          >
+            Tổng số: {postStatusSummary.totalCount} bài đăng
+          </span>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+            <div className="text-[11px] text-slate-500">Tổng số bài đăng</div>
+            <div
+              data-testid="post-status-count-total"
+              className="text-base font-bold text-slate-900 tabular-nums mt-0.5"
+            >
+              {postStatusSummary.totalCount}
+            </div>
+          </div>
+          <div className="p-3 bg-emerald-50/60 border border-emerald-200 rounded-lg">
+            <div className="text-[11px] text-emerald-800">Đã duyệt</div>
+            <div
+              data-testid="post-status-count-approved"
+              className="text-base font-bold text-emerald-900 tabular-nums mt-0.5"
+            >
+              {postStatusSummary.approvedCount}{' '}
+              <span className="text-xs font-normal text-emerald-700">
+                ({postStatusSummary.buckets[0]?.pct ?? 0}%)
+              </span>
+            </div>
+          </div>
+          <div className="p-3 bg-amber-50/60 border border-amber-200 rounded-lg">
+            <div className="text-[11px] text-amber-800">Đang chờ</div>
+            <div
+              data-testid="post-status-count-pending"
+              className="text-base font-bold text-amber-900 tabular-nums mt-0.5"
+            >
+              {postStatusSummary.pendingCount}{' '}
+              <span className="text-xs font-normal text-amber-700">
+                ({postStatusSummary.buckets[1]?.pct ?? 0}%)
+              </span>
+            </div>
+          </div>
+          <div className="p-3 bg-slate-100/80 border border-slate-300 rounded-lg">
+            <div className="text-[11px] text-slate-700">Nháp</div>
+            <div
+              data-testid="post-status-count-draft"
+              className="text-base font-bold text-slate-900 tabular-nums mt-0.5"
+            >
+              {postStatusSummary.draftCount}{' '}
+              <span className="text-xs font-normal text-slate-600">
+                ({postStatusSummary.buckets[2]?.pct ?? 0}%)
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div className="w-full h-64 pt-2" data-testid="post-status-recharts-container">
+          <ResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={200}>
+            <BarChart
+              data={postStatusSummary.buckets}
+              margin={{ top: 10, right: 16, left: 0, bottom: 5 }}
+            >
+              <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+              <XAxis
+                dataKey="label"
+                tick={{ fontSize: 12, fill: '#334155', fontWeight: 600 }}
+                stroke="#cbd5e1"
+              />
+              <YAxis
+                allowDecimals={false}
+                tick={{ fontSize: 11, fill: '#475569' }}
+                stroke="#cbd5e1"
+              />
+              <Tooltip
+                formatter={(value: unknown, _name: unknown, item: any) => {
+                  const countVal = Number(value) || 0;
+                  const pctVal = item?.payload?.pct ?? 0;
+                  return [`${countVal} bài đăng (${pctVal}%)`, 'Số lượng'];
+                }}
+                labelFormatter={(label: unknown, payload: readonly any[]) => {
+                  const bucket = payload?.[0]?.payload;
+                  if (!bucket) return String(label || '');
+                  return `${bucket.label} — ${bucket.descriptionVi}`;
+                }}
+                contentStyle={{
+                  fontSize: '12px',
+                  borderRadius: '8px',
+                  borderColor: '#cbd5e1'
+                }}
+              />
+              <Legend wrapperStyle={{ fontSize: '12px' }} />
+              <Bar
+                dataKey="count"
+                name="Số lượng bài đăng"
+                radius={[6, 6, 0, 0]}
+                maxBarSize={64}
+              >
+                {postStatusSummary.buckets.map((entry) => (
+                  <Cell key={entry.statusKey} fill={entry.fill} />
+                ))}
+              </Bar>
+            </BarChart>
+          </ResponsiveContainer>
+        </div>
+      </section>
+
+      {/* Biểu đồ Recharts: Mức độ hoàn thành mục tiêu nội dung trong 30 ngày qua */}
+      <section
+        data-testid="goal-fulfillment-chart-section"
+        className="bg-white border border-slate-200 rounded-xl p-5 space-y-4"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <BarChart3 className="w-4 h-4 text-blue-700" />
+              <h3 className="text-sm font-semibold text-slate-900">
+                Biểu đồ Hoàn thành Mục tiêu Nội dung 30 Ngày ({platformProfile.name})
+              </h3>
+            </div>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Tổng hợp mức độ hoàn thành 3 nhóm mục tiêu nội dung (<strong>Tiếp cận</strong>,{' '}
+              <strong>Giữ chân</strong>, <strong>Chuyển đổi</strong>) từ các bản chụp{' '}
+              <code>metricEntries</code> trong khung 30 ngày gần nhất (
+              <span className="font-mono tabular-nums">
+                {goalFulfillmentSummary.windowStartDate} → {goalFulfillmentSummary.windowEndDate}
+              </span>
+              ).
+            </p>
+          </div>
+          <span className="px-2.5 py-1 text-xs font-medium bg-slate-100 text-slate-700 rounded-md tabular-nums">
+            {goalFulfillmentSummary.entriesCountInWindow} kỳ trong 30 ngày
+          </span>
+        </div>
+
+        {goalFulfillmentSummary.points.length === 0 ? (
+          <div className="p-6 text-center bg-slate-50 border border-slate-200 rounded-lg">
+            <p className="text-xs text-slate-600">
+              Chưa có dữ liệu <code>metricEntries</code> trong 30 ngày gần nhất để vẽ biểu đồ hoàn thành mục tiêu. Hãy lưu ít nhất 1 bản chụp số liệu ở biểu mẫu phía trên.
+            </p>
+          </div>
+        ) : (
+          <>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                <div className="text-[11px] text-slate-500">Tổng hoàn thành TB</div>
+                <div
+                  data-testid="goal-chart-avg-fulfillment"
+                  className="text-base font-bold text-slate-900 tabular-nums mt-0.5"
+                >
+                  {goalFulfillmentSummary.avgFulfillmentPct}%
+                </div>
+              </div>
+              <div className="p-3 bg-blue-50/60 border border-blue-200 rounded-lg">
+                <div className="text-[11px] text-blue-800">Mục tiêu Tiếp cận TB</div>
+                <div
+                  data-testid="goal-chart-avg-reach"
+                  className="text-base font-bold text-blue-900 tabular-nums mt-0.5"
+                >
+                  {goalFulfillmentSummary.avgReachPct}%
+                </div>
+              </div>
+              <div className="p-3 bg-emerald-50/60 border border-emerald-200 rounded-lg">
+                <div className="text-[11px] text-emerald-800">Mục tiêu Giữ chân TB</div>
+                <div
+                  data-testid="goal-chart-avg-retention"
+                  className="text-base font-bold text-emerald-900 tabular-nums mt-0.5"
+                >
+                  {goalFulfillmentSummary.avgRetentionPct}%
+                </div>
+              </div>
+              <div className="p-3 bg-amber-50/60 border border-amber-200 rounded-lg">
+                <div className="text-[11px] text-amber-800">Mục tiêu Chuyển đổi TB</div>
+                <div
+                  data-testid="goal-chart-avg-conversion"
+                  className="text-base font-bold text-amber-900 tabular-nums mt-0.5"
+                >
+                  {goalFulfillmentSummary.avgConversionPct}%
+                </div>
+              </div>
+            </div>
+
+            <div className="w-full h-72 pt-2" data-testid="goal-fulfillment-recharts-container">
+              <ResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={200}>
+                <ComposedChart
+                  data={goalFulfillmentSummary.points}
+                  margin={{ top: 10, right: 16, left: 0, bottom: 5 }}
+                >
+                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                  <XAxis
+                    dataKey="label"
+                    tick={{ fontSize: 11, fill: '#475569' }}
+                    stroke="#cbd5e1"
+                  />
+                  <YAxis
+                    domain={[0, 100]}
+                    unit="%"
+                    tick={{ fontSize: 11, fill: '#475569' }}
+                    stroke="#cbd5e1"
+                  />
+                  <Tooltip
+                    formatter={(value: unknown, name: unknown) => [
+                      `${Number(value) || 0}%`,
+                      String(name || '')
+                    ]}
+                    labelFormatter={(label: unknown, payload: readonly any[]) => {
+                      const pt = payload?.[0]?.payload;
+                      if (!pt) return String(label || '');
+                      return `Ngày ${pt.date} (${pt.period})`;
+                    }}
+                    contentStyle={{
+                      fontSize: '12px',
+                      borderRadius: '8px',
+                      borderColor: '#cbd5e1'
+                    }}
+                  />
+                  <Legend wrapperStyle={{ fontSize: '12px' }} />
+                  <Bar
+                    dataKey="reachPct"
+                    name="Tiếp cận (%)"
+                    fill="#3b82f6"
+                    radius={[4, 4, 0, 0]}
+                    maxBarSize={28}
+                  />
+                  <Bar
+                    dataKey="retentionPct"
+                    name="Giữ chân (%)"
+                    fill="#10b981"
+                    radius={[4, 4, 0, 0]}
+                    maxBarSize={28}
+                  />
+                  <Bar
+                    dataKey="conversionPct"
+                    name="Chuyển đổi (%)"
+                    fill="#f59e0b"
+                    radius={[4, 4, 0, 0]}
+                    maxBarSize={28}
+                  />
+                  <Line
+                    type="monotone"
+                    dataKey="fulfillmentPct"
+                    name="Tổng hoàn thành (%)"
+                    stroke="#0f172a"
+                    strokeWidth={2.5}
+                    dot={{ r: 4, fill: '#0f172a' }}
+                  />
+                </ComposedChart>
+              </ResponsiveContainer>
+            </div>
+          </>
+        )}
+      </section>
+
+      {/* Bảng lịch sử số liệu */}
+      <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+        <h3 className="text-sm font-semibold text-slate-900">
+          Lịch sử Số liệu Đã Dán ({channelMetrics.length} kỳ)
+        </h3>
+        {channelMetrics.length === 0 ? (
+          <p className="text-xs text-slate-500">
+            Chưa có bản chụp số liệu nào. Hãy nhập số liệu kỳ đầu tiên ở biểu mẫu trên trước khi chạy Analytics Agent.
+          </p>
+        ) : (
+          <div className="overflow-x-auto border border-slate-200 rounded-lg">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                  <th className="py-2 px-3 font-medium">Ngày</th>
+                  <th className="py-2 px-3 font-medium">Kỳ đo</th>
+                  <th className="py-2 px-3 font-medium">Các chỉ số ({platformProfile.name})</th>
+                  <th className="py-2 px-3 font-medium">Ghi chú</th>
+                  <th className="py-2 px-3 font-medium text-right">Xóa</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {channelMetrics.map((m) => (
+                  <tr key={m.id}>
+                    <td className="py-2 px-3 font-mono tabular-nums whitespace-nowrap">{m.date}</td>
+                    <td className="py-2 px-3 font-medium text-slate-900 whitespace-nowrap">
+                      {m.period}
+                    </td>
+                    <td className="py-2 px-3 text-slate-700">
+                      <div className="flex flex-wrap gap-x-3 gap-y-1">
+                        {Object.entries(m.values).map(([k, v]) => (
+                          <span key={k} className="tabular-nums">
+                            <strong className="text-slate-900">{k}:</strong> {String(v)}
+                          </span>
+                        ))}
+                      </div>
+                    </td>
+                    <td className="py-2 px-3 text-slate-600">{m.notes || '—'}</td>
+                    <td className="py-2 px-3 text-right">
+                      <button
+                        type="button"
+                        aria-label={`Xóa bản chụp số liệu ${m.date}`}
+                        onClick={() => void onDeleteMetricEntry(m.id)}
+                        className="p-1 text-slate-400 hover:text-red-600 rounded"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* Khối chạy 8. Analytics Agent */}
+      <section
+        data-testid="analytics-agent-card"
+        className="bg-white border border-slate-200 rounded-xl p-5 space-y-4"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-4">
+          <div>
+            <h3 className="text-base font-semibold text-slate-900">
+              {DEFAULT_AGENTS_CONFIG.analytics.name}
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              {DEFAULT_AGENTS_CONFIG.analytics.shortDescription}
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            {isRunning && onCancelAgent && (
+              <button
+                type="button"
+                data-testid="cancel-agent-analytics"
+                onClick={() => onCancelAgent('analytics', null)}
+                className="inline-flex items-center gap-1 px-3 py-2 text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg whitespace-nowrap shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>Hủy</span>
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={isRunning}
+              onClick={() => void onRunAnalyticsAgent(agentNotes)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0"
+            >
+              {isRunning ? (
+                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Play className="w-3.5 h-3.5" />
+              )}
+              <span>{isRunning ? 'Đang phân tích...' : 'Chạy Analytics Agent'}</span>
+            </button>
+          </div>
+        </div>
+
+        <AgentOutputUsageGuide
+          agentId="analytics"
+          hasOutput={Boolean(displayedOutput)}
+          isApproved={displayedOutput?.status === 'approved'}
+          onEnsureVisualView={() => setShowRawJson(false)}
+        />
+
+        <div>
+          <label htmlFor="analytics-run-notes" className="block text-xs font-medium text-slate-700 mb-1">
+            Câu hỏi hoặc trọng tâm cần Analytics Agent phân tích thêm:
+          </label>
+          <input
+            id="analytics-run-notes"
+            type="text"
+            placeholder="Ví dụ: Hãy đánh giá xem kênh đã đủ điều kiện tăng tần suất đăng lên 5 bài/tuần chưa..."
+            value={agentNotes}
+            onChange={(e) => setAgentNotes(e.target.value)}
+            className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+          />
+        </div>
+
+        {errObj && (
+          <div className="p-3.5 bg-red-50 border border-red-200 rounded-lg flex items-center justify-between gap-3 text-xs text-red-900">
+            <span>{errObj.message}</span>
+            <button
+              type="button"
+              onClick={() => void onRunAnalyticsAgent(agentNotes)}
+              className="px-3 py-1 font-semibold text-white bg-red-600 rounded"
+            >
+              Thử lại
+            </button>
+          </div>
+        )}
+
+        {displayedOutput && (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 p-3 bg-slate-50 border border-slate-200 rounded-lg">
+              <div className="flex items-center gap-1.5 text-xs">
+                <span className="font-medium text-slate-700">Phiên bản:</span>
+                {analyticsVersions.map((ver) => (
+                  <button
+                    key={ver.id}
+                    type="button"
+                    onClick={() => setSelectedVer(ver.version)}
+                    className={`px-2.5 py-1 rounded text-xs font-medium tabular-nums ${
+                      displayedOutput.version === ver.version
+                        ? 'bg-slate-900 text-white'
+                        : 'bg-white border border-slate-300 text-slate-700'
+                    }`}
+                  >
+                    v{ver.version}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowRawJson((prev) => !prev)}
+                  className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded"
+                >
+                  {showRawJson ? 'Ẩn JSON' : 'Xem JSON'}
+                </button>
+                {displayedOutput.status !== 'approved' && (
+                  <button
+                    type="button"
+                    onClick={() => void onApproveOutput(displayedOutput)}
+                    className="px-3 py-1 text-xs font-semibold text-white bg-emerald-600 rounded"
+                  >
+                    Duyệt báo cáo Analytics
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {showRawJson ? (
+              <pre className="p-4 bg-slate-900 text-slate-100 text-xs rounded-lg overflow-x-auto max-h-96 font-mono">
+                {JSON.stringify(displayedOutput.result, null, 2)}
+              </pre>
+            ) : (
+              <UniversalOutputViewer
+                result={displayedOutput.result}
+                platformName={platformProfile.name}
+              />
+            )}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
+
+export interface ConvertAdapterViewProps {
+  channel?: Channel;
+  platformProfile?: PlatformProfile;
+  platformProfiles: PlatformProfile[];
+  channels: Channel[];
+  items: CalendarItem[];
+  outputs: AgentOutput[];
+  winning: WinningItem[];
+  runningAgents: Record<string, boolean>;
+  agentErrors: Record<string, { message: string; retryable: boolean } | null>;
+  onRunAdapterAgent: (params: {
+    mode: 'REPURPOSE' | 'MIGRATE';
+    targetPlatformId: string;
+    sourceItemId?: string | null;
+    notes: string;
+  }) => Promise<void>;
+  onCancelAgent?: (agentId: AgentId, itemId?: string | null) => void;
+  onApproveOutput: (output: AgentOutput) => Promise<void>;
+  onCreateMigratedChannelFromAdapter: (params: {
+    targetPlatform: PlatformProfile;
+    adapterOutput: AgentOutput;
+  }) => Promise<void>;
+  onSaveCalendarItem: (item: CalendarItem) => Promise<void>;
+}
+
+export function ConvertAdapterView({
+  channel,
+  platformProfile,
+  platformProfiles,
+  channels,
+  items,
+  outputs,
+  runningAgents,
+  agentErrors,
+  onRunAdapterAgent,
+  onCancelAgent,
+  onApproveOutput,
+  onCreateMigratedChannelFromAdapter
+}: ConvertAdapterViewProps) {
+  const [adapterMode, setAdapterMode] = useState<'REPURPOSE' | 'MIGRATE'>('REPURPOSE');
+  const [targetPlatformId, setTargetPlatformId] = useState<string>(() => {
+    const other = platformProfiles.find((p) => p.id !== channel?.platformId);
+    return other?.id || platformProfiles[0]?.id || '';
+  });
+  const [sourceItemId, setSourceItemId] = useState<string>('');
+  const [notes, setNotes] = useState('');
+  const [selectedVer, setSelectedVer] = useState<number | null>(null);
+  const [showRawJson, setShowRawJson] = useState(false);
+  const [actionBanner, setActionBanner] = useState<string | null>(null);
+  const adapterRunningBaseVerRef = useRef<number | null>(null);
+  const adapterPrevLatestVerRef = useRef<number>(0);
+
+  const channelItems = useMemo(
+    () => (channel ? items.filter((i) => i.channelId === channel.id) : []),
+    [items, channel]
+  );
+  const platformFallbackOptions = useMemo(
+    () => buildPlatformSearchOptions(platformProfiles, channel?.platformId),
+    [platformProfiles, channel?.platformId]
+  );
+  const calendarFallbackOptions = useMemo(
+    () => buildCalendarItemSearchOptions(channelItems, channel?.id),
+    [channelItems, channel?.id]
+  );
+
+  if (!channel || !platformProfile) {
+    return (
+      <div className="bg-white border border-slate-200 rounded-xl p-8 text-center">
+        <p className="text-sm text-slate-600">Vui lòng chọn một kênh trước khi mở Chuyển đổi đa nền tảng.</p>
+      </div>
+    );
+  }
+
+  const targetPlatform =
+    platformProfiles.find((p) => p.id === targetPlatformId) || platformProfiles[0];
+
+  const adapterVersions = outputs
+    .filter((o) => o.channelId === channel.id && o.agentId === 'adapter')
+    .sort((a, b) => b.version - a.version);
+  const curAdapterVer = adapterVersions[0]?.version ?? 0;
+  const prevAdapterVer = adapterPrevLatestVerRef.current;
+  if (curAdapterVer > prevAdapterVer) {
+    adapterPrevLatestVerRef.current = curAdapterVer;
+  }
+  const effectiveAdapterVer =
+    curAdapterVer > prevAdapterVer && prevAdapterVer > 0 ? curAdapterVer : selectedVer;
+  const rawAdapterRunning = Boolean(runningAgents['adapter']);
+  if (!rawAdapterRunning) {
+    adapterRunningBaseVerRef.current = null;
+  } else if (adapterRunningBaseVerRef.current === null) {
+    adapterRunningBaseVerRef.current = curAdapterVer;
+  }
+  const isRunning =
+    rawAdapterRunning && curAdapterVer <= (adapterRunningBaseVerRef.current ?? curAdapterVer);
+  const displayedOutput =
+    adapterVersions.find((v) => v.version === effectiveAdapterVer) || adapterVersions[0];
+  const errObj = agentErrors['adapter'];
+
+  return (
+    <div className="space-y-6" data-testid="convert-adapter-view">
+      <section className="bg-white border border-slate-200 rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h2 className="text-lg font-semibold text-slate-900">
+            Chuyển đổi Đa nền tảng (9. Adapter Agent): {channel.name}
+          </h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Giữ nguyên tinh thần & thông điệp ở lớp <strong>LÕI (Core)</strong> nhưng viết lại hoàn toàn lớp <strong>NỀN TẢNG (Platform)</strong> theo quy tắc mở đầu, định dạng, phụ đề và CTA của nền tảng đích.
+          </p>
+        </div>
+      </section>
+
+      {actionBanner && (
+        <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-900">
+          {actionBanner}
+        </div>
+      )}
+
+      <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+        <AgentOutputUsageGuide
+          agentId="adapter"
+          hasOutput={Boolean(displayedOutput)}
+          isApproved={displayedOutput?.status === 'approved'}
+          onEnsureVisualView={() => setShowRawJson(false)}
+        />
+
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+            <button
+              type="button"
+              onClick={() => setAdapterMode('REPURPOSE')}
+              className={`px-3.5 py-1.5 text-xs font-semibold rounded-md transition-colors ${
+                adapterMode === 'REPURPOSE'
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Chế độ 1: REPURPOSE (Chuyển đổi 1 nội dung)
+            </button>
+            <button
+              type="button"
+              onClick={() => setAdapterMode('MIGRATE')}
+              className={`px-3.5 py-1.5 text-xs font-semibold rounded-md transition-colors ${
+                adapterMode === 'MIGRATE'
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Chế độ 2: MIGRATE (Mở rộng kênh sang nền tảng đích)
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
+          <div className="md:col-span-4">
+            <label htmlFor="adapter-target-platform" className="block text-xs font-medium text-slate-700 mb-1">
+              Nền tảng đích (<code className="text-blue-700">targetPlatformProfile</code>)
+            </label>
+            <AsyncAutocomplete
+              id="adapter-target-platform"
+              ariaLabel="Nền tảng đích"
+              entity="platforms"
+              contextChannelPlatformId={channel.platformId}
+              value={targetPlatform?.id || ''}
+              searchPlaceholder="Tìm nền tảng theo tên hoặc loại kênh..."
+              fallbackOptions={platformFallbackOptions}
+              dataVersion={platformProfiles.length}
+              onChange={(val) => setTargetPlatformId(val)}
+            />
+          </div>
+
+          {adapterMode === 'REPURPOSE' && (
+            <div className="md:col-span-4">
+              <label htmlFor="adapter-source-item" className="block text-xs font-medium text-slate-700 mb-1">
+                Chọn Mục lịch nguồn cần chuyển đổi
+              </label>
+              <AsyncAutocomplete
+                id="adapter-source-item"
+                ariaLabel="Chọn Mục lịch nguồn cần chuyển đổi"
+                entity="calendar_items"
+                channelId={channel.id}
+                value={sourceItemId}
+                emptyOptionLabel="-- Dùng chiến lược chung hoặc ghi chú bên dưới --"
+                searchPlaceholder="Tìm mục lịch nguồn theo ngày, chủ đề..."
+                fallbackOptions={calendarFallbackOptions}
+                dataVersion={channelItems.length}
+                onChange={(val) => setSourceItemId(val)}
+              />
+            </div>
+          )}
+
+          <div className={adapterMode === 'REPURPOSE' ? 'md:col-span-4' : 'md:col-span-8'}>
+            <label htmlFor="adapter-notes" className="block text-xs font-medium text-slate-700 mb-1">
+              Ghi chú / Nội dung gốc bổ sung cho Adapter Agent
+            </label>
+            <input
+              id="adapter-notes"
+              type="text"
+              placeholder={
+                adapterMode === 'REPURPOSE'
+                  ? 'Dán nội dung/kịch bản gốc hoặc yêu cầu định dạng cụ thể trên nền tảng đích...'
+                  : 'Ghi chú mục tiêu khi mở rộng kênh sang nền tảng đích...'
+              }
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+          <div className="text-xs text-slate-500">
+            Nguồn: <strong className="text-slate-800">{platformProfile.name}</strong> → Đích:{' '}
+            <strong className="text-blue-700">{targetPlatform?.name}</strong>
+          </div>
+          <div className="flex items-center gap-2">
+            {isRunning && onCancelAgent && (
+              <button
+                type="button"
+                data-testid="cancel-agent-adapter"
+                onClick={() =>
+                  onCancelAgent(
+                    'adapter',
+                    adapterMode === 'REPURPOSE' ? sourceItemId || null : null
+                  )
+                }
+                className="inline-flex items-center gap-1 px-3 py-2 text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg whitespace-nowrap shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>Hủy</span>
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={isRunning || !targetPlatform}
+              onClick={() =>
+                targetPlatform &&
+                void onRunAdapterAgent({
+                  mode: adapterMode,
+                  targetPlatformId: targetPlatform.id,
+                  sourceItemId: adapterMode === 'REPURPOSE' ? sourceItemId || null : null,
+                  notes
+                })
+              }
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0"
+            >
+              {isRunning ? (
+                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Repeat className="w-3.5 h-3.5" />
+              )}
+              <span>
+                {isRunning
+                  ? 'Đang chuyển đổi...'
+                  : `Chạy Adapter Agent (${adapterMode})`}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        {errObj && (
+          <div className="p-3.5 bg-red-50 border border-red-200 rounded-lg flex items-center justify-between gap-3 text-xs text-red-900">
+            <span>{errObj.message}</span>
+            <button
+              type="button"
+              onClick={() =>
+                targetPlatform &&
+                void onRunAdapterAgent({
+                  mode: adapterMode,
+                  targetPlatformId: targetPlatform.id,
+                  sourceItemId: adapterMode === 'REPURPOSE' ? sourceItemId || null : null,
+                  notes
+                })
+              }
+              className="px-3 py-1 font-semibold text-white bg-red-600 rounded"
+            >
+              Thử lại
+            </button>
+          </div>
+        )}
+      </section>
+
+      {displayedOutput && targetPlatform && (
+        <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 p-3 bg-slate-50 border border-slate-200 rounded-lg">
+            <div className="flex items-center gap-1.5 text-xs">
+              <span className="font-medium text-slate-700">Lịch sử chuyển đổi:</span>
+              {adapterVersions.map((ver) => (
+                <button
+                  key={ver.id}
+                  type="button"
+                  onClick={() => setSelectedVer(ver.version)}
+                  className={`px-2.5 py-1 rounded text-xs font-medium tabular-nums ${
+                    displayedOutput.version === ver.version
+                      ? 'bg-slate-900 text-white'
+                      : 'bg-white border border-slate-300 text-slate-700'
+                  }`}
+                >
+                  v{ver.version}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowRawJson((prev) => !prev)}
+                className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg"
+              >
+                {showRawJson ? 'Ẩn JSON' : 'Xem JSON'}
+              </button>
+
+              {displayedOutput.status !== 'approved' && (
+                <button
+                  type="button"
+                  onClick={() => void onApproveOutput(displayedOutput)}
+                  className="px-3 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg"
+                >
+                  Duyệt gói chuyển đổi
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={async () => {
+                  await onCreateMigratedChannelFromAdapter({
+                    targetPlatform,
+                    adapterOutput: displayedOutput
+                  });
+                  setActionBanner(
+                    `Đã khởi tạo kênh mới trên nền tảng ${targetPlatform.name} kế thừa tài sản LÕI!`
+                  );
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>Tạo kênh mới trên {targetPlatform.name} (Kế thừa Core)</span>
+              </button>
+            </div>
+          </div>
+
+          {showRawJson ? (
+            <pre className="p-4 bg-slate-900 text-slate-100 text-xs rounded-lg overflow-x-auto max-h-96 font-mono">
+              {JSON.stringify(displayedOutput.result, null, 2)}
+            </pre>
+          ) : (
+            <UniversalOutputViewer
+              result={displayedOutput.result}
+              platformName={targetPlatform.name}
+            />
+          )}
+        </section>
+      )}
+    </div>
+  );
+}
