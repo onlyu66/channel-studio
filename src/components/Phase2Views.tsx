@@ -88,6 +88,7 @@ import {
   resolveCalendarItemOriginMeta,
   resolveDrawerViewportLayoutClasses,
   resolveItemContentMediaKind,
+  resolveProductionDrawerStepAccess,
   shouldSuggestQaDeepSearch
 } from '../utils/contextBuilder';
 import { useDebouncedSearch } from '../hooks/useDebounce';
@@ -97,6 +98,7 @@ import { AgentOutputUsageGuide } from './AgentOutputUsageGuide';
 import { MediaStudioWorkspace } from './MediaStudioWorkspace';
 import { ChannelDriveStructureBanner } from './ChannelDriveStructureBanner';
 import { fetchWithFirebaseAuth } from '../firebase';
+import { readResponseJsonSafe } from '../utils/safeHttpJson';
 import { hasValidDriveToken } from '../services/googleDriveService';
 import { reconcileChannelDriveAssets } from '../services/driveUploadQueue';
 
@@ -571,6 +573,40 @@ export function CalendarAndProductionView({
   });
   const activeItemOriginMeta = activeItem ? resolveCalendarItemOriginMeta(activeItem) : null;
   const activeItemConflict = activeItem ? conflictMap.get(activeItem.id) || null : null;
+  const activeItemOutputsForMedia = activeItem
+    ? itemOutputsByIdMap.get(activeItem.id) || EMPTY_AGENT_OUTPUTS
+    : EMPTY_AGENT_OUTPUTS;
+  const activeItemFormatMediaReq = useMemo(
+    () =>
+      resolveItemContentMediaKind({
+        item: activeItem,
+        itemOutputs: activeItemOutputsForMedia,
+        platformProfile
+      }),
+    [activeItem, activeItemOutputsForMedia, platformProfile]
+  );
+  const drawerStepAccess = useMemo(
+    () =>
+      resolveProductionDrawerStepAccess({
+        requestedStep: activeProductionStep,
+        needsVideoGen: activeItemFormatMediaReq.needsVideoGen,
+        needsImageGen: activeItemFormatMediaReq.needsImageGen,
+        allSteps: ITEM_PIPELINE_AGENTS
+      }),
+    [
+      activeProductionStep,
+      activeItemFormatMediaReq.needsVideoGen,
+      activeItemFormatMediaReq.needsImageGen
+    ]
+  );
+
+  useEffect(() => {
+    if (!activeItem) return;
+    if (drawerStepAccess.effectiveStep !== activeProductionStep) {
+      setActiveProductionStep(drawerStepAccess.effectiveStep);
+    }
+  }, [activeItem, drawerStepAccess.effectiveStep, activeProductionStep]);
+
   const drawerTransition = computeDrawerTransitionClasses({
     isEntered: isDrawerEntered,
     isExpanded: isDrawerExpanded
@@ -653,7 +689,14 @@ export function CalendarAndProductionView({
             contextXml: built.contextXml
           })
         });
-        const data = await res.json();
+        const parsed = await readResponseJsonSafe<{
+          result?: any;
+          error?: string;
+        }>(res, 'Planner Agent');
+        if (!parsed.ok) {
+          throw new Error(parsed.error);
+        }
+        const data = parsed.data;
         if (!res.ok || !data?.result) {
           throw new Error(
             String(data?.error || `Không thể gọi Planner Agent gợi ý ý tưởng cho Ngày ${targetDay}.`)
@@ -2644,13 +2687,8 @@ export function CalendarAndProductionView({
 
                 {/* Thông tin Chủ đề, Trụ cột, Mục tiêu, Định dạng */}
                 {(() => {
-                  const itemOutputsForMedia =
-                    itemOutputsByIdMap.get(activeItem.id) || EMPTY_AGENT_OUTPUTS;
-                  const formatMediaReq = resolveItemContentMediaKind({
-                    item: activeItem,
-                    itemOutputs: itemOutputsForMedia,
-                    platformProfile
-                  });
+                  const itemOutputsForMedia = activeItemOutputsForMedia;
+                  const formatMediaReq = activeItemFormatMediaReq;
 
                   return (
                     <>
@@ -2706,11 +2744,9 @@ export function CalendarAndProductionView({
                             getLatestApprovedOutputForAgent(stepOuts, agId, activeItem.id)
                           );
                           const hasAny = stepOuts.length > 0;
-                          const isTabActive = activeProductionStep === agId;
-                          const isVideoStepDisabled =
-                            (agId === 'video_gen' || agId === 'video_edit') &&
-                            !formatMediaReq.needsVideoGen &&
-                            !hasAny;
+                          const isVideoStepDisabled = drawerStepAccess.isStepDisabled(agId);
+                          const isTabActive =
+                            !isVideoStepDisabled && drawerStepAccess.effectiveStep === agId;
                           const shortNames: Record<string, string> = {
                             script: '4. Script',
                             packaging: '5. Packaging',
@@ -2726,38 +2762,39 @@ export function CalendarAndProductionView({
                               key={agId}
                               type="button"
                               disabled={isVideoStepDisabled}
+                              aria-disabled={isVideoStepDisabled}
                               data-testid={`production-step-tab-${agId}`}
                               title={
                                 isVideoStepDisabled
                                   ? `Không hỗ trợ video: ${formatMediaReq.skipReasonForVideoVi}`
                                   : undefined
                               }
-                              onClick={() => setActiveProductionStep(agId as typeof activeProductionStep)}
+                              onClick={() => {
+                                if (isVideoStepDisabled) return;
+                                setActiveProductionStep(agId as typeof activeProductionStep);
+                              }}
                               className={`xl:flex-1 shrink-0 inline-flex items-center justify-center gap-1 px-2.5 py-1 min-h-[36px] sm:min-h-[30px] text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap disabled:opacity-55 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
                                 isTabActive
                                   ? 'bg-slate-900 text-white shadow-2xs'
                                   : 'bg-white/70 text-slate-700 hover:bg-white'
                               }`}
                             >
+                              {isVideoStepDisabled && (
+                                <Lock className="w-3 h-3 text-amber-700 shrink-0" />
+                              )}
                               <span>{shortNames[agId] || `${idx + 4}. ${agId}`}</span>
-                              {(agId === 'video_gen' || agId === 'video_edit') && !formatMediaReq.needsVideoGen && (
-                                <span
-                                  className={`px-1 py-0.5 rounded text-[10px] font-semibold ${
-                                    isTabActive
-                                      ? 'bg-amber-400/20 text-amber-200'
-                                      : 'bg-amber-100 text-amber-800'
-                                  }`}
-                                >
+                              {isVideoStepDisabled && (
+                                <span className="px-1 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800">
                                   Không hỗ trợ video
                                 </span>
                               )}
-                              {isApproved ? (
+                              {!isVideoStepDisabled && isApproved ? (
                                 <CheckCircle2
                                   className={`w-3 h-3 shrink-0 ${
                                     isTabActive ? 'text-emerald-300' : 'text-emerald-600'
                                   }`}
                                 />
-                              ) : hasAny ? (
+                              ) : !isVideoStepDisabled && hasAny ? (
                                 <span
                                   className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                                     isTabActive ? 'bg-amber-300' : 'bg-amber-500'
@@ -2772,12 +2809,12 @@ export function CalendarAndProductionView({
                           data-testid="production-step-tab-all"
                           onClick={() => setActiveProductionStep('all')}
                           className={`shrink-0 px-2.5 py-1 min-h-[36px] sm:min-h-[30px] text-[11px] font-medium rounded-md transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
-                            activeProductionStep === 'all'
+                            drawerStepAccess.effectiveStep === 'all'
                               ? 'bg-slate-900 text-white shadow-2xs'
                               : 'bg-white/60 text-slate-600 hover:bg-white'
                           }`}
                         >
-                          Cả 8 bước
+                          Cả {drawerStepAccess.allowedSteps.length} bước
                         </button>
                       </div>
                     </>
@@ -2809,9 +2846,7 @@ export function CalendarAndProductionView({
                 )}
 
                 <div className="space-y-3">
-                  {ITEM_PIPELINE_AGENTS.filter(
-                    (agentId) => activeProductionStep === 'all' || activeProductionStep === agentId
-                  ).map((agentId) => {
+                  {drawerStepAccess.visibleSteps.map((agentId) => {
                     const cfg = DEFAULT_AGENTS_CONFIG[agentId];
                     const stepKey = `${activeItem.id}:${agentId}`;
                     const versions = channelOutputs
@@ -3210,15 +3245,26 @@ export function CalendarAndProductionView({
                                   </button>
                                 ))}
                                 {(() => {
-                                  const itemOutputsForMedia =
-                                    itemOutputsByIdMap.get(activeItem.id) || EMPTY_AGENT_OUTPUTS;
                                   const outSupport = inspectAgentOutputVideoSupport({
                                     output: displayedOutput,
                                     item: activeItem,
-                                    itemOutputs: itemOutputsForMedia,
+                                    itemOutputs: activeItemOutputsForMedia,
                                     platformProfile
                                   });
                                   if (outSupport.supportsVideo) return null;
+                                  // Nếu bản thân mục lịch VẪN là định dạng Video (tab 6b đang mở), chỉ ghi rõ loại đầu ra của bước hiện tại (Ảnh/Văn bản)
+                                  // thay vì hiện nhãn cảnh báo "Không hỗ trợ video" gây mâu thuẫn với tab 6b đang khả dụng.
+                                  if (activeItemFormatMediaReq.needsVideoGen) {
+                                    return (
+                                      <span
+                                        data-testid={`item-output-step-type-badge-${agentId}`}
+                                        title={`Đầu ra bước này là dạng ${outSupport.contentTypeLabelVi}. Mục lịch vẫn hỗ trợ Video tại bước 6b & 6c.`}
+                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium bg-slate-100 text-slate-700 border border-slate-200"
+                                      >
+                                        <span>Đầu ra bước này: {outSupport.contentTypeLabelVi}</span>
+                                      </span>
+                                    );
+                                  }
                                   return (
                                     <span
                                       data-testid={`item-output-no-video-badge-${agentId}`}
@@ -3234,44 +3280,49 @@ export function CalendarAndProductionView({
 
                               <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-1.5 w-full sm:w-auto">
                                 {(() => {
-                                  const itemOutputsForMedia =
-                                    itemOutputsByIdMap.get(activeItem.id) || EMPTY_AGENT_OUTPUTS;
                                   const outSupport = inspectAgentOutputVideoSupport({
                                     output: displayedOutput,
                                     item: activeItem,
-                                    itemOutputs: itemOutputsForMedia,
+                                    itemOutputs: activeItemOutputsForMedia,
                                     platformProfile
                                   });
                                   const result = {
                                     ...displayedOutput.result,
                                     type: displayedOutput.result.type ?? outSupport.outputCategory
                                   };
-                                  const isVideoDisabled = result.type !== 'video';
+                                  const isVideoDisabled =
+                                    !activeItemFormatMediaReq.needsVideoGen || result.type !== 'video';
                                   const tooltipText = isVideoDisabled
                                     ? 'Tính năng này chỉ khả dụng cho các nội dung định dạng video'
                                     : 'Mở bước 6b. Render Video / Xuất Audio/Video';
                                   return (
                                     <>
-                                      <span className={result.type !== 'video' ? 'hidden xl:inline-flex' : 'inline-flex'} title={tooltipText}>
+                                      <span className={isVideoDisabled ? 'hidden xl:inline-flex' : 'inline-flex'} title={tooltipText}>
                                         <button
                                           type="button"
-                                          disabled={result.type !== 'video'}
+                                          disabled={isVideoDisabled}
                                           data-testid={`item-output-render-video-btn-${agentId}`}
                                           title={tooltipText}
-                                          onClick={() => setActiveProductionStep('video_gen')}
+                                          onClick={() => {
+                                            if (isVideoDisabled) return;
+                                            setActiveProductionStep('video_gen');
+                                          }}
                                           className="w-full justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[30px] text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed rounded"
                                         >
                                           <Film className="w-3.5 h-3.5 shrink-0" />
                                           <span>Render Video</span>
                                         </button>
                                       </span>
-                                      <span className={result.type !== 'video' ? 'hidden xl:inline-flex' : 'inline-flex'} title={tooltipText}>
+                                      <span className={isVideoDisabled ? 'hidden xl:inline-flex' : 'inline-flex'} title={tooltipText}>
                                         <button
                                           type="button"
-                                          disabled={result.type !== 'video'}
+                                          disabled={isVideoDisabled}
                                           data-testid={`item-output-export-audio-video-btn-${agentId}`}
                                           title={tooltipText}
-                                          onClick={() => setActiveProductionStep('video_gen')}
+                                          onClick={() => {
+                                            if (isVideoDisabled) return;
+                                            setActiveProductionStep('video_gen');
+                                          }}
                                           className="w-full justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[30px] text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed rounded"
                                         >
                                           <Play className="w-3.5 h-3.5 shrink-0" />
@@ -3362,6 +3413,7 @@ export function CalendarAndProductionView({
                                 <div className="flex flex-wrap items-center gap-2">
                                   {!qaPass &&
                                     qaAgentToRedo &&
+                                    !drawerStepAccess.isStepDisabled(qaAgentToRedo) &&
                                     ([
                                       'script',
                                       'packaging',
@@ -3417,9 +3469,8 @@ export function CalendarAndProductionView({
                             item={activeItem}
                             activeAgentId={agentId}
                             activeOutput={displayedOutput || null}
-                            allItemOutputs={
-                              itemOutputsByIdMap.get(activeItem.id) || EMPTY_AGENT_OUTPUTS
-                            }
+                            allItemOutputs={activeItemOutputsForMedia}
+                            platformProfile={platformProfile}
                           />
                         )}
                       </article>

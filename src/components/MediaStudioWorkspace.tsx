@@ -40,7 +40,8 @@ import {
   CalendarItem,
   Channel,
   ChannelBudgetConfig,
-  DriveMediaAsset
+  DriveMediaAsset,
+  PlatformProfile
 } from '../types/domain';
 import {
   MediaStudioSubTabId,
@@ -97,9 +98,11 @@ import {
   syncChannelItemAssetsToDrive,
   upsertItemMediaAsset
 } from '../services/driveUploadQueue';
+import { CleanFrameStudioPanel } from './CleanFrameStudioPanel';
 import { DriveSyncAuditPanel } from './DriveSyncAuditPanel';
 import { DriveUploadProgressBar } from './DriveUploadProgressBar';
 import { MediaPreviewLightboxModal } from './MediaPreviewLightboxModal';
+import { PhonicStudioPanel } from './PhonicStudioPanel';
 import { VideoEditorStudioSection } from './VideoEditorStudioSection';
 import {
   auth,
@@ -108,6 +111,7 @@ import {
   loadOutputDriveMediaAssets,
   saveChannelBudgetConfigDoc
 } from '../firebase';
+import { readResponseJsonSafe } from '../utils/safeHttpJson';
 
 export interface MediaStudioWorkspaceProps {
   uid: string;
@@ -116,6 +120,7 @@ export interface MediaStudioWorkspaceProps {
   activeAgentId: 'image_gen' | 'video_gen' | 'video_edit' | 'post_publisher';
   activeOutput: AgentOutput | null;
   allItemOutputs: AgentOutput[];
+  platformProfile?: PlatformProfile | null;
 }
 
 export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
@@ -124,7 +129,8 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
   item,
   activeAgentId,
   activeOutput,
-  allItemOutputs
+  allItemOutputs,
+  platformProfile
 }) => {
   const [productionMode, setProductionMode] = useState<ProductionModeId>(DEFAULT_PRODUCTION_MODE);
   const [monthlyCapUsd, setMonthlyCapUsd] = useState<number>(15);
@@ -201,6 +207,11 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
     [allItemOutputs, activeAgentId, activeOutput]
   );
 
+  const scriptOutput = useMemo(
+    () => allItemOutputs.find((o) => o.agentId === 'script') || null,
+    [allItemOutputs]
+  );
+
   const promptPack = useMemo(
     () =>
       buildPromptPack({
@@ -215,13 +226,13 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
     () =>
       resolveItemContentMediaKind({
         item,
-        itemOutputs: allItemOutputs
+        itemOutputs: allItemOutputs,
+        platformProfile
       }),
-    [item, allItemOutputs]
+    [item, allItemOutputs, platformProfile]
   );
 
-  const allowVideoRender =
-    mediaKind.needsVideoGen || activeAgentId === 'video_gen' || activeAgentId === 'video_edit';
+  const allowVideoRender = mediaKind.needsVideoGen;
 
   const modeRules = PRODUCTION_MODES_CONFIG[productionMode] || PRODUCTION_MODES_CONFIG.manual_all;
 
@@ -421,15 +432,18 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
           `/api/media/budget/${encodeURIComponent(channel.id)}`
         );
         if (res.ok) {
-          const data = (await res.json()) as {
+          const parsed = await readResponseJsonSafe<{
             config?: ChannelBudgetConfig;
             channelLedger?: { spentUsd?: number };
-          };
-          if (!cancelled && data.config?.productionMode) {
-            setProductionMode(data.config.productionMode);
-          }
-          if (!cancelled && typeof data.channelLedger?.spentUsd === 'number') {
-            setSpentThisMonthUsd(data.channelLedger.spentUsd);
+          }>(res, 'Ngân sách Media');
+          if (parsed.ok) {
+            const data = parsed.data;
+            if (!cancelled && data.config?.productionMode) {
+              setProductionMode(data.config.productionMode);
+            }
+            if (!cancelled && typeof data.channelLedger?.spentUsd === 'number') {
+              setSpentThisMonthUsd(data.channelLedger.spentUsd);
+            }
           }
         }
       } catch {
@@ -788,7 +802,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
           promptEn: packItem.basePromptEn
         })
       });
-      const data = (await res.json()) as {
+      const parsed = await readResponseJsonSafe<{
         error?: string;
         dataUrl?: string;
         mimeType?: string;
@@ -796,7 +810,11 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
         promptUsed?: string;
         estimatedCostUsd?: number;
         channelLedger?: { spentUsd?: number };
-      };
+      }>(res, 'Gemini Image API');
+      if (!parsed.ok) {
+        throw new Error(parsed.error);
+      }
+      const data = parsed.data;
       if (!res.ok || !data.dataUrl) {
         throw new Error(data.error || 'Không thể gọi Gemini Image API.');
       }
@@ -853,14 +871,18 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
           speakingStylePrompt: promptPack.speakingStylePrompt
         })
       });
-      const data = (await res.json()) as {
+      const parsed = await readResponseJsonSafe<{
         error?: string;
         dataUrl?: string;
         durationSec?: number;
         modelUsed?: string;
         estimatedCostUsd?: number;
         channelLedger?: { spentUsd?: number };
-      };
+      }>(res, 'Gemini TTS API');
+      if (!parsed.ok) {
+        throw new Error(parsed.error);
+      }
+      const data = parsed.data;
       if (!res.ok || !data.dataUrl) {
         throw new Error(data.error || 'Không thể gọi Gemini TTS API.');
       }
@@ -1792,6 +1814,34 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
 
           <button
             type="button"
+            data-testid="media-studio-subtab-cleanframe_studio"
+            onClick={() => setActiveSubTab('cleanframe_studio')}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 min-h-[38px] sm:min-h-[30px] rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+              activeSubTab === 'cleanframe_studio'
+                ? 'bg-indigo-600 text-white shadow-2xs'
+                : 'bg-white text-slate-700 border border-slate-200/80 hover:bg-slate-50'
+            }`}
+          >
+            <ImageIcon className="w-3.5 h-3.5 shrink-0" />
+            <span>CleanFrame (Ảnh/Motion)</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="media-studio-subtab-phonic_studio"
+            onClick={() => setActiveSubTab('phonic_studio')}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 min-h-[38px] sm:min-h-[30px] rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+              activeSubTab === 'phonic_studio'
+                ? 'bg-emerald-600 text-white shadow-2xs'
+                : 'bg-white text-slate-700 border border-slate-200/80 hover:bg-slate-50'
+            }`}
+          >
+            <Volume2 className="w-3.5 h-3.5 shrink-0" />
+            <span>Phonic Studio (TTS/BGM)</span>
+          </button>
+
+          <button
+            type="button"
             data-testid="media-studio-subtab-drive_storage"
             onClick={() => setActiveSubTab('drive_storage')}
             className={`inline-flex items-center gap-1.5 px-2.5 py-1 min-h-[38px] sm:min-h-[30px] rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
@@ -1812,6 +1862,44 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
           Mẹo: Chọn từng tab con để tập trung thao tác không cần cuộn
         </span>
       </div>
+
+      {/* STUDIO TÍCH HỢP 1: CLEANFRAME STUDIO (TẠO ẢNH & MOTION PROMPT SẠCH KHÔNG CHỮ) */}
+      {subTabVis.showCleanFrameSection && (
+        <CleanFrameStudioPanel
+          channel={channel}
+          item={item}
+          imageOutput={imageOutput}
+          videoOutput={videoOutput}
+          assets={assets}
+          allowGeminiImageApi={modeRules.paths.image === 'api'}
+          resolveAssetPreviewUrl={resolveAssetPreviewUrl}
+          onRegisterAssetWithBlob={registerLocalAssetWithBlob}
+          onOpenCanvasForSlot={(slotKey) => {
+            setSelectedSlotKey(slotKey);
+            setActiveSubTab('studio_canvas_timeline');
+          }}
+          onOpenLightbox={(asset) => void handleOpenMediaPreviewLightbox(asset)}
+          onLedgerSpendUpdate={setSpentThisMonthUsd}
+          onStatusBanner={setStatusBanner}
+        />
+      )}
+
+      {/* STUDIO TÍCH HỢP 2: PHONIC STUDIO (TẠO GIỌNG ĐỌC TTS EDGE NEURAL / GEMINI & NHẠC NỀN BGM) */}
+      {subTabVis.showPhonicSection && (
+        <PhonicStudioPanel
+          channel={channel}
+          item={item}
+          videoOutput={videoOutput}
+          scriptOutput={scriptOutput}
+          assets={assets}
+          allowVideoRender={allowVideoRender}
+          allowGeminiVoiceApi={modeRules.paths.voice === 'api'}
+          allowLyriaMusicApi={modeRules.paths.music === 'api'}
+          onRegisterAssetWithBlob={registerLocalAssetWithBlob}
+          onLedgerSpendUpdate={setSpentThisMonthUsd}
+          onStatusBanner={setStatusBanner}
+        />
+      )}
 
       {/* 1. BỘ CHỌN 5 CHẾ ĐỘ SẢN XUẤT & CHI PHÍ (MẶC ĐỊNH: TẬN DỤNG 100% GÓI GOOGLE AI PRO - $0 MEDIA API) */}
       {subTabVis.showModeAndToolsSection && (

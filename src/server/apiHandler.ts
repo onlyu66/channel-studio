@@ -60,6 +60,12 @@ import {
 } from '../utils/contextBuilder';
 import { getAgentResponseSchema } from './schemas';
 import { attachMediaAndBudgetRoutes } from './mediaHandler';
+import {
+  extractGroundingSourcesFromMetadata,
+  reconcileAgentGroundingSources,
+  resolveGroundingRedirectUrls,
+  sanitizeResearchCompetitorUrls
+} from '../utils/groundingSources';
 
 export interface VerifiedUser {
   uid: string;
@@ -245,18 +251,14 @@ export function createDefaultGeminiGenerator(): GeminiGenerateFn {
       throw safetyErr;
     }
 
-    const groundingSources: GroundingSource[] = [];
-    const chunks = candidate?.groundingMetadata?.groundingChunks;
-    if (Array.isArray(chunks)) {
-      for (const chunk of chunks) {
-        if (chunk?.web?.uri) {
-          groundingSources.push({
-            title: String(chunk.web.title || chunk.web.uri),
-            url: String(chunk.web.uri)
-          });
-        }
-      }
-    }
+    const rawGroundingSources = extractGroundingSourcesFromMetadata(candidate?.groundingMetadata);
+    const groundingSources =
+      rawGroundingSources.length > 0
+        ? await resolveGroundingRedirectUrls(rawGroundingSources, {
+            timeoutMs: 2500,
+            maxToResolve: 12
+          })
+        : [];
 
     const webQueries = candidate?.groundingMetadata?.webSearchQueries;
     const searchQueryCount = Array.isArray(webQueries) ? webQueries.length : 0;
@@ -1322,12 +1324,27 @@ export function createApiRouter(options?: {
         ? PLATFORM_PROFILE_DRAFT_INSTRUCTION
         : effectiveCfg.systemInstruction;
 
-    // Mục 5c: Thêm chỉ dẫn giới hạn truy vấn tìm kiếm khi Search bật
-    if (targetSearch && flags.enableSearchQueryCapHint) {
-      systemInstruction = `${systemInstruction}${buildSearchQueriesCapHint(
+    // Mục 5c: Thêm chỉ dẫn giới hạn truy vấn tìm kiếm khi Search bật (tránh gắn trùng 2 lần)
+    if (
+      targetSearch &&
+      flags.enableSearchQueryCapHint &&
+      !systemInstruction.includes('Dùng tối đa')
+    ) {
+      systemInstruction = `${systemInstruction}\n\n${buildSearchQueriesCapHint(
         OPTIMIZATION_CONSTANTS.MAX_SEARCH_QUERIES_PER_CALL
       )}`;
     }
+
+    const collectedGroundingSources: GroundingSource[] = [];
+    let searchActiveOnAnyAttempt = false;
+    const absorbGroundingSources = (sources?: GroundingSource[]) => {
+      if (!Array.isArray(sources) || sources.length === 0) return;
+      for (const gs of sources) {
+        if (gs && gs.url) {
+          collectedGroundingSources.push(gs);
+        }
+      }
+    };
 
     let releaseSlot: (() => void) | null = null;
 
@@ -1382,6 +1399,12 @@ export function createApiRouter(options?: {
               );
           lastThinkingParamUsed = resolvedThinking.thinkingParamLabel;
 
+          const useSearchThisAttempt =
+            targetSearch && !forceDisableSearch && !isSearchDegraded(targetModel);
+          if (useSearchThisAttempt) {
+            searchActiveOnAnyAttempt = true;
+          }
+
           try {
             const resGen = await Promise.race([
               geminiGenerator({
@@ -1389,7 +1412,7 @@ export function createApiRouter(options?: {
                 contents: opts.promptContents,
                 systemInstruction,
                 temperature: targetTemperature,
-                search: targetSearch && !forceDisableSearch && !isSearchDegraded(targetModel),
+                search: useSearchThisAttempt,
                 maxOutputTokens: opts.maxOutputTokens,
                 agentId: agentId as AgentId,
                 mode,
@@ -1416,6 +1439,7 @@ export function createApiRouter(options?: {
             totalThoughtsTokens += resGen.thoughtsTokens ?? 0;
             totalCachedTokens += resGen.cachedTokens ?? 0;
             totalSearchQueries += resGen.searchQueryCount ?? 0;
+            absorbGroundingSources(resGen.groundingSources);
             lastFinishReason = resGen.finishReason || 'STOP';
             if (resGen.thinkingParamUsed) {
               lastThinkingParamUsed = resGen.thinkingParamUsed;
@@ -1442,6 +1466,19 @@ export function createApiRouter(options?: {
             if (isThinking400) {
               markModelThinkingUnsupported(targetModel);
               forceDisableThinking = true;
+              continue;
+            }
+
+            // Nếu API trả lỗi 400 do model hiện tại không hỗ trợ công cụ googleSearch -> chỉ tắt search trên model đó
+            const isSearchTool400 =
+              targetSearch &&
+              !forceDisableSearch &&
+              (status === 400 || /400|INVALID_ARGUMENT/i.test(message)) &&
+              /google_search|googleSearch|grounding|search tool|tools are not supported/i.test(message);
+
+            if (isSearchTool400) {
+              markSearchDegraded(targetModel);
+              forceDisableSearch = true;
               continue;
             }
 
@@ -1504,14 +1541,7 @@ export function createApiRouter(options?: {
             }
 
             transientRetryCount += 1;
-            const searchWasActive =
-              targetSearch && !forceDisableSearch && !isSearchDegraded(targetModel);
-
-            if (searchWasActive) {
-              markSearchDegraded(targetModel);
-              forceDisableSearch = true;
-            }
-
+            // KHÔNG tắt Google Search khi chỉ gặp 503/429 tạm thời: chuyển sang model dự phòng và giữ nguyên Google Search để vẫn thu được nguồn thực tế
             triedModels.add(targetModel);
             markModelDegraded(targetModel);
             const nextHealthy = pickNextUntriedModel() || pickHealthyModel(configuredModel);
@@ -1719,17 +1749,21 @@ export function createApiRouter(options?: {
         return;
       }
 
-      // Gộp nguồn từ groundingMetadata cho kết quả có Search (Mục 12)
-      const mergedSourcesMap = new Map<string, GroundingSource>();
-      for (const s of validation.data.sources) {
-        if (s.url) mergedSourcesMap.set(s.url, s);
+      // Đối soát nguồn thực tế: ưu tiên tuyệt đối Google Search Grounding, chặn URL giả định/bịa đặt
+      absorbGroundingSources(rawResponse.groundingSources);
+      const effectiveSearchUsed =
+        targetSearch && (searchActiveOnAnyAttempt || collectedGroundingSources.length > 0 || totalSearchQueries > 0);
+      validation.data.sources = reconcileAgentGroundingSources({
+        searchEnabled: effectiveSearchUsed,
+        groundingSources: collectedGroundingSources,
+        modelSources: validation.data.sources
+      });
+      if (agentId === 'research') {
+        validation.data = sanitizeResearchCompetitorUrls(
+          validation.data,
+          collectedGroundingSources
+        );
       }
-      for (const gs of rawResponse.groundingSources) {
-        if (gs.url && !mergedSourcesMap.has(gs.url)) {
-          mergedSourcesMap.set(gs.url, gs);
-        }
-      }
-      validation.data.sources = Array.from(mergedSourcesMap.values());
 
       if (agentId === 'post_publisher') {
         const ws = getOrCreateSearchWorkspace(user.uid);

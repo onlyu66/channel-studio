@@ -249,7 +249,7 @@ export function getAgentResponseSchema(agentId: AgentId, mode: string = 'standar
           verify_next: { type: Type.ARRAY, items: { type: Type.STRING } },
           sources: { type: Type.ARRAY, items: sourceItemSchema }
         },
-        required: ['core', 'platform', 'assumptions', 'verify_next', 'sources']
+        required: ['core', 'platform', 'assumptions', 'verify_next']
       };
 
     case 'planner':
@@ -298,7 +298,7 @@ export function getAgentResponseSchema(agentId: AgentId, mode: string = 'standar
           verify_next: { type: Type.ARRAY, items: { type: Type.STRING } },
           sources: { type: Type.ARRAY, items: sourceItemSchema }
         },
-        required: ['core', 'platform', 'assumptions', 'verify_next', 'sources']
+        required: ['core', 'platform', 'assumptions', 'verify_next']
       };
 
     case 'script':
@@ -339,7 +339,7 @@ export function getAgentResponseSchema(agentId: AgentId, mode: string = 'standar
           verify_next: { type: Type.ARRAY, items: { type: Type.STRING } },
           sources: { type: Type.ARRAY, items: sourceItemSchema }
         },
-        required: ['core', 'platform', 'assumptions', 'verify_next', 'sources']
+        required: ['core', 'platform', 'assumptions', 'verify_next']
       };
 
     case 'packaging':
@@ -375,7 +375,7 @@ export function getAgentResponseSchema(agentId: AgentId, mode: string = 'standar
           verify_next: { type: Type.ARRAY, items: { type: Type.STRING } },
           sources: { type: Type.ARRAY, items: sourceItemSchema }
         },
-        required: ['core', 'platform', 'assumptions', 'verify_next', 'sources']
+        required: ['core', 'platform', 'assumptions', 'verify_next']
       };
 
     case 'production':
@@ -424,7 +424,7 @@ export function getAgentResponseSchema(agentId: AgentId, mode: string = 'standar
           verify_next: { type: Type.ARRAY, items: { type: Type.STRING } },
           sources: { type: Type.ARRAY, items: sourceItemSchema }
         },
-        required: ['core', 'platform', 'assumptions', 'verify_next', 'sources']
+        required: ['core', 'platform', 'assumptions', 'verify_next']
       };
 
     case 'qa':
@@ -473,7 +473,7 @@ export function getAgentResponseSchema(agentId: AgentId, mode: string = 'standar
           verify_next: { type: Type.ARRAY, items: { type: Type.STRING } },
           sources: { type: Type.ARRAY, items: sourceItemSchema }
         },
-        required: ['core', 'platform', 'assumptions', 'verify_next', 'sources']
+        required: ['core', 'platform', 'assumptions', 'verify_next']
       };
 
     case 'analytics':
@@ -541,7 +541,7 @@ export function getAgentResponseSchema(agentId: AgentId, mode: string = 'standar
           verify_next: { type: Type.ARRAY, items: { type: Type.STRING } },
           sources: { type: Type.ARRAY, items: sourceItemSchema }
         },
-        required: ['core', 'platform', 'assumptions', 'verify_next', 'sources']
+        required: ['core', 'platform', 'assumptions', 'verify_next']
       };
 
     case 'adapter':
@@ -691,7 +691,7 @@ export function getAgentResponseSchema(agentId: AgentId, mode: string = 'standar
           verify_next: { type: Type.ARRAY, items: { type: Type.STRING } },
           sources: { type: Type.ARRAY, items: sourceItemSchema }
         },
-        required: ['core', 'platform', 'assumptions', 'verify_next', 'sources']
+        required: ['core', 'platform', 'assumptions', 'verify_next']
       };
 
     case 'video_gen':
@@ -764,7 +764,7 @@ export function getAgentResponseSchema(agentId: AgentId, mode: string = 'standar
           verify_next: { type: Type.ARRAY, items: { type: Type.STRING } },
           sources: { type: Type.ARRAY, items: sourceItemSchema }
         },
-        required: ['core', 'platform', 'assumptions', 'verify_next', 'sources']
+        required: ['core', 'platform', 'assumptions', 'verify_next']
       };
 
     case 'video_edit':
@@ -860,7 +860,7 @@ export function getAgentResponseSchema(agentId: AgentId, mode: string = 'standar
           verify_next: { type: Type.ARRAY, items: { type: Type.STRING } },
           sources: { type: Type.ARRAY, items: sourceItemSchema }
         },
-        required: ['core', 'platform', 'assumptions', 'verify_next', 'sources']
+        required: ['core', 'platform', 'assumptions', 'verify_next']
       };
 
     case 'post_publisher':
@@ -898,7 +898,7 @@ export function getAgentResponseSchema(agentId: AgentId, mode: string = 'standar
           verify_next: { type: Type.ARRAY, items: { type: Type.STRING } },
           sources: { type: Type.ARRAY, items: sourceItemSchema }
         },
-        required: ['core', 'platform', 'assumptions', 'verify_next', 'sources']
+        required: ['core', 'platform', 'assumptions', 'verify_next']
       };
 
     default:

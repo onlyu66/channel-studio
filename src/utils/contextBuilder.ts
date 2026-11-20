@@ -15,6 +15,7 @@ import {
   resolvePlatformPolicyConstraint
 } from '../config/platformPolicies.config';
 import { MANUAL_TOOL_LINKS, SAFE_ZONES, SafeZoneSpec } from '../config/productionModes.config';
+import { normalizeAndValidateExternalUrl } from './groundingSources';
 import {
   AgentConfigOverride,
   AgentId,
@@ -2188,12 +2189,16 @@ export function parseAndValidateAgentJson(
         .filter((s) => s && typeof s === 'object')
         .map((s) => {
           const item = s as Record<string, unknown>;
+          const rawUrl = String(item.url || item.uri || '').trim();
+          const check = normalizeAndValidateExternalUrl(rawUrl);
+          if (!check.valid) return null;
           return {
-            title: String(item.title || item.url || 'Nguồn tham khảo'),
-            url: String(item.url || item.uri || '')
+            title: String(item.title || check.domain || check.normalizedUrl),
+            url: check.normalizedUrl,
+            domain: check.domain
           };
         })
-        .filter((s) => s.url)
+        .filter((s): s is { title: string; url: string; domain: string } => s !== null)
     : [];
 
   return {
@@ -7212,6 +7217,59 @@ export function inspectAgentOutputVideoSupport(params: {
   };
 }
 
+export type ProductionDrawerStepId =
+  | 'all'
+  | 'script'
+  | 'packaging'
+  | 'production'
+  | 'image_gen'
+  | 'video_gen'
+  | 'video_edit'
+  | 'qa'
+  | 'post_publisher';
+
+/**
+ * Chuẩn hóa bước đang chọn & danh sách bước được phép hiển thị trong Xưởng Sản xuất theo định dạng mục lịch.
+ * Khi mục lịch không hỗ trợ video (`needsVideoGen === false`), tuyệt đối khóa và không hiển thị
+ * bước 6b (`video_gen`) và 6c (`video_edit`) — kể cả khi state cũ / localStorage còn giữ `video_gen`,
+ * kể cả khi mục từng có bản ghi cũ, và kể cả khi đang mở chế độ xem tất cả (`all`).
+ */
+export function resolveProductionDrawerStepAccess(params: {
+  requestedStep: ProductionDrawerStepId;
+  needsVideoGen: boolean;
+  needsImageGen: boolean;
+  allSteps: AgentId[];
+}): {
+  effectiveStep: ProductionDrawerStepId;
+  visibleSteps: AgentId[];
+  allowedSteps: AgentId[];
+  isStepDisabled: (agentId: AgentId) => boolean;
+} {
+  const { requestedStep, needsVideoGen, needsImageGen, allSteps } = params;
+  const isVideoStep = (ag: string): boolean => ag === 'video_gen' || ag === 'video_edit';
+
+  const effectiveStep: ProductionDrawerStepId =
+    !needsVideoGen && isVideoStep(requestedStep)
+      ? needsImageGen
+        ? 'image_gen'
+        : 'script'
+      : requestedStep;
+
+  const allowedSteps = needsVideoGen ? [...allSteps] : allSteps.filter((ag) => !isVideoStep(ag));
+
+  const visibleSteps =
+    effectiveStep === 'all'
+      ? allowedSteps
+      : allowedSteps.filter((ag) => ag === effectiveStep);
+
+  return {
+    effectiveStep,
+    visibleSteps,
+    allowedSteps,
+    isStepDisabled: (agentId: AgentId) => !needsVideoGen && isVideoStep(agentId)
+  };
+}
+
 // ============================================================================
 // BỘ TIỆN ÍCH TỐI ƯU GIAO DIỆN GỌN (COMPACT DRAWER & MEDIA STUDIO SUB-TABS)
 // GIẢM CUỘN DỌC TRONG PRODUCTION DRAWER
@@ -7222,6 +7280,8 @@ export type DrawerStepSubViewMode = 'compact_both' | 'studio_only' | 'output_onl
 export type MediaStudioSubTabId =
   | 'compact_all'
   | 'slots_prompts'
+  | 'cleanframe_studio'
+  | 'phonic_studio'
   | 'studio_canvas_timeline'
   | 'drive_storage';
 
@@ -7292,6 +7352,8 @@ export interface MediaStudioSubTabVisibility {
   showDriveHierarchySection: boolean;
   showUnifiedPreviewSection: boolean;
   showPromptPackSection: boolean;
+  showCleanFrameSection?: boolean;
+  showPhonicSection?: boolean;
   showCanvasOrTimelineSection: boolean;
   defaultCollapseDriveFolderCards: boolean;
   defaultCollapsePromptSlotsLimit: number;
@@ -7308,6 +7370,36 @@ export function resolveMediaStudioSubTabVisibility(params: {
   const { subTab, activeAgentId } = params;
   const hasPromptPack = activeAgentId === 'image_gen' || activeAgentId === 'video_gen';
 
+  if (subTab === 'cleanframe_studio') {
+    return {
+      subTab,
+      showModeAndToolsSection: false,
+      showDriveHierarchySection: false,
+      showUnifiedPreviewSection: false,
+      showPromptPackSection: false,
+      showCleanFrameSection: true,
+      showPhonicSection: false,
+      showCanvasOrTimelineSection: false,
+      defaultCollapseDriveFolderCards: true,
+      defaultCollapsePromptSlotsLimit: 99
+    };
+  }
+
+  if (subTab === 'phonic_studio') {
+    return {
+      subTab,
+      showModeAndToolsSection: false,
+      showDriveHierarchySection: false,
+      showUnifiedPreviewSection: false,
+      showPromptPackSection: false,
+      showCleanFrameSection: false,
+      showPhonicSection: true,
+      showCanvasOrTimelineSection: false,
+      defaultCollapseDriveFolderCards: true,
+      defaultCollapsePromptSlotsLimit: 4
+    };
+  }
+
   if (subTab === 'slots_prompts') {
     return {
       subTab,
@@ -7315,6 +7407,8 @@ export function resolveMediaStudioSubTabVisibility(params: {
       showDriveHierarchySection: false,
       showUnifiedPreviewSection: true,
       showPromptPackSection: hasPromptPack,
+      showCleanFrameSection: false,
+      showPhonicSection: false,
       showCanvasOrTimelineSection: false,
       defaultCollapseDriveFolderCards: true,
       defaultCollapsePromptSlotsLimit: 99
@@ -7328,6 +7422,8 @@ export function resolveMediaStudioSubTabVisibility(params: {
       showDriveHierarchySection: false,
       showUnifiedPreviewSection: true,
       showPromptPackSection: false,
+      showCleanFrameSection: false,
+      showPhonicSection: false,
       showCanvasOrTimelineSection: true,
       defaultCollapseDriveFolderCards: true,
       defaultCollapsePromptSlotsLimit: 4
@@ -7341,6 +7437,8 @@ export function resolveMediaStudioSubTabVisibility(params: {
       showDriveHierarchySection: true,
       showUnifiedPreviewSection: false,
       showPromptPackSection: false,
+      showCleanFrameSection: false,
+      showPhonicSection: false,
       showCanvasOrTimelineSection: false,
       defaultCollapseDriveFolderCards: false,
       defaultCollapsePromptSlotsLimit: 4
@@ -7354,6 +7452,8 @@ export function resolveMediaStudioSubTabVisibility(params: {
     showDriveHierarchySection: true,
     showUnifiedPreviewSection: true,
     showPromptPackSection: hasPromptPack,
+    showCleanFrameSection: false,
+    showPhonicSection: false,
     showCanvasOrTimelineSection: true,
     defaultCollapseDriveFolderCards: false,
     defaultCollapsePromptSlotsLimit: 4

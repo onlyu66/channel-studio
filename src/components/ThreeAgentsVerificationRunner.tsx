@@ -11,6 +11,7 @@ import {
   XCircle
 } from 'lucide-react';
 import { fetchWithFirebaseAuth } from '../firebase';
+import { readResponseJsonSafe } from '../utils/safeHttpJson';
 import type {
   ThreeAgentsSuiteReport,
   VerificationGroupKey
@@ -68,7 +69,14 @@ export const ThreeAgentsVerificationRunner: React.FC<ThreeAgentsVerificationRunn
         method: 'POST',
         body: JSON.stringify(payload)
       });
-      const data = (await res.json()) as ThreeAgentsSuiteReport & { error?: string };
+      const parsed = await readResponseJsonSafe<ThreeAgentsSuiteReport & { error?: string }>(
+        res,
+        'Bộ kiểm thử 12 Agent'
+      );
+      if (!parsed.ok) {
+        throw new Error(parsed.error);
+      }
+      const data = parsed.data;
       if (!res.ok || !Array.isArray(data.scenarios)) {
         throw new Error(data.error || 'Không thể chạy bộ kiểm thử toàn trình 12 Agent.');
       }

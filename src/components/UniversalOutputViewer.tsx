@@ -1,10 +1,26 @@
 import React, { useState } from 'react';
-import { Check, ChevronDown, ChevronUp, Copy, ExternalLink, Layers } from 'lucide-react';
+import {
+  AlertCircle,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  ExternalLink,
+  Globe,
+  Layers,
+  Search
+} from 'lucide-react';
 import { AgentResultPayload } from '../types/domain';
 import {
   classifyOutputFieldGridSpan,
   OutputLayerFilterMode
 } from '../utils/contextBuilder';
+import {
+  buildGoogleSearchLookupUrl,
+  classifySourcesForDisplay,
+  normalizeAndValidateExternalUrl
+} from '../utils/groundingSources';
 
 const FIELD_LABELS_VI: Record<string, string> = {
   niche_summary: 'Tóm tắt toàn cảnh ngách',
@@ -281,7 +297,85 @@ function CopyBlockButton({
   );
 }
 
-function RenderValue({ fieldKey, value }: { fieldKey: string; value: unknown }) {
+function RenderStructuredCellValue({
+  cellKey,
+  value,
+  rowContext,
+  platformName
+}: {
+  cellKey: string;
+  value: unknown;
+  rowContext?: Record<string, unknown>;
+  platformName?: string;
+}) {
+  const rawStr = value === null || value === undefined ? '' : String(value).trim();
+  const isUrlField =
+    cellKey === 'url' || cellKey === 'uri' || cellKey === 'link' || cellKey.endsWith('_url');
+
+  if (isUrlField || /^https?:\/\//i.test(rawStr)) {
+    const check = normalizeAndValidateExternalUrl(rawStr);
+    if (check.valid) {
+      let shortPath = check.domain;
+      try {
+        const parsed = new URL(check.normalizedUrl);
+        const pathPreview = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : '';
+        shortPath =
+          pathPreview.length > 26
+            ? `${check.domain}${pathPreview.slice(0, 24)}…`
+            : `${check.domain}${pathPreview}`;
+      } catch {
+        shortPath = check.domain;
+      }
+      return (
+        <a
+          href={check.normalizedUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          title={check.normalizedUrl}
+          className="inline-flex items-center gap-1 text-blue-700 hover:text-blue-900 hover:underline font-medium break-all"
+        >
+          <ExternalLink className="w-3 h-3 shrink-0" />
+          <span>{shortPath}</span>
+        </a>
+      );
+    }
+
+    if (isUrlField) {
+      const entityName = String(rowContext?.name || rowContext?.title || '').trim();
+      if (entityName) {
+        const searchUrl = buildGoogleSearchLookupUrl(entityName, platformName);
+        return (
+          <div className="flex flex-col gap-0.5">
+            <span className="text-[11px] text-slate-400">Chưa có link trực tiếp</span>
+            <a
+              href={searchUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              title={`Tìm "${entityName}" trên Google`}
+              className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-700 hover:text-indigo-900 hover:underline whitespace-nowrap"
+            >
+              <Search className="w-3 h-3 shrink-0" />
+              <span>Tìm trên Google</span>
+            </a>
+          </div>
+        );
+      }
+      return <span className="text-xs text-slate-400">Chưa có link xác thực</span>;
+    }
+  }
+
+  return <>{typeof value === 'object' && value !== null ? JSON.stringify(value) : String(value ?? '')}</>;
+}
+
+function RenderValue({
+  fieldKey,
+  value,
+  platformName
+}: {
+  fieldKey: string;
+  value: unknown;
+  platformName?: string;
+}) {
   const [isExpanded, setIsExpanded] = useState(false);
 
   if (isEmptyValue(value)) return null;
@@ -451,7 +545,12 @@ function RenderValue({ fieldKey, value }: { fieldKey: string; value: unknown }) 
                         <td className="py-2 px-2.5 sm:px-3 text-xs text-slate-400 tabular-nums whitespace-nowrap sticky-col-td">{idx + 1}</td>
                         {sampleKeys.map((k) => (
                           <td key={k} className="py-2 px-2.5 sm:px-3 text-slate-800 leading-relaxed min-w-[105px] sm:min-w-[130px] [overflow-wrap:anywhere]">
-                            {String(r[k] ?? '')}
+                            <RenderStructuredCellValue
+                              cellKey={k}
+                              value={r[k]}
+                              rowContext={r}
+                              platformName={platformName}
+                            />
                           </td>
                         ))}
                       </tr>
@@ -531,7 +630,12 @@ function RenderValue({ fieldKey, value }: { fieldKey: string; value: unknown }) 
                     <div key={k} data-output-field={k} className="text-xs min-w-0 [overflow-wrap:anywhere]">
                       <span className="font-semibold text-slate-600">{formatKeyLabel(k)}: </span>
                       <span className="text-slate-900">
-                        {typeof v === 'object' ? JSON.stringify(v) : String(v)}
+                        <RenderStructuredCellValue
+                          cellKey={k}
+                          value={v}
+                          rowContext={item as Record<string, unknown>}
+                          platformName={platformName}
+                        />
                       </span>
                     </div>
                   )
@@ -573,7 +677,7 @@ function RenderValue({ fieldKey, value }: { fieldKey: string; value: unknown }) 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pl-2 sm:pl-2.5 border-l border-slate-200 min-w-0">
           {entries.map(([subKey, subVal]) => (
             <div key={subKey} className={`${classifyOutputFieldGridSpan(subKey, subVal)} min-w-0`}>
-              <RenderValue fieldKey={subKey} value={subVal} />
+              <RenderValue fieldKey={subKey} value={subVal} platformName={platformName} />
             </div>
           ))}
         </div>
@@ -601,11 +705,14 @@ export function UniversalOutputViewer({
   const safeAssumptions = Array.isArray(result?.assumptions) ? result!.assumptions : [];
   const safeVerifyNext = Array.isArray(result?.verify_next) ? result!.verify_next : [];
   const safeSources = Array.isArray(result?.sources) ? result!.sources : [];
+  const { verifiedSources, unverifiedCitedSources, droppedInvalidCount } =
+    classifySourcesForDisplay(safeSources);
+  const validSourcesCount = verifiedSources.length + unverifiedCitedSources.length;
 
   const coreEntries = Object.entries(safeCore).filter(([, v]) => !isEmptyValue(v));
   const platformEntries = Object.entries(safePlatform).filter(([, v]) => !isEmptyValue(v));
   const hasSecondaryMeta =
-    safeAssumptions.length > 0 || safeVerifyNext.length > 0 || safeSources.length > 0;
+    safeAssumptions.length > 0 || safeVerifyNext.length > 0 || droppedInvalidCount > 0;
   const hasBothLayers = coreEntries.length > 0 && platformEntries.length > 0;
 
   return (
@@ -679,7 +786,7 @@ export function UniversalOutputViewer({
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
             {coreEntries.map(([key, val]) => (
               <div key={key} className={classifyOutputFieldGridSpan(key, val)}>
-                <RenderValue fieldKey={key} value={val} />
+                <RenderValue fieldKey={key} value={val} platformName={platformName} />
               </div>
             ))}
           </div>
@@ -708,14 +815,91 @@ export function UniversalOutputViewer({
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
             {platformEntries.map(([key, val]) => (
               <div key={key} className={classifyOutputFieldGridSpan(key, val)}>
-                <RenderValue fieldKey={key} value={val} />
+                <RenderValue fieldKey={key} value={val} platformName={platformName} />
               </div>
             ))}
           </div>
         </section>
       )}
 
-      {/* Mục phụ thu gọn mặc định (Giả định, Cách kiểm chứng tiếp theo & Nguồn tham khảo) */}
+      {/* Khối Nguồn tham khảo thực tế hiển thị trực tiếp (tách bạch nguồn xác thực từ Google Search và liên kết AI trích dẫn) */}
+      {validSourcesCount > 0 && (
+        <section
+          data-testid="verified-grounding-sources-section"
+          className="p-3 bg-white border border-slate-200 rounded-lg space-y-2.5 min-w-0"
+        >
+          {verifiedSources.length > 0 && (
+            <div className="space-y-1.5 min-w-0">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h5 className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                  <Globe className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                  <span>Nguồn thực tế từ Google Search ({verifiedSources.length})</span>
+                </h5>
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700">
+                  <CheckCircle2 className="w-3 h-3 shrink-0" />
+                  <span>Đã xác thực qua Grounding</span>
+                </span>
+              </div>
+              <ul className="divide-y divide-slate-100 border-t border-slate-100">
+                {verifiedSources.map((src, idx) => (
+                  <li key={`${src.url}-${idx}`} className="py-1.5 flex items-start justify-between gap-2 min-w-0">
+                    <a
+                      href={src.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-start gap-1.5 text-xs text-blue-700 hover:text-blue-900 hover:underline min-w-0 [overflow-wrap:anywhere]"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                      <span className="min-w-0 [overflow-wrap:anywhere]">{src.title}</span>
+                    </a>
+                    <span className="text-[11px] font-mono text-slate-400 shrink-0 whitespace-nowrap">
+                      {src.domain}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {unverifiedCitedSources.length > 0 && (
+            <div
+              className={`space-y-1.5 min-w-0 ${
+                verifiedSources.length > 0 ? 'pt-2 border-t border-slate-100' : ''
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h5 className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+                  <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                  <span>Liên kết tham khảo do AI trích dẫn ({unverifiedCitedSources.length})</span>
+                </h5>
+                <span className="text-[11px] text-amber-700">
+                  Chưa qua đối soát Google Search — hãy kiểm tra trực tiếp
+                </span>
+              </div>
+              <ul className="divide-y divide-slate-100 border-t border-slate-100">
+                {unverifiedCitedSources.map((src, idx) => (
+                  <li key={`${src.url}-${idx}`} className="py-1.5 flex items-start justify-between gap-2 min-w-0">
+                    <a
+                      href={src.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-start gap-1.5 text-xs text-blue-700 hover:text-blue-900 hover:underline min-w-0 [overflow-wrap:anywhere]"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                      <span className="min-w-0 [overflow-wrap:anywhere]">{src.title}</span>
+                    </a>
+                    <span className="text-[11px] font-mono text-slate-400 shrink-0 whitespace-nowrap">
+                      {src.domain}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Mục phụ thu gọn mặc định (Giả định & Cách kiểm chứng tiếp theo) */}
       {hasSecondaryMeta && (
         <div className="border border-slate-200 rounded-lg bg-slate-50/70 overflow-hidden">
           <button
@@ -727,7 +911,7 @@ export function UniversalOutputViewer({
             <span>
               Mục phụ bổ trợ: Giả định ({safeAssumptions.length}) · Kiểm chứng tiếp theo (
               {safeVerifyNext.length})
-              {safeSources.length > 0 ? ` · Nguồn tham khảo (${safeSources.length})` : ''}
+              {droppedInvalidCount > 0 ? ` · Đã lọc ${droppedInvalidCount} nguồn không hợp lệ` : ''}
             </span>
             <span className="inline-flex items-center gap-1 text-blue-700">
               <span>{showSecondaryMeta ? 'Thu gọn' : 'Mở xem'}</span>
@@ -770,29 +954,11 @@ export function UniversalOutputViewer({
                 </div>
               )}
 
-              {safeSources.length > 0 && (
-                <div className="p-2.5 bg-white border border-slate-200 rounded-lg">
-                  <h5 className="text-xs font-semibold text-slate-700 mb-1">
-                    Nguồn tham khảo & Grounding ({safeSources.length})
-                  </h5>
-                  <ul className="space-y-1 text-xs">
-                    {safeSources.map((src, idx) => (
-                      <li
-                        key={idx}
-                        className="flex items-center gap-1.5 text-blue-700 hover:underline min-w-0 [overflow-wrap:anywhere]"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                        <a
-                          href={src.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="min-w-0 [overflow-wrap:anywhere]"
-                        >
-                          {src.title || src.url}
-                        </a>
-                      </li>
-                    ))}
-                  </ul>
+              {droppedInvalidCount > 0 && validSourcesCount === 0 && (
+                <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600">
+                  Hệ thống đã tự động ẩn {droppedInvalidCount} mục nguồn cũ không có đường dẫn web
+                  thực tế (hoặc URL giả định). Hãy chạy lại Agent có bật Google Search để lấy danh
+                  sách liên kết xác thực mới nhất.
                 </div>
               )}
             </div>

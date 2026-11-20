@@ -183,6 +183,9 @@ export interface PlatformMetric {
 export interface GroundingSource {
   title: string;
   url: string;
+  domain?: string;
+  verified?: boolean;
+  origin?: 'google_search' | 'google_maps' | 'model_cited';
 }
 
 export interface PlatformProfile {

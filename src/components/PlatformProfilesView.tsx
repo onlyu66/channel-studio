@@ -25,6 +25,7 @@ import {
   PlatformProfile
 } from '../types/domain';
 import { formatDateVN, isPlatformProfileStale } from '../utils/contextBuilder';
+import { classifySourcesForDisplay } from '../utils/groundingSources';
 
 interface PlatformProfilesViewProps {
   platformProfiles: PlatformProfile[];
@@ -681,20 +682,48 @@ export function PlatformProfilesView({
                       />
                     </div>
                     <div>
-                      <label className="block font-medium text-slate-700 mb-1">Nguồn tra cứu ({draftResult.sources.length})</label>
-                      <ul className="space-y-1 max-h-20 overflow-y-auto bg-white p-2 border border-slate-200 rounded">
-                        {draftResult.sources.length === 0 ? (
-                          <li className="text-slate-400">Không có liên kết nguồn đính kèm</li>
-                        ) : (
-                          draftResult.sources.map((s, i) => (
-                            <li key={i} className="truncate text-blue-700">
-                              <a href={s.url} target="_blank" rel="noopener noreferrer">
-                                {s.title || s.url}
-                              </a>
-                            </li>
-                          ))
-                        )}
-                      </ul>
+                      {(() => {
+                        const classifiedDraft = classifySourcesForDisplay(draftResult.sources);
+                        const validDraftSources = [
+                          ...classifiedDraft.verifiedSources,
+                          ...classifiedDraft.unverifiedCitedSources
+                        ];
+                        return (
+                          <>
+                            <label className="block font-medium text-slate-700 mb-1">
+                              Nguồn tra cứu thực tế ({validDraftSources.length})
+                            </label>
+                            <ul className="space-y-1 max-h-28 overflow-y-auto bg-white p-2 border border-slate-200 rounded">
+                              {validDraftSources.length === 0 ? (
+                                <li className="text-slate-400">
+                                  Chưa có liên kết nguồn web hợp lệ đính kèm
+                                </li>
+                              ) : (
+                                validDraftSources.map((s, i) => (
+                                  <li
+                                    key={`${s.url}-${i}`}
+                                    className="flex items-center justify-between gap-2 text-blue-700 min-w-0"
+                                  >
+                                    <a
+                                      href={s.url}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 truncate hover:underline min-w-0"
+                                      title={s.url}
+                                    >
+                                      <ExternalLink className="w-3 h-3 shrink-0" />
+                                      <span className="truncate">{s.title || s.domain}</span>
+                                    </a>
+                                    <span className="text-[10px] font-mono text-slate-400 shrink-0">
+                                      {s.domain}
+                                    </span>
+                                  </li>
+                                ))
+                              )}
+                            </ul>
+                          </>
+                        );
+                      })()}
                     </div>
                   </div>
                 </div>
@@ -965,21 +994,43 @@ export function PlatformProfilesView({
                 </div>
               </div>
 
-              {editForm.sources.length > 0 && (
-                <div className="pt-2 border-t border-slate-100">
-                  <h5 className="text-xs font-semibold text-slate-700 mb-1">Nguồn đã xác nhận:</h5>
-                  <ul className="space-y-1 text-xs">
-                    {editForm.sources.map((s, idx) => (
-                      <li key={idx} className="flex items-center gap-1 text-blue-700">
-                        <ExternalLink className="w-3 h-3 shrink-0" />
-                        <a href={s.url} target="_blank" rel="noopener noreferrer" className="hover:underline">
-                          {s.title || s.url}
-                        </a>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
+              {(() => {
+                const classifiedSaved = classifySourcesForDisplay(editForm.sources);
+                const validSavedSources = [
+                  ...classifiedSaved.verifiedSources,
+                  ...classifiedSaved.unverifiedCitedSources
+                ];
+                if (validSavedSources.length === 0) return null;
+                return (
+                  <div className="pt-2 border-t border-slate-100">
+                    <h5 className="text-xs font-semibold text-slate-700 mb-1">
+                      Nguồn đã xác nhận ({validSavedSources.length}):
+                    </h5>
+                    <ul className="space-y-1 text-xs">
+                      {validSavedSources.map((s, idx) => (
+                        <li
+                          key={`${s.url}-${idx}`}
+                          className="flex items-center justify-between gap-2 text-blue-700 min-w-0"
+                        >
+                          <a
+                            href={s.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 hover:underline min-w-0 [overflow-wrap:anywhere]"
+                            title={s.url}
+                          >
+                            <ExternalLink className="w-3 h-3 shrink-0" />
+                            <span>{s.title || s.domain}</span>
+                          </a>
+                          <span className="text-[11px] font-mono text-slate-400 shrink-0">
+                            {s.domain}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                );
+              })()}
             </form>
           </div>
         )}

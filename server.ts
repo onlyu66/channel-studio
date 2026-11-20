@@ -68,6 +68,37 @@ async function startServer() {
 
   app.use('/api', apiRouter);
 
+  // Đảm bảo mọi đường dẫn /api/* không khớp hoặc gặp lỗi middleware luôn trả về JSON chuẩn (không bao giờ rơi xuống HTML)
+  app.use('/api', (req, res) => {
+    res.status(404).json({
+      error: `Không tìm thấy điểm cuối API: ${req.method} ${req.originalUrl}`
+    });
+  });
+
+  app.use(
+    '/api',
+    (
+      err: Error & { status?: number; statusCode?: number; type?: string },
+      _req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction
+    ) => {
+      const status =
+        typeof err.status === 'number'
+          ? err.status
+          : typeof err.statusCode === 'number'
+            ? err.statusCode
+            : err.type === 'entity.too.large'
+              ? 413
+              : 500;
+      const message =
+        status === 413
+          ? 'Dữ liệu gửi lên vượt quá giới hạn dung lượng máy chủ.'
+          : err.message || 'Lỗi xử lý yêu cầu trên máy chủ API.';
+      res.status(status).json({ error: message });
+    }
+  );
+
   if (!isProd) {
     const vite = await createViteServer({
       server: { middlewareMode: true },
