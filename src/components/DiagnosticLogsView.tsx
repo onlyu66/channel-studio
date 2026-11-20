@@ -169,14 +169,14 @@ export function DiagnosticLogsView({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto min-w-0">
           <select
             aria-label="Lọc bản ghi logs_diagnostic"
             value={viewFilter}
             onChange={(e) =>
               setViewFilter(e.target.value as 'all' | 'suspicious' | 'error')
             }
-            className="px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg text-slate-800 font-medium"
+            className="w-full sm:w-auto min-h-[40px] sm:min-h-[34px] min-w-0 max-w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg text-slate-800 font-medium focus:outline-none focus:ring-2 focus:ring-slate-900 truncate"
           >
             <option value="all">Tất cả 20 bản ghi ({entries.length})</option>
             <option value="suspicious">Chỉ dòng bất thường ({suspiciousCount})</option>
@@ -256,145 +256,40 @@ export function DiagnosticLogsView({
           Chưa có bản ghi nào khớp với bộ lọc hiện tại trong bộ sưu tập <code>{DIAGNOSTIC_LOGS_COLLECTION}</code>.
         </p>
       ) : (
-        <div className="overflow-x-auto border border-slate-200 rounded-lg">
-          <table className="w-full text-left border-collapse text-xs">
-            <thead>
-              <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                <th className="py-2.5 px-3 font-medium">Chỉ báo</th>
-                <th className="py-2.5 px-3 font-medium">Thời gian</th>
-                <th className="py-2.5 px-3 font-medium">Thao tác</th>
-                <th className="py-2.5 px-3 font-medium">Đường dẫn Tài liệu (Document Path) & Lỗi</th>
-                <th className="py-2.5 px-3 font-medium">Định dạng UID (authUid / pathUid / ownerId)</th>
-                <th className="py-2.5 px-3 font-medium">Trạng thái</th>
-                <th className="py-2.5 px-3 font-medium text-right">Sao chép gỡ lỗi</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {displayedEntries.map(({ entry, evaluation }) => {
-                const { isSuspicious, pathSuspicious, uidSuspicious, reasons } = evaluation;
-                const isCopied = copiedEntryId === entry.id;
-                return (
-                  <tr
-                    key={entry.id}
-                    data-testid={`diagnostic-log-row-${entry.id}`}
-                    className={
-                      isSuspicious
-                        ? 'bg-red-50/50 hover:bg-red-50/80 transition-colors'
-                        : 'hover:bg-slate-50 transition-colors'
-                    }
-                  >
-                    <td className="py-2.5 px-3 whitespace-nowrap align-top">
+        <>
+          {/* Danh sách Thẻ chẩn đoán trên Mobile (< 768px) */}
+          <div data-testid="diagnostic-logs-mobile-cards" className="md:hidden space-y-3">
+            {displayedEntries.map(({ entry, evaluation }) => {
+              const { isSuspicious, pathSuspicious, uidSuspicious, reasons } = evaluation;
+              const isCopied = copiedEntryId === entry.id;
+              return (
+                <div
+                  key={`card_${entry.id}`}
+                  className={`border rounded-xl p-3.5 space-y-2.5 text-xs ${
+                    isSuspicious
+                      ? 'bg-red-50/40 border-red-200'
+                      : 'bg-white border-slate-200'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       {isSuspicious ? (
-                        <div className="space-y-1">
-                          <span
-                            data-testid="suspicious-row-indicator"
-                            title={reasons.join(' | ')}
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-red-100 border border-red-300 text-red-700 font-semibold"
-                          >
-                            <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0" />
-                            <span className="text-[11px]">Bất thường</span>
-                          </span>
-                          <div className="flex flex-wrap gap-1">
-                            {pathSuspicious && (
-                              <span className="inline-block px-1.5 py-0.5 rounded bg-red-50 border border-red-200 text-[10px] font-mono text-red-800">
-                                Path lỗi
-                              </span>
-                            )}
-                            {uidSuspicious && (
-                              <span className="inline-block px-1.5 py-0.5 rounded bg-red-50 border border-red-200 text-[10px] font-mono text-red-800">
-                                UID lệch/local
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      ) : (
                         <span
-                          data-testid="valid-row-indicator"
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 font-medium"
+                          title={reasons.join(' | ')}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-red-100 border border-red-300 text-red-700 font-semibold"
                         >
+                          <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                          <span className="text-[11px]">Bất thường</span>
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 font-medium">
                           <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                           <span className="text-[11px]">Hợp lệ</span>
                         </span>
                       )}
-                    </td>
-
-                    <td className="py-2.5 px-3 text-slate-600 tabular-nums whitespace-nowrap align-top">
-                      <div>{formatDateTimeVN(entry.timestamp)}</div>
-                      <div className="text-[10px] font-mono text-slate-400 mt-0.5">
-                        Hash: {entry.payloadHash}
-                      </div>
-                    </td>
-
-                    <td className="py-2.5 px-3 font-mono font-semibold uppercase text-slate-800 align-top">
-                      <div>{entry.operation}</div>
-                      {typeof entry.retryCount === 'number' && entry.retryCount > 0 && (
-                        <div className="text-[10px] text-amber-700 font-sans font-medium mt-0.5">
-                          Thử lại: {entry.retryCount}/3
-                        </div>
-                      )}
-                    </td>
-
-                    <td className="py-2.5 px-3 font-mono text-slate-900 break-all align-top max-w-md">
-                      <div className="font-semibold text-slate-900">{entry.path}</div>
-                      {reasons.length > 0 && (
-                        <ul className="mt-1 space-y-0.5 text-[11px] text-red-700 font-sans list-disc list-inside">
-                          {reasons.map((reason, idx) => (
-                            <li key={idx}>{reason}</li>
-                          ))}
-                        </ul>
-                      )}
-                      {entry.errorMessage && (
-                        <div className="mt-1 p-1.5 rounded bg-red-100/80 border border-red-200 text-[11px] font-mono text-red-800 break-all">
-                          Lỗi: {entry.errorMessage}
-                        </div>
-                      )}
-                    </td>
-
-                    <td className="py-2.5 px-3 font-mono text-[11px] text-slate-700 align-top whitespace-nowrap">
-                      <div>
-                        authUid:{' '}
-                        <strong
-                          className={
-                            !entry.authUid || entry.authUid === 'local'
-                              ? 'text-red-700'
-                              : 'text-slate-900'
-                          }
-                        >
-                          {entry.authUid || 'null'}
-                        </strong>
-                      </div>
-                      <div>
-                        pathUid:{' '}
-                        <strong
-                          className={
-                            !entry.pathUid ||
-                            entry.pathUid === 'local' ||
-                            (entry.authUid && entry.pathUid !== entry.authUid)
-                              ? 'text-red-700'
-                              : 'text-slate-900'
-                          }
-                        >
-                          {entry.pathUid || 'null'}
-                        </strong>
-                      </div>
-                      <div>
-                        ownerId:{' '}
-                        <strong
-                          className={
-                            entry.payloadOwnerId === 'local' ||
-                            (entry.authUid &&
-                              entry.payloadOwnerId &&
-                              entry.payloadOwnerId !== entry.authUid)
-                              ? 'text-red-700'
-                              : 'text-slate-600'
-                          }
-                        >
-                          {entry.payloadOwnerId || 'N/A'}
-                        </strong>
-                      </div>
-                    </td>
-
-                    <td className="py-2.5 px-3 whitespace-nowrap align-top">
+                      <span className="font-mono font-semibold uppercase text-slate-800 px-1.5 py-0.5 bg-slate-100 rounded">
+                        {entry.operation}
+                      </span>
                       <span
                         className={`inline-flex items-center px-2 py-0.5 rounded border text-[11px] font-semibold ${
                           entry.status === 'success'
@@ -410,39 +305,319 @@ export function DiagnosticLogsView({
                           ? 'Lỗi quyền'
                           : 'Đang xử lý'}
                       </span>
-                    </td>
+                    </div>
+                    <span className="text-[11px] text-slate-500 tabular-nums whitespace-nowrap">
+                      {formatDateTimeVN(entry.timestamp)}
+                    </span>
+                  </div>
 
-                    <td className="py-2.5 px-3 whitespace-nowrap text-right align-top">
-                      <button
-                        type="button"
-                        data-testid="copy-diagnostic-entry-btn"
-                        aria-label={`Copy to Clipboard (${entry.path})`}
-                        onClick={() => void handleCopyEntry(entry, reasons)}
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border text-[11px] font-semibold transition-colors ${
-                          isCopied
-                            ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
-                            : 'bg-white hover:bg-slate-100 border-slate-300 text-slate-700'
-                        }`}
+                  {(pathSuspicious || uidSuspicious) && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {pathSuspicious && (
+                        <span className="inline-block px-1.5 py-0.5 rounded bg-red-50 border border-red-200 text-[10px] font-mono text-red-800">
+                          Path lỗi
+                        </span>
+                      )}
+                      {uidSuspicious && (
+                        <span className="inline-block px-1.5 py-0.5 rounded bg-red-50 border border-red-200 text-[10px] font-mono text-red-800">
+                          UID lệch/local
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200/80 space-y-1">
+                    <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                      Đường dẫn Tài liệu (Document Path)
+                    </div>
+                    <div className="font-mono font-semibold text-slate-900 [overflow-wrap:anywhere] break-all">
+                      {entry.path}
+                    </div>
+                    {reasons.length > 0 && (
+                      <ul className="mt-1 space-y-0.5 text-[11px] text-red-700 font-sans list-disc list-inside leading-relaxed">
+                        {reasons.map((reason, idx) => (
+                          <li key={idx}>{reason}</li>
+                        ))}
+                      </ul>
+                    )}
+                    {entry.errorMessage && (
+                      <div className="mt-1 p-2 rounded bg-red-100/80 border border-red-200 text-[11px] font-mono text-red-800 [overflow-wrap:anywhere] leading-relaxed">
+                        Lỗi: {entry.errorMessage}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 p-2 rounded-lg bg-slate-50/70 border border-slate-200/70 font-mono text-[11px] text-slate-700">
+                    <div className="truncate" title={entry.authUid || 'null'}>
+                      authUid:{' '}
+                      <strong
+                        className={
+                          !entry.authUid || entry.authUid === 'local'
+                            ? 'text-red-700'
+                            : 'text-slate-900'
+                        }
                       >
-                        {isCopied ? (
-                          <>
-                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                            <span>Đã chép!</span>
-                          </>
+                        {entry.authUid || 'null'}
+                      </strong>
+                    </div>
+                    <div className="truncate" title={entry.pathUid || 'null'}>
+                      pathUid:{' '}
+                      <strong
+                        className={
+                          !entry.pathUid ||
+                          entry.pathUid === 'local' ||
+                          (entry.authUid && entry.pathUid !== entry.authUid)
+                            ? 'text-red-700'
+                            : 'text-slate-900'
+                        }
+                      >
+                        {entry.pathUid || 'null'}
+                      </strong>
+                    </div>
+                    <div className="truncate" title={entry.payloadOwnerId || 'N/A'}>
+                      ownerId:{' '}
+                      <strong
+                        className={
+                          entry.payloadOwnerId === 'local' ||
+                          (entry.authUid &&
+                            entry.payloadOwnerId &&
+                            entry.payloadOwnerId !== entry.authUid)
+                            ? 'text-red-700'
+                            : 'text-slate-600'
+                        }
+                      >
+                        {entry.payloadOwnerId || 'N/A'}
+                      </strong>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    aria-label={`Copy to Clipboard (${entry.path})`}
+                    onClick={() => void handleCopyEntry(entry, reasons)}
+                    className={`w-full min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-semibold transition-colors ${
+                      isCopied
+                        ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                        : 'bg-white hover:bg-slate-100 border-slate-300 text-slate-700'
+                    }`}
+                  >
+                    {isCopied ? (
+                      <>
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                        <span>Đã sao chép chi tiết chẩn đoán</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-4 h-4 text-slate-600 shrink-0" />
+                        <span>Sao chép chi tiết chẩn đoán</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Bảng chẩn đoán trên Tablet & Desktop (>= 768px) */}
+          <div className="hidden md:block overflow-x-auto border border-slate-200 rounded-xl">
+            <table className="w-full min-w-[820px] text-left border-collapse text-xs">
+              <thead>
+                <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                  <th className="py-2.5 px-2.5 font-semibold whitespace-nowrap sticky-col-th">Chỉ báo</th>
+                  <th className="py-2.5 px-2.5 font-semibold whitespace-nowrap">Thời gian</th>
+                  <th className="py-2.5 px-2.5 font-semibold whitespace-nowrap">Thao tác</th>
+                  <th className="py-2.5 px-2.5 font-semibold min-w-[245px]">
+                    Đường dẫn Tài liệu (Document Path) & Lỗi
+                  </th>
+                  <th
+                    className="py-2.5 px-2.5 font-semibold whitespace-nowrap"
+                    title="Định dạng UID (authUid / pathUid / ownerId)"
+                  >
+                    Đối chiếu UID
+                  </th>
+                  <th className="py-2.5 px-2.5 font-semibold whitespace-nowrap">Trạng thái</th>
+                  <th className="py-2.5 px-2.5 font-semibold text-right whitespace-nowrap">Gỡ lỗi</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {displayedEntries.map(({ entry, evaluation }) => {
+                  const { isSuspicious, pathSuspicious, uidSuspicious, reasons } = evaluation;
+                  const isCopied = copiedEntryId === entry.id;
+                  return (
+                    <tr
+                      key={entry.id}
+                      data-testid={`diagnostic-log-row-${entry.id}`}
+                      className={
+                        isSuspicious
+                          ? 'bg-red-50/50 hover:bg-red-50/80 transition-colors'
+                          : 'hover:bg-slate-50 transition-colors'
+                      }
+                    >
+                      <td className="py-2.5 px-2.5 whitespace-nowrap align-top sticky-col-td">
+                        {isSuspicious ? (
+                          <div className="space-y-1">
+                            <span
+                              data-testid="suspicious-row-indicator"
+                              title={reasons.join(' | ')}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-red-100 border border-red-300 text-red-700 font-semibold"
+                            >
+                              <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                              <span className="text-[11px]">Bất thường</span>
+                            </span>
+                            <div className="flex flex-wrap gap-1">
+                              {pathSuspicious && (
+                                <span className="inline-block px-1.5 py-0.5 rounded bg-red-50 border border-red-200 text-[10px] font-mono text-red-800">
+                                  Path lỗi
+                                </span>
+                              )}
+                              {uidSuspicious && (
+                                <span className="inline-block px-1.5 py-0.5 rounded bg-red-50 border border-red-200 text-[10px] font-mono text-red-800">
+                                  UID lệch/local
+                                </span>
+                              )}
+                            </div>
+                          </div>
                         ) : (
-                          <>
-                            <Copy className="w-3.5 h-3.5 text-slate-600 shrink-0" />
-                            <span>Copy to Clipboard</span>
-                          </>
+                          <span
+                            data-testid="valid-row-indicator"
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 font-medium"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                            <span className="text-[11px]">Hợp lệ</span>
+                          </span>
                         )}
-                      </button>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+                      </td>
+
+                      <td className="py-2.5 px-2.5 text-slate-600 tabular-nums whitespace-nowrap align-top">
+                        <div>{formatDateTimeVN(entry.timestamp)}</div>
+                        <div
+                          className="text-[10px] font-mono text-slate-400 mt-0.5 max-w-[115px] truncate"
+                          title={`Hash: ${entry.payloadHash}`}
+                        >
+                          Hash: {entry.payloadHash}
+                        </div>
+                      </td>
+
+                      <td className="py-2.5 px-2.5 font-mono font-semibold uppercase text-slate-800 whitespace-nowrap align-top">
+                        <div>{entry.operation}</div>
+                        {typeof entry.retryCount === 'number' && entry.retryCount > 0 && (
+                          <div className="text-[10px] text-amber-700 font-sans font-medium mt-0.5">
+                            Thử lại: {entry.retryCount}/3
+                          </div>
+                        )}
+                      </td>
+
+                      <td className="py-2.5 px-2.5 font-mono text-slate-900 min-w-[245px] max-w-xl [overflow-wrap:anywhere] align-top">
+                        <div className="font-semibold text-slate-900 break-all">{entry.path}</div>
+                        {reasons.length > 0 && (
+                          <ul className="mt-1 space-y-0.5 text-[11px] text-red-700 font-sans list-disc list-inside leading-relaxed">
+                            {reasons.map((reason, idx) => (
+                              <li key={idx}>{reason}</li>
+                            ))}
+                          </ul>
+                        )}
+                        {entry.errorMessage && (
+                          <div className="mt-1 p-1.5 rounded bg-red-100/80 border border-red-200 text-[11px] font-mono text-red-800 [overflow-wrap:anywhere] leading-relaxed">
+                            Lỗi: {entry.errorMessage}
+                          </div>
+                        )}
+                      </td>
+
+                      <td className="py-2.5 px-2.5 font-mono text-[11px] text-slate-700 align-top whitespace-nowrap">
+                        <div>
+                          authUid:{' '}
+                          <strong
+                            className={
+                              !entry.authUid || entry.authUid === 'local'
+                                ? 'text-red-700'
+                                : 'text-slate-900'
+                            }
+                          >
+                            {entry.authUid || 'null'}
+                          </strong>
+                        </div>
+                        <div>
+                          pathUid:{' '}
+                          <strong
+                            className={
+                              !entry.pathUid ||
+                              entry.pathUid === 'local' ||
+                              (entry.authUid && entry.pathUid !== entry.authUid)
+                                ? 'text-red-700'
+                                : 'text-slate-900'
+                            }
+                          >
+                            {entry.pathUid || 'null'}
+                          </strong>
+                        </div>
+                        <div>
+                          ownerId:{' '}
+                          <strong
+                            className={
+                              entry.payloadOwnerId === 'local' ||
+                              (entry.authUid &&
+                                entry.payloadOwnerId &&
+                                entry.payloadOwnerId !== entry.authUid)
+                                ? 'text-red-700'
+                                : 'text-slate-600'
+                            }
+                          >
+                            {entry.payloadOwnerId || 'N/A'}
+                          </strong>
+                        </div>
+                      </td>
+
+                      <td className="py-2.5 px-2.5 whitespace-nowrap align-top">
+                        <span
+                          className={`inline-flex items-center px-2 py-0.5 rounded border text-[11px] font-semibold ${
+                            entry.status === 'success'
+                              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                              : entry.status === 'error'
+                              ? 'bg-red-50 border-red-200 text-red-800'
+                              : 'bg-amber-50 border-amber-200 text-amber-800'
+                          }`}
+                        >
+                          {entry.status === 'success'
+                            ? 'Thành công'
+                            : entry.status === 'error'
+                            ? 'Lỗi quyền'
+                            : 'Đang xử lý'}
+                        </span>
+                      </td>
+
+                      <td className="py-2.5 px-2.5 whitespace-nowrap text-right align-top">
+                        <button
+                          type="button"
+                          data-testid="copy-diagnostic-entry-btn"
+                          aria-label={`Copy to Clipboard (${entry.path})`}
+                          title="Sao chép chi tiết bản ghi chẩn đoán (Copy to Clipboard)"
+                          onClick={() => void handleCopyEntry(entry, reasons)}
+                          className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-semibold transition-colors ${
+                            isCopied
+                              ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                              : 'bg-white hover:bg-slate-100 border-slate-300 text-slate-700'
+                          }`}
+                        >
+                          {isCopied ? (
+                            <>
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                              <span>Đã chép</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                              <span>Chép</span>
+                            </>
+                          )}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </>
       )}
     </section>
   );

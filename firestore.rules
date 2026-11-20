@@ -136,7 +136,7 @@ service cloud.firestore {
         && data.channelId == channelId
         && data.agentId in [
           'research', 'strategy', 'planner', 'script',
-          'packaging', 'production', 'image_gen', 'video_gen',
+          'packaging', 'production', 'image_gen', 'video_gen', 'video_edit',
           'qa', 'post_publisher', 'analytics', 'adapter'
         ]
         && isOptionalString(data, 'itemId', 128)
@@ -173,13 +173,17 @@ service cloud.firestore {
         && data.ownerId != 'local'
         && data.channelId == channelId
         && data.outputId == outputId
-        && data.agentId in ['image_gen', 'video_gen', 'post_publisher']
+        && data.agentId in [
+          'research', 'strategy', 'planner', 'script',
+          'packaging', 'production', 'image_gen', 'video_gen', 'video_edit',
+          'qa', 'post_publisher', 'analytics', 'adapter'
+        ]
         && data.kind in ['image', 'video', 'audio', 'subtitle', 'manifest']
         && data.source in ['api_generated', 'manual_imported', 'canvas_composite', 'timeline_export']
-        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 300
-        && isOptionalString(data, 'driveFileName', 300)
-        && isOptionalString(data, 'driveTypeFolderName', 64)
-        && isOptionalString(data, 'driveRelativePath', 600)
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 500
+        && isOptionalString(data, 'driveFileName', 500)
+        && isOptionalString(data, 'driveTypeFolderName', 200)
+        && isOptionalString(data, 'driveRelativePath', 1000)
         && data.mimeType is string && data.mimeType.size() >= 3 && data.mimeType.size() <= 128
         && data.sizeBytes is number && data.sizeBytes >= 0 && data.sizeBytes <= 5368709120
         && isOptionalString(data, 'driveFileId', 256)
@@ -188,10 +192,10 @@ service cloud.firestore {
         && isOptionalString(data, 'driveDayFolderId', 256)
         && isOptionalString(data, 'driveFolderWebViewLink', 1000)
         && isOptionalString(data, 'driveWebViewLink', 1000)
-        && isOptionalString(data, 'driveError', 2000)
-        && isOptionalString(data, 'overlayTextVi', 1000)
-        && isOptionalString(data, 'promptUsed', 10000)
-        && isOptionalString(data, 'modelUsed', 128)
+        && isOptionalString(data, 'driveError', 5000)
+        && isOptionalString(data, 'overlayTextVi', 5000)
+        && isOptionalString(data, 'promptUsed', 20000)
+        && isOptionalString(data, 'modelUsed', 256)
         && isOptionalString(data, 'createdAt', 64)
         && isOptionalString(data, 'updatedAt', 64)
         && isOptionalNumber(data, 'schemaVersion');

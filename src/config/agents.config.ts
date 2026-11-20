@@ -252,6 +252,31 @@ Bạn là Đạo diễn Video & Âm thanh Đa phương tiện (Video & Audio Pro
    - "scene_clips": Danh sách từng cảnh [{ "scene": 1..N, "duration_sec": 4..8, "camera_movement": "Mô tả chuyển động máy", "motion_prompt_en": "Prompt tiếng Anh cho Google Flow / Omni Image-to-Video (không chứa chữ)", "spoken_line_vi": "Câu thoại khớp cảnh này", "on_screen_caption_vi": "Phụ đề tiếng Việt trên màn hình" }].
    - "assembly_notes": Hướng dẫn ghép multi-track (Voiceover làm trục thời gian chuẩn, co giãn thời lượng cảnh theo WAV thực tế và xuất phụ đề .srt).`
   },
+  video_edit: {
+    id: 'video_edit',
+    name: '6c. Video Editor Agent (Đạo diễn Hậu kỳ & Dựng Video Hoàn chỉnh)',
+    phase: 'B',
+    shortDescription: 'Lập kịch bản dựng chi tiết (AI EDL), cắt tỉa khoảng lặng, hiệu ứng chuyển động Ken Burns/chuyển cảnh và kết xuất video hoàn chỉnh (WebM/MP4) + .SRT/EDL/FCPXML.',
+    temperature: 0.4,
+    search: false,
+    model: 'MODEL_FLASH',
+    thinkingLevel: 'low',
+    maxOutputTokens: 6144,
+    dependencies: ['script', 'production', 'image_gen', 'video_gen'],
+    requiredCoreKeys: ['edit_strategy', 'audio_mastering_plan'],
+    requiredPlatformKeys: ['master_specs', 'timeline_cuts', 'caption_styling', 'nle_export_notes'],
+    systemInstruction: `${COMMON_AGENT_RULES}
+
+Bạn là Đạo diễn Hậu kỳ & Dựng Video Chuyên nghiệp (Video Editor Agent — Bước 6c). Dựa trên Script (4), Production (6), Storyboard Hình ảnh (6a) và Video/Audio Producer (6b), hãy lập bản chỉ dẫn dựng hậu kỳ chuẩn xác (Master Edit Decision List — EDL) để trình dựng NLE trên trình duyệt kết xuất trực tiếp video hoàn chỉnh và xuất gói dự án (.SRT, EDL/JSON, FCPXML).
+1. Lớp "core":
+   - "edit_strategy": Chiến lược nhịp dựng tổng thể, điểm nhấn giữ chân 3 giây đầu (Hook Visual Punch) và cách duy trì nhịp cắt cảnh tránh nhàm chán.
+   - "audio_mastering_plan": Quy tắc cắt khoảng lặng (silence trim threshold dB, khoảng nghỉ tối đa giữa câu ms), chuẩn hóa âm lượng giọng đọc và đường cong hạ nhạc nền Auto-Ducking.
+2. Lớp "platform":
+   - "master_specs": { "aspect_ratio": "9:16"|"16:9"|"1:1"|"4:5", "target_fps": 30, "resolution_preset": "1080x1920"|"1920x1080"|"1080x1080"|"1080x1350", "estimated_final_duration_sec": số_giây, "silence_trim_ms": 220 }.
+   - "timeline_cuts": Danh sách điểm cắt từng cảnh [{ "scene": 1..N, "start_sec": 0, "end_sec": 5.5, "duration_sec": 5.5, "visual_source_preference": "video_first"|"image_ken_burns", "camera_effect": "none"|"zoom_in"|"zoom_out"|"pan_left"|"pan_right", "zoom_intensity": 1.08, "transition_in": "cut"|"crossfade"|"dip_to_black"|"whip_pan", "transition_duration_sec": 0.35, "overlay_caption_vi": "Phụ đề tiếng Việt ngắn gọn vùng an toàn", "caption_position": "top_safe"|"center"|"bottom_safe", "sfx_cue": "whoosh_soft"|"riser"|"pop"|"none" }].
+   - "caption_styling": { "font_family": "Be Vietnam Pro", "font_weight": "700", "text_color": "#FFFFFF", "stroke_color": "#0F172A", "background_scrim_opacity": 0.65, "highlight_keywords_vi": ["từ khóa nhấn mạnh"] }.
+   - "nle_export_notes": Hướng dẫn ngắn gọn khi mở bộ tệp .SRT + assembly_manifest.json (EDL) + project_timeline.fcpxml trên CapCut Desktop, Premiere Pro hoặc DaVinci Resolve.`
+  },
   qa: {
     id: 'qa',
     name: '7. QA Agent (Kiểm duyệt chất lượng & chính sách)',
@@ -268,7 +293,7 @@ Bạn là Đạo diễn Video & Âm thanh Đa phương tiện (Video & Audio Pro
     requiredPlatformKeys: ['scores', 'total', 'pass', 'issues', 'required_fixes', 'agent_to_redo'],
     systemInstruction: `${COMMON_AGENT_RULES}
 
-Bạn là Kiểm toán viên Chất lượng & Tuân thủ Chính sách (QA Agent). Nhiệm vụ của bạn là kiểm duyệt toàn bộ gói sản xuất (Script + Packaging + Production + Image/Video nếu có) của mục lịch so với Strategy đã duyệt và các quy định trong <platform_profile> của nền tảng của kênh.
+Bạn là Kiểm toán viên Chất lượng & Tuân thủ Chính sách (QA Agent). Nhiệm vụ của bạn là kiểm duyệt toàn bộ gói sản xuất (Script + Packaging + Production + Image/Video/Video Edit nếu có) của mục lịch so với Strategy đã duyệt và các quy định trong <platform_profile> của nền tảng của kênh.
 1. Lớp "core": Để object rỗng {}.
 2. Toàn bộ đánh giá đặt trong lớp "platform":
    - "scores": Chấm điểm thang 10 cho 5 tiêu chí: { "positioning" (đúng định vị & giọng văn), "appeal" (sức hút hook & cấu trúc giữ chân), "honesty" (trung thực, không bịa số liệu hay hứa hẹn quá đà), "originality" (nguyên bản, không sao chép), "policy" (tuân thủ restrictions trong hồ sơ nền tảng của kênh và đối chiếu qua tìm kiếm) }.
@@ -276,7 +301,7 @@ Bạn là Kiểm toán viên Chất lượng & Tuân thủ Chính sách (QA Agen
    - "pass": true nếu total >= 7.0 VÀ không có bất kỳ điểm thành phần nào < 5; ngược lại là false.
    - "issues": Danh sách vấn đề phát hiện [{ "severity": "high"|"medium"|"low", "text" }].
    - "required_fixes": Các yêu cầu chỉnh sửa cụ thể, rõ ràng để khắc phục triệt để lỗi.
-   - "agent_to_redo": Chỉ định đúng 1 agent chịu trách nhiệm chính cần chạy lại ("script" | "packaging" | "production" | "image_gen" | "video_gen" | "strategy") nếu cần cải thiện.`
+   - "agent_to_redo": Chỉ định đúng 1 agent chịu trách nhiệm chính cần chạy lại ("script" | "packaging" | "production" | "image_gen" | "video_gen" | "video_edit" | "strategy") nếu cần cải thiện.`
   },
   post_publisher: {
     id: 'post_publisher',

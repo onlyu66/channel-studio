@@ -150,9 +150,30 @@ export type {
 
 import {
   GOOGLE_DRIVE_SCOPE,
+  registerDriveTokenFallbackProvider,
   revokeCachedDriveToken,
   setDriveAccessToken
 } from '../../services/googleDriveService';
+
+// Đăng ký bộ cấp Access Token dự phòng qua Firebase Auth (signInWithPopup + drive.file)
+// để kết nối Google Drive hoạt động ổn định ngay cả trên các URL preview động (ais-dev-*.run.app)
+// nơi Google Identity Services (gsi/client) có thể báo origin_mismatch hoặc chưa tải xong.
+registerDriveTokenFallbackProvider(async (options) => {
+  const provider = new GoogleAuthProvider();
+  provider.addScope(GOOGLE_DRIVE_SCOPE);
+  provider.setCustomParameters({
+    prompt: options?.promptConsent ? 'consent' : 'select_account'
+  });
+  const result = await signInWithPopup(auth, provider);
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  if (!credential?.accessToken) {
+    return null;
+  }
+  return {
+    accessToken: credential.accessToken,
+    expiresInSec: 3500
+  };
+});
 
 function stripUndefined<T extends object>(obj: T): T {
   return JSON.parse(JSON.stringify(obj)) as T;
@@ -1179,14 +1200,175 @@ export function subscribeSelectiveWorkspaceListeners(params: {
  * Mục 4.2 & 4.3 (v2.3): Quản lý siêu dữ liệu DriveMediaAsset (outputs/{outputId}/assets/{assetId})
  * và Cấu hình Chế độ Sản xuất & Ngân sách (budgetConfig/current)
  */
+const VALID_ASSET_AGENT_IDS = new Set([
+  'research',
+  'strategy',
+  'planner',
+  'script',
+  'packaging',
+  'production',
+  'image_gen',
+  'video_gen',
+  'video_edit',
+  'qa',
+  'post_publisher',
+  'analytics',
+  'adapter'
+]);
+
+const VALID_ASSET_KINDS = new Set(['image', 'video', 'audio', 'subtitle', 'manifest']);
+const VALID_ASSET_SOURCES = new Set([
+  'api_generated',
+  'manual_imported',
+  'canvas_composite',
+  'timeline_export'
+]);
+const VALID_SYNC_STATUSES = new Set([
+  'local_only',
+  'queued',
+  'uploading',
+  'synced',
+  'failed'
+]);
+
+function sanitizeFirestoreDocId(rawId: string | undefined | null, fallbackPrefix: string): string {
+  const cleaned = String(rawId || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, 128);
+  return cleaned.length >= 1 ? cleaned : `${fallbackPrefix}_${Date.now().toString(36)}`;
+}
+
+function clampOptStr(
+  val: unknown,
+  maxLen: number
+): string | null | undefined {
+  if (val === undefined) return undefined;
+  if (val === null) return null;
+  const s = String(val);
+  return s.length > maxLen ? s.slice(0, maxLen) : s;
+}
+
+function defaultMimeTypeForKind(kind: string): string {
+  switch (kind) {
+    case 'image':
+      return 'image/png';
+    case 'video':
+      return 'video/mp4';
+    case 'audio':
+      return 'audio/wav';
+    case 'subtitle':
+      return 'text/plain';
+    case 'manifest':
+      return 'application/json';
+    default:
+      return 'application/octet-stream';
+  }
+}
+
+export function sanitizeDriveMediaAssetForFirestore(params: {
+  uid: string;
+  channelId: string;
+  outputId: string;
+  asset: import('../../types/domain').DriveMediaAsset;
+}): Record<string, unknown> {
+  const { uid, channelId, outputId, asset } = params;
+  const nowIso = new Date().toISOString();
+
+  const safeChannelId = sanitizeFirestoreDocId(channelId || asset.channelId, 'ch');
+  const safeOutputId = sanitizeFirestoreDocId(outputId || asset.outputId, 'out');
+  const safeAssetId = sanitizeFirestoreDocId(asset.id, 'asset');
+
+  const kind = VALID_ASSET_KINDS.has(asset.kind) ? asset.kind : 'video';
+  const source = VALID_ASSET_SOURCES.has(asset.source) ? asset.source : 'manual_imported';
+  const agentId = VALID_ASSET_AGENT_IDS.has(asset.agentId)
+    ? asset.agentId
+    : kind === 'image'
+      ? 'image_gen'
+      : 'video_gen';
+
+  const rawFileName = String(asset.fileName || asset.driveFileName || `${safeAssetId}.${kind}`).trim();
+  const safeFileName = (rawFileName.length >= 1 ? rawFileName : `${safeAssetId}.${kind}`).slice(
+    0,
+    500
+  );
+
+  const rawMime = String(asset.mimeType || '').trim();
+  const safeMimeType = (
+    rawMime.length >= 3 ? rawMime : defaultMimeTypeForKind(kind)
+  ).slice(0, 128);
+
+  const rawSize = Number(asset.sizeBytes);
+  const safeSizeBytes =
+    Number.isFinite(rawSize) && rawSize >= 0 ? Math.min(rawSize, 5368709120) : 0;
+
+  const syncStatus = VALID_SYNC_STATUSES.has(asset.driveSyncStatus)
+    ? asset.driveSyncStatus
+    : 'local_only';
+
+  return stripUndefined({
+    id: safeAssetId,
+    ownerId: uid,
+    channelId: safeChannelId,
+    itemId: clampOptStr(asset.itemId, 128),
+    outputId: safeOutputId,
+    agentId,
+    sceneNumber:
+      typeof asset.sceneNumber === 'number' && Number.isFinite(asset.sceneNumber)
+        ? asset.sceneNumber
+        : null,
+    slotKey: clampOptStr(asset.slotKey, 128) || 'media_slot',
+    kind,
+    source,
+    productionModeAtCreation: clampOptStr(asset.productionModeAtCreation, 64) || 'manual_all',
+    fileName: safeFileName,
+    driveFileName: clampOptStr(asset.driveFileName, 500),
+    driveTypeFolderName: clampOptStr(asset.driveTypeFolderName, 200),
+    driveRelativePath: clampOptStr(asset.driveRelativePath, 1000),
+    mimeType: safeMimeType,
+    sizeBytes: safeSizeBytes,
+    width:
+      typeof asset.width === 'number' && Number.isFinite(asset.width) ? asset.width : undefined,
+    height:
+      typeof asset.height === 'number' && Number.isFinite(asset.height) ? asset.height : undefined,
+    durationSec:
+      typeof asset.durationSec === 'number' && Number.isFinite(asset.durationSec)
+        ? asset.durationSec
+        : undefined,
+    aspectRatio: clampOptStr(asset.aspectRatio, 32),
+    fitMode: clampOptStr(asset.fitMode, 32),
+    overlayTextVi: clampOptStr(asset.overlayTextVi, 5000),
+    driveFileId: clampOptStr(asset.driveFileId, 256) ?? null,
+    driveFolderId: clampOptStr(asset.driveFolderId, 256) ?? null,
+    driveChannelFolderId: clampOptStr(asset.driveChannelFolderId, 256) ?? null,
+    driveDayFolderId: clampOptStr(asset.driveDayFolderId, 256) ?? null,
+    driveFolderWebViewLink: clampOptStr(asset.driveFolderWebViewLink, 1000) ?? null,
+    driveWebViewLink: clampOptStr(asset.driveWebViewLink, 1000) ?? null,
+    driveSyncStatus: syncStatus,
+    driveError: clampOptStr(asset.driveError, 5000) ?? null,
+    promptUsed: clampOptStr(asset.promptUsed, 20000),
+    modelUsed: clampOptStr(asset.modelUsed, 256),
+    estimatedCostUsd:
+      typeof asset.estimatedCostUsd === 'number' && Number.isFinite(asset.estimatedCostUsd)
+        ? asset.estimatedCostUsd
+        : undefined,
+    createdAt: clampOptStr(asset.createdAt, 64) || nowIso,
+    updatedAt: nowIso,
+    schemaVersion: SCHEMA_VERSION
+  });
+}
+
 export async function loadOutputDriveMediaAssets(params: {
   uid: string;
   channelId: string;
   outputId: string;
 }): Promise<import('../../types/domain').DriveMediaAsset[]> {
   const { uid, channelId, outputId } = params;
-  if (!uid || !channelId || !outputId) return [];
-  const assetsPath = `users/${uid}/channels/${channelId}/outputs/${outputId}/assets`;
+  const effectiveUid = auth.currentUser?.uid || uid;
+  if (!auth.currentUser || !effectiveUid || effectiveUid === 'local' || !channelId || !outputId) {
+    return [];
+  }
+  const assetsPath = `users/${effectiveUid}/channels/${channelId}/outputs/${outputId}/assets`;
   try {
     const snap = await getDocs(query(collection(db, assetsPath), limit(100)));
     recordFirestoreRead(Math.max(1, snap.docs.length), {
@@ -1204,22 +1386,33 @@ export async function saveOutputDriveMediaAsset(params: {
   channelId: string;
   outputId: string;
   asset: import('../../types/domain').DriveMediaAsset;
+  silent?: boolean;
 }): Promise<void> {
-  const { uid, channelId, outputId, asset } = params;
-  const assetPath = `users/${uid}/channels/${channelId}/outputs/${outputId}/assets/${asset.id}`;
-  const payload = stripUndefined({
-    ...asset,
-    ownerId: uid,
+  const { uid, channelId, outputId, asset, silent = false } = params;
+  const effectiveUid = auth.currentUser?.uid || uid;
+  if (!auth.currentUser || !effectiveUid || effectiveUid === 'local') {
+    return;
+  }
+  const payload = sanitizeDriveMediaAssetForFirestore({
+    uid: effectiveUid,
     channelId,
     outputId,
-    schemaVersion: SCHEMA_VERSION,
-    updatedAt: new Date().toISOString()
+    asset
   });
+  const assetPath = `users/${effectiveUid}/channels/${payload.channelId}/outputs/${payload.outputId}/assets/${payload.id}`;
   try {
-    await setDoc(doc(db, assetPath), payload, { merge: true });
+    await setDoc(doc(db, assetPath), payload);
     recordFirestoreWrite(1, { operationLabel: 'Lưu siêu dữ liệu DriveMediaAsset' });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, assetPath);
+  } catch (firstErr) {
+    try {
+      await auth.currentUser.getIdToken(true);
+      await setDoc(doc(db, assetPath), payload);
+      recordFirestoreWrite(1, { operationLabel: 'Lưu siêu dữ liệu DriveMediaAsset' });
+    } catch (retryErr) {
+      if (!silent) {
+        handleFirestoreError(retryErr || firstErr, OperationType.WRITE, assetPath);
+      }
+    }
   }
 }
 
@@ -1228,14 +1421,24 @@ export async function deleteOutputDriveMediaAssetDoc(params: {
   channelId: string;
   outputId: string;
   assetId: string;
+  silent?: boolean;
 }): Promise<void> {
-  const { uid, channelId, outputId, assetId } = params;
-  const assetPath = `users/${uid}/channels/${channelId}/outputs/${outputId}/assets/${assetId}`;
+  const { uid, channelId, outputId, assetId, silent = false } = params;
+  const effectiveUid = auth.currentUser?.uid || uid;
+  if (!auth.currentUser || !effectiveUid || effectiveUid === 'local') {
+    return;
+  }
+  const safeChannelId = sanitizeFirestoreDocId(channelId, 'ch');
+  const safeOutputId = sanitizeFirestoreDocId(outputId, 'out');
+  const safeAssetId = sanitizeFirestoreDocId(assetId, 'asset');
+  const assetPath = `users/${effectiveUid}/channels/${safeChannelId}/outputs/${safeOutputId}/assets/${safeAssetId}`;
   try {
     await deleteDoc(doc(db, assetPath));
     recordFirestoreDelete(1);
   } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, assetPath);
+    if (!silent) {
+      handleFirestoreError(err, OperationType.DELETE, assetPath);
+    }
   }
 }
 
@@ -1244,8 +1447,9 @@ export async function loadChannelBudgetConfigDoc(params: {
   channelId: string;
 }): Promise<import('../../types/domain').ChannelBudgetConfig | null> {
   const { uid, channelId } = params;
-  if (!uid || !channelId) return null;
-  const path = `users/${uid}/channels/${channelId}/budgetConfig/current`;
+  const effectiveUid = auth.currentUser?.uid || uid;
+  if (!auth.currentUser || !effectiveUid || effectiveUid === 'local' || !channelId) return null;
+  const path = `users/${effectiveUid}/channels/${channelId}/budgetConfig/current`;
   try {
     const snap = await getDoc(doc(db, path));
     recordFirestoreRead(1, {
@@ -1267,17 +1471,25 @@ export async function saveChannelBudgetConfigDoc(params: {
   config: import('../../types/domain').ChannelBudgetConfig;
 }): Promise<void> {
   const { uid, channelId, config } = params;
-  const path = `users/${uid}/channels/${channelId}/budgetConfig/current`;
+  const effectiveUid = auth.currentUser?.uid || uid;
+  if (!auth.currentUser || !effectiveUid || effectiveUid === 'local' || !channelId) return;
+  const path = `users/${effectiveUid}/channels/${channelId}/budgetConfig/current`;
   const payload = stripUndefined({
-    ...config,
     id: 'current',
-    ownerId: uid,
+    ownerId: effectiveUid,
     channelId,
+    productionMode: config.productionMode || 'manual_all',
+    allowHighRes: Boolean(config.allowHighRes),
+    allowPremiumTts: Boolean(config.allowPremiumTts),
+    monthlyBudgetCapUsd: Number(config.monthlyBudgetCapUsd) || 0,
+    singleVideoCapUsd: Number(config.singleVideoCapUsd) || 0,
+    dailyBudgetCapUsd: Number(config.dailyBudgetCapUsd) || 0,
+    effectiveFrom: clampOptStr(config.effectiveFrom, 64),
     schemaVersion: SCHEMA_VERSION,
     updatedAt: new Date().toISOString()
   });
   try {
-    await setDoc(doc(db, path), payload, { merge: true });
+    await setDoc(doc(db, path), payload);
     recordFirestoreWrite(1, { operationLabel: 'Lưu Chế độ Sản xuất (budgetConfig/current)' });
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);

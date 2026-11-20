@@ -185,6 +185,27 @@ export const AGENT_OUTPUT_USAGE_GUIDES: Record<AgentId, AgentStepOutputGuide> = 
     ],
     proTipVi: 'Hệ thống lấy thời lượng file WAV Giọng đọc làm trục chuẩn (Master Clock) để tự động chia chính xác thời gian từng dòng phụ đề .SRT.'
   },
+  video_edit: {
+    agentId: 'video_edit',
+    quickSummaryVi: 'Sinh kịch bản dựng AI (EDL), cắt khoảng lặng giọng đọc tự động, kết xuất trực tiếp video hoàn chỉnh (WebM/MP4) và xuất gói .SRT + EDL + FCPXML lên Drive.',
+    downstreamFlowVi: '7. QA Agent (Kiểm duyệt bản dựng) · Google Drive 04_Phu_De_Va_Ban_Dung',
+    coreLayer: {
+      titleVi: 'Lớp LÕI (Core) — Chiến lược Nhịp dựng & Master Âm thanh',
+      keyFields: ['edit_strategy', 'audio_mastering_plan'],
+      usageSummaryVi: 'Định hướng nhịp cắt giữ chân 3 giây đầu, mức nén khoảng lặng giọng đọc và đường cong Auto-Ducking nhạc nền.'
+    },
+    platformLayer: {
+      titleVi: 'Lớp NỀN TẢNG (Platform) — Bảng điểm cắt EDL, Hiệu ứng Ken Burns & Phụ đề',
+      keyFields: ['master_specs', 'timeline_cuts', 'caption_styling', 'nle_export_notes'],
+      usageSummaryVi: 'Cung cấp ma trận điểm cắt từng cảnh (Zoom/Pan, Crossfade/Whip Pan, vị trí chữ Safe Zone) đồng bộ trực tiếp vào bàn dựng NLE.'
+    },
+    actionStepsVi: [
+      'Xem bảng "timeline_cuts" và tinh chỉnh hiệu ứng chuyển động (Zoom/Pan), kiểu chuyển cảnh ngay trên Bàn dựng NLE bên dưới.',
+      'Bấm "Tự động cắt khoảng lặng giọng đọc" để loại bỏ khoảng nghỉ thừa trong file WAV và căn lại trục thời gian các cảnh.',
+      'Bấm "Kết xuất Video Hoàn chỉnh (WebM/MP4)" và "Xuất .SRT + EDL + FCPXML" để lưu vào thư mục 04_Phu_De_Va_Ban_Dung trên Google Drive.'
+    ],
+    proTipVi: 'Tệp video thành phẩm và tệp dự án FCPXML được lưu riêng tại 04_Phu_De_Va_Ban_Dung để không lẫn với các clip cảnh thô ở 02_Video_Canh_Quay.'
+  },
   qa: {
     agentId: 'qa',
     quickSummaryVi: 'Kiểm tra bảng điểm 5 tiêu chí; nếu chưa đạt, bấm nút sửa nhanh 1-click theo chỉ định của QA; nếu đạt, duyệt để xuất bản.',
@@ -582,6 +603,41 @@ const SPECIAL_JUMP_TARGET_MAP: Record<
     candidateSelectors: ['media_srt_export', 'media_timeline_previewer', 'assembly_notes'],
     displayLabelVi: 'Khu vực tải phụ đề .SRT & Assembly Manifest (.json)'
   },
+  edit_strategy: {
+    primaryKey: 'edit_strategy',
+    candidateSelectors: ['edit_strategy', 'core_layer'],
+    displayLabelVi: 'Chiến lược nhịp dựng & giữ chân (edit_strategy)'
+  },
+  audio_mastering_plan: {
+    primaryKey: 'audio_mastering_plan',
+    candidateSelectors: ['audio_mastering_plan', 'core_layer'],
+    displayLabelVi: 'Kế hoạch cắt khoảng lặng & Auto-Ducking (audio_mastering_plan)'
+  },
+  master_specs: {
+    primaryKey: 'master_specs',
+    candidateSelectors: ['master_specs', 'platform_layer'],
+    displayLabelVi: 'Thông số kỹ thuật bản dựng Master (master_specs)'
+  },
+  timeline_cuts: {
+    primaryKey: 'timeline_cuts',
+    candidateSelectors: ['timeline_cuts', 'media_video_editor_studio', 'platform_layer'],
+    displayLabelVi: 'Bảng điểm cắt EDL từng cảnh (timeline_cuts)'
+  },
+  caption_styling: {
+    primaryKey: 'caption_styling',
+    candidateSelectors: ['caption_styling', 'platform_layer'],
+    displayLabelVi: 'Phong cách chữ phụ đề tiếng Việt (caption_styling)'
+  },
+  nle_export_notes: {
+    primaryKey: 'nle_export_notes',
+    candidateSelectors: ['nle_export_notes', 'media_video_editor_studio', 'platform_layer'],
+    displayLabelVi: 'Ghi chú mở gói dự án NLE (.SRT / EDL / FCPXML)'
+  },
+  media_video_editor_studio: {
+    primaryKey: 'media_video_editor_studio',
+    candidateSelectors: ['media_video_editor_studio', 'timeline_cuts'],
+    displayLabelVi: 'Bàn dựng & Kết xuất Video Hoàn chỉnh (6c NLE Studio)'
+  },
   scores: {
     primaryKey: 'scores',
     candidateSelectors: ['scores', 'platform_layer'],
@@ -888,6 +944,11 @@ const INLINE_MENTION_PATTERNS: Array<{ phrase: string; targetKey: string }> = [
   { phrase: '"Phát thử Timeline (Auto-Ducking)"', targetKey: 'media_timeline_previewer' },
   { phrase: '"Tải phụ đề .SRT"', targetKey: 'media_srt_export' },
   { phrase: '"Tải Assembly Manifest (.json)"', targetKey: 'media_srt_export' },
+  { phrase: '"timeline_cuts"', targetKey: 'timeline_cuts' },
+  { phrase: 'Bàn dựng NLE', targetKey: 'media_video_editor_studio' },
+  { phrase: '"Tự động cắt khoảng lặng giọng đọc"', targetKey: 'media_video_editor_studio' },
+  { phrase: '"Kết xuất Video Hoàn chỉnh (WebM/MP4)"', targetKey: 'media_video_editor_studio' },
+  { phrase: '"Xuất .SRT + EDL + FCPXML"', targetKey: 'media_video_editor_studio' },
   { phrase: 'bảng điểm 5 tiêu chí', targetKey: 'scores' },
   { phrase: '(issues)', targetKey: 'issues' },
   { phrase: '"Sao chép Bài đăng Hoàn chỉnh"', targetKey: 'final_caption' },

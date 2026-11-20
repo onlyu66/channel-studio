@@ -12,6 +12,7 @@ export type AgentId =
   | 'production'
   | 'image_gen'
   | 'video_gen'
+  | 'video_edit'
   | 'qa'
   | 'post_publisher'
   | 'analytics'
@@ -42,7 +43,7 @@ export interface DriveMediaAsset {
   channelId: string;
   itemId: string;
   outputId: string;
-  agentId: 'image_gen' | 'video_gen' | 'post_publisher';
+  agentId: 'image_gen' | 'video_gen' | 'video_edit' | 'post_publisher';
   sceneNumber: number | null;
   slotKey: string;
   kind: MediaAssetKind;

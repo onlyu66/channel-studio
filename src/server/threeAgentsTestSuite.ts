@@ -2119,13 +2119,14 @@ export async function runThreeAgentsVerificationSuite(params?: {
       const agentKeys = Object.keys(DEFAULT_AGENTS_CONFIG);
       const modeKeys = Object.keys(PRODUCTION_MODES_CONFIG);
       const ok =
-        agentKeys.length === 12 &&
+        agentKeys.length === 13 &&
+        agentKeys.includes('video_edit') &&
         modeKeys.length === 5 &&
         updatedCfg.productionMode === 'manual_all' &&
         updatedCfg.effectiveFrom !== beforeCfg.effectiveFrom;
       return {
         passed: ok,
-        actualSummaryVi: `Đủ ${agentKeys.length}/12 Agent & ${modeKeys.length}/5 Chế độ · Mode="${updatedCfg.productionMode}"`
+        actualSummaryVi: `Đủ ${agentKeys.length}/13 Agent (gồm 6c video_edit) & ${modeKeys.length}/5 Chế độ · Mode="${updatedCfg.productionMode}"`
       };
     }
   );

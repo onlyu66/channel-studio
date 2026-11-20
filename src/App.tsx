@@ -43,6 +43,7 @@ import {
   getOptimizationFlags
 } from './config/optimization.config';
 import { getFirebaseOptimizationFlags } from './config/firebase.config';
+import { registerChannelCalendarItemsContext } from './services/driveUploadQueue';
 import {
   FirestoreHealthState,
   User,
@@ -819,6 +820,19 @@ export default function App() {
     if (!activeChannel?.id || activeChannel.status !== 'active') return;
     setRecentChannelIds((prev) => updateRecentChannelIds(prev, activeChannel.id, 3));
   }, [activeChannel?.id, activeChannel?.status]);
+
+  // Đăng ký ngữ cảnh lịch sản xuất cho bộ đối soát 2 chiều Google Drive (giữ đúng ngày/chủ đề ở mọi tab kể cả sau F5)
+  useEffect(() => {
+    if (!activeChannel?.id) return;
+    const channelItemsForContext = items.filter((it) => it.channelId === activeChannel.id);
+    if (channelItemsForContext.length > 0) {
+      registerChannelCalendarItemsContext(
+        activeChannel.id,
+        activeChannel.name,
+        channelItemsForContext
+      );
+    }
+  }, [activeChannel?.id, activeChannel?.name, items]);
 
   // Mục 3.5: Quản lý tối đa 2 listener realtime có chọn lọc (danh sách kênh + state/pipeline của kênh đang mở)
   useEffect(() => {
@@ -2918,9 +2932,9 @@ export default function App() {
       )}
 
       {/* Thanh trên cùng (Top Bar): Bộ chọn kênh tức thì + Nhãn nền tảng + Đăng nhập Google */}
-      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200 px-3 sm:px-4 lg:px-5 py-1.5 sm:py-2 flex flex-wrap items-center justify-between gap-2 sm:gap-3 shrink-0">
-        <div className="flex items-center gap-2 sm:gap-3">
-          <span className="text-sm sm:text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
+      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200 px-2 sm:px-3 lg:px-5 py-1.5 sm:py-2 min-h-[48px] flex flex-wrap items-center justify-between gap-1.5 sm:gap-2 lg:gap-3 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+          <span className="text-xs sm:text-sm lg:text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
             Channel Studio
           </span>
         </div>
@@ -2928,16 +2942,16 @@ export default function App() {
         {/* Bộ chọn kênh có thanh tìm kiếm nhanh & nhãn nền tảng của kênh (Mục 6 & T1) */}
         <div
           data-testid="header-channel-selector-group"
-          className="flex flex-wrap items-center gap-1.5 sm:gap-2.5"
+          className="flex flex-wrap items-center gap-1 sm:gap-2 min-w-0"
         >
-          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-            <label htmlFor="top-channel-selector" className="hidden sm:inline text-xs font-medium text-slate-500 whitespace-nowrap">
+          <div className="flex items-center gap-1 sm:gap-2 min-w-0">
+            <label htmlFor="top-channel-selector" className="hidden xl:inline text-xs font-medium text-slate-500 whitespace-nowrap">
               Kênh:
             </label>
 
             {/* Thanh tìm kiếm kênh nhanh trong Header (ẩn trên màn hình < 640px để giữ Header 1 dòng gọn gàng) */}
             <div className="hidden sm:block relative">
-              <div className="flex items-center bg-slate-100 hover:bg-slate-200/70 focus-within:bg-white border border-slate-300 focus-within:ring-2 focus-within:ring-slate-900 rounded-lg px-2.5 py-1 transition-colors">
+              <div className="h-8 flex items-center bg-slate-100 hover:bg-slate-200/70 focus-within:bg-white border border-slate-300 focus-within:ring-2 focus-within:ring-slate-900 rounded-lg px-2 lg:px-2.5 transition-colors">
                 {isChannelSearchBusy ? (
                   <Loader2
                     data-testid="header-channel-search-spinner"
@@ -3037,7 +3051,7 @@ export default function App() {
                       channelSearchInputRef.current?.blur();
                     }
                   }}
-                  className="w-36 sm:w-44 text-xs text-slate-900 placeholder:text-slate-400 bg-transparent focus:outline-none"
+                  className="w-24 md:w-28 lg:w-36 xl:w-44 min-w-0 text-xs text-slate-900 placeholder:text-slate-400 bg-transparent focus:outline-none"
                 />
                 {hasActiveChannelFilter ? (
                   <div className="flex items-center gap-1 ml-1 shrink-0">
@@ -3066,7 +3080,7 @@ export default function App() {
                   <kbd
                     data-testid="header-channel-search-shortcut"
                     title="Phím tắt mở nhanh tìm kiếm kênh (Ctrl+K hoặc Cmd+K)"
-                    className="hidden sm:inline-block ml-1.5 px-1.5 py-0.5 text-[10px] font-mono font-medium text-slate-500 bg-white/80 border border-slate-200 rounded shrink-0 pointer-events-none select-none"
+                    className="hidden xl:inline-block ml-1.5 px-1.5 py-0.5 text-[10px] font-mono font-medium text-slate-500 bg-white/80 border border-slate-200 rounded shrink-0 pointer-events-none select-none"
                   >
                     Ctrl+K
                   </kbd>
@@ -3078,7 +3092,7 @@ export default function App() {
                 (hasActiveChannelFilter || activeChannelsList.length > 0)) && (
                 <div
                   onMouseLeave={() => setHoveredDropdownChannelId(null)}
-                  className="absolute left-0 top-full mt-1.5 z-50 flex items-start gap-2"
+                  className="absolute left-0 top-full mt-1.5 z-50 flex items-start gap-2 max-w-[calc(100vw-1.5rem)]"
                 >
                   <div
                     role="listbox"
@@ -3091,7 +3105,7 @@ export default function App() {
                         channelSearchBlurTimeoutRef.current = null;
                       }
                     }}
-                    className="w-80 sm:w-96 bg-white border border-slate-200 rounded-xl shadow-lg py-1.5 max-h-96 overflow-y-auto"
+                    className="w-[min(20rem,calc(100vw-1.5rem))] sm:w-96 max-w-[calc(100vw-1.5rem)] bg-white border border-slate-200 rounded-xl shadow-lg py-1.5 max-h-96 overflow-y-auto"
                   >
                     {/* Bộ lọc nhanh theo Tên nền tảng & Loại kênh */}
                     <div
@@ -3135,7 +3149,7 @@ export default function App() {
                             setShowChannelSearchDropdown(true);
                             triggerChannelSearchFilteringFeedback();
                           }}
-                          className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-1 focus:ring-slate-900 truncate"
+                          className="w-full min-w-0 max-w-full min-h-[34px] sm:min-h-[30px] px-2 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-1 focus:ring-slate-900 truncate"
                         >
                           <option value="all">Tất cả nền tảng ({availableFilterPlatforms.length})</option>
                           {availableFilterPlatforms.map((plat) => (
@@ -3161,7 +3175,7 @@ export default function App() {
                             setShowChannelSearchDropdown(true);
                             triggerChannelSearchFilteringFeedback();
                           }}
-                          className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-1 focus:ring-slate-900 truncate"
+                          className="w-full min-w-0 max-w-full min-h-[34px] sm:min-h-[30px] px-2 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-1 focus:ring-slate-900 truncate"
                         >
                           <option value="all">Tất cả loại kênh ({availableFilterChannelTypes.length})</option>
                           {availableFilterChannelTypes.map((ct) => (
@@ -3424,7 +3438,7 @@ export default function App() {
                       <div
                         role="tooltip"
                         data-testid="header-channel-hover-card"
-                        className="hidden sm:block w-64 bg-slate-900 text-white border border-slate-800 rounded-xl shadow-xl p-3.5 text-xs space-y-2.5 pointer-events-none shrink-0"
+                        className="hidden lg:block w-64 bg-slate-900 text-white border border-slate-800 rounded-xl shadow-xl p-3.5 text-xs space-y-2.5 pointer-events-none shrink-0"
                       >
                         <div className="border-b border-slate-800 pb-2">
                           <div
@@ -3503,7 +3517,7 @@ export default function App() {
                 setSelectedChannelId(e.target.value);
                 setAgentErrors({});
               }}
-              className="px-2 sm:px-3 py-1 sm:py-1.5 text-xs font-semibold text-slate-900 bg-slate-100 hover:bg-slate-200/80 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900 max-w-[105px] sm:max-w-[200px] truncate"
+              className="h-8 pl-2 sm:pl-2.5 text-xs font-semibold text-slate-900 bg-slate-100 hover:bg-slate-200/80 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900 max-w-[86px] min-[360px]:max-w-[120px] min-[390px]:max-w-[148px] sm:max-w-[200px] md:max-w-[155px] lg:max-w-[185px] xl:max-w-[240px] 2xl:max-w-[280px] truncate"
             >
               {activeChannelsList.length === 0 ? (
                 <option value="">-- Chưa có kênh --</option>
@@ -3545,15 +3559,15 @@ export default function App() {
             }}
             aria-label="Tạo kênh nhanh"
             title="Tạo kênh nhanh"
-            className="inline-flex items-center gap-1 px-2 sm:px-2.5 py-1 sm:py-1.5 text-xs font-semibold text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            className="h-8 w-8 sm:w-auto sm:px-2.5 inline-flex items-center justify-center gap-1 text-xs font-semibold text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 border border-slate-200/80 rounded-lg transition-colors whitespace-nowrap shrink-0"
           >
-            <Plus className="w-3.5 h-3.5" />
+            <Plus className="w-3.5 h-3.5 shrink-0" />
             <span className="hidden sm:inline">Tạo kênh</span>
           </button>
         </div>
 
         {/* Khu vực chỉ báo hạn mức API Gemini, trạng thái phiên Google & tài khoản Firebase Auth */}
-        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-1 sm:gap-1.5 lg:gap-2 shrink-0">
           {(() => {
             const geminiQuotaSummary = computeGeminiDailyQuotaSummary({
               statusData,
@@ -3568,7 +3582,7 @@ export default function App() {
                   setActiveTab(activeTab === 'agent_settings' ? 'status' : 'agent_settings')
                 }
                 title={`${geminiQuotaSummary.labelVi} — Đã gọi ${geminiQuotaSummary.usedToday}/${geminiQuotaSummary.dailyRunLimit} lượt hôm nay (còn ${geminiQuotaSummary.remainingToday} lượt). Nhấn để mở Cài đặt Agent & quản lý hạn mức.`}
-                className={`hidden sm:inline-flex items-center gap-2 px-2.5 py-1 rounded-lg border text-xs font-semibold transition-colors ${
+                className={`hidden sm:inline-flex h-8 items-center gap-1.5 lg:gap-2 px-2 lg:px-2.5 rounded-lg border text-xs font-semibold transition-colors ${
                   geminiQuotaSummary.level === 'critical'
                     ? 'bg-rose-50 hover:bg-rose-100 text-rose-950 border-rose-300'
                     : geminiQuotaSummary.level === 'warning'
@@ -3586,17 +3600,17 @@ export default function App() {
                   }`}
                 />
                 <span className="whitespace-nowrap font-mono tabular-nums">
-                  <span className="hidden sm:inline">Gemini API: </span>
+                  <span className="hidden lg:inline">Gemini API: </span>
                   <strong data-testid="header-gemini-quota-fraction">
                     {geminiQuotaSummary.usedToday}/{geminiQuotaSummary.dailyRunLimit}
                   </strong>{' '}
-                  <span className="hidden md:inline font-sans font-normal text-[11px] opacity-85">
+                  <span className="hidden xl:inline font-sans font-normal text-[11px] opacity-85">
                     ({geminiQuotaSummary.remainingToday} còn lại)
                   </span>
                 </span>
                 <span
                   aria-hidden="true"
-                  className="w-12 h-1.5 bg-slate-200 rounded-full overflow-hidden shrink-0 hidden sm:inline-block"
+                  className="w-8 xl:w-12 h-1.5 bg-slate-200 rounded-full overflow-hidden shrink-0 hidden sm:inline-block"
                 >
                   <span
                     data-testid="header-gemini-quota-bar"
@@ -3618,7 +3632,7 @@ export default function App() {
             <div
               data-testid="google-session-status-indicator"
               data-session-phase={googleSessionStatus.phase}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-semibold transition-colors ${
+              className={`inline-flex h-8 items-center gap-1.5 px-2 rounded-lg border text-xs font-semibold transition-colors ${
                 googleSessionStatus.phase === 'expiring_soon'
                   ? 'bg-amber-50 text-amber-950 border-amber-300'
                   : googleSessionStatus.phase === 'expired'
@@ -3635,7 +3649,7 @@ export default function App() {
                       : 'bg-emerald-500'
                 }`}
               />
-              <span className="whitespace-nowrap">
+              <span className="whitespace-nowrap hidden md:inline">
                 {googleSessionStatus.phase === 'expiring_soon'
                   ? `Phiên Google sắp hết hạn (${googleSessionStatus.formattedRemainingVi})`
                   : googleSessionStatus.phase === 'expired'
@@ -3671,18 +3685,18 @@ export default function App() {
           )}
 
           {!authReady ? (
-            <span className="text-xs text-slate-400">Đang kiểm tra phiên...</span>
+            <span className="text-[11px] sm:text-xs text-slate-400 whitespace-nowrap">Đang kiểm tra...</span>
           ) : firebaseUser ? (
-            <div className="flex items-center gap-2">
-              <span className="text-xs text-slate-600 hidden sm:inline truncate max-w-[180px]">
+            <div className="flex items-center gap-1.5 sm:gap-2">
+              <span className="text-xs text-slate-600 hidden xl:inline truncate max-w-[160px]">
                 {firebaseUser.email}
               </span>
               <button
                 type="button"
                 onClick={logoutFirebase}
-                className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg whitespace-nowrap shrink-0"
+                className="h-8 inline-flex items-center gap-1 px-2 sm:px-3 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg whitespace-nowrap shrink-0"
               >
-                <LogOut className="w-3.5 h-3.5" />
+                <LogOut className="w-3.5 h-3.5 shrink-0" />
                 <span>Đăng xuất</span>
               </button>
             </div>
@@ -3699,11 +3713,11 @@ export default function App() {
                   );
                 }
               }}
-              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3.5 py-1 sm:py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              className="h-8 inline-flex items-center gap-1 min-[360px]:gap-1.5 px-1.5 min-[360px]:px-2 sm:px-3 text-[11px] sm:text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
             >
-              <LogIn className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Đăng nhập Google</span>
-              <span className="sm:hidden">Đăng nhập</span>
+              <LogIn className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden lg:inline">Đăng nhập Google</span>
+              <span className="lg:hidden">Đăng nhập</span>
             </button>
           )}
         </div>
@@ -4177,18 +4191,18 @@ export default function App() {
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <p className="text-xs text-slate-600 leading-relaxed">
+            <p className="text-xs text-slate-600 leading-relaxed min-w-0 [overflow-wrap:anywhere]">
               Hệ thống phát hiện bản kết quả{' '}
               <strong>{DEFAULT_AGENTS_CONFIG[reusePromptModal.agentId]?.name}</strong> (v
               {reusePromptModal.existingOutput.version}) có mã băm đầu vào (
-              <code>{reusePromptModal.inputHash}</code>) hoặc bộ đệm tìm kiếm khớp với yêu cầu hiện tại.
+              <code className="break-all [overflow-wrap:anywhere]">{reusePromptModal.inputHash}</code>) hoặc bộ đệm tìm kiếm khớp với yêu cầu hiện tại.
             </p>
             <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
               <button
                 type="button"
                 data-testid="reuse-result-confirm-btn"
                 onClick={() => void handleConfirmReuseOutput()}
-                className={`px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors ${
+                className={`w-full sm:w-auto min-h-[44px] sm:min-h-[36px] px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors ${
                   reusePromptModal.preferReuse
                     ? 'text-white bg-emerald-600 hover:bg-emerald-700'
                     : 'text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-300'
@@ -4204,7 +4218,7 @@ export default function App() {
                   setReusePromptModal(null);
                   void rerunFn();
                 }}
-                className={`px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors ${
+                className={`w-full sm:w-auto min-h-[44px] sm:min-h-[36px] px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors ${
                   !reusePromptModal.preferReuse
                     ? 'text-white bg-slate-900 hover:bg-slate-800'
                     : 'text-slate-700 bg-white hover:bg-slate-100 border border-slate-300'
@@ -4266,7 +4280,7 @@ export default function App() {
                 id="quick-channel-platform"
                 value={quickPlatformId}
                 onChange={(e) => setQuickPlatformId(e.target.value)}
-                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                className="w-full min-h-[42px] sm:min-h-[38px] min-w-0 max-w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900 truncate"
               >
                 {platformProfiles.map((p) => (
                   <option key={p.id} value={p.id}>

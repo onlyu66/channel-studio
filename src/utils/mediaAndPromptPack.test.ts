@@ -24,6 +24,9 @@ import {
   resolveDownloadableCanvasAsset,
   resolveLightboxNavigation,
   resolveMobileNavigationTabs,
+  resolveResponsiveLongCtaClasses,
+  resolveResponsiveToolbarGridClasses,
+  resolveTechnicalStringWrapClasses,
   sanitizeScriptForTts,
   shouldShowCompactDriveProgress,
   formatCompactDriveBannerSummaryVi,
@@ -386,7 +389,7 @@ test('U10: getAgentResponseSchema aligns 100% with DEFAULT_AGENTS_CONFIG require
   }
 });
 
-test('U11 — getAgentOutputUsageGuide cung cấp đầy đủ hướng dẫn sử dụng Output cho toàn bộ 12 Agent', async () => {
+test('U11 — getAgentOutputUsageGuide cung cấp đầy đủ hướng dẫn sử dụng Output cho toàn bộ 13 Agent (bao gồm 6c Video Editor)', async () => {
   const { getAgentOutputUsageGuide } = await import('../config/agentOutputGuides.config');
   const allAgentIds: AgentId[] = [
     'research',
@@ -397,6 +400,7 @@ test('U11 — getAgentOutputUsageGuide cung cấp đầy đủ hướng dẫn s�
     'production',
     'image_gen',
     'video_gen',
+    'video_edit',
     'qa',
     'post_publisher',
     'analytics',
@@ -1085,7 +1089,7 @@ test('U17 — /api/search/sync đồng bộ outputs của workspace sang /api/st
   }
 });
 
-test('U18 — Hướng dẫn sử dụng Output: resolveGuideFieldJumpTarget, parseGuideTextWithJumpLinks & getAgentQuickCopyTargets ánh xạ đầy đủ link nhảy nhanh cho cả 12 Agent', async () => {
+test('U18 — Hướng dẫn sử dụng Output: resolveGuideFieldJumpTarget, parseGuideTextWithJumpLinks & getAgentQuickCopyTargets ánh xạ đầy đủ link nhảy nhanh cho cả 13 Agent', async () => {
   const {
     AGENT_OUTPUT_USAGE_GUIDES,
     getAgentQuickCopyTargets,
@@ -1096,7 +1100,7 @@ test('U18 — Hướng dẫn sử dụng Output: resolveGuideFieldJumpTarget, pa
   const allAgentIds = Object.keys(AGENT_OUTPUT_USAGE_GUIDES) as Array<
     keyof typeof AGENT_OUTPUT_USAGE_GUIDES
   >;
-  assert.equal(allAgentIds.length, 12, 'Phải có đầy đủ hướng dẫn cho cả 12 Agent');
+  assert.equal(allAgentIds.length, 13, 'Phải có đầy đủ hướng dẫn cho cả 13 Agent (gồm 6c video_edit)');
 
   for (const agentId of allAgentIds) {
     const quickTargets = getAgentQuickCopyTargets(agentId);
@@ -3344,9 +3348,11 @@ test('U32 — Tự động phát hiện thư mục cache cũ/đã xóa (trashed/
           init?.body && typeof (init.body as Blob).text === 'function'
             ? await (init.body as Blob).text()
             : String(init?.body || '');
-        const jsonMatch = bodyText.match(/\{[\s\S]*?"name"[\s\S]*?\}/);
+        const jsonMatch = bodyText.match(
+          /application\/json; charset=UTF-8\r\n\r\n([\s\S]*?)\r\n--/
+        );
         const parsedMeta = jsonMatch
-          ? (JSON.parse(jsonMatch[0]) as { name: string; parents?: string[]; mimeType?: string })
+          ? (JSON.parse(jsonMatch[1]) as { name: string; parents?: string[]; mimeType?: string })
           : { name: 'uploaded_file', parents: [] as string[], mimeType: 'application/octet-stream' };
 
         if (failSecondUpload && parsedMeta.name.includes('scene_1_video')) {
@@ -3853,9 +3859,11 @@ test('U34 — Phát hiện khi xóa hết tệp/thư mục trên Google Drive: a
         init?.body && typeof (init.body as Blob).text === 'function'
           ? await (init.body as Blob).text()
           : String(init?.body || '');
-      const jsonMatch = bodyText.match(/\{[\s\S]*?"name"[\s\S]*?\}/);
+      const jsonMatch = bodyText.match(
+        /application\/json; charset=UTF-8\r\n\r\n([\s\S]*?)\r\n--/
+      );
       const parsedMeta = jsonMatch
-        ? (JSON.parse(jsonMatch[0]) as { name: string; parents?: string[]; mimeType?: string })
+        ? (JSON.parse(jsonMatch[1]) as { name: string; parents?: string[]; mimeType?: string })
         : { name: 'file.bin', parents: [] as string[], mimeType: 'application/octet-stream' };
       const id = `drv_file_${idSeq++}`;
       remoteNodes.set(id, {
@@ -5139,5 +5147,1569 @@ test('U40: Responsive UI/UX helpers split 11 navigation tabs into 4 primary + 7 
     'Kenh_Review_Sach / 2026-11-17 · [02_Draft] · 4/5 tệp (12.4 MB / 50 GB)'
   );
 });
+
+test('U41: Responsive layout helpers enforce 2-line mobile button wrapping, 44px touch targets, 2-col toolbars, and smart technical string wrapping', () => {
+  const primaryCta = resolveResponsiveLongCtaClasses('primary');
+  assert.ok(primaryCta.includes('w-full sm:w-auto'));
+  assert.ok(primaryCta.includes('min-h-[44px]'));
+  assert.ok(primaryCta.includes('whitespace-normal sm:whitespace-nowrap'));
+  assert.ok(primaryCta.includes('col-span-2 sm:col-span-1'));
+
+  const secondaryCta = resolveResponsiveLongCtaClasses('secondary');
+  assert.ok(secondaryCta.includes('w-full sm:w-auto'));
+  assert.ok(secondaryCta.includes('min-h-[44px]'));
+  assert.ok(!secondaryCta.includes('col-span-2'));
+
+  const toolbarGrid = resolveResponsiveToolbarGridClasses();
+  assert.ok(toolbarGrid.includes('grid grid-cols-2 sm:flex sm:flex-wrap'));
+  assert.ok(toolbarGrid.includes('w-full sm:w-auto'));
+
+  const techWrap = resolveTechnicalStringWrapClasses();
+  assert.ok(techWrap.includes('min-w-0'));
+  assert.ok(techWrap.includes('max-w-full'));
+  assert.ok(techWrap.includes('[overflow-wrap:anywhere]'));
+});
+
+test('U42: sanitizeDriveMediaAssetForFirestore enforces strict Firestore security rule schema for scene video assets', async () => {
+  const { sanitizeDriveMediaAssetForFirestore } = await import('../lib/data/index');
+  const allowedKeys = new Set([
+    'id',
+    'ownerId',
+    'channelId',
+    'itemId',
+    'outputId',
+    'agentId',
+    'sceneNumber',
+    'slotKey',
+    'kind',
+    'source',
+    'productionModeAtCreation',
+    'fileName',
+    'driveFileName',
+    'driveTypeFolderName',
+    'driveRelativePath',
+    'mimeType',
+    'sizeBytes',
+    'width',
+    'height',
+    'durationSec',
+    'aspectRatio',
+    'fitMode',
+    'overlayTextVi',
+    'driveFileId',
+    'driveFolderId',
+    'driveChannelFolderId',
+    'driveDayFolderId',
+    'driveFolderWebViewLink',
+    'driveWebViewLink',
+    'driveSyncStatus',
+    'driveError',
+    'promptUsed',
+    'modelUsed',
+    'estimatedCostUsd',
+    'createdAt',
+    'updatedAt',
+    'schemaVersion'
+  ]);
+
+  const rawSceneAsset = {
+    id: 'asset_scene_1_video_mwkb9mbt',
+    ownerId: 'local',
+    channelId: 'ch_initial_1',
+    itemId: 'item_day_1',
+    outputId: 'out_mwbsshaq_mzen',
+    agentId: 'video_gen' as const,
+    sceneNumber: 1,
+    slotKey: 'scene_1_video',
+    kind: 'video' as const,
+    source: 'manual_imported' as const,
+    productionModeAtCreation: 'manual_all' as const,
+    fileName: '',
+    driveFileName: 'Ngay01_scene_1_video.mp4',
+    driveTypeFolderName: '02_Video_Canh_Quay' as const,
+    driveRelativePath:
+      'Channel Studio Assets / Kênh Nội dung Chính / 2026-11-17 / 02_Draft_02_Video_Canh_Quay / Ngay01_scene_1_video.mp4',
+    mimeType: '',
+    sizeBytes: 2458120,
+    driveFileId: null,
+    driveFolderId: null,
+    driveChannelFolderId: 'fld_ch_1',
+    driveDayFolderId: 'fld_day_1',
+    driveFolderWebViewLink: 'https://drive.google.com/drive/folders/fld_type_1',
+    driveWebViewLink: null,
+    driveSyncStatus: 'local_only' as const,
+    createdAt: '2026-11-17T07:00:00.000Z',
+    updatedAt: '2026-11-17T07:05:00.000Z',
+    unexpectedLegacyField: 'should_be_removed'
+  };
+
+  const sanitized = sanitizeDriveMediaAssetForFirestore({
+    uid: 'CAi0Aob4rAdUDZsZ8xDmwJy5Wj92',
+    channelId: 'ch_initial_1',
+    outputId: 'out_mwbsshaq_mzen',
+    asset: rawSceneAsset as unknown as import('../types/domain').DriveMediaAsset
+  });
+
+  for (const key of Object.keys(sanitized)) {
+    assert.ok(allowedKeys.has(key), `Unexpected key in sanitized payload: ${key}`);
+  }
+  assert.equal(sanitized.id, 'asset_scene_1_video_mwkb9mbt');
+  assert.equal(sanitized.ownerId, 'CAi0Aob4rAdUDZsZ8xDmwJy5Wj92');
+  assert.equal(sanitized.channelId, 'ch_initial_1');
+  assert.equal(sanitized.outputId, 'out_mwbsshaq_mzen');
+  assert.equal(sanitized.fileName, 'Ngay01_scene_1_video.mp4');
+  assert.equal(sanitized.mimeType, 'video/mp4');
+  assert.equal(sanitized.sizeBytes, 2458120);
+  assert.equal('unexpectedLegacyField' in sanitized, false);
+});
+
+test('U43: resolveDrawerViewportLayoutClasses & computeDrawerTransitionClasses optimize Production Drawer display across all screen sizes', async () => {
+  const {
+    computeDrawerTransitionClasses,
+    resolveDrawerViewportLayoutClasses
+  } = await import('./contextBuilder');
+
+  const standardTransition = computeDrawerTransitionClasses({
+    isEntered: true,
+    isExpanded: false
+  });
+  assert.ok(standardTransition.panelClassName.includes('@container'));
+  assert.ok(standardTransition.panelClassName.includes('max-w-full'));
+  assert.ok(standardTransition.panelClassName.includes('lg:max-w-[760px]'));
+  assert.ok(standardTransition.panelClassName.includes('xl:max-w-[920px]'));
+  assert.ok(standardTransition.panelClassName.includes('2xl:max-w-[1060px]'));
+
+  const expandedTransition = computeDrawerTransitionClasses({
+    isEntered: true,
+    isExpanded: true
+  });
+  assert.ok(expandedTransition.panelClassName.includes('@container'));
+  assert.ok(expandedTransition.panelClassName.includes('xl:max-w-[1220px]'));
+  assert.ok(expandedTransition.panelClassName.includes('2xl:max-w-[1440px]'));
+
+  const standardLayout = resolveDrawerViewportLayoutClasses({ isExpanded: false });
+  assert.ok(standardLayout.headerClassName.includes('shrink-0'));
+  assert.ok(standardLayout.bodyClassName.includes('flex-1'));
+  assert.ok(standardLayout.bodyClassName.includes('overflow-y-auto'));
+  assert.ok(standardLayout.stepTabsClassName.includes('overflow-x-auto'));
+  assert.ok(standardLayout.stepTabsClassName.includes('xl:flex-wrap'));
+  assert.ok(standardLayout.driveFoldersGridClassName.includes('sm:grid-cols-2'));
+  assert.ok(standardLayout.driveFoldersGridClassName.includes('@5xl:grid-cols-4'));
+  assert.ok(standardLayout.previewCardsGridClassName.includes('sm:grid-cols-2'));
+
+  const expandedLayout = resolveDrawerViewportLayoutClasses({ isExpanded: true });
+  assert.ok(expandedLayout.driveFoldersGridClassName.includes('xl:grid-cols-4'));
+});
+
+test('U44: Google Drive ancestor folder deletion downgrades synced assets to local_only and prevents stale Firestore overwrite', async () => {
+  const {
+    clearLocalMediaStoreForTest,
+    enqueueDriveMediaUpload,
+    getItemMediaAssets,
+    mergeLoadedItemMediaAssets,
+    reconcileChannelDriveAssets
+  } = await import('../services/driveUploadQueue');
+  const {
+    clearDriveFolderCacheForTest,
+    revokeCachedDriveToken,
+    setDriveAccessToken
+  } = await import('../services/googleDriveService');
+
+  const prevFetch = globalThis.fetch;
+  clearLocalMediaStoreForTest();
+  clearDriveFolderCacheForTest();
+  setDriveAccessToken('mock_drive_token_ancestor_delete', 3600);
+
+  try {
+    await enqueueDriveMediaUpload({
+      asset: {
+        id: 'asset_scene_1_video_anc',
+        ownerId: 'user_1',
+        channelId: 'ch_anc_1',
+        itemId: 'item_anc_1',
+        outputId: 'out_anc_1',
+        agentId: 'video_gen',
+        sceneNumber: 1,
+        slotKey: 'scene_1_video',
+        kind: 'video',
+        source: 'manual_imported',
+        productionModeAtCreation: 'manual_all',
+        fileName: 'scene_1.mp4',
+        mimeType: 'video/mp4',
+        sizeBytes: 1024,
+        driveFileId: 'drv_file_child_1',
+        driveFolderId: 'drv_folder_type_1',
+        driveChannelFolderId: 'drv_folder_channel_1',
+        driveDayFolderId: 'drv_folder_day_1',
+        driveWebViewLink: 'https://drive.google.com/file/d/drv_file_child_1/view',
+        driveSyncStatus: 'synced',
+        createdAt: '2026-11-17T08:00:00.000Z',
+        updatedAt: '2026-11-17T08:00:00.000Z'
+      },
+      blob: new Blob([new Uint8Array([1, 2, 3])], { type: 'video/mp4' }),
+      channelName: 'Kênh Test',
+      date: '2026-11-17',
+      day: 1,
+      topic: 'Chủ đề 1'
+    });
+
+    // Giả lập trường hợp người dùng xóa thư mục cha (Folder Ngày hoặc Folder Kênh) trên Google Drive:
+    // Tệp con và thư mục loại tệp vẫn trả về trashed: false, nhưng thư mục cha drv_folder_day_1 có trashed: true
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const urlStr = String(input);
+      if (urlStr.includes('/drive/v3/files/drv_folder_channel_1')) {
+        return new Response(
+          JSON.stringify({
+            id: 'drv_folder_channel_1',
+            name: 'Kênh_Test',
+            mimeType: 'application/vnd.google-apps.folder',
+            trashed: false,
+            parents: ['drv_root_1']
+          }),
+          { status: 200 }
+        );
+      }
+      if (urlStr.includes('/drive/v3/files/drv_root_1')) {
+        return new Response(
+          JSON.stringify({
+            id: 'drv_root_1',
+            name: 'Channel Studio Assets',
+            mimeType: 'application/vnd.google-apps.folder',
+            trashed: false
+          }),
+          { status: 200 }
+        );
+      }
+      if (urlStr.includes('/drive/v3/files/drv_folder_day_1')) {
+        return new Response(
+          JSON.stringify({
+            id: 'drv_folder_day_1',
+            name: '2026-11-17',
+            mimeType: 'application/vnd.google-apps.folder',
+            trashed: true,
+            parents: ['drv_folder_channel_1']
+          }),
+          { status: 200 }
+        );
+      }
+      if (urlStr.includes('/drive/v3/files/drv_folder_type_1')) {
+        return new Response(
+          JSON.stringify({
+            id: 'drv_folder_type_1',
+            name: '02_Draft_02_Video_Canh_Quay',
+            mimeType: 'application/vnd.google-apps.folder',
+            trashed: false,
+            parents: ['drv_folder_day_1']
+          }),
+          { status: 200 }
+        );
+      }
+      if (urlStr.includes('/drive/v3/files/drv_file_child_1')) {
+        return new Response(
+          JSON.stringify({
+            id: 'drv_file_child_1',
+            name: 'scene_1.mp4',
+            mimeType: 'video/mp4',
+            trashed: false,
+            parents: ['drv_folder_type_1']
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    const recon = await reconcileChannelDriveAssets({
+      channelId: 'ch_anc_1',
+      itemId: 'item_anc_1',
+      force: true
+    });
+    assert.equal(recon.checkedCount, 1);
+    assert.equal(recon.deletedCount, 1);
+
+    const afterRecon = getItemMediaAssets('ch_anc_1', 'item_anc_1');
+    assert.equal(afterRecon.length, 1);
+    assert.equal(afterRecon[0].driveSyncStatus, 'local_only');
+    assert.equal(afterRecon[0].driveFileId, null);
+
+    // Giả lập Firestore trả về bản ghi cũ có driveSyncStatus === 'synced':
+    // mergeLoadedItemMediaAssets KHÔNG ĐƯỢC ghi đè lại thành 'synced'
+    mergeLoadedItemMediaAssets('ch_anc_1', 'item_anc_1', [
+      {
+        ...afterRecon[0],
+        driveSyncStatus: 'synced',
+        driveFileId: 'drv_file_child_1',
+        driveWebViewLink: 'https://drive.google.com/file/d/drv_file_child_1/view',
+        driveError: undefined,
+        updatedAt: '2026-11-17T08:00:00.000Z'
+      }
+    ]);
+
+    const afterStaleFirestoreMerge = getItemMediaAssets('ch_anc_1', 'item_anc_1');
+    assert.equal(afterStaleFirestoreMerge[0].driveSyncStatus, 'local_only');
+    assert.equal(afterStaleFirestoreMerge[0].driveFileId, null);
+  } finally {
+    globalThis.fetch = prevFetch;
+    revokeCachedDriveToken();
+    clearDriveFolderCacheForTest();
+    clearLocalMediaStoreForTest();
+  }
+});
+
+test('U45: reconcileChannelDriveAssets tự động nhận diện tệp đã có sẵn trên Google Drive cho tài sản local_only/failed và không báo xóa nhầm khi thư mục cache cũ bị xóa', async () => {
+  const {
+    clearLocalMediaStoreForTest,
+    enqueueDriveMediaUpload,
+    getItemMediaAssets,
+    mergeLoadedItemMediaAssets,
+    reconcileChannelDriveAssets
+  } = await import('../services/driveUploadQueue');
+  const {
+    clearDriveFolderCacheForTest,
+    revokeCachedDriveToken,
+    setDriveAccessToken
+  } = await import('../services/googleDriveService');
+
+  const prevFetch = globalThis.fetch;
+  clearLocalMediaStoreForTest();
+  clearDriveFolderCacheForTest();
+  setDriveAccessToken('mock_drive_token_bidirectional', 3600);
+
+  try {
+    // 1. Tạo một tài sản đang ở trạng thái local_only (chưa có driveFileId cục bộ)
+    const createdLocal = await enqueueDriveMediaUpload({
+      asset: {
+        id: 'asset_scene_1_video_existing',
+        ownerId: 'user_1',
+        channelId: 'ch_bidir_1',
+        itemId: 'item_bidir_1',
+        outputId: 'out_bidir_1',
+        agentId: 'video_gen',
+        sceneNumber: 1,
+        slotKey: 'scene_1_video',
+        kind: 'video',
+        source: 'manual_imported',
+        productionModeAtCreation: 'manual_all',
+        fileName: 'scene_1_raw.mp4',
+        mimeType: 'video/mp4',
+        sizeBytes: 2048,
+        driveFileId: null,
+        driveFolderId: null,
+        driveWebViewLink: null,
+        driveSyncStatus: 'local_only',
+        createdAt: '2026-11-17T09:00:00.000Z',
+        updatedAt: '2026-11-17T09:00:00.000Z'
+      },
+      blob: new Blob([new Uint8Array([9, 8, 7, 6])], { type: 'video/mp4' }),
+      channelName: 'Kênh Đồng Bộ Hai Chiều',
+      date: '2026-11-17',
+      day: 1,
+      topic: 'Bí Mật Vũ Trụ'
+    });
+
+    // 2. Tạo thêm một tài sản đã synced nhưng giữ driveChannelFolderId cũ đã bị xóa trên Drive,
+    // trong khi tệp thực tế (drv_live_file_2) nằm trong thư mục cha mới (drv_new_type_folder -> drv_new_day_folder -> drv_new_channel_folder) hoàn toàn còn sống
+    await enqueueDriveMediaUpload({
+      asset: {
+        id: 'asset_scene_2_video_live',
+        ownerId: 'user_1',
+        channelId: 'ch_bidir_1',
+        itemId: 'item_bidir_1',
+        outputId: 'out_bidir_1',
+        agentId: 'video_gen',
+        sceneNumber: 2,
+        slotKey: 'scene_2_video',
+        kind: 'video',
+        source: 'manual_imported',
+        productionModeAtCreation: 'manual_all',
+        fileName: 'scene_2_raw.mp4',
+        mimeType: 'video/mp4',
+        sizeBytes: 4096,
+        driveFileId: 'drv_live_file_2',
+        driveFolderId: 'drv_old_deleted_folder',
+        driveChannelFolderId: 'drv_old_deleted_channel',
+        driveDayFolderId: 'drv_old_deleted_day',
+        driveWebViewLink: 'https://drive.google.com/file/d/drv_live_file_2/view',
+        driveSyncStatus: 'synced',
+        createdAt: '2026-11-17T09:00:00.000Z',
+        updatedAt: '2026-11-17T09:00:00.000Z'
+      },
+      blob: new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'video/mp4' }),
+      channelName: 'Kênh Đồng Bộ Hai Chiều',
+      date: '2026-11-17',
+      day: 1,
+      topic: 'Bí Mật Vũ Trụ'
+    });
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const urlStr = String(input);
+      // Nếu hỏi thư mục cũ đã xóa -> 404
+      if (urlStr.includes('drv_old_deleted_')) {
+        return new Response('{}', { status: 404 });
+      }
+      // Tệp số 2 còn sống và có parents thực tế là drv_new_type_folder
+      if (urlStr.includes('/drive/v3/files/drv_live_file_2')) {
+        return new Response(
+          JSON.stringify({
+            id: 'drv_live_file_2',
+            name: 'Ngay_01_Bi_Mat_Vu_Tru_scene_2_video.mp4',
+            size: '4096',
+            mimeType: 'video/mp4',
+            trashed: false,
+            parents: ['drv_new_type_folder']
+          }),
+          { status: 200 }
+        );
+      }
+      // Chuỗi thư mục mới đều còn sống
+      if (
+        urlStr.includes('/drive/v3/files/drv_new_type_folder') ||
+        urlStr.includes('/drive/v3/files/drv_new_day_folder') ||
+        urlStr.includes('/drive/v3/files/drv_new_channel_folder')
+      ) {
+        return new Response(
+          JSON.stringify({
+            id: 'drv_new_folder_ok',
+            mimeType: 'application/vnd.google-apps.folder',
+            trashed: false,
+            parents: ['root']
+          }),
+          { status: 200 }
+        );
+      }
+      // Truy vấn tìm kiếm tệp đã tồn tại trên Google Drive cho scene_1_video
+      if (urlStr.includes('/drive/v3/files?q=')) {
+        return new Response(
+          JSON.stringify({
+            files: [
+              {
+                id: 'drv_existing_remote_1',
+                name: createdLocal.driveFileName || 'Ngay_01_Bi_Mat_Vu_Tru_scene_1_video.mp4',
+                size: '2048',
+                mimeType: 'video/mp4',
+                description: `Channel Studio · Ô: scene_1_video · Tên gốc: scene_1_raw.mp4`,
+                parents: ['drv_new_type_folder'],
+                trashed: false
+              }
+            ]
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    const recon = await reconcileChannelDriveAssets({
+      channelId: 'ch_bidir_1',
+      itemId: 'item_bidir_1',
+      force: true,
+      contextHint: {
+        channelName: 'Kênh Đồng Bộ Hai Chiều',
+        day: 1,
+        topic: 'Bí Mật Vũ Trụ',
+        date: '2026-11-17'
+      }
+    });
+
+    assert.equal(recon.deletedCount, 0);
+    assert.equal(recon.restoredCount, 1);
+    assert.equal(recon.stillSyncedCount, 2);
+
+    const updatedAssets = getItemMediaAssets('ch_bidir_1', 'item_bidir_1');
+    const scene1 = updatedAssets.find((a) => a.slotKey === 'scene_1_video');
+    const scene2 = updatedAssets.find((a) => a.slotKey === 'scene_2_video');
+    assert.ok(scene1);
+    assert.ok(scene2);
+    assert.equal(scene1.driveSyncStatus, 'synced');
+    assert.equal(scene1.driveFileId, 'drv_existing_remote_1');
+    assert.equal(scene2.driveSyncStatus, 'synced');
+    assert.equal(scene2.driveFileId, 'drv_live_file_2');
+
+    // Kiểm tra mergeLoadedItemMediaAssets: nếu local có bản local_only (không phải do xóa Drive) nhưng Firestore có bản synced,
+    // phải giữ trạng thái synced từ Firestore
+    await enqueueDriveMediaUpload({
+      asset: {
+        ...scene1,
+        driveFileId: null,
+        driveSyncStatus: 'local_only',
+        driveError: null,
+        updatedAt: '2026-11-17T09:05:00.000Z'
+      },
+      blob: new Blob([new Uint8Array([9, 8, 7, 6])], { type: 'video/mp4' }),
+      channelName: 'Kênh Đồng Bộ Hai Chiều',
+      date: '2026-11-17',
+      day: 1,
+      topic: 'Bí Mật Vũ Trụ'
+    });
+
+    const merged = mergeLoadedItemMediaAssets('ch_bidir_1', 'item_bidir_1', [
+      {
+        ...scene1,
+        driveFileId: 'drv_existing_remote_1',
+        driveSyncStatus: 'synced',
+        driveError: null,
+        updatedAt: '2026-11-17T09:06:00.000Z'
+      }
+    ]);
+    const mergedScene1 = merged.find((a) => a.slotKey === 'scene_1_video');
+    assert.ok(mergedScene1);
+    assert.equal(mergedScene1.driveSyncStatus, 'synced');
+    assert.equal(mergedScene1.driveFileId, 'drv_existing_remote_1');
+  } finally {
+    globalThis.fetch = prevFetch;
+    revokeCachedDriveToken();
+    clearDriveFolderCacheForTest();
+    clearLocalMediaStoreForTest();
+  }
+});
+
+test('U46 — Agent 6c Video Editor: trimWavSilenceAndCompressPauses cắt khoảng lặng đầu/cuối & nén khoảng nghỉ dài giữa câu nhưng vẫn giữ tệp WAV 16-bit PCM hợp lệ', async () => {
+  const {
+    buildWavHeader,
+    measureWavDurationFromBytes,
+    trimWavSilenceAndCompressPauses
+  } = await import('./manifestAndSrtBuilder');
+
+  // Tạo tệp WAV 24kHz mono 16-bit tổng 2.50 giây:
+  // [0.00 - 0.50s im lặng] + [0.50 - 0.90s tiếng nói] + [0.90 - 1.60s im lặng 700ms] + [1.60 - 2.00s tiếng nói] + [2.00 - 2.50s im lặng]
+  const sampleRate = 24000;
+  const totalSamples = Math.round(sampleRate * 2.5);
+  const pcmBytes = new Uint8Array(totalSamples * 2);
+  const view = new DataView(pcmBytes.buffer);
+
+  const writeTone = (startSec: number, endSec: number) => {
+    const startIdx = Math.round(startSec * sampleRate);
+    const endIdx = Math.round(endSec * sampleRate);
+    for (let i = startIdx; i < endIdx; i += 1) {
+      const sample = Math.round(Math.sin((2 * Math.PI * 440 * i) / sampleRate) * 18000);
+      view.setInt16(i * 2, sample, true);
+    }
+  };
+
+  writeTone(0.5, 0.9);
+  writeTone(1.6, 2.0);
+
+  const header = buildWavHeader({
+    dataByteLength: pcmBytes.byteLength,
+    sampleRate,
+    numChannels: 1,
+    bitsPerSample: 16
+  });
+  const wav = new Uint8Array(44 + pcmBytes.byteLength);
+  wav.set(header, 0);
+  wav.set(pcmBytes, 44);
+
+  const origMeta = measureWavDurationFromBytes(wav);
+  assert.equal(origMeta.valid, true);
+  assert.equal(Number(origMeta.durationSec.toFixed(2)), 2.5);
+
+  const trimmed = trimWavSilenceAndCompressPauses(wav, {
+    silenceThresholdDb: -38,
+    maxPauseMs: 220,
+    targetPauseMs: 140,
+    edgePaddingMs: 50
+  });
+
+  assert.equal(trimmed.wasModified, true, 'Phải phát hiện và cắt khoảng lặng thành công');
+  assert.ok(trimmed.removedSilenceSec > 1.0, `Phải cắt được trên 1.0s im lặng, thực tế: ${trimmed.removedSilenceSec}s`);
+  assert.ok(trimmed.segmentsTrimmedCount >= 3, 'Phải cắt đủ 3 vùng (đầu, giữa, cuối)');
+  assert.ok(trimmed.trimmedDurationSec < 1.3 && trimmed.trimmedDurationSec > 0.85);
+
+  const outMeta = measureWavDurationFromBytes(trimmed.wavBytes);
+  assert.equal(outMeta.valid, true, 'Tệp WAV đầu ra phải có header RIFF/WAVE chuẩn hợp lệ');
+  assert.equal(outMeta.sampleRate, 24000);
+  assert.equal(Number(outMeta.durationSec.toFixed(2)), Number(trimmed.trimmedDurationSec.toFixed(2)));
+});
+
+test('U47 — Agent 6c Video Editor: EDL Plan, Ken Burns & Transition Math, FCPXML 1.10, Assembly Manifest v3, Drive Routing (04_Phu_De_Va_Ban_Dung) & Context/Schema', async () => {
+  const {
+    buildAssemblyManifestJson,
+    buildFcpxmlFromEditPlan,
+    buildSrtFromSceneTimings,
+    computeKenBurnsTransform,
+    extractVideoEditPlanFromOutputs
+  } = await import('./manifestAndSrtBuilder');
+  const {
+    buildDriveAssetHierarchyPreview,
+    resolveDriveFileTypeFolder
+  } = await import('../services/googleDriveService');
+  const { buildAgentContextXml } = await import('./contextBuilder');
+  const { getPresetPlatformProfiles } = await import('../config/defaultPlatforms');
+
+  const { segments } = buildSrtFromSceneTimings({
+    scenes: [
+      { scene: 1, durationSec: 4, captionVi: 'Cảnh 1: Mở đầu bất ngờ' },
+      { scene: 2, durationSec: 5, captionVi: 'Cảnh 2: Phân tích chi tiết' }
+    ]
+  });
+
+  const plan = extractVideoEditPlanFromOutputs({
+    videoEditResult: {
+      core: {
+        edit_strategy: 'Cắt nhanh nhịp 1.2x, giữ nhịp nói liên tục',
+        audio_mastering_plan: 'Cắt lặng -38dB, nhạc nền ducking 18%'
+      },
+      platform: {
+        master_specs: {
+          aspect_ratio: '9:16',
+          target_fps: 30,
+          resolution_preset: '1080x1920',
+          silence_trim_ms: 200
+        },
+        timeline_cuts: [
+          {
+            scene: 1,
+            camera_effect: 'zoom_in',
+            zoom_intensity: 1.12,
+            transition_in: 'cut',
+            transition_duration_sec: 0,
+            overlay_caption_vi: 'Bí mật 3 giây đầu tiên!',
+            caption_position: 'bottom_safe'
+          },
+          {
+            scene: 2,
+            camera_effect: 'pan_left',
+            zoom_intensity: 1.1,
+            transition_in: 'crossfade',
+            transition_duration_sec: 0.4,
+            overlay_caption_vi: 'Quy trình thực chiến từng bước',
+            caption_position: 'center'
+          }
+        ],
+        caption_styling: {
+          font_family: 'Be Vietnam Pro',
+          font_weight: '700',
+          text_color: '#FFFFFF',
+          stroke_color: '#0F172A',
+          background_scrim_opacity: 0.7,
+          highlight_keywords_vi: ['Bí mật', 'thực chiến']
+        },
+        nle_export_notes: 'Mở file .fcpxml trực tiếp trên CapCut Desktop'
+      }
+    },
+    segments,
+    defaultAspectRatio: '9:16',
+    topic: 'Bí mật tăng trưởng kênh'
+  });
+
+  assert.equal(plan.aspectRatio, '9:16');
+  assert.equal(plan.targetFps, 30);
+  assert.equal(plan.silenceTrimMs, 200);
+  assert.equal(plan.cuts.length, 2);
+  assert.equal(plan.cuts[0].cameraEffect, 'zoom_in');
+  assert.equal(plan.cuts[0].overlayCaptionVi, 'Bí mật 3 giây đầu tiên!');
+  assert.equal(plan.cuts[1].cameraEffect, 'pan_left');
+  assert.equal(plan.cuts[1].transitionIn, 'crossfade');
+  assert.equal(plan.cuts[1].transitionDurationSec, 0.4);
+
+  const kbStart = computeKenBurnsTransform({
+    effect: 'zoom_in',
+    zoomIntensity: 1.12,
+    progress: 0,
+    localSec: 0,
+    transitionIn: 'cut',
+    transitionDurationSec: 0
+  });
+  const kbEnd = computeKenBurnsTransform({
+    effect: 'zoom_in',
+    zoomIntensity: 1.12,
+    progress: 1,
+    localSec: 4,
+    transitionIn: 'cut',
+    transitionDurationSec: 0
+  });
+  assert.equal(kbStart.scale, 1);
+  assert.equal(kbEnd.scale, 1.12);
+
+  const kbCrossfade = computeKenBurnsTransform({
+    effect: 'pan_left',
+    zoomIntensity: 1.1,
+    progress: 0.5,
+    localSec: 0.2,
+    transitionIn: 'crossfade',
+    transitionDurationSec: 0.4
+  });
+  assert.equal(kbCrossfade.opacity, 0.5);
+
+  const kbDip = computeKenBurnsTransform({
+    effect: 'zoom_out',
+    zoomIntensity: 1.1,
+    progress: 0.1,
+    localSec: 0.1,
+    transitionIn: 'dip_to_black',
+    transitionDurationSec: 0.4
+  });
+  assert.equal(kbDip.dipBlackAlpha, 0.75);
+
+  const kbWhip = computeKenBurnsTransform({
+    effect: 'pan_right',
+    zoomIntensity: 1.1,
+    progress: 0.1,
+    localSec: 0.1,
+    transitionIn: 'whip_pan',
+    transitionDurationSec: 0.4
+  });
+  assert.ok(kbWhip.whipShiftXFraction > 0);
+
+  const mockAssets = [
+    {
+      id: 'asset_sc1',
+      ownerId: 'u1',
+      channelId: 'ch_1',
+      itemId: 'item_1',
+      outputId: 'out_6b',
+      agentId: 'video_gen' as const,
+      sceneNumber: 1,
+      slotKey: 'scene_1_video',
+      kind: 'video' as const,
+      source: 'manual_imported' as const,
+      productionModeAtCreation: 'manual_all' as const,
+      fileName: 'scene_1.mp4',
+      mimeType: 'video/mp4',
+      sizeBytes: 1000,
+      driveFileId: null,
+      driveFolderId: null,
+      driveWebViewLink: null,
+      driveSyncStatus: 'local_only' as const,
+      createdAt: '2026-11-19T00:00:00.000Z',
+      updatedAt: '2026-11-19T00:00:00.000Z'
+    },
+    {
+      id: 'asset_voice',
+      ownerId: 'u1',
+      channelId: 'ch_1',
+      itemId: 'item_1',
+      outputId: 'out_6b',
+      agentId: 'video_gen' as const,
+      sceneNumber: null,
+      slotKey: 'master_voiceover',
+      kind: 'audio' as const,
+      source: 'manual_imported' as const,
+      productionModeAtCreation: 'manual_all' as const,
+      fileName: 'voiceover.wav',
+      mimeType: 'audio/wav',
+      sizeBytes: 1000,
+      durationSec: 9,
+      driveFileId: null,
+      driveFolderId: null,
+      driveWebViewLink: null,
+      driveSyncStatus: 'local_only' as const,
+      createdAt: '2026-11-19T00:00:00.000Z',
+      updatedAt: '2026-11-19T00:00:00.000Z'
+    }
+  ];
+
+  const fcpxml = buildFcpxmlFromEditPlan({
+    projectName: 'Ngay_01_Bi_Mat_Tang_Truong',
+    plan,
+    assets: mockAssets,
+    autoDuckingMusicGain: 0.18
+  });
+  assert.ok(fcpxml.includes('<!DOCTYPE fcpxml>'));
+  assert.ok(fcpxml.includes('<fcpxml version="1.10">'));
+  assert.ok(fcpxml.includes('<transition name="crossfade"'));
+  assert.ok(fcpxml.includes('<asset-clip ref="r_scene_1"'));
+  assert.ok(fcpxml.includes('Bí mật 3 giây đầu tiên!'));
+  assert.ok(fcpxml.includes('audioRole="dialogue"'));
+
+  const manifest = buildAssemblyManifestJson({
+    channelId: 'ch_1',
+    itemId: 'item_1',
+    topic: 'Bí mật tăng trưởng kênh',
+    productionMode: 'manual_all',
+    aspectRatio: '9:16',
+    segments,
+    assets: mockAssets,
+    autoDuckingMusicGain: 0.18,
+    editPlan: plan
+  });
+  assert.equal(manifest.schemaVersion, 3);
+  assert.equal(manifest.videoEditorPlan?.targetFps, 30);
+  assert.equal(manifest.tracks.visualScenes[0].cameraEffect, 'zoom_in');
+  assert.equal(manifest.tracks.visualScenes[1].transitionIn, 'crossfade');
+
+  assert.equal(resolveDriveFileTypeFolder('video', 'final_master_video').key, '04_Phu_De_Va_Ban_Dung');
+  assert.equal(resolveDriveFileTypeFolder('manifest', 'project_edl_xml').key, '04_Phu_De_Va_Ban_Dung');
+  assert.equal(resolveDriveFileTypeFolder('video', 'scene_1_video').key, '02_Video_Canh_Quay');
+  assert.equal(resolveDriveFileTypeFolder('video').key, '02_Video_Canh_Quay');
+
+  const masterHierarchy = buildDriveAssetHierarchyPreview({
+    channelName: 'Kênh Test 6c',
+    day: 1,
+    topic: 'Bí mật tăng trưởng',
+    kind: 'video',
+    slotKey: 'final_master_video',
+    originalFileName: 'final_master_ngay_1.webm'
+  });
+  assert.equal(masterHierarchy.typeFolderKey, '04_Phu_De_Va_Ban_Dung');
+  assert.ok(masterHierarchy.relativePath.includes('04_Phu_De_Va_Ban_Dung'));
+  assert.ok(masterHierarchy.driveFileName.endsWith('.webm'));
+
+  const fcpxmlHierarchy = buildDriveAssetHierarchyPreview({
+    channelName: 'Kênh Test 6c',
+    day: 1,
+    topic: 'Bí mật tăng trưởng',
+    kind: 'manifest',
+    slotKey: 'project_edl_xml',
+    originalFileName: 'day_1_project_timeline.fcpxml'
+  });
+  assert.equal(fcpxmlHierarchy.typeFolderKey, '04_Phu_De_Va_Ban_Dung');
+  assert.ok(
+    fcpxmlHierarchy.driveFileName.endsWith('.fcpxml'),
+    `Tên tệp FCPXML chuẩn hóa phải giữ nguyên đuôi .fcpxml, nhận được: ${fcpxmlHierarchy.driveFileName}`
+  );
+  assert.equal(fcpxmlHierarchy.driveFileName.endsWith('.json'), false);
+
+  const schema6c = getAgentResponseSchema('video_edit', 'standard');
+  assert.ok(schema6c);
+  assert.ok(schema6c.properties?.core?.properties?.edit_strategy);
+  assert.ok(schema6c.properties?.platform?.properties?.timeline_cuts);
+
+  const fb = getPresetPlatformProfiles('local').find((p) => p.id === 'facebook')!;
+  const xml6c = buildAgentContextXml({
+    agentId: 'video_edit',
+    channel: {
+      id: 'ch_1',
+      ownerId: 'local',
+      name: 'Kênh Test 6c',
+      platformId: fb.id,
+      channelType: 'Fanpage cá nhân',
+      status: 'active',
+      profile: {
+        niche: 'Kiến thức tài chính',
+        audience: 'Người đi làm 22-35 tuổi',
+        tone: 'Thực chiến',
+        contentLanguage: 'vi',
+        goals90d: 'Tăng 10.000 người theo dõi',
+        monetization: 'Affiliate & Khóa học',
+        resources: { hoursPerWeek: 10, adBudget: '0đ', tools: 'CapCut', showFace: true },
+        competitors: [],
+        scaleConditions: { minWeeks: 8, minWinningFormats: 2, maxHoursPerContent: 3, signals: [] }
+      },
+      createdAt: '2026-11-19T00:00:00.000Z',
+      updatedAt: '2026-11-19T00:00:00.000Z'
+    },
+    platformProfile: fb,
+    approvedOutputs: [],
+    itemId: 'item_1',
+    calendarItem: {
+      id: 'item_1',
+      channelId: 'ch_1',
+      ownerId: 'local',
+      day: 1,
+      topic: 'Bí mật tăng trưởng kênh',
+      pillar: 'Giáo dục',
+      goal: 'Reach',
+      formatId: 'reels',
+      status: 'in_progress',
+      origin: 'planner',
+      publishedUrl: '',
+      publishedAt: null,
+      createdAt: '2026-11-19T00:00:00.000Z',
+      updatedAt: '2026-11-19T00:00:00.000Z'
+    },
+    notes: 'Ưu tiên cắt khoảng lặng nhanh'
+  });
+  assert.ok(xml6c.contextXml.includes('Bí mật tăng trưởng kênh'));
+  assert.ok(xml6c.contextXml.includes('Ưu tiên cắt khoảng lặng nhanh'));
+});
+
+test('U48 — Agent 6c Video Editor: Chống nhảy cảnh do lặp đầu clip (computeSceneVideoPlaybackPlan & computeSceneVideoTargetTimeSec)', async () => {
+  const {
+    computeSceneVideoPlaybackPlan,
+    computeSceneVideoTargetTimeSec
+  } = await import('./manifestAndSrtBuilder');
+
+  // 1. Clip 5.0s ghép vào cảnh dài 7.0s (chế độ mặc định smart_slow_mo) -> tự giãn mượt ~0.703x, tuyệt đối không loop về 0
+  const stretched = computeSceneVideoPlaybackPlan({
+    clipDurationSec: 5.0,
+    sceneDurationSec: 7.0,
+    mode: 'smart_slow_mo'
+  });
+  assert.equal(stretched.loop, false);
+  assert.equal(stretched.isShortClip, true);
+  assert.equal(stretched.willFreezeTail, false);
+  assert.ok(stretched.playbackRate >= 0.65 && stretched.playbackRate <= 0.72);
+  assert.equal(stretched.maxSafeTimeSec, 4.92);
+
+  // Kiểm tra mốc thời gian tăng đơn điệu suốt cảnh và không bao giờ nhảy về 0 lúc kết thúc cảnh
+  const tStart = computeSceneVideoTargetTimeSec({ clipDurationSec: 5.0, sceneDurationSec: 7.0, localSec: 0, mode: 'smart_slow_mo' });
+  const tMid = computeSceneVideoTargetTimeSec({ clipDurationSec: 5.0, sceneDurationSec: 7.0, localSec: 3.5, mode: 'smart_slow_mo' });
+  const tEnd = computeSceneVideoTargetTimeSec({ clipDurationSec: 5.0, sceneDurationSec: 7.0, localSec: 6.95, mode: 'smart_slow_mo' });
+  const tOver = computeSceneVideoTargetTimeSec({ clipDurationSec: 5.0, sceneDurationSec: 7.0, localSec: 7.4, mode: 'smart_slow_mo' });
+  assert.equal(tStart, 0);
+  assert.ok(tMid > 2.0 && tMid < tEnd);
+  assert.ok(tEnd > 4.7 && tEnd <= 4.92);
+  assert.equal(tOver, 4.92, 'Vượt quá thời lượng clip phải giữ chắc khung cuối 4.92s, tuyệt đối không quay về 0');
+
+  // 2. Clip rất ngắn 2.5s ghép vào cảnh 8.0s -> giảm tối đa tới 0.55x rồi giữ mượt khung cuối
+  const veryShort = computeSceneVideoPlaybackPlan({
+    clipDurationSec: 2.5,
+    sceneDurationSec: 8.0,
+    mode: 'smart_slow_mo'
+  });
+  assert.equal(veryShort.loop, false);
+  assert.equal(veryShort.isShortClip, true);
+  assert.equal(veryShort.playbackRate, 0.55);
+  assert.equal(veryShort.willFreezeTail, true);
+  assert.equal(
+    computeSceneVideoTargetTimeSec({ clipDurationSec: 2.5, sceneDurationSec: 8.0, localSec: 7.8, mode: 'smart_slow_mo' }),
+    veryShort.maxSafeTimeSec
+  );
+
+  // 3. Chế độ freeze_last_frame -> phát đúng tốc độ 1.0x rồi giữ khung cuối
+  const frozen = computeSceneVideoPlaybackPlan({
+    clipDurationSec: 5.0,
+    sceneDurationSec: 7.0,
+    mode: 'freeze_last_frame'
+  });
+  assert.equal(frozen.loop, false);
+  assert.equal(frozen.playbackRate, 1);
+  assert.equal(frozen.willFreezeTail, true);
+  assert.equal(
+    computeSceneVideoTargetTimeSec({ clipDurationSec: 5.0, sceneDurationSec: 7.0, localSec: 6.5, mode: 'freeze_last_frame' }),
+    4.92
+  );
+
+  // 4. Clip đủ dài (8.0s cho cảnh 6.0s) -> phát 1.0x bình thường, không loop
+  const normal = computeSceneVideoPlaybackPlan({
+    clipDurationSec: 8.0,
+    sceneDurationSec: 6.0,
+    mode: 'smart_slow_mo'
+  });
+  assert.equal(normal.loop, false);
+  assert.equal(normal.isShortClip, false);
+  assert.equal(normal.willFreezeTail, false);
+  assert.equal(normal.playbackRate, 1);
+});
+
+test('U49 — Phân loại 4 thư mục Google Drive chính xác cho toàn bộ tệp Bước 6c (final_master_video, project_edl_xml, subtitles_srt, assembly_manifest, master_voiceover)', async () => {
+  const {
+    buildChannelDriveStructureOverview,
+    clearLocalMediaStoreForTest
+  } = await import('../services/driveUploadQueue');
+  const { clearDriveFolderCacheForTest, prewarmChannelDayDriveFolders, setDriveAccessToken, revokeCachedDriveToken } =
+    await import('../services/googleDriveService');
+
+  clearLocalMediaStoreForTest();
+  clearDriveFolderCacheForTest();
+
+  const nowIso = '2026-11-20T09:00:00.000Z';
+  const assets = [
+    {
+      id: 'asset_6c_master',
+      ownerId: 'local',
+      channelId: 'ch_6c_audit',
+      itemId: 'item_day_1',
+      outputId: 'out_day_1',
+      agentId: 'video_edit' as const,
+      sceneNumber: 0,
+      slotKey: 'final_master_video',
+      kind: 'video' as const,
+      source: 'api_generated' as const,
+      productionModeAtCreation: 'manual_all' as const,
+      fileName: 'day_1_master.webm',
+      mimeType: 'video/webm',
+      sizeBytes: 4_500_000,
+      driveFileId: null,
+      driveFolderId: null,
+      driveWebViewLink: null,
+      driveSyncStatus: 'local_only' as const,
+      createdAt: nowIso,
+      updatedAt: nowIso
+    },
+    {
+      id: 'asset_6c_xml',
+      ownerId: 'local',
+      channelId: 'ch_6c_audit',
+      itemId: 'item_day_1',
+      outputId: 'out_day_1',
+      agentId: 'video_edit' as const,
+      sceneNumber: 0,
+      slotKey: 'project_edl_xml',
+      kind: 'manifest' as const,
+      source: 'api_generated' as const,
+      productionModeAtCreation: 'manual_all' as const,
+      fileName: 'project_timeline.fcpxml',
+      mimeType: 'application/xml',
+      sizeBytes: 12_000,
+      driveFileId: null,
+      driveFolderId: null,
+      driveWebViewLink: null,
+      driveSyncStatus: 'local_only' as const,
+      createdAt: nowIso,
+      updatedAt: nowIso
+    },
+    {
+      id: 'asset_6b_scene_1',
+      ownerId: 'local',
+      channelId: 'ch_6c_audit',
+      itemId: 'item_day_1',
+      outputId: 'out_day_1',
+      agentId: 'video_gen' as const,
+      sceneNumber: 1,
+      slotKey: 'scene_1_video',
+      kind: 'video' as const,
+      source: 'manual_imported' as const,
+      productionModeAtCreation: 'manual_all' as const,
+      fileName: 'canh_1.mp4',
+      mimeType: 'video/mp4',
+      sizeBytes: 2_000_000,
+      driveFileId: null,
+      driveFolderId: null,
+      driveWebViewLink: null,
+      driveSyncStatus: 'local_only' as const,
+      createdAt: nowIso,
+      updatedAt: nowIso
+    }
+  ];
+
+  const overview = buildChannelDriveStructureOverview({
+    channelId: 'ch_6c_audit',
+    channelName: 'Kênh Test 6c',
+    referenceDate: nowIso,
+    assets
+  });
+
+  const folder02 = overview.typeFolders.find((f) => f.meta.key === '02_Video_Canh_Quay');
+  const folder04 = overview.typeFolders.find((f) => f.meta.key === '04_Phu_De_Va_Ban_Dung');
+  assert.equal(folder02?.totalCount, 1, 'Chỉ scene_1_video nằm trong 02_Video_Canh_Quay');
+  assert.equal(
+    folder04?.totalCount,
+    2,
+    'final_master_video (dù kind=video, chưa có driveTypeFolderName) và project_edl_xml phải cùng nằm trong 04_Phu_De_Va_Ban_Dung'
+  );
+
+  // Kiểm tra prewarmChannelDayDriveFolders khởi tạo đúng 04_Phu_De_Va_Ban_Dung khi chỉ có final_master_video
+  const prevFetch = globalThis.fetch;
+  const createdNames: string[] = [];
+  let seq = 1;
+  setDriveAccessToken('ya29.test_prewarm_6c', 3600);
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const method = (init?.method || 'GET').toUpperCase();
+    if (method === 'GET' && url.includes('googleapis.com/drive/v3/files')) {
+      return new Response(JSON.stringify({ files: [] }), { status: 200 });
+    }
+    if (method === 'POST' && url.includes('googleapis.com/drive/v3/files')) {
+      const body = JSON.parse(String(init?.body || '{}'));
+      createdNames.push(body.name);
+      return new Response(JSON.stringify({ id: `f_${seq++}`, name: body.name }), { status: 200 });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    const prewarmed = await prewarmChannelDayDriveFolders({
+      channelId: 'ch_6c_audit',
+      channelName: 'Kênh Test 6c',
+      date: '2026-11-20',
+      day: 1,
+      topic: 'Kiểm thử 6c',
+      assetDescriptors: [{ kind: 'video', slotKey: 'final_master_video' }]
+    });
+    assert.ok(
+      prewarmed.typeFolderIds['04_Phu_De_Va_Ban_Dung'],
+      'prewarmChannelDayDriveFolders phải tạo 04_Phu_De_Va_Ban_Dung cho final_master_video'
+    );
+    assert.equal(prewarmed.typeFolderIds['02_Video_Canh_Quay'], undefined);
+    assert.ok(createdNames.some((n) => n.includes('04_Phu_De_Va_Ban_Dung')));
+  } finally {
+    globalThis.fetch = prevFetch;
+    revokeCachedDriveToken();
+    clearDriveFolderCacheForTest();
+  }
+});
+
+test('U50 — Bộ phân loại Kiểm toán 3 tầng Google Drive (Drive ↔ Firestore ↔ Local Blob) xác định chính xác từng trạng thái lệch và hành động sửa 1 chạm', async () => {
+  const {
+    classifyDriveAssetAuditRow,
+    summarizeDriveSyncAuditRows,
+    extractDayNumberFromFileName,
+    isStep6cDriveSlot
+  } = await import('./driveSyncAuditHelper');
+
+  assert.equal(extractDayNumberFromFileName('D01_final_master_video.webm'), 1);
+  assert.equal(extractDayNumberFromFileName('D14_project_edl_xml.fcpxml'), 14);
+  assert.equal(extractDayNumberFromFileName('day_5_subtitles.srt'), 5);
+  assert.equal(extractDayNumberFromFileName('cover_image.png'), null);
+  assert.equal(isStep6cDriveSlot('final_master_video'), true);
+  assert.equal(isStep6cDriveSlot('project_edl_xml'), true);
+  assert.equal(isStep6cDriveSlot('scene_1_video'), false);
+
+  const baseAsset = {
+    id: 'a1',
+    ownerId: 'u1',
+    channelId: 'ch1',
+    itemId: 'it1',
+    outputId: 'out1',
+    agentId: 'video_edit' as const,
+    sceneNumber: 0,
+    slotKey: 'final_master_video',
+    kind: 'video' as const,
+    source: 'api_generated' as const,
+    productionModeAtCreation: 'manual_all' as const,
+    fileName: 'final_master.webm',
+    driveFileName: 'D01_final_master_video.webm',
+    mimeType: 'video/webm',
+    sizeBytes: 2_500_000,
+    driveFileId: null,
+    driveFolderId: null,
+    driveWebViewLink: null,
+    driveSyncStatus: 'local_only' as const,
+    createdAt: '2026-11-20T00:00:00.000Z',
+    updatedAt: '2026-11-20T00:00:00.000Z'
+  };
+
+  // 1. Đã có sẵn trên Drive nhưng App đang báo local_only
+  const rowUnlinked = classifyDriveAssetAuditRow({
+    asset: baseAsset,
+    expectedFolderPath: 'Kenh / 2026-11-20 / 04_Phu_De_Va_Ban_Dung',
+    expectedDriveFileName: 'D01_final_master_video.webm',
+    driveTokenValid: true,
+    driveState: 'discovered_unlinked',
+    driveFileId: 'drive_existing_1',
+    driveFolderId: 'folder_04',
+    actualTypeFolderKey: '04_Phu_De_Va_Ban_Dung',
+    firestoreState: 'drift',
+    hasLocalBlob: true
+  });
+  assert.equal(rowUnlinked.status, 'exists_on_drive_unlinked');
+  assert.equal(rowUnlinked.recommendedAction, 'link_from_drive');
+  assert.equal(rowUnlinked.canAutoHeal, true);
+
+  // 2. Đã xóa trên Drive nhưng còn Blob cục bộ -> tải lại lên Drive
+  const rowDeleted = classifyDriveAssetAuditRow({
+    asset: { ...baseAsset, id: 'a2', driveSyncStatus: 'synced', driveFileId: 'old_id' },
+    expectedFolderPath: 'Kenh / 2026-11-20 / 04_Phu_De_Va_Ban_Dung',
+    expectedDriveFileName: 'D01_final_master_video.webm',
+    driveTokenValid: true,
+    driveState: 'deleted',
+    driveFileId: null,
+    driveFolderId: null,
+    actualTypeFolderKey: null,
+    firestoreState: 'drift',
+    hasLocalBlob: true
+  });
+  assert.equal(rowDeleted.status, 'deleted_on_drive');
+  assert.equal(rowDeleted.recommendedAction, 'reupload_to_drive');
+  assert.equal(rowDeleted.canAutoHeal, true);
+
+  // 3. Tệp 6c final_master_video nằm sai thư mục 02_Video_Canh_Quay -> chuyển về 04_Phu_De_Va_Ban_Dung
+  const rowWrongFolder = classifyDriveAssetAuditRow({
+    asset: { ...baseAsset, id: 'a3', driveSyncStatus: 'synced', driveFileId: 'drv_3', driveTypeFolderName: '02_Video_Canh_Quay' },
+    expectedFolderPath: 'Kenh / 2026-11-20 / 04_Phu_De_Va_Ban_Dung',
+    expectedDriveFileName: 'D01_final_master_video.webm',
+    driveTokenValid: true,
+    driveState: 'alive',
+    driveFileId: 'drv_3',
+    driveFolderId: 'folder_02',
+    actualTypeFolderKey: '02_Video_Canh_Quay',
+    firestoreState: 'synced_match',
+    hasLocalBlob: true
+  });
+  assert.equal(rowWrongFolder.status, 'wrong_folder');
+  assert.equal(rowWrongFolder.recommendedAction, 'move_to_expected_folder');
+  assert.equal(rowWrongFolder.canAutoHeal, true);
+
+  // 4. Tệp còn sống trên Drive nhưng mất Blob cục bộ -> tải ngược về IndexedDB
+  const rowMissingBlob = classifyDriveAssetAuditRow({
+    asset: { ...baseAsset, id: 'a4', driveSyncStatus: 'synced', driveFileId: 'drv_4', driveTypeFolderName: '04_Phu_De_Va_Ban_Dung' },
+    expectedFolderPath: 'Kenh / 2026-11-20 / 04_Phu_De_Va_Ban_Dung',
+    expectedDriveFileName: 'D01_final_master_video.webm',
+    driveTokenValid: true,
+    driveState: 'alive',
+    driveFileId: 'drv_4',
+    driveFolderId: 'folder_04',
+    actualTypeFolderKey: '04_Phu_De_Va_Ban_Dung',
+    firestoreState: 'synced_match',
+    hasLocalBlob: false
+  });
+  assert.equal(rowMissingBlob.status, 'missing_local_blob');
+  assert.equal(rowMissingBlob.recommendedAction, 'download_blob_from_drive');
+  assert.equal(rowMissingBlob.canAutoHeal, true);
+
+  // 5. Khớp hoàn toàn 3 tầng
+  const rowHealthy = classifyDriveAssetAuditRow({
+    asset: { ...baseAsset, id: 'a5', driveSyncStatus: 'synced', driveFileId: 'drv_5', driveTypeFolderName: '04_Phu_De_Va_Ban_Dung' },
+    expectedFolderPath: 'Kenh / 2026-11-20 / 04_Phu_De_Va_Ban_Dung',
+    expectedDriveFileName: 'D01_final_master_video.webm',
+    driveTokenValid: true,
+    driveState: 'alive',
+    driveFileId: 'drv_5',
+    driveFolderId: 'folder_04',
+    actualTypeFolderKey: '04_Phu_De_Va_Ban_Dung',
+    firestoreState: 'synced_match',
+    hasLocalBlob: true
+  });
+  assert.equal(rowHealthy.status, 'healthy');
+  assert.equal(rowHealthy.canAutoHeal, false);
+
+  const summary = summarizeDriveSyncAuditRows([
+    rowUnlinked,
+    rowDeleted,
+    rowWrongFolder,
+    rowMissingBlob,
+    rowHealthy
+  ]);
+  assert.equal(summary.totalAssets, 5);
+  assert.equal(summary.healthyCount, 1);
+  assert.equal(summary.existsOnDriveUnlinkedCount, 1);
+  assert.equal(summary.deletedOnDriveCount, 1);
+  assert.equal(summary.wrongFolderCount, 1);
+  assert.equal(summary.missingLocalBlobCount, 1);
+  assert.equal(summary.autoHealableCount, 4);
+  assert.equal(summary.step6cAssetsCount, 5);
+});
+
+test('U51 — Chống tạo trùng thư mục con khi chuyển tiền tố trạng thái (01_Idea -> 03_Final) bằng cách tái sử dụng và PATCH thư mục theo fileTypeKey', async () => {
+  const {
+    ensureDriveFolderStructure,
+    setDriveAccessToken,
+    revokeCachedDriveToken,
+    clearDriveFolderCacheForTest
+  } = await import('../services/googleDriveService');
+
+  const prevFetch = globalThis.fetch;
+  clearDriveFolderCacheForTest();
+  setDriveAccessToken('ya29.test_antidup', 3600);
+
+  let postCreateCount = 0;
+  let patchedFolderId: string | null = null;
+  let patchedName: string | null = null;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const method = (init?.method || 'GET').toUpperCase();
+
+    if (method === 'GET' && url.includes('googleapis.com/drive/v3/files')) {
+      const decoded = decodeURIComponent(url);
+      // Thư mục gốc, kênh, ngày tồn tại sẵn
+      if (decoded.includes("name = 'Channel Studio Assets'")) {
+        return new Response(JSON.stringify({ files: [{ id: 'root_1', name: 'Channel Studio Assets' }] }), { status: 200 });
+      }
+      if (decoded.includes("name = 'Kênh_Chống_Trùng'")) {
+        return new Response(JSON.stringify({ files: [{ id: 'ch_1', name: 'Kênh_Chống_Trùng' }] }), { status: 200 });
+      }
+      if (decoded.includes("name = '2026-11-20'")) {
+        return new Response(JSON.stringify({ files: [{ id: 'date_1', name: '2026-11-20' }] }), { status: 200 });
+      }
+      // Tìm chính xác '03_Final_04_Phu_De_Va_Ban_Dung' -> chưa có tên mới
+      if (decoded.includes("name = '03_Final_04_Phu_De_Va_Ban_Dung'")) {
+        return new Response(JSON.stringify({ files: [] }), { status: 200 });
+      }
+      // Liệt kê thư mục con trong date_1 -> đã có bản cũ 01_Idea_04_Phu_De_Va_Ban_Dung với fileTypeKey = 04_Phu_De_Va_Ban_Dung
+      if (decoded.includes("'date_1' in parents")) {
+        return new Response(
+          JSON.stringify({
+            files: [
+              {
+                id: 'type_04_existing',
+                name: '01_Idea_04_Phu_De_Va_Ban_Dung',
+                appProperties: {
+                  folderRole: 'file_type',
+                  fileTypeKey: '04_Phu_De_Va_Ban_Dung',
+                  statusPrefix: '01_Idea'
+                }
+              }
+            ]
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ files: [] }), { status: 200 });
+    }
+
+    if (method === 'PATCH' && url.includes('googleapis.com/drive/v3/files/type_04_existing')) {
+      const body = JSON.parse(String(init?.body || '{}'));
+      patchedFolderId = 'type_04_existing';
+      patchedName = body.name;
+      return new Response(JSON.stringify({ id: 'type_04_existing', name: body.name }), { status: 200 });
+    }
+
+    if (method === 'POST' && url.includes('googleapis.com/drive/v3/files')) {
+      postCreateCount += 1;
+      return new Response(JSON.stringify({ id: 'unexpected_dup_folder' }), { status: 200 });
+    }
+
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    const hierarchy = await ensureDriveFolderStructure({
+      channelId: 'ch_antidup',
+      channelName: 'Kênh Chống Trùng',
+      date: '2026-11-20',
+      fileType: '04_Phu_De_Va_Ban_Dung',
+      contentStatus: 'ready',
+      useStatusPrefixInFolderName: true,
+      enableMetadataPrefix: true
+    });
+
+    assert.equal(hierarchy.typeFolderId, 'type_04_existing', 'Phải tái sử dụng đúng thư mục cũ thay vì tạo thư mục trùng');
+    assert.equal(postCreateCount, 0, 'Không được gọi POST tạo thêm thư mục trùng');
+    assert.equal(patchedFolderId, 'type_04_existing');
+    assert.equal(patchedName, '03_Final_04_Phu_De_Va_Ban_Dung');
+  } finally {
+    globalThis.fetch = prevFetch;
+    revokeCachedDriveToken();
+    clearDriveFolderCacheForTest();
+  }
+});
+
+test('U52 — Chuẩn hóa Google Drive API v3: không dùng query description contains (400), cắt appProperties theo byte UTF-8 <= 124B, làm sạch mimeType codecs và retry PATCH 400 không tạo file trùng', async () => {
+  const {
+    buildDriveSubfolderMetadata,
+    clampDriveAppPropertyValue,
+    clearDriveFolderCacheForTest,
+    discoverExistingRemoteDriveFileForAsset,
+    revokeCachedDriveToken,
+    sanitizeDriveUploadMimeType,
+    setDriveAccessToken,
+    uploadBlobToGoogleDrive
+  } = await import('../services/googleDriveService');
+
+  // 1. Kiểm tra clampDriveAppPropertyValue giới hạn tổng UTF-8 byte(key + value) <= 124B ngay cả với tên tiếng Việt dài
+  const longVietnameseChannel =
+    'Kênh_Phân_Tích_Tài_Chính_Kinh_Tế_Vĩ_Mô_Và_Đầu_Tư_Chứng_Khoán_Bền_Vững_Cho_Người_Mới_Bắt_Đầu_2026';
+  const subMeta = buildDriveSubfolderMetadata({
+    channelId: 'ch_vn_long_001',
+    channelFolderName: longVietnameseChannel,
+    dateFolderName: '2026-11-20',
+    folderName: '04_Phu_De_Va_Ban_Dung',
+    folderRole: 'file_type',
+    fileTypeKey: '04_Phu_De_Va_Ban_Dung',
+    contentStatus: 'ready'
+  });
+  const encoder = new TextEncoder();
+  for (const [k, v] of Object.entries(subMeta.appProperties)) {
+    const totalBytes = encoder.encode(k).length + encoder.encode(v).length;
+    assert.ok(
+      totalBytes <= 124,
+      `appProperties["${k}"] vượt quá giới hạn 124 byte UTF-8 của Google Drive (${totalBytes} bytes)`
+    );
+  }
+  const clampedSample = clampDriveAppPropertyValue('channelFolder', longVietnameseChannel);
+  assert.ok(
+    encoder.encode('channelFolder').length + encoder.encode(clampedSample).length <= 120
+  );
+
+  // 2. Kiểm tra chuẩn hóa mimeType loại bỏ tham số ;codecs=... hoặc ;charset=...
+  assert.equal(sanitizeDriveUploadMimeType('video/webm;codecs=vp9,opus'), 'video/webm');
+  assert.equal(sanitizeDriveUploadMimeType('text/plain;charset=utf-8'), 'text/plain');
+  assert.equal(sanitizeDriveUploadMimeType('', 'audio/mp4;codecs=mp4a.40.2'), 'audio/mp4');
+  assert.equal(sanitizeDriveUploadMimeType('', ''), 'application/octet-stream');
+
+  // 3. Kiểm tra discoverExistingRemoteDriveFileForAsset tuyệt đối không phát truy vấn illegal `description contains`
+  //    và uploadBlobToGoogleDrive retry PATCH không kèm parentMoveParams khi gặp HTTP 400 (không fallback tạo file trùng)
+  const prevFetch = globalThis.fetch;
+  clearDriveFolderCacheForTest();
+  setDriveAccessToken('ya29.test_drive_v3_strict', 3600);
+
+  const seenSearchQueries: string[] = [];
+  let patchWithParentMoveAttempts = 0;
+  let patchWithoutParentMoveAttempts = 0;
+  let postCreateUploadCount = 0;
+  let lastUploadMimeTypeHeader = '';
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const method = (init?.method || 'GET').toUpperCase();
+
+    if (method === 'GET' && url.includes('googleapis.com/drive/v3/files?q=')) {
+      const qParam = new URL(url).searchParams.get('q') || '';
+      seenSearchQueries.push(qParam);
+      if (/description\s+contains/i.test(qParam)) {
+        return new Response(
+          JSON.stringify({ error: { code: 400, message: 'Invalid Value: description is not queryable' } }),
+          { status: 400 }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          files: [
+            {
+              id: 'remote_existing_01',
+              name: 'Ngay01_video_edit_final_ban_dung.webm',
+              size: '4096',
+              mimeType: 'video/webm',
+              description: 'Ô: video_edit_final · Tên gốc: ban_dung.webm',
+              appProperties: { csSlotKey: 'video_edit_final' },
+              parents: ['folder_04_alive']
+            }
+          ]
+        }),
+        { status: 200 }
+      );
+    }
+
+    if (method === 'GET' && url.includes('googleapis.com/drive/v3/files/folder_04_alive')) {
+      return new Response(
+        JSON.stringify({
+          id: 'folder_04_alive',
+          name: '04_Phu_De_Va_Ban_Dung',
+          trashed: false,
+          parents: ['root'],
+          appProperties: { fileTypeKey: '04_Phu_De_Va_Ban_Dung' }
+        }),
+        { status: 200 }
+      );
+    }
+
+    if (method === 'PATCH' && url.includes('googleapis.com/upload/drive/v3/files/remote_existing_01')) {
+      const bodyText = init?.body instanceof Blob ? await init.body.text() : String(init?.body || '');
+      const mimeMatch = bodyText.match(/"mimeType":"([^"]+)"/);
+      if (mimeMatch) lastUploadMimeTypeHeader = mimeMatch[1];
+
+      if (url.includes('removeParents=')) {
+        patchWithParentMoveAttempts += 1;
+        return new Response(JSON.stringify({ error: { code: 400, message: 'Invalid removeParents' } }), {
+          status: 400
+        });
+      }
+      patchWithoutParentMoveAttempts += 1;
+      return new Response(
+        JSON.stringify({
+          id: 'remote_existing_01',
+          name: 'Ngay01_video_edit_final_ban_dung.webm',
+          size: '512',
+          mimeType: 'video/webm',
+          trashed: false
+        }),
+        { status: 200 }
+      );
+    }
+
+    if (method === 'POST' && url.includes('googleapis.com/upload/drive/v3/files')) {
+      postCreateUploadCount += 1;
+      return new Response(JSON.stringify({ id: 'unexpected_dup_file' }), { status: 200 });
+    }
+
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    const discovered = await discoverExistingRemoteDriveFileForAsset({
+      candidateFileNames: ['Ngay01_video_edit_final_ban_dung.webm', 'ban_dung.webm'],
+      slotKey: 'video_edit_final',
+      originalFileName: 'ban_dung.webm'
+    });
+    assert.ok(discovered, 'Phải tìm thấy tệp đã có trên Drive bằng truy vấn hợp lệ');
+    assert.equal(discovered?.driveFileId, 'remote_existing_01');
+    assert.ok(seenSearchQueries.length >= 1);
+    for (const q of seenSearchQueries) {
+      assert.equal(/description\s+contains/i.test(q), false, 'Tuyệt đối không được gửi description contains lên Drive v3');
+    }
+
+    const uploaded = await uploadBlobToGoogleDrive({
+      blob: new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'video/webm;codecs=vp9,opus' }),
+      fileName: 'Ngay01_video_edit_final_ban_dung.webm',
+      mimeType: 'video/webm;codecs=vp9,opus',
+      folderId: 'folder_04_alive',
+      slotKey: 'video_edit_final',
+      channelId: 'ch_vn_long_001',
+      replaceExistingFileId: 'remote_existing_01',
+      replaceExistingParentFolderId: 'stale_old_parent_id'
+    });
+
+    assert.equal(uploaded.driveFileId, 'remote_existing_01', 'Phải ghi đè thành công trên đúng ID tệp cũ sau retry');
+    assert.equal(patchWithParentMoveAttempts, 1);
+    assert.equal(patchWithoutParentMoveAttempts, 1);
+    assert.equal(postCreateUploadCount, 0, 'Không được tạo bản sao trùng lặp khi retry PATCH không kèm parentMoveParams thành công');
+    assert.equal(lastUploadMimeTypeHeader, 'video/webm', 'MIME type gửi lên Drive phải đã loại bỏ ;codecs=vp9,opus');
+  } finally {
+    globalThis.fetch = prevFetch;
+    revokeCachedDriveToken();
+    clearDriveFolderCacheForTest();
+  }
+});
+
+test('U53 — requestGoogleDriveAccessToken tự động chuyển sang bộ dự phòng Firebase khi GIS chưa sẵn sàng, và flushAllPendingDriveUploads báo đúng số tệp thiếu Blob cục bộ', async () => {
+  const {
+    clearDriveFolderCacheForTest,
+    registerDriveTokenFallbackProvider,
+    requestGoogleDriveAccessToken,
+    revokeCachedDriveToken,
+    setDriveAccessToken
+  } = await import('../services/googleDriveService');
+  const {
+    clearLocalMediaStoreForTest,
+    flushAllPendingDriveUploads,
+    getAllChannelMediaAssets,
+    mergeLoadedItemMediaAssets
+  } = await import('../services/driveUploadQueue');
+
+  const prevWindow = (globalThis as Record<string, unknown>).window;
+  revokeCachedDriveToken();
+  clearDriveFolderCacheForTest();
+  clearLocalMediaStoreForTest();
+
+  let fallbackInvokedCount = 0;
+  registerDriveTokenFallbackProvider(async () => {
+    fallbackInvokedCount += 1;
+    return { accessToken: 'ya29.firebase_fallback_token', expiresInSec: 3500 };
+  });
+
+  try {
+    // 1. Khi window.google.accounts.oauth2 chưa tồn tại (hoặc bị lỗi tải script), phải tự động lấy token từ fallback provider
+    (globalThis as Record<string, unknown>).window = {};
+    const token = await requestGoogleDriveAccessToken({ promptConsent: false, forceRefresh: true });
+    assert.equal(token, 'ya29.firebase_fallback_token');
+    assert.equal(fallbackInvokedCount, 1);
+
+    // 2. Khi có tài sản local_only từ Firestore nhưng không có Blob cục bộ (IndexedDB trống),
+    //    flushAllPendingDriveUploads phải trả về missingBlobCount = 1 và ghi rõ driveError thay vì báo thành công 0 tệp
+    setDriveAccessToken('ya29.firebase_fallback_token', 3500);
+    mergeLoadedItemMediaAssets('ch_missing_blob', 'item_mb_1', [
+      {
+        id: 'asset_missing_blob_1',
+        ownerId: 'u_test',
+        channelId: 'ch_missing_blob',
+        itemId: 'item_mb_1',
+        outputId: 'out_mb_1',
+        agentId: 'video_edit',
+        sceneNumber: 0,
+        slotKey: 'video_edit_final',
+        kind: 'video',
+        source: 'canvas_composite',
+        productionModeAtCreation: 'manual_all',
+        fileName: 'ban_dung_mat_blob.webm',
+        mimeType: 'video/webm',
+        sizeBytes: 2048,
+        driveFileId: null,
+        driveFolderId: null,
+        driveWebViewLink: null,
+        driveSyncStatus: 'local_only',
+        createdAt: '2026-11-20T00:00:00.000Z',
+        updatedAt: '2026-11-20T00:00:00.000Z'
+      }
+    ]);
+
+    const flushRes = await flushAllPendingDriveUploads('ch_missing_blob', {
+      skipReconcile: true
+    });
+    assert.equal(flushRes.syncedCount, 0);
+    assert.equal(flushRes.failedCount, 0);
+    assert.equal(flushRes.missingBlobCount, 1, 'Phải báo chính xác 1 tệp bị mất Blob cục bộ');
+    assert.ok(flushRes.lastError && flushRes.lastError.includes('IndexedDB'));
+
+    const updatedAssets = getAllChannelMediaAssets('ch_missing_blob');
+    assert.ok(updatedAssets[0]?.driveError?.includes('IndexedDB'));
+  } finally {
+    registerDriveTokenFallbackProvider(null);
+    revokeCachedDriveToken();
+    clearDriveFolderCacheForTest();
+    clearLocalMediaStoreForTest();
+    if (prevWindow === undefined) {
+      delete (globalThis as Record<string, unknown>).window;
+    } else {
+      (globalThis as Record<string, unknown>).window = prevWindow;
+    }
+  }
+});
+
+
+
+
 
 

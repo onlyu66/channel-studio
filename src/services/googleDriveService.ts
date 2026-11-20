@@ -44,6 +44,26 @@ const folderIdMemoryCache = new Map<string, string>();
 const verifiedSessionFolderIds = new Set<string>();
 // Tập hợp các folderId vừa được khởi tạo mới tinh trong phiên hiện tại (chắc chắn chưa chứa tệp cũ)
 const newlyCreatedSessionFolderIds = new Set<string>();
+// Map theo vai trò trong cùng parentId (`${parentId}::role::${roleKey}`) để tái sử dụng & PATCH tên nếu đổi trạng thái trong cùng phiên
+const sessionRoleFolderCache = new Map<string, { id: string; name: string }>();
+// Cache metadata thư mục thực tế trên Google Drive (`name`, `appProperties`) để kiểm toán đúng thư mục con thực tế
+const remoteFolderMetaCache = new Map<
+  string,
+  { name?: string; appProperties?: Record<string, string> }
+>();
+// Bộ cung cấp Access Token dự phòng (ví dụ Firebase Auth GoogleAuthProvider signInWithPopup) khi GIS gặp lỗi origin_mismatch hoặc chưa sẵn sàng
+export type DriveTokenFallbackProvider = (options?: {
+  promptConsent?: boolean;
+  forceRefresh?: boolean;
+}) => Promise<{ accessToken: string; expiresInSec?: number } | null>;
+let driveTokenFallbackProvider: DriveTokenFallbackProvider | null = null;
+
+export function registerDriveTokenFallbackProvider(
+  provider: DriveTokenFallbackProvider | null
+): void {
+  driveTokenFallbackProvider = provider;
+}
+
 // Khóa đơn chống gọi chồng chéo cửa sổ GIS requestAccessToken gây treo hàng loạt
 let inFlightTokenRequest: Promise<string> | null = null;
 let hasLoadedFolderCacheFromStorage = false;
@@ -424,6 +444,7 @@ export function revokeCachedDriveToken(options?: { keepPreviousSessionFlag?: boo
   cachedTokenExpiryMs = 0;
   verifiedSessionFolderIds.clear();
   newlyCreatedSessionFolderIds.clear();
+  sessionRoleFolderCache.clear();
   if (!options?.keepPreviousSessionFlag) {
     hadPreviousDriveSession = false;
   }
@@ -461,38 +482,59 @@ export async function requestGoogleDriveAccessToken(options?: {
     return inFlightTokenRequest;
   }
 
+  const tryFallbackToken = async (primaryError: Error): Promise<string> => {
+    if (!driveTokenFallbackProvider) {
+      throw primaryError;
+    }
+    const fallbackResult = await driveTokenFallbackProvider(options);
+    if (fallbackResult?.accessToken) {
+      setDriveAccessToken(
+        fallbackResult.accessToken,
+        Number(fallbackResult.expiresInSec) || 3500
+      );
+      return fallbackResult.accessToken;
+    }
+    throw primaryError;
+  };
+
   const clientId = getConfiguredGoogleClientId();
-  if (!clientId) {
-    throw new Error(
-      'Chưa tìm thấy oAuthClientId cho Google Drive trong cấu hình ứng dụng.'
-    );
-  }
+  const gsi =
+    typeof window !== 'undefined'
+      ? (window as unknown as {
+          google?: {
+            accounts?: {
+              oauth2?: {
+                initTokenClient: (cfg: {
+                  client_id: string;
+                  scope: string;
+                  prompt?: string;
+                  callback: (resp: {
+                    access_token?: string;
+                    expires_in?: number;
+                    error?: string;
+                    error_description?: string;
+                  }) => void;
+                  error_callback?: (err: { type?: string; message?: string }) => void;
+                }) => { requestAccessToken: (overrideConfig?: { prompt?: string }) => void };
+              };
+            };
+          };
+        }).google?.accounts?.oauth2
+      : undefined;
 
-  const gsi = (window as unknown as {
-    google?: {
-      accounts?: {
-        oauth2?: {
-          initTokenClient: (cfg: {
-            client_id: string;
-            scope: string;
-            prompt?: string;
-            callback: (resp: {
-              access_token?: string;
-              expires_in?: number;
-              error?: string;
-              error_description?: string;
-            }) => void;
-            error_callback?: (err: { type?: string; message?: string }) => void;
-          }) => { requestAccessToken: (overrideConfig?: { prompt?: string }) => void };
-        };
-      };
-    };
-  }).google?.accounts?.oauth2;
-
-  if (!gsi) {
-    throw new Error(
-      'Thư viện Google Identity Services (gsi/client) đang tải. Vui lòng đợi 2 giây rồi bấm lại.'
+  if (!clientId || !gsi) {
+    const missingErr = new Error(
+      !clientId
+        ? 'Chưa tìm thấy oAuthClientId cho Google Drive trong cấu hình ứng dụng.'
+        : 'Thư viện Google Identity Services (gsi/client) đang tải. Vui lòng đợi 2 giây rồi bấm lại.'
     );
+    const fallbackTask = tryFallbackToken(missingErr).finally(() => {
+      if (inFlightTokenRequest === fallbackTask) {
+        inFlightTokenRequest = null;
+      }
+    });
+    inFlightTokenRequest = fallbackTask;
+    return fallbackTask;
   }
 
   const task = new Promise<string>((resolve, reject) => {
@@ -501,11 +543,11 @@ export async function requestGoogleDriveAccessToken(options?: {
     const timeoutHandle = setTimeout(() => {
       if (settled) return;
       settled = true;
-      reject(
-        new Error(
-          'Hết thời gian chờ xác thực Google Drive (cửa sổ đăng nhập có thể bị chặn hoặc đã đóng). Vui lòng bấm "Kết nối Google Drive" và thử lại.'
-        )
-      );
+      const err = new Error(
+        'Hết thời gian chờ xác thực Google Drive (cửa sổ đăng nhập có thể bị chặn hoặc đã đóng). Vui lòng bấm "Kết nối Google Drive" và thử lại.'
+      ) as Error & { allowFallback?: boolean };
+      err.allowFallback = true;
+      reject(err);
     }, timeoutMs);
 
     const finalizeResolve = (token: string) => {
@@ -515,10 +557,11 @@ export async function requestGoogleDriveAccessToken(options?: {
       resolve(token);
     };
 
-    const finalizeReject = (err: Error) => {
+    const finalizeReject = (err: Error, allowFallback = false) => {
       if (settled) return;
       settled = true;
       clearTimeout(timeoutHandle);
+      (err as Error & { allowFallback?: boolean }).allowFallback = allowFallback;
       reject(err);
     };
 
@@ -528,12 +571,16 @@ export async function requestGoogleDriveAccessToken(options?: {
         scope: GOOGLE_DRIVE_SCOPE,
         callback: (response) => {
           if (response.error || !response.access_token) {
+            const errCode = String(response.error || '').toLowerCase();
+            const isExplicitUserCancel =
+              errCode === 'access_denied' || errCode === 'popup_closed_by_user';
             finalizeReject(
               new Error(
                 response.error_description ||
                   response.error ||
                   'Người dùng đã từ chối hoặc đóng cửa sổ cấp quyền Google Drive.'
-              )
+              ),
+              !isExplicitUserCancel
             );
             return;
           }
@@ -542,11 +589,14 @@ export async function requestGoogleDriveAccessToken(options?: {
           finalizeResolve(response.access_token);
         },
         error_callback: (err) => {
+          const errType = String(err?.type || '').toLowerCase();
+          const isExplicitClose = errType === 'popup_closed';
           finalizeReject(
             new Error(
               err?.message ||
                 `Không thể mở cửa sổ ủy quyền Google Drive (${err?.type || 'popup_error'}).`
-            )
+            ),
+            !isExplicitClose
           );
         }
       });
@@ -558,14 +608,29 @@ export async function requestGoogleDriveAccessToken(options?: {
       finalizeReject(
         err instanceof Error
           ? err
-          : new Error('Không thể khởi tạo phiên xác thực Google Drive.')
+          : new Error('Không thể khởi tạo phiên xác thực Google Drive.'),
+        true
       );
     }
-  }).finally(() => {
-    if (inFlightTokenRequest === task) {
-      inFlightTokenRequest = null;
-    }
-  });
+  })
+    .catch(async (err: unknown) => {
+      const primaryError =
+        err instanceof Error
+          ? err
+          : new Error('Không thể xác thực Google Drive.');
+      const allowFallback = Boolean(
+        (err as { allowFallback?: boolean })?.allowFallback
+      );
+      if (allowFallback && driveTokenFallbackProvider) {
+        return tryFallbackToken(primaryError);
+      }
+      throw primaryError;
+    })
+    .finally(() => {
+      if (inFlightTokenRequest === task) {
+        inFlightTokenRequest = null;
+      }
+    });
 
   inFlightTokenRequest = task;
   return task;
@@ -653,17 +718,32 @@ export const DRIVE_FILE_TYPE_FOLDERS: readonly DriveFileTypeFolderMeta[] = [
   },
   {
     key: '04_Phu_De_Va_Ban_Dung',
-    labelVi: '04_Phu_De_Va_Ban_Dung (.SRT & Manifest)',
+    labelVi: '04_Phu_De_Va_Ban_Dung (Video Hoàn chỉnh, .SRT, EDL & FCPXML)',
     shortLabelVi: '04_Phu_De_Va_Ban_Dung',
-    descriptionVi: 'Chứa tệp phụ đề tiếng Việt (.srt) và kịch bản lắp ráp tự động (assembly_manifest.json).',
+    descriptionVi:
+      'Chứa tệp video bản dựng hoàn chỉnh (Final Master Video), phụ đề tiếng Việt (.srt), kịch bản dựng (assembly_manifest.json) và tệp timeline dự án (.fcpxml).',
     kinds: ['subtitle', 'manifest']
   }
 ] as const;
 
 export function resolveDriveFileTypeFolder(
-  kindOrSubfolder?: MediaAssetKind | 'images' | 'audio' | 'videos' | DriveFileTypeFolderKey | string
+  kindOrSubfolder?: MediaAssetKind | 'images' | 'audio' | 'videos' | DriveFileTypeFolderKey | string,
+  slotKey?: string
 ): DriveFileTypeFolderMeta {
+  const normalizedSlot = String(slotKey || '').trim().toLowerCase();
   const normalized = String(kindOrSubfolder || '').trim().toLowerCase();
+  if (
+    normalizedSlot === 'final_master_video' ||
+    normalizedSlot === 'project_edl_xml' ||
+    normalizedSlot === 'subtitles_srt' ||
+    normalizedSlot === 'assembly_manifest' ||
+    normalized === '04_phu_de_va_ban_dung' ||
+    normalized.includes('final_master_video') ||
+    normalized.includes('project_edl_xml') ||
+    /\.(srt|fcpxml|xml|edl|json)$/i.test(normalized)
+  ) {
+    return DRIVE_FILE_TYPE_FOLDERS[3];
+  }
   if (
     normalized === 'image' ||
     normalized === 'images' ||
@@ -1236,21 +1316,42 @@ export function buildDriveSubfolderMetadata(params: {
   const description = `${prefixTag}${roleLabelVi} · Kênh: ${params.channelFolderName} · Ngày: ${params.dateFolderName} · Trạng thái: ${statusMeta.shortLabelVi}${topicSuffix}`;
 
   const appProperties: Record<string, string> = {
-    studioApp: 'ChannelStudio',
-    channelId: String(params.channelId || params.channelFolderName).slice(0, 48),
-    channelFolder: String(params.channelFolderName).slice(0, 60),
-    dateFolder: String(params.dateFolderName).slice(0, 24),
-    statusPrefix: statusMeta.prefix,
-    statusStage: statusMeta.stage,
-    folderRole: params.folderRole,
-    prefixConvention: enableMetadataPrefix ? '01_02_03_prefixed' : 'unprefixed',
-    prefixedName: String(prefixedFolderName).slice(0, 80)
+    studioApp: clampDriveAppPropertyValue('studioApp', 'ChannelStudio'),
+    channelId: clampDriveAppPropertyValue(
+      'channelId',
+      String(params.channelId || params.channelFolderName)
+    ),
+    channelFolder: clampDriveAppPropertyValue(
+      'channelFolder',
+      String(params.channelFolderName)
+    ),
+    dateFolder: clampDriveAppPropertyValue(
+      'dateFolder',
+      String(params.dateFolderName)
+    ),
+    statusPrefix: clampDriveAppPropertyValue('statusPrefix', statusMeta.prefix),
+    statusStage: clampDriveAppPropertyValue('statusStage', statusMeta.stage),
+    folderRole: clampDriveAppPropertyValue('folderRole', params.folderRole),
+    prefixConvention: clampDriveAppPropertyValue(
+      'prefixConvention',
+      enableMetadataPrefix ? '01_02_03_prefixed' : 'unprefixed'
+    ),
+    prefixedName: clampDriveAppPropertyValue(
+      'prefixedName',
+      String(prefixedFolderName)
+    )
   };
   if (params.fileTypeKey) {
-    appProperties.fileTypeKey = params.fileTypeKey;
+    appProperties.fileTypeKey = clampDriveAppPropertyValue(
+      'fileTypeKey',
+      params.fileTypeKey
+    );
   }
   if (typeof params.day === 'number' && Number.isFinite(params.day)) {
-    appProperties.calendarDay = String(params.day);
+    appProperties.calendarDay = clampDriveAppPropertyValue(
+      'calendarDay',
+      String(params.day)
+    );
   }
 
   return {
@@ -1658,7 +1759,7 @@ export function buildStandardizedDriveFileName(params: {
   const cleanSlot = sanitizeDriveSlugSegment(params.slotKey || params.kind, params.kind, 32).toLowerCase();
 
   const rawOriginal = String(params.originalFileName || '').trim();
-  const extMatch = /\.([a-zA-Z0-9]{2,5})$/.exec(rawOriginal);
+  const extMatch = /\.([a-zA-Z0-9]{2,8})$/.exec(rawOriginal);
   const defaultExt =
     params.kind === 'image'
       ? 'png'
@@ -1724,12 +1825,13 @@ export function buildDriveAssetHierarchyPreview(params: {
   originalFileName: string;
   contentStatus?: string | null;
 }): DriveAssetHierarchyPreview {
+  const resolvedTypeFolderKey = resolveDriveFileTypeFolder(params.kind, params.slotKey).key;
   const structure = getDriveFolderStructure(
     params.channelId || params.channelName,
     params.date,
     {
       channelName: params.channelName,
-      fileType: params.kind,
+      fileType: resolvedTypeFolderKey,
       day: params.day,
       topic: params.topic,
       contentStatus: params.contentStatus
@@ -1799,6 +1901,8 @@ export function clearDriveFolderCacheForTest(): void {
   folderIdMemoryCache.clear();
   verifiedSessionFolderIds.clear();
   newlyCreatedSessionFolderIds.clear();
+  sessionRoleFolderCache.clear();
+  remoteFolderMetaCache.clear();
   folderCreationLocks.clear();
   inFlightTokenRequest = null;
   hasLoadedFolderCacheFromStorage = false;
@@ -1824,12 +1928,18 @@ export function clearVerifiedSessionFolderIds(folderIds?: string[]): void {
   if (!folderIds || folderIds.length === 0) {
     verifiedSessionFolderIds.clear();
     newlyCreatedSessionFolderIds.clear();
+    sessionRoleFolderCache.clear();
     return;
   }
   for (const id of folderIds) {
     if (id) {
       verifiedSessionFolderIds.delete(id);
       newlyCreatedSessionFolderIds.delete(id);
+      for (const [rk, rv] of Array.from(sessionRoleFolderCache.entries())) {
+        if (rv.id === id || rk.startsWith(`${id}::`)) {
+          sessionRoleFolderCache.delete(rk);
+        }
+      }
     }
   }
 }
@@ -1839,14 +1949,21 @@ export function invalidateCachedFolderId(folderId: string): void {
   ensureFolderCacheLoaded();
   verifiedSessionFolderIds.delete(folderId);
   newlyCreatedSessionFolderIds.delete(folderId);
-  let removed = false;
+  remoteFolderMetaCache.delete(folderId);
   const childPrefix = `${folderId}::`;
+  for (const [rk, rv] of Array.from(sessionRoleFolderCache.entries())) {
+    if (rv.id === folderId || rk.startsWith(childPrefix)) {
+      sessionRoleFolderCache.delete(rk);
+    }
+  }
+  let removed = false;
   for (const [k, v] of Array.from(folderIdMemoryCache.entries())) {
     if (v === folderId || k.startsWith(childPrefix)) {
       folderIdMemoryCache.delete(k);
       if (v) {
         verifiedSessionFolderIds.delete(v);
         newlyCreatedSessionFolderIds.delete(v);
+        remoteFolderMetaCache.delete(v);
       }
       removed = true;
     }
@@ -1854,6 +1971,58 @@ export function invalidateCachedFolderId(folderId: string): void {
   if (removed) {
     persistFolderCacheToStorage();
   }
+}
+
+const utf8TextEncoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+function getUtf8ByteLength(input: string): number {
+  if (utf8TextEncoder) {
+    return utf8TextEncoder.encode(input).length;
+  }
+  return encodeURIComponent(input).replace(/%[0-9A-F]{2}/gi, '_').length;
+}
+
+/**
+ * Giới hạn giá trị `appProperties[key]` của Google Drive API v3 sao cho tổng số byte UTF-8 của
+ * `key + value` không bao giờ vượt quá giới hạn cứng 124 byte của Google Drive (mặc định dùng trần an toàn 120 byte),
+ * đặc biệt tránh lỗi HTTP 400 với tên kênh tiếng Việt có dấu (3 byte/ký tự).
+ */
+export function clampDriveAppPropertyValue(
+  key: string,
+  rawValue: string,
+  maxTotalBytes = 120
+): string {
+  const value = String(rawValue ?? '');
+  const keyBytes = getUtf8ByteLength(String(key ?? ''));
+  const maxValueBytes = Math.max(0, maxTotalBytes - keyBytes);
+  if (maxValueBytes === 0 || value.length === 0) return '';
+  if (getUtf8ByteLength(value) <= maxValueBytes) return value;
+
+  let result = '';
+  let usedBytes = 0;
+  for (const ch of value) {
+    const chBytes = getUtf8ByteLength(ch);
+    if (usedBytes + chBytes > maxValueBytes) break;
+    result += ch;
+    usedBytes += chBytes;
+  }
+  return result;
+}
+
+/**
+ * Chuẩn hóa `mimeType` trước khi tải lên Google Drive API v3:
+ * loại bỏ tham số hậu tố như `;codecs=vp9,opus` hoặc `;charset=utf-8` (dễ gây lỗi 400 Invalid MIME type).
+ */
+export function sanitizeDriveUploadMimeType(
+  rawMimeType?: string | null,
+  fallbackBlobType?: string | null
+): string {
+  const candidate = String(rawMimeType || fallbackBlobType || '').trim();
+  const base = candidate.split(';')[0].trim().toLowerCase();
+  if (base && /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i.test(base)) {
+    return base;
+  }
+  return 'application/octet-stream';
 }
 
 function escapeDriveQueryName(name: string): string {
@@ -1911,9 +2080,18 @@ export type DriveRemoteFolderState = 'alive' | 'deleted' | 'uncertain';
  */
 export async function verifyDriveFolderStillAliveRemote(
   folderId: string,
-  options?: { retryOn401?: boolean; promptConsent?: boolean }
+  options?: {
+    retryOn401?: boolean;
+    promptConsent?: boolean;
+    checkedFolderStates?: Map<string, DriveRemoteFolderState>;
+    maxAncestorDepth?: number;
+  }
 ): Promise<DriveRemoteFolderState> {
   if (!folderId) return 'deleted';
+  const existingState = options?.checkedFolderStates?.get(folderId);
+  if (existingState) {
+    return existingState;
+  }
   if (!options?.promptConsent && !hasValidDriveToken()) {
     return 'uncertain';
   }
@@ -1921,13 +2099,14 @@ export async function verifyDriveFolderStillAliveRemote(
     const res = await fetchDriveWithAuth(
       `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
         folderId
-      )}?fields=id,trashed,explicitlyTrashed,parents`,
+      )}?fields=id,name,trashed,explicitlyTrashed,parents,appProperties`,
       undefined,
       options?.retryOn401 ?? false,
       10_000
     );
     if (res.status === 404) {
       invalidateCachedFolderId(folderId);
+      options?.checkedFolderStates?.set(folderId, 'deleted');
       return 'deleted';
     }
     if (res.status === 401 || res.status === 403 || !res.ok) {
@@ -1935,20 +2114,124 @@ export async function verifyDriveFolderStillAliveRemote(
     }
     const info = (await res.json()) as {
       id?: string;
+      name?: string;
       trashed?: boolean;
       explicitlyTrashed?: boolean;
+      parents?: string[];
+      appProperties?: Record<string, string>;
     };
     if (info?.trashed || info?.explicitlyTrashed) {
       invalidateCachedFolderId(folderId);
+      options?.checkedFolderStates?.set(folderId, 'deleted');
       return 'deleted';
     }
+
+    // Kiểm tra đệ quy các thư mục cha (tối đa 3 tầng: Loại tệp -> Ngày -> Kênh -> Gốc)
+    // vì trên Google Drive khi xóa thư mục cha, thư mục con có thể chưa bật cờ trashed ngay lập tức.
+    const maxDepth = options?.maxAncestorDepth ?? 3;
+    if (maxDepth > 0 && Array.isArray(info?.parents) && info.parents.length > 0) {
+      for (const parentId of info.parents) {
+        if (!parentId || parentId === 'root' || parentId === folderId) continue;
+        const parentState = await verifyDriveFolderStillAliveRemote(parentId, {
+          retryOn401: options?.retryOn401,
+          promptConsent: options?.promptConsent,
+          checkedFolderStates: options?.checkedFolderStates,
+          maxAncestorDepth: maxDepth - 1
+        });
+        if (parentState === 'deleted') {
+          invalidateCachedFolderId(folderId);
+          options?.checkedFolderStates?.set(folderId, 'deleted');
+          return 'deleted';
+        }
+      }
+    }
+
     if (info?.id) {
       verifiedSessionFolderIds.add(folderId);
+      if (info.name || info.appProperties) {
+        remoteFolderMetaCache.set(folderId, {
+          name: info.name,
+          appProperties: info.appProperties
+        });
+      }
+      options?.checkedFolderStates?.set(folderId, 'alive');
       return 'alive';
     }
     return 'uncertain';
   } catch {
     return 'uncertain';
+  }
+}
+
+const VALID_TYPE_FOLDER_KEYS: readonly DriveFileTypeFolderKey[] = [
+  '01_Hinh_Anh',
+  '02_Video_Canh_Quay',
+  '03_Am_Thanh',
+  '04_Phu_De_Va_Ban_Dung'
+];
+
+function inferTypeFolderKeyFromMeta(meta?: {
+  name?: string;
+  appProperties?: Record<string, string>;
+}): DriveFileTypeFolderKey | null {
+  if (!meta) return null;
+  const propKey = meta.appProperties?.fileTypeKey as DriveFileTypeFolderKey | undefined;
+  if (propKey && VALID_TYPE_FOLDER_KEYS.includes(propKey)) {
+    return propKey;
+  }
+  const rawName = (meta.name || '').trim();
+  if (!rawName) return null;
+  const stripped = stripDriveMetadataPrefixes(rawName);
+  for (const key of VALID_TYPE_FOLDER_KEYS) {
+    if (rawName === key || rawName.endsWith(key)) return key;
+    const unprefixed = key.replace(/^0[1-4]_/, '');
+    if (stripped === unprefixed || stripped === key) return key;
+  }
+  return null;
+}
+
+/**
+ * Xác định thư mục loại tệp thực tế (`01_Hinh_Anh`..`04_Phu_De_Va_Ban_Dung`) của một `folderId`
+ * trực tiếp từ metadata Google Drive (ưu tiên cache đã lấy khi xác minh thư mục còn sống).
+ */
+export async function resolveRemoteDriveFolderTypeKey(
+  folderId: string | null | undefined,
+  options?: { retryOn401?: boolean; promptConsent?: boolean }
+): Promise<DriveFileTypeFolderKey | null> {
+  if (!folderId) return null;
+  const cached = remoteFolderMetaCache.get(folderId);
+  if (cached) {
+    return inferTypeFolderKeyFromMeta(cached);
+  }
+  if (!options?.promptConsent && !hasValidDriveToken()) {
+    return null;
+  }
+  try {
+    const res = await fetchDriveWithAuth(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+        folderId
+      )}?fields=id,name,trashed,appProperties`,
+      undefined,
+      options?.retryOn401 ?? false,
+      8_000
+    );
+    if (!res.ok) return null;
+    const info = (await res.json()) as {
+      id?: string;
+      name?: string;
+      trashed?: boolean;
+      appProperties?: Record<string, string>;
+    };
+    if (info?.trashed) return null;
+    if (info?.name || info?.appProperties) {
+      remoteFolderMetaCache.set(folderId, {
+        name: info.name,
+        appProperties: info.appProperties
+      });
+    }
+    return inferTypeFolderKeyFromMeta(info);
+  } catch {
+    return null;
   }
 }
 
@@ -1963,6 +2246,21 @@ export interface DriveFileVerificationResult {
     | 'auth_error'
     | 'network_error';
   trashedFolderIds?: string[];
+  fileMeta?: {
+    id: string;
+    name?: string;
+    sizeBytes?: number;
+    mimeType?: string;
+    parentFolderId?: string | null;
+  };
+}
+
+export interface DiscoveredRemoteDriveFile {
+  driveFileId: string;
+  name: string;
+  sizeBytes?: number;
+  mimeType?: string;
+  folderId: string | null;
 }
 
 /**
@@ -1992,7 +2290,7 @@ export async function verifyDriveFileExistsOnDrive(
     const res = await fetchDriveWithAuth(
       `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
         driveFileId
-      )}?fields=id,trashed,explicitlyTrashed,parents`,
+      )}?fields=id,name,size,mimeType,trashed,explicitlyTrashed,parents`,
       undefined,
       options?.retryOn401 ?? false,
       10_000
@@ -2010,6 +2308,9 @@ export async function verifyDriveFileExistsOnDrive(
 
     const info = (await res.json()) as {
       id?: string;
+      name?: string;
+      size?: string | number;
+      mimeType?: string;
       trashed?: boolean;
       explicitlyTrashed?: boolean;
       parents?: string[];
@@ -2019,14 +2320,23 @@ export async function verifyDriveFileExistsOnDrive(
       return { exists: false, reason: 'trashed' };
     }
 
-    const candidateFolderIds = Array.from(
-      new Set(
-        [
-          ...(options?.folderIdsToVerify || []),
-          ...(Array.isArray(info?.parents) ? info.parents : [])
-        ].filter((id): id is string => Boolean(id && id.trim()))
-      )
-    );
+    // Ưu tiên kiểm tra chuỗi thư mục cha thực tế (`info.parents`) mà Google Drive trả về cho tệp này
+    // (hàm `verifyDriveFolderStillAliveRemote` tự động đệ quy ngược lên 3 cấp cha: Loại tệp -> Ngày -> Kênh -> Gốc).
+    // Chỉ fallback sang `options?.folderIdsToVerify` khi phản hồi không kèm `parents` (ví dụ môi trường mock tối giản),
+    // tránh việc ID thư mục cũ trong cache đã xóa làm báo nhầm rằng tệp mới tải lên đã bị xóa.
+    const actualParents = Array.isArray(info?.parents)
+      ? info.parents.filter((id): id is string => Boolean(id && id.trim()))
+      : [];
+    const candidateFolderIds =
+      actualParents.length > 0
+        ? Array.from(new Set(actualParents))
+        : Array.from(
+            new Set(
+              (options?.folderIdsToVerify || []).filter((id): id is string =>
+                Boolean(id && id.trim())
+              )
+            )
+          );
 
     const trashedFolderIds: string[] = [];
     for (const folderId of candidateFolderIds) {
@@ -2034,7 +2344,8 @@ export async function verifyDriveFileExistsOnDrive(
       if (!folderState) {
         folderState = await verifyDriveFolderStillAliveRemote(folderId, {
           retryOn401: options?.retryOn401,
-          promptConsent: options?.promptConsent
+          promptConsent: options?.promptConsent,
+          checkedFolderStates: options?.checkedFolderStates
         });
         options?.checkedFolderStates?.set(folderId, folderState);
       }
@@ -2055,9 +2366,213 @@ export async function verifyDriveFileExistsOnDrive(
       return { exists: true, uncertain: true, reason: 'ok' };
     }
 
-    return { exists: true, reason: 'ok' };
+    return {
+      exists: true,
+      reason: 'ok',
+      fileMeta: {
+        id: info.id,
+        name: info.name,
+        sizeBytes: info.size !== undefined ? Number(info.size) || undefined : undefined,
+        mimeType: info.mimeType,
+        parentFolderId: actualParents[0] || null
+      }
+    };
   } catch {
     return { exists: true, uncertain: true, reason: 'network_error' };
+  }
+}
+
+/**
+ * Tìm tệp đã tồn tại sẵn và còn sống (`trashed = false`, thư mục cha chưa bị xóa) trên Google Drive
+ * khớp với tên tệp chuẩn hóa (`driveFileName` / `fileName`) hoặc mô tả ô vị trí (`Ô: <slotKey>`)
+ * để khôi phục trạng thái `synced` cho các tệp đang hiển thị `local_only` / `failed` trong ứng dụng.
+ */
+export async function discoverExistingRemoteDriveFileForAsset(params: {
+  candidateFileNames: Array<string | null | undefined>;
+  slotKey?: string;
+  originalFileName?: string;
+  structureHint?: string | null;
+  preferredFolderId?: string | null;
+  retryOn401?: boolean;
+  promptConsent?: boolean;
+  checkedFolderStates?: Map<string, DriveRemoteFolderState>;
+}): Promise<DiscoveredRemoteDriveFile | null> {
+  if (!params.promptConsent && !hasValidDriveToken()) {
+    return null;
+  }
+
+  const cleanNames = Array.from(
+    new Set(
+      (params.candidateFileNames || [])
+        .map((n) => (n || '').trim())
+        .filter((n) => n.length > 0)
+    )
+  );
+
+  if (cleanNames.length === 0 && !params.slotKey) {
+    return null;
+  }
+
+  try {
+    // Lưu ý Google Drive API v3: `description` KHÔNG phải là trường hợp lệ trong truy vấn `q=`
+    // (dùng `description contains` sẽ bị Drive trả HTTP 400 Invalid Value).
+    // Thay vào đó dùng các toán tử hợp lệ: `name =`, `name contains`, và `appProperties has`, sau đó lọc chi tiết theo `description` & `appProperties` trong JS.
+    const queryClauses = cleanNames.map((n) => `name = '${escapeDriveQueryName(n)}'`);
+    const safeSlotPropValue = params.slotKey
+      ? clampDriveAppPropertyValue('csSlotKey', params.slotKey)
+      : '';
+    if (safeSlotPropValue) {
+      queryClauses.push(
+        `appProperties has { key='csSlotKey' and value='${escapeDriveQueryName(safeSlotPropValue)}' }`
+      );
+      if (params.slotKey && params.slotKey.length >= 4) {
+        queryClauses.push(`name contains '${escapeDriveQueryName(params.slotKey)}'`);
+      }
+    }
+    const filterExpr =
+      queryClauses.length === 1 ? queryClauses[0] : `(${queryClauses.join(' or ')})`;
+    const q = `mimeType != 'application/vnd.google-apps.folder' and trashed = false and ${filterExpr}`;
+    const searchUrl = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(
+      q
+    )}&fields=files(id,name,size,mimeType,description,appProperties,parents,trashed,explicitlyTrashed,modifiedTime)&orderBy=modifiedTime desc&pageSize=25`;
+
+    const res = await fetchDriveWithAuth(
+      searchUrl,
+      undefined,
+      params.retryOn401 ?? false,
+      10_000
+    );
+    if (!res.ok) {
+      return null;
+    }
+
+    const data = (await res.json()) as {
+      files?: Array<{
+        id?: string;
+        name?: string;
+        size?: string | number;
+        mimeType?: string;
+        description?: string;
+        appProperties?: Record<string, string>;
+        parents?: string[];
+        trashed?: boolean;
+        explicitlyTrashed?: boolean;
+      }>;
+    };
+
+    const files = Array.isArray(data.files) ? data.files : [];
+    if (files.length === 0) {
+      return null;
+    }
+
+    const cleanNameSet = new Set(cleanNames);
+    const slotToken = params.slotKey ? `Ô: ${params.slotKey}` : '';
+    const origNameToken = params.originalFileName
+      ? `Tên gốc: ${params.originalFileName}`
+      : '';
+    const structToken = params.structureHint
+      ? `Cấu trúc: ${params.structureHint}`
+      : '';
+
+    const matchingCandidates = files.filter((f) => {
+      if (!f?.id || f.trashed || f.explicitlyTrashed) return false;
+      const isExactStandardizedName = Boolean(
+        f.name && cleanNameSet.has(f.name) && f.name !== params.originalFileName
+      );
+      if (isExactStandardizedName) return true;
+
+      const desc = f.description || '';
+      const matchesSlot =
+        (slotToken && desc.includes(slotToken)) ||
+        Boolean(safeSlotPropValue && f.appProperties?.csSlotKey === safeSlotPropValue);
+      if (matchesSlot) {
+        if (structToken && desc.includes(structToken)) return true;
+        if (origNameToken && desc.includes(origNameToken)) return true;
+        if (f.name && cleanNameSet.has(f.name)) return true;
+        if (
+          params.preferredFolderId &&
+          Array.isArray(f.parents) &&
+          f.parents.includes(params.preferredFolderId)
+        ) {
+          return true;
+        }
+      }
+
+      if (f.name && cleanNameSet.has(f.name)) {
+        if (
+          params.preferredFolderId &&
+          Array.isArray(f.parents) &&
+          f.parents.includes(params.preferredFolderId)
+        ) {
+          return true;
+        }
+        // Chấp nhận khớp theo tên tệp nếu không có mô tả đối lập với slotKey hiện tại
+        if (!slotToken || !desc.includes('Ô: ') || desc.includes(slotToken)) {
+          return true;
+        }
+      }
+      return false;
+    });
+
+    // Ưu tiên tệp nằm trong đúng preferredFolderId hoặc khớp tên chuẩn hóa đầu tiên
+    matchingCandidates.sort((a, b) => {
+      const aPref =
+        params.preferredFolderId &&
+        Array.isArray(a.parents) &&
+        a.parents.includes(params.preferredFolderId)
+          ? 1
+          : 0;
+      const bPref =
+        params.preferredFolderId &&
+        Array.isArray(b.parents) &&
+        b.parents.includes(params.preferredFolderId)
+          ? 1
+          : 0;
+      if (bPref !== aPref) return bPref - aPref;
+
+      const aPrimaryName = a.name && a.name === cleanNames[0] ? 1 : 0;
+      const bPrimaryName = b.name && b.name === cleanNames[0] ? 1 : 0;
+      return bPrimaryName - aPrimaryName;
+    });
+
+    for (const candidate of matchingCandidates) {
+      if (!candidate.id) continue;
+      const parents = Array.isArray(candidate.parents)
+        ? candidate.parents.filter((p): p is string => Boolean(p && p.trim()))
+        : [];
+      let parentDeleted = false;
+      for (const parentId of parents) {
+        let folderState = params.checkedFolderStates?.get(parentId);
+        if (!folderState) {
+          folderState = await verifyDriveFolderStillAliveRemote(parentId, {
+            retryOn401: params.retryOn401,
+            promptConsent: params.promptConsent,
+            checkedFolderStates: params.checkedFolderStates
+          });
+          params.checkedFolderStates?.set(parentId, folderState);
+        }
+        if (folderState === 'deleted') {
+          parentDeleted = true;
+          break;
+        }
+      }
+      if (parentDeleted) {
+        continue;
+      }
+
+      return {
+        driveFileId: candidate.id,
+        name: candidate.name || cleanNames[0] || params.originalFileName || 'drive_asset',
+        sizeBytes:
+          candidate.size !== undefined ? Number(candidate.size) || undefined : undefined,
+        mimeType: candidate.mimeType,
+        folderId: parents[0] || params.preferredFolderId || null
+      };
+    }
+
+    return null;
+  } catch {
+    return null;
   }
 }
 
@@ -2090,6 +2605,41 @@ async function getOrCreateSingleFolder(
         invalidateCachedFolderId(existingCached);
       }
 
+      const targetRole = metadata?.appProperties?.folderRole;
+      const targetFileTypeKey = metadata?.appProperties?.fileTypeKey;
+      const targetDateFolderName =
+        metadata?.appProperties?.dateFolder || metadata?.appProperties?.dateFolderName;
+      const roleSemanticKey =
+        parentId && (targetFileTypeKey || targetRole === 'date')
+          ? `${parentId}::role::${targetFileTypeKey || targetDateFolderName || stripDriveMetadataPrefixes(folderName)}`
+          : null;
+
+      if (roleSemanticKey) {
+        const cachedRoleFolder = sessionRoleFolderCache.get(roleSemanticKey);
+        if (cachedRoleFolder && verifiedSessionFolderIds.has(cachedRoleFolder.id)) {
+          if (cachedRoleFolder.name !== folderName || metadata?.appProperties) {
+            void fetchDriveWithAuth(
+              `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cachedRoleFolder.id)}`,
+              {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  name: folderName,
+                  ...(metadata?.description ? { description: metadata.description } : {}),
+                  ...(metadata?.appProperties ? { appProperties: metadata.appProperties } : {})
+                })
+              },
+              false,
+              10_000
+            ).catch(() => undefined);
+          }
+          sessionRoleFolderCache.set(roleSemanticKey, { id: cachedRoleFolder.id, name: folderName });
+          folderIdMemoryCache.set(lockKey, cachedRoleFolder.id);
+          persistFolderCacheToStorage();
+          return cachedRoleFolder.id;
+        }
+      }
+
       const safeName = escapeDriveQueryName(folderName);
       const parentClause = parentId
         ? ` and '${parentId}' in parents`
@@ -2097,17 +2647,89 @@ async function getOrCreateSingleFolder(
       const q = `mimeType = 'application/vnd.google-apps.folder' and name = '${safeName}' and trashed = false${parentClause}`;
       const searchUrl = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(
         q
-      )}&fields=files(id,name)&pageSize=1`;
+      )}&fields=files(id,name,appProperties)&pageSize=5`;
 
       const listRes = await fetchDriveWithAuth(searchUrl);
       if (listRes.ok) {
-        const data = (await listRes.json()) as { files?: Array<{ id: string; name: string }> };
+        const data = (await listRes.json()) as {
+          files?: Array<{ id: string; name: string; appProperties?: Record<string, string> }>;
+        };
         if (data.files && data.files.length > 0 && data.files[0].id) {
           const foundId = data.files[0].id;
           folderIdMemoryCache.set(lockKey, foundId);
           verifiedSessionFolderIds.add(foundId);
+          if (roleSemanticKey) {
+            sessionRoleFolderCache.set(roleSemanticKey, { id: foundId, name: folderName });
+          }
           persistFolderCacheToStorage();
           return foundId;
+        }
+      }
+
+      // Chống tạo trùng thư mục khi đổi tiền tố trạng thái (01_Idea -> 02_Draft -> 03_Final)
+      // hoặc bật/tắt tiền tố metadata: dò các thư mục con trong cùng parentId khớp vai trò (fileTypeKey / dateFolderName).
+      // Bỏ qua truy vấn Drive nếu parentId vừa mới tạo tinh trong phiên hiện tại (mọi thư mục con đã được theo dõi trong sessionRoleFolderCache).
+      if (parentId && (targetFileTypeKey || targetRole === 'date') && !newlyCreatedSessionFolderIds.has(parentId)) {
+        const siblingQ = `mimeType = 'application/vnd.google-apps.folder' and trashed = false and '${parentId}' in parents`;
+        const siblingRes = await fetchDriveWithAuth(
+          `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(
+            siblingQ
+          )}&fields=files(id,name,appProperties)&pageSize=40`,
+          undefined,
+          false,
+          10_000
+        );
+        if (siblingRes.ok) {
+          const sibData = (await siblingRes.json()) as {
+            files?: Array<{ id?: string; name?: string; appProperties?: Record<string, string> }>;
+          };
+          const strippedTarget = stripDriveMetadataPrefixes(folderName);
+          const matchedSibling = (sibData.files || []).find((f) => {
+            if (!f?.id) return false;
+            if (targetFileTypeKey && f.appProperties?.fileTypeKey === targetFileTypeKey) {
+              return true;
+            }
+            if (
+              targetRole === 'date' &&
+              targetDateFolderName &&
+              (f.appProperties?.dateFolder === targetDateFolderName ||
+                f.appProperties?.dateFolderName === targetDateFolderName)
+            ) {
+              return true;
+            }
+            if (f.name && stripDriveMetadataPrefixes(f.name) === strippedTarget) {
+              return true;
+            }
+            return false;
+          });
+
+          if (matchedSibling?.id) {
+            const reuseId = matchedSibling.id;
+            // Cập nhật tên & metadata cho thư mục hiện có thay vì tạo thư mục trùng
+            if (matchedSibling.name !== folderName || metadata?.appProperties) {
+              void fetchDriveWithAuth(
+                `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(reuseId)}`,
+                {
+                  method: 'PATCH',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    name: folderName,
+                    ...(metadata?.description ? { description: metadata.description } : {}),
+                    ...(metadata?.appProperties ? { appProperties: metadata.appProperties } : {})
+                  })
+                },
+                false,
+                10_000
+              ).catch(() => undefined);
+            }
+            folderIdMemoryCache.set(lockKey, reuseId);
+            verifiedSessionFolderIds.add(reuseId);
+            if (roleSemanticKey) {
+              sessionRoleFolderCache.set(roleSemanticKey, { id: reuseId, name: folderName });
+            }
+            persistFolderCacheToStorage();
+            return reuseId;
+          }
         }
       }
 
@@ -2134,6 +2756,9 @@ async function getOrCreateSingleFolder(
       folderIdMemoryCache.set(lockKey, created.id);
       verifiedSessionFolderIds.add(created.id);
       newlyCreatedSessionFolderIds.add(created.id);
+      if (roleSemanticKey) {
+        sessionRoleFolderCache.set(roleSemanticKey, { id: created.id, name: folderName });
+      }
       persistFolderCacheToStorage();
       return created.id;
     } finally {
@@ -2335,6 +2960,12 @@ export async function prewarmChannelDayDriveFolders(params: {
   day: number;
   topic: string;
   kinds?: MediaAssetKind[];
+  typeFolderKeys?: DriveFileTypeFolderKey[];
+  assetDescriptors?: Array<{
+    kind: MediaAssetKind;
+    slotKey?: string;
+    driveTypeFolderName?: DriveFileTypeFolderKey;
+  }>;
   contentStatus?: string | null;
   useStatusPrefixInFolderName?: boolean;
   enableMetadataPrefix?: boolean;
@@ -2370,12 +3001,28 @@ export async function prewarmChannelDayDriveFolders(params: {
     structure.dateFolderMetadata
   );
 
+  const resolvedKeysFromDescriptors = (params.assetDescriptors || []).map(
+    (d) => d.driveTypeFolderName || resolveDriveFileTypeFolder(d.kind, d.slotKey).key
+  );
+  const resolvedKeysFromExplicit = params.typeFolderKeys || [];
+  const resolvedKeysFromKinds = (params.kinds || []).map((k) => resolveDriveFileTypeFolder(k).key);
+
+  const combinedTypeKeys = [
+    ...resolvedKeysFromExplicit,
+    ...resolvedKeysFromDescriptors,
+    ...resolvedKeysFromKinds
+  ];
+
   const targetTypeKeys = Array.from(
     new Set(
-      (params.kinds && params.kinds.length > 0
-        ? params.kinds
-        : (['image', 'video', 'audio', 'subtitle'] as MediaAssetKind[])
-      ).map((k) => resolveDriveFileTypeFolder(k).key)
+      combinedTypeKeys.length > 0
+        ? combinedTypeKeys
+        : ([
+            '01_Hinh_Anh',
+            '02_Video_Canh_Quay',
+            '03_Am_Thanh',
+            '04_Phu_De_Va_Ban_Dung'
+          ] as DriveFileTypeFolderKey[])
     )
   );
 
@@ -2464,7 +3111,7 @@ async function findExistingSlotFilesInDriveFolder(params: {
     const q = `'${params.folderId}' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed = false`;
     const listUrl = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(
       q
-    )}&fields=files(id,name,description,parents,modifiedTime)&orderBy=modifiedTime desc&pageSize=30`;
+    )}&fields=files(id,name,description,appProperties,parents,modifiedTime)&orderBy=modifiedTime desc&pageSize=30`;
     const res = await fetchDriveWithAuth(listUrl, undefined, false, 12_000);
     if (!res.ok) return [];
     const data = (await res.json()) as {
@@ -2472,11 +3119,15 @@ async function findExistingSlotFilesInDriveFolder(params: {
         id?: string;
         name?: string;
         description?: string;
+        appProperties?: Record<string, string>;
         parents?: string[];
       }>;
     };
     const candidates = Array.isArray(data.files) ? data.files : [];
     const slotMarker = params.slotKey ? `Ô: ${params.slotKey}` : '';
+    const safeSlotPropValue = params.slotKey
+      ? clampDriveAppPropertyValue('csSlotKey', params.slotKey)
+      : '';
     const slotRegex = params.slotKey
       ? new RegExp(`Ô:\\s*${params.slotKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:\\s|$|·)`)
       : null;
@@ -2484,6 +3135,7 @@ async function findExistingSlotFilesInDriveFolder(params: {
     const matched = candidates.filter((f) => {
       if (!f?.id) return false;
       if (f.name && f.name === params.fileName) return true;
+      if (safeSlotPropValue && f.appProperties?.csSlotKey === safeSlotPropValue) return true;
       if (slotMarker && f.description && slotRegex && slotRegex.test(f.description)) return true;
       return false;
     });
@@ -2546,7 +3198,17 @@ export async function uploadBlobToGoogleDrive(params: {
   relativeFolderPath?: string;
 }> {
   const { blob, fileName, mimeType, description } = params;
-  const FOUR_MB = 4 * 1024 * 1024;
+  const safeMimeType = sanitizeDriveUploadMimeType(mimeType, blob?.type);
+  const MULTIPART_LIMIT_BYTES = 4.5 * 1024 * 1024;
+  const fileAppProperties: Record<string, string> = {
+    studioApp: 'ChannelStudio'
+  };
+  if (params.slotKey) {
+    fileAppProperties.csSlotKey = clampDriveAppPropertyValue('csSlotKey', params.slotKey);
+  }
+  if (params.channelId) {
+    fileAppProperties.csChannelId = clampDriveAppPropertyValue('csChannelId', params.channelId);
+  }
 
   let resolvedHierarchy: ResolvedDriveFolderHierarchy | null = null;
   let targetFolderId = params.folderId || '';
@@ -2566,7 +3228,10 @@ export async function uploadBlobToGoogleDrive(params: {
       date: params.date,
       day: params.day,
       topic: params.topic,
-      fileType: params.fileType || mimeType || fileName,
+      fileType: resolveDriveFileTypeFolder(
+        params.fileType || safeMimeType || fileName,
+        params.slotKey
+      ).key,
       contentStatus: params.contentStatus
     });
     targetFolderId = resolvedHierarchy.typeFolderId;
@@ -2617,13 +3282,15 @@ export async function uploadBlobToGoogleDrive(params: {
     const metadata = isOverwrite
       ? {
           name: fileName,
-          mimeType,
+          mimeType: safeMimeType,
+          appProperties: fileAppProperties,
           ...(description ? { description: description.slice(0, 1000) } : {})
         }
       : {
           name: fileName,
-          mimeType,
+          mimeType: safeMimeType,
           parents: [opts.activeFolderId],
+          appProperties: fileAppProperties,
           ...(description ? { description: description.slice(0, 1000) } : {})
         };
 
@@ -2642,14 +3309,14 @@ export async function uploadBlobToGoogleDrive(params: {
         )}`
       : 'https://www.googleapis.com/upload/drive/v3/files';
 
-    if (blob.size <= FOUR_MB) {
+    if (blob.size <= MULTIPART_LIMIT_BYTES) {
       const boundary = `-------channelstudio_${Date.now().toString(36)}`;
       const metaPart =
         `--${boundary}\r\n` +
         `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
         `${JSON.stringify(metadata)}\r\n` +
         `--${boundary}\r\n` +
-        `Content-Type: ${mimeType}\r\n\r\n`;
+        `Content-Type: ${safeMimeType}\r\n\r\n`;
       const closeDelimiter = `\r\n--${boundary}--`;
 
       const multipartBody = new Blob([metaPart, blob, closeDelimiter], {
@@ -2689,19 +3356,19 @@ export async function uploadBlobToGoogleDrive(params: {
         driveFileId: data.id || opts.existingFileId || '',
         name: data.name || fileName,
         sizeBytes: Number(data.size) || blob.size,
-        mimeType: data.mimeType || mimeType,
+        mimeType: data.mimeType || safeMimeType,
         trashed: Boolean(data.trashed)
       };
     }
 
-    // Resumable upload cho tệp > 4MB (hỗ trợ cả tạo mới POST và ghi đè trực tiếp PATCH)
+    // Resumable upload cho tệp > 4.5MB (hỗ trợ cả tạo mới POST và ghi đè trực tiếp PATCH)
     const initRes = await fetchDriveWithAuth(
       `${baseUploadEndpoint}?uploadType=resumable&fields=id,name,size,mimeType,trashed${parentMoveParams}`,
       {
         method,
         headers: {
           'Content-Type': 'application/json; charset=UTF-8',
-          'X-Upload-Content-Type': mimeType,
+          'X-Upload-Content-Type': safeMimeType,
           'X-Upload-Content-Length': String(blob.size)
         },
         body: JSON.stringify(metadata)
@@ -2729,7 +3396,7 @@ export async function uploadBlobToGoogleDrive(params: {
       {
         method: 'PUT',
         headers: {
-          'Content-Type': mimeType
+          'Content-Type': safeMimeType
         },
         body: blob
       },
@@ -2756,7 +3423,7 @@ export async function uploadBlobToGoogleDrive(params: {
       driveFileId: uploaded.id || opts.existingFileId || '',
       name: uploaded.name || fileName,
       sizeBytes: Number(uploaded.size) || blob.size,
-      mimeType: uploaded.mimeType || mimeType,
+      mimeType: uploaded.mimeType || safeMimeType,
       trashed: Boolean(uploaded.trashed)
     };
   };
@@ -2782,8 +3449,30 @@ export async function uploadBlobToGoogleDrive(params: {
       }
     } catch (err) {
       const status = (err as { status?: number })?.status;
-      // Chỉ fallback sang tạo tệp mới khi tệp cũ không còn tồn tại / không có quyền / sai parent; lỗi mạng/5xx sẽ ném ra bình thường
-      if (status !== 404 && status !== 403 && status !== 400) {
+      // Nếu PATCH có addParents/removeParents bị 400 (do previousParentFolderId cũ đã đổi trên Drive),
+      // thử ghi đè trực tiếp không kèm parentMoveParams trước khi fallback sang tạo tệp mới để tránh tạo bản trùng.
+      if (
+        status === 400 &&
+        effectiveReplaceParentFolderId &&
+        effectiveReplaceParentFolderId !== targetFolderId
+      ) {
+        try {
+          const retriedOverwrite = await sendUploadRequest({
+            mode: 'overwrite',
+            activeFolderId: targetFolderId,
+            existingFileId: effectiveReplaceFileId,
+            previousParentFolderId: null
+          });
+          if (!retriedOverwrite.trashed && retriedOverwrite.driveFileId) {
+            uploadedResult = retriedOverwrite;
+          }
+        } catch (retryErr) {
+          const retryStatus = (retryErr as { status?: number })?.status;
+          if (retryStatus !== 404 && retryStatus !== 403 && retryStatus !== 400) {
+            throw retryErr;
+          }
+        }
+      } else if (status !== 404 && status !== 403 && status !== 400) {
         throw err;
       }
     }
@@ -2807,7 +3496,10 @@ export async function uploadBlobToGoogleDrive(params: {
           date: params.date,
           day: params.day,
           topic: params.topic,
-          fileType: params.fileType || mimeType || fileName,
+          fileType: resolveDriveFileTypeFolder(
+            params.fileType || mimeType || fileName,
+            params.slotKey
+          ).key,
           contentStatus: params.contentStatus
         });
         targetFolderId = resolvedHierarchy.typeFolderId;
@@ -2934,4 +3626,313 @@ export async function moveDriveFileToTrash(
     throw new Error(`Không thể chuyển tệp trên Google Drive vào thùng rác (${res.status}): ${errText}`);
   }
   revokeDriveFileBlobCache(driveFileId);
+}
+
+/**
+ * Tải luồng nhị phân (`Blob`) từ Google Drive (`alt=media`) để khôi phục bộ nhớ cục bộ (IndexedDB)
+ * khi người dùng chuyển trình duyệt hoặc mất cache cục bộ.
+ */
+export async function downloadDriveFileBlob(driveFileId: string): Promise<Blob> {
+  const res = await fetchDriveWithAuth(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}?alt=media`
+  );
+  if (!res.ok) {
+    const err = new Error(
+      `Không thể tải tệp nhị phân từ Google Drive (${res.status}).`
+    ) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
+  }
+  return res.blob();
+}
+
+/**
+ * Di chuyển một tệp đã tồn tại trên Google Drive sang đúng thư mục chuẩn (`addParents` / `removeParents`)
+ * mà không cần tải lại dữ liệu nhị phân.
+ */
+export async function moveDriveFileToFolder(params: {
+  driveFileId: string;
+  targetFolderId: string;
+  previousParentFolderId?: string | null;
+  newFileName?: string;
+}): Promise<{ id: string; parents: string[]; name?: string }> {
+  const { driveFileId, targetFolderId, previousParentFolderId, newFileName } = params;
+  let removeParents = previousParentFolderId || '';
+  if (!removeParents) {
+    try {
+      const metaRes = await fetchDriveWithAuth(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}?fields=parents`,
+        undefined,
+        false,
+        10_000
+      );
+      if (metaRes.ok) {
+        const meta = (await metaRes.json()) as { parents?: string[] };
+        if (Array.isArray(meta.parents)) {
+          removeParents = meta.parents.filter((p) => p && p !== targetFolderId).join(',');
+        }
+      }
+    } catch {
+      // ignore lookup failure, still attach addParents
+    }
+  } else if (removeParents === targetFolderId) {
+    removeParents = '';
+  }
+
+  const queryParts = [
+    `addParents=${encodeURIComponent(targetFolderId)}`,
+    'fields=id,name,parents'
+  ];
+  if (removeParents) {
+    queryParts.push(`removeParents=${encodeURIComponent(removeParents)}`);
+  }
+
+  const patchRes = await fetchDriveWithAuth(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}?${queryParts.join('&')}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(newFileName ? { name: newFileName } : {})
+    },
+    true,
+    DRIVE_API_TIMEOUT_MS
+  );
+
+  if (!patchRes.ok) {
+    const errText = await patchRes.text();
+    throw new Error(`Không thể di chuyển tệp trên Google Drive (${patchRes.status}): ${errText}`);
+  }
+
+  const data = (await patchRes.json()) as { id?: string; name?: string; parents?: string[] };
+  return {
+    id: data.id || driveFileId,
+    name: data.name,
+    parents: Array.isArray(data.parents) ? data.parents : [targetFolderId]
+  };
+}
+
+export interface DriveDuplicateFolderGroup {
+  scope: 'date' | 'file_type';
+  parentFolderId: string;
+  parentFolderLabel: string;
+  normalizedKey: string;
+  canonicalFolderId: string;
+  canonicalFolderName: string;
+  duplicateFolders: Array<{
+    id: string;
+    name: string;
+    fileCount: number;
+  }>;
+}
+
+/**
+ * Rà soát cây thư mục của một kênh trên Google Drive để phát hiện thư mục Ngày (`YYYY-MM-DD`)
+ * hoặc 4 thư mục con (`01_Hinh_Anh`..`04_Phu_De_Va_Ban_Dung`) bị trùng lặp.
+ */
+export async function inspectChannelDriveDuplicateFolders(params: {
+  channelId: string;
+  channelName: string;
+}): Promise<{
+  checked: boolean;
+  channelFolderId: string | null;
+  duplicateGroups: DriveDuplicateFolderGroup[];
+}> {
+  if (!hasValidDriveToken()) {
+    return { checked: false, channelFolderId: null, duplicateGroups: [] };
+  }
+
+  const baseStruct = getDriveFolderStructure(params.channelId, undefined, {
+    channelName: params.channelName
+  });
+
+  const listSubfolders = async (
+    parentId: string
+  ): Promise<
+    Array<{
+      id: string;
+      name: string;
+      modifiedTime?: string;
+      appProperties?: Record<string, string>;
+    }>
+  > => {
+    const q = `mimeType = 'application/vnd.google-apps.folder' and trashed = false and '${parentId}' in parents`;
+    const res = await fetchDriveWithAuth(
+      `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(
+        q
+      )}&fields=files(id,name,modifiedTime,appProperties)&orderBy=createdTime asc&pageSize=60`,
+      undefined,
+      false,
+      10_000
+    );
+    if (!res.ok) return [];
+    const data = (await res.json()) as {
+      files?: Array<{
+        id?: string;
+        name?: string;
+        modifiedTime?: string;
+        appProperties?: Record<string, string>;
+      }>;
+    };
+    return (data.files || []).filter((f): f is { id: string; name: string; modifiedTime?: string; appProperties?: Record<string, string> } =>
+      Boolean(f?.id && f?.name)
+    );
+  };
+
+  const countDirectChildren = async (folderId: string): Promise<number> => {
+    const q = `'${folderId}' in parents and trashed = false`;
+    const res = await fetchDriveWithAuth(
+      `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id)&pageSize=50`,
+      undefined,
+      false,
+      8_000
+    );
+    if (!res.ok) return 0;
+    const data = (await res.json()) as { files?: Array<{ id?: string }> };
+    return Array.isArray(data.files) ? data.files.length : 0;
+  };
+
+  let rootId = getCachedDriveFolderId(ROOT_STUDIO_FOLDER_NAME, null);
+  if (!rootId) {
+    const rootSearchQ = `mimeType = 'application/vnd.google-apps.folder' and name = '${escapeDriveQueryName(
+      ROOT_STUDIO_FOLDER_NAME
+    )}' and trashed = false and 'root' in parents`;
+    const rootRes = await fetchDriveWithAuth(
+      `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(rootSearchQ)}&fields=files(id)&pageSize=1`,
+      undefined,
+      false,
+      10_000
+    );
+    if (rootRes.ok) {
+      const rootData = (await rootRes.json()) as { files?: Array<{ id?: string }> };
+      rootId = rootData.files?.[0]?.id || null;
+    }
+  }
+  if (!rootId) {
+    return { checked: true, channelFolderId: null, duplicateGroups: [] };
+  }
+
+  let channelFolderId = getCachedDriveFolderId(baseStruct.channelFolderName, rootId);
+  if (!channelFolderId) {
+    const chFolders = await listSubfolders(rootId);
+    const matchedCh = chFolders.find(
+      (f) =>
+        f.name === baseStruct.channelFolderName ||
+        f.appProperties?.channelId === params.channelId
+    );
+    channelFolderId = matchedCh?.id || null;
+  }
+  if (!channelFolderId) {
+    return { checked: true, channelFolderId: null, duplicateGroups: [] };
+  }
+
+  const duplicateGroups: DriveDuplicateFolderGroup[] = [];
+  const dateFolders = await listSubfolders(channelFolderId);
+
+  // 1. Kiểm tra trùng lặp thư mục Ngày (YYYY-MM-DD)
+  const dateBuckets = new Map<string, typeof dateFolders>();
+  for (const df of dateFolders) {
+    const normDateKey =
+      df.appProperties?.dateFolder ||
+      df.appProperties?.dateFolderName ||
+      stripDriveMetadataPrefixes(df.name);
+    const arr = dateBuckets.get(normDateKey) || [];
+    arr.push(df);
+    dateBuckets.set(normDateKey, arr);
+  }
+
+  for (const [normKey, bucket] of dateBuckets.entries()) {
+    if (bucket.length > 1) {
+      const canonical = bucket[0];
+      const dups = await Promise.all(
+        bucket.slice(1).map(async (d) => ({
+          id: d.id,
+          name: d.name,
+          fileCount: await countDirectChildren(d.id)
+        }))
+      );
+      duplicateGroups.push({
+        scope: 'date',
+        parentFolderId: channelFolderId,
+        parentFolderLabel: baseStruct.channelFolderName,
+        normalizedKey: normKey,
+        canonicalFolderId: canonical.id,
+        canonicalFolderName: canonical.name,
+        duplicateFolders: dups
+      });
+    }
+
+    // 2. Kiểm tra trùng lặp 4 thư mục con (01_Hinh_Anh .. 04_Phu_De_Va_Ban_Dung) trong từng thư mục Ngày
+    const canonicalDateFolder = bucket[0];
+    const typeFolders = await listSubfolders(canonicalDateFolder.id);
+    const typeBuckets = new Map<string, typeof typeFolders>();
+    for (const tf of typeFolders) {
+      const normTypeKey =
+        tf.appProperties?.fileTypeKey || stripDriveMetadataPrefixes(tf.name);
+      const arr = typeBuckets.get(normTypeKey) || [];
+      arr.push(tf);
+      typeBuckets.set(normTypeKey, arr);
+    }
+
+    for (const [typeKey, tBucket] of typeBuckets.entries()) {
+      if (tBucket.length > 1) {
+        const canonicalType = tBucket[0];
+        const dups = await Promise.all(
+          tBucket.slice(1).map(async (d) => ({
+            id: d.id,
+            name: d.name,
+            fileCount: await countDirectChildren(d.id)
+          }))
+        );
+        duplicateGroups.push({
+          scope: 'file_type',
+          parentFolderId: canonicalDateFolder.id,
+          parentFolderLabel: `${baseStruct.channelFolderName} / ${canonicalDateFolder.name}`,
+          normalizedKey: typeKey,
+          canonicalFolderId: canonicalType.id,
+          canonicalFolderName: canonicalType.name,
+          duplicateFolders: dups
+        });
+      }
+    }
+  }
+
+  return { checked: true, channelFolderId, duplicateGroups };
+}
+
+/**
+ * Hợp nhất các tệp từ thư mục trùng lặp vào thư mục chuẩn duy nhất rồi chuyển thư mục dư vào thùng rác.
+ * CHỈ gọi sau khi người dùng xác nhận rõ ràng trong hộp thoại xác nhận.
+ */
+export async function mergeAndTrashDuplicateDriveFolderGroup(
+  group: DriveDuplicateFolderGroup
+): Promise<{ movedFilesCount: number; trashedFoldersCount: number }> {
+  let movedFilesCount = 0;
+  let trashedFoldersCount = 0;
+
+  for (const dup of group.duplicateFolders) {
+    const q = `'${dup.id}' in parents and trashed = false`;
+    const listRes = await fetchDriveWithAuth(
+      `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,name)&pageSize=100`,
+      undefined,
+      true,
+      12_000
+    );
+    if (listRes.ok) {
+      const data = (await listRes.json()) as { files?: Array<{ id?: string; name?: string }> };
+      for (const child of data.files || []) {
+        if (!child?.id) continue;
+        await moveDriveFileToFolder({
+          driveFileId: child.id,
+          targetFolderId: group.canonicalFolderId,
+          previousParentFolderId: dup.id
+        });
+        movedFilesCount += 1;
+      }
+    }
+    await moveDriveFileToTrash(dup.id, { retryOn401: true });
+    invalidateCachedFolderId(dup.id);
+    trashedFoldersCount += 1;
+  }
+
+  return { movedFilesCount, trashedFoldersCount };
 }

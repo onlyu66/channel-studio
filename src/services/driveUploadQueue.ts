@@ -2,6 +2,7 @@ import { DriveFileTypeFolderKey, DriveMediaAsset } from '../types/domain';
 import {
   DRIVE_FILE_TYPE_FOLDERS,
   DriveContentStatusPrefix,
+  DriveDuplicateFolderGroup,
   DriveFileTypeFolderMeta,
   DriveRemoteFolderState,
   DriveSubfolderMetadata,
@@ -9,14 +10,19 @@ import {
   buildDriveAssetHierarchyPreview,
   buildStandardizedDriveFileName,
   clearVerifiedSessionFolderIds,
+  discoverExistingRemoteDriveFileForAsset,
+  downloadDriveFileBlob,
   ensureChannelItemDriveFolderHierarchy,
   formatDriveDateFolderName,
   formatDriveSubfolderWithStatusPrefix,
   getCachedDriveFolderId,
   getDriveFolderStructure,
   hasValidDriveToken,
+  inspectChannelDriveDuplicateFolders,
   invalidateCachedFolderId,
   loadDriveFileAsBlobUrl,
+  mergeAndTrashDuplicateDriveFolderGroup,
+  moveDriveFileToFolder,
   moveDriveFileToTrash,
   prewarmChannelDayDriveFolders,
   registerChannelDriveName,
@@ -25,12 +31,25 @@ import {
   resolveDriveContentStatusMeta,
   resolveDriveFileTypeFolder,
   resolveRegisteredChannelDriveName,
+  resolveRemoteDriveFolderTypeKey,
   revokeDriveFileBlobCache,
   uploadBlobToGoogleDrive,
   verifyDriveFileExistsOnDrive,
   verifyDriveFolderStillAliveRemote
 } from './googleDriveService';
-import { deleteOutputDriveMediaAssetDoc, saveOutputDriveMediaAsset } from '../firebase';
+import {
+  auth,
+  deleteOutputDriveMediaAssetDoc,
+  loadOutputDriveMediaAssets,
+  saveOutputDriveMediaAsset
+} from '../firebase';
+import {
+  ChannelDriveSyncAuditReport,
+  DriveAssetAuditRow,
+  classifyDriveAssetAuditRow,
+  extractDayNumberFromFileName,
+  summarizeDriveSyncAuditRows
+} from '../utils/driveSyncAuditHelper';
 
 export const MEDIA_ASSETS_META_STORAGE_KEY = 'channel_studio_media_assets_meta_v1';
 export const MEDIA_SMALL_BLOBS_STORAGE_KEY = 'channel_studio_media_small_blobs_v1';
@@ -79,14 +98,16 @@ function withTimeout<T>(promise: Promise<T>, ms: number, timeoutMessage: string)
 }
 
 async function persistAssetMetaToFirestoreSafe(asset: DriveMediaAsset): Promise<void> {
-  if (!asset.ownerId || asset.ownerId === 'local') return;
+  const effectiveUid = auth.currentUser?.uid || asset.ownerId;
+  if (!auth.currentUser || !effectiveUid || effectiveUid === 'local') return;
   try {
     await withTimeout(
       saveOutputDriveMediaAsset({
-        uid: asset.ownerId,
+        uid: effectiveUid,
         channelId: asset.channelId,
         outputId: asset.outputId,
-        asset
+        asset: { ...asset, ownerId: effectiveUid },
+        silent: true
       }),
       FIRESTORE_META_SAVE_TIMEOUT_MS,
       'Lưu siêu dữ liệu Firestore quá thời gian chờ.'
@@ -139,6 +160,7 @@ const localPreviewUrls = new Map<string, string>();
 const localPreviewBlobs = new Map<string, Blob>();
 const itemAssetsStore = new Map<string, DriveMediaAsset[]>();
 const queueContextStore = new Map<string, PersistedQueueContext>();
+const calendarItemContextRegistry = new Map<string, PersistedQueueContext>();
 const deletedSlotTombstones = new Map<string, number>();
 const deletedAssetIdTombstones = new Set<string>();
 const pendingReplaceDriveBySlot = new Map<string, PersistedPendingReplaceEntry>();
@@ -155,6 +177,102 @@ let hasRegisteredStorageListener = false;
 
 function getItemStoreKey(channelId: string, itemId: string): string {
   return `${channelId}::${itemId}`;
+}
+
+/**
+ * Đăng ký ngữ cảnh lịch sản xuất (`day`, `topic`, `date`, `contentStatus`) cho toàn bộ mục lịch của kênh
+ * để cơ chế đối soát 2 chiều & kiểm toán Drive luôn tính đúng tên tệp chuẩn (`D01_<slotKey>`) kể cả sau khi F5 tải lại trang.
+ */
+export function registerChannelCalendarItemsContext(
+  channelId: string,
+  channelName: string,
+  items?: Array<{
+    id: string;
+    day: number;
+    topic: string;
+    status?: string | null;
+    publishedAt?: string | null;
+    createdAt?: string | null;
+  }>
+): void {
+  if (!channelId || !Array.isArray(items) || items.length === 0) return;
+  if (channelName) {
+    registerChannelDriveName(channelId, channelName);
+  }
+  for (const item of items) {
+    if (!item?.id) continue;
+    calendarItemContextRegistry.set(getItemStoreKey(channelId, item.id), {
+      channelName: channelName || resolveRegisteredChannelDriveName(channelId),
+      day: Number(item.day) || 1,
+      topic: item.topic || '',
+      date: formatDriveDateFolderName(item.publishedAt || item.createdAt),
+      contentStatus: item.status ?? null
+    });
+  }
+}
+
+function resolveAssetCalendarContext(
+  asset: DriveMediaAsset,
+  override?: {
+    channelName?: string;
+    day?: number;
+    topic?: string;
+    date?: Date | string | number | null;
+    contentStatus?: string | null;
+  }
+): {
+  channelName: string;
+  day: number;
+  topic: string;
+  date: string;
+  contentStatus: string | null;
+} {
+  const slotStoreKey = getSlotPreviewKey(asset.channelId, asset.itemId, asset.slotKey);
+  const savedSlotCtx = queueContextStore.get(slotStoreKey);
+  const queuedEntry = uploadQueue.get(asset.id);
+  const registeredItemCtx = calendarItemContextRegistry.get(
+    getItemStoreKey(asset.channelId, asset.itemId)
+  );
+  const extractedDay =
+    extractDayNumberFromFileName(asset.driveFileName) ||
+    extractDayNumberFromFileName(asset.fileName) ||
+    1;
+
+  const channelName = resolveRegisteredChannelDriveName(
+    asset.channelId,
+    override?.channelName ||
+      queuedEntry?.channelName ||
+      savedSlotCtx?.channelName ||
+      registeredItemCtx?.channelName
+  );
+  const day =
+    (typeof override?.day === 'number' && override.day > 0 ? override.day : 0) ||
+    queuedEntry?.day ||
+    savedSlotCtx?.day ||
+    registeredItemCtx?.day ||
+    extractedDay;
+  const topic =
+    override?.topic ||
+    queuedEntry?.topic ||
+    savedSlotCtx?.topic ||
+    registeredItemCtx?.topic ||
+    asset.fileName;
+  const date = formatDriveDateFolderName(
+    override?.date ||
+      queuedEntry?.date ||
+      savedSlotCtx?.date ||
+      registeredItemCtx?.date ||
+      asset.createdAt
+  );
+  const contentStatus =
+    override?.contentStatus !== undefined
+      ? override.contentStatus
+      : queuedEntry?.contentStatus ??
+        savedSlotCtx?.contentStatus ??
+        registeredItemCtx?.contentStatus ??
+        null;
+
+  return { channelName, day, topic, date, contentStatus };
 }
 
 function getSlotPreviewKey(channelId: string, itemId: string, slotKey: string): string {
@@ -653,7 +771,9 @@ export function getAllChannelMediaAssets(channelId: string): DriveMediaAsset[] {
       result.push(...list);
     }
   }
-  return result.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  return result.sort((a, b) =>
+    String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || ''))
+  );
 }
 
 export function subscribeChannelMediaAssets(
@@ -841,15 +961,71 @@ export function mergeLoadedItemMediaAssets(
     }
     bySlot.set(a.slotKey, a);
   }
-  // Ưu tiên tài sản đã lưu cục bộ nếu mới hơn hoặc đang có sẵn luồng phát
+  // Ưu tiên tài sản đã lưu cục bộ nếu mới hơn hoặc vừa phát hiện xóa trên Drive;
+  // nhưng nếu bản từ Firestore (`prev`) đã `synced` (có `driveFileId`) còn bản cục bộ (`cur`) đang `local_only`/`failed`
+  // mà KHÔNG phải do phát hiện xóa trên Drive mới hơn, phải giữ nguyên trạng thái `synced` từ Firestore và gắn kèm URL xem trước cục bộ.
   for (const cur of existing) {
     const prev = bySlot.get(cur.slotKey);
-    if (!prev || cur.updatedAt >= prev.updatedAt || localPreviewUrls.has(cur.id)) {
+    if (!prev) {
+      bySlot.set(cur.slotKey, cur);
+      continue;
+    }
+
+    const wasDowngradedAfterDriveDelete =
+      cur.driveSyncStatus !== 'synced' &&
+      !cur.driveFileId &&
+      Boolean(cur.driveError && cur.driveError.includes('đã bị xóa'));
+
+    const prevIsSynced = prev.driveSyncStatus === 'synced' && Boolean(prev.driveFileId);
+    const curIsSynced = cur.driveSyncStatus === 'synced' && Boolean(cur.driveFileId);
+
+    if (prevIsSynced && !curIsSynced) {
+      const explicitDeleteNewer =
+        wasDowngradedAfterDriveDelete && cur.updatedAt >= prev.updatedAt;
+      const replacedWithNewerLocalAsset =
+        !wasDowngradedAfterDriveDelete &&
+        cur.id !== prev.id &&
+        cur.updatedAt > prev.updatedAt;
+
+      if (explicitDeleteNewer || replacedWithNewerLocalAsset) {
+        bySlot.set(cur.slotKey, cur);
+      } else {
+        const curPreview = localPreviewUrls.get(cur.id);
+        if (curPreview) {
+          localPreviewUrls.set(prev.id, curPreview);
+          localPreviewUrls.set(getSlotPreviewKey(prev.channelId, prev.itemId, prev.slotKey), curPreview);
+        }
+        const curBlob = localPreviewBlobs.get(cur.id);
+        if (curBlob && !localPreviewBlobs.has(prev.id)) {
+          localPreviewBlobs.set(prev.id, curBlob);
+        }
+        uploadQueue.delete(cur.id);
+        uploadQueue.delete(prev.id);
+        bySlot.set(cur.slotKey, {
+          ...cur,
+          ...prev,
+          driveSyncStatus: 'synced',
+          driveError: null
+        });
+      }
+      continue;
+    }
+
+    if (
+      curIsSynced && !prevIsSynced
+        ? !(
+            prev.driveSyncStatus !== 'synced' &&
+            !prev.driveFileId &&
+            Boolean(prev.driveError && prev.driveError.includes('đã bị xóa')) &&
+            prev.updatedAt > cur.updatedAt
+          )
+        : cur.updatedAt >= prev.updatedAt || localPreviewUrls.has(cur.id)
+    ) {
       bySlot.set(cur.slotKey, cur);
     }
   }
   const merged = Array.from(bySlot.values()).sort((a, b) =>
-    b.updatedAt.localeCompare(a.updatedAt)
+    String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || ''))
   );
   itemAssetsStore.set(key, merged);
   persistMetaToStorage();
@@ -1448,7 +1624,7 @@ export function buildChannelItemDriveSyncSummary(params: {
 
   const folders: DriveTypeFolderGroupSummary[] = DRIVE_FILE_TYPE_FOLDERS.map((meta) => {
     const matching = enrichedAssets.filter(
-      (a) => (a.driveTypeFolderName || resolveDriveFileTypeFolder(a.kind).key) === meta.key
+      (a) => (a.driveTypeFolderName || resolveDriveFileTypeFolder(a.kind, a.slotKey).key) === meta.key
     );
     const folderId = matching.find((a) => a.driveFolderId)?.driveFolderId || null;
     const syncedCount = matching.filter((a) => a.driveSyncStatus === 'synced').length;
@@ -1780,7 +1956,9 @@ export function buildChannelDriveStructureOverview(params: {
   const typeFolders: ChannelDriveTypeFolderOverviewEntry[] = DRIVE_FILE_TYPE_FOLDERS.map(
     (meta) => {
       const matching = allChannelAssets.filter(
-        (a) => (a.driveTypeFolderName || resolveDriveFileTypeFolder(a.kind).key) === meta.key
+        (a) =>
+          (a.driveTypeFolderName || resolveDriveFileTypeFolder(a.kind, a.slotKey).key) ===
+          meta.key
       );
       const syncedCount = matching.filter((a) => a.driveSyncStatus === 'synced').length;
       const failedCount = matching.filter((a) => a.driveSyncStatus === 'failed').length;
@@ -2154,26 +2332,15 @@ async function resolveOrRecoverQueueEntry(
       }
       if (!blob) return null;
 
-      const slotStoreKey = getSlotPreviewKey(
-        foundAsset.channelId,
-        foundAsset.itemId,
-        foundAsset.slotKey
-      );
-      const savedCtx = queueContextStore.get(slotStoreKey);
-      const resolvedDate = formatDriveDateFolderName(
-        fallbackContext?.date || savedCtx?.date || foundAsset.createdAt
-      );
+      const resolvedCtx = resolveAssetCalendarContext(foundAsset, fallbackContext);
       const entry: QueuedDriveUploadItem = {
         asset: foundAsset,
         blob,
-        channelName: resolveRegisteredChannelDriveName(
-          foundAsset.channelId,
-          fallbackContext?.channelName || savedCtx?.channelName
-        ),
-        day: fallbackContext?.day || savedCtx?.day || 1,
-        topic: fallbackContext?.topic || savedCtx?.topic || foundAsset.fileName,
-        date: resolvedDate,
-        contentStatus: fallbackContext?.contentStatus ?? savedCtx?.contentStatus ?? null,
+        channelName: resolvedCtx.channelName,
+        day: resolvedCtx.day,
+        topic: resolvedCtx.topic,
+        date: resolvedCtx.date,
+        contentStatus: resolvedCtx.contentStatus,
         retries: 0
       };
       uploadQueue.set(assetId, entry);
@@ -2764,7 +2931,7 @@ export async function runSimulatedDriveUploadProgress(params: {
           slotKey: a.slotKey,
           fileName: a.fileName,
           driveFileName: a.driveFileName || a.fileName,
-          folderPath: a.driveTypeFolderName || resolveDriveFileTypeFolder(a.kind).key,
+          folderPath: a.driveTypeFolderName || resolveDriveFileTypeFolder(a.kind, a.slotKey).key,
           kind: a.kind,
           sizeBytes: Math.max(48 * 1024, a.sizeBytes || 128 * 1024)
         }))
@@ -2954,7 +3121,10 @@ export function buildSimulatedPreviewAssetsFromProgressSnapshot(
     productionModeAtCreation: 'manual_all',
     fileName: item.fileName,
     driveFileName: item.driveFileName,
-    driveTypeFolderName: resolveDriveFileTypeFolder(item.targetFolderPath || item.kind).key,
+    driveTypeFolderName: resolveDriveFileTypeFolder(
+      item.targetFolderPath || item.kind,
+      item.slotKey
+    ).key,
     mimeType:
       item.kind === 'image'
         ? 'image/png'
@@ -2993,6 +3163,29 @@ export async function flushSingleDriveUpload(
 ): Promise<DriveMediaAsset> {
   const entry = await resolveOrRecoverQueueEntry(assetId, fallbackContext);
   if (!entry) {
+    // Nếu trình duyệt không còn giữ Blob cục bộ nhưng tệp thực tế đã tồn tại sẵn trên Google Drive,
+    // tự động đối soát & khôi phục trạng thái `synced` thay vì báo lỗi giả.
+    ensureMetaLoadedFromStorage();
+    let existingAsset: DriveMediaAsset | undefined;
+    for (const list of itemAssetsStore.values()) {
+      existingAsset = list.find((a) => a.id === assetId);
+      if (existingAsset) break;
+    }
+    if (existingAsset && hasValidDriveToken()) {
+      await reconcileChannelDriveAssets({
+        channelId: existingAsset.channelId,
+        itemId: existingAsset.itemId,
+        force: true,
+        contextHint: fallbackContext
+      });
+      const refreshed = getItemMediaAssets(
+        existingAsset.channelId,
+        existingAsset.itemId
+      ).find((a) => a.id === assetId || a.slotKey === existingAsset!.slotKey);
+      if (refreshed && refreshed.driveSyncStatus === 'synced' && refreshed.driveFileId) {
+        return refreshed;
+      }
+    }
     throw new Error('Không tìm thấy tệp trong hàng đợi hoặc bộ nhớ đệm trình duyệt để tải lên Google Drive.');
   }
 
@@ -3193,7 +3386,9 @@ export async function flushSingleDriveUpload(
       date: resolvedDate,
       day: entry.day,
       topic: entry.topic,
-      kindOrSubfolder: uploadingAsset.kind,
+      kindOrSubfolder:
+        uploadingAsset.driveTypeFolderName ||
+        resolveDriveFileTypeFolder(uploadingAsset.kind, uploadingAsset.slotKey).key,
       contentStatus: resolvedContentStatus
     });
 
@@ -3215,7 +3410,7 @@ export async function flushSingleDriveUpload(
       date: resolvedDate,
       day: entry.day,
       topic: entry.topic,
-      fileType: uploadingAsset.kind,
+      fileType: hierarchy.typeFolderKey,
       contentStatus: resolvedContentStatus,
       description: `Channel Studio · Cấu trúc: ${hierarchy.structurePath} · Ô: ${uploadingAsset.slotKey} · Tên gốc: ${uploadingAsset.fileName}`,
       slotKey: uploadingAsset.slotKey,
@@ -3285,11 +3480,12 @@ export interface DriveReconciliationResult {
   checkedCount: number;
   deletedCount: number;
   stillSyncedCount: number;
+  restoredCount?: number;
   invalidatedFoldersCount: number;
   skippedReason?: 'no_token' | 'cooldown' | 'nothing_to_check';
 }
 
-const DRIVE_RECONCILE_COOLDOWN_MS = 12_000;
+const DRIVE_RECONCILE_COOLDOWN_MS = 4_000;
 
 async function downgradeMissingDriveAssets(missingAssets: DriveMediaAsset[]): Promise<number> {
   if (missingAssets.length === 0) return 0;
@@ -3390,17 +3586,100 @@ async function downgradeMissingDriveAssets(missingAssets: DriveMediaAsset[]): Pr
   return downgradedCount;
 }
 
+async function upgradeDiscoveredDriveAssets(
+  discoveredList: Array<{
+    asset: DriveMediaAsset;
+    driveFileId: string;
+    name?: string;
+    sizeBytes?: number;
+    folderId?: string | null;
+    driveRelativePath?: string;
+    driveTypeFolderName?: DriveFileTypeFolderKey;
+  }>
+): Promise<number> {
+  if (discoveredList.length === 0) return 0;
+  ensureMetaLoadedFromStorage();
+
+  const touchedItemKeys = new Set<string>();
+  const firestoreUpdates: Promise<void>[] = [];
+  let upgradedCount = 0;
+
+  for (const item of discoveredList) {
+    const { asset, driveFileId } = item;
+    if (!driveFileId) continue;
+
+    const effectiveFolderId = item.folderId || asset.driveFolderId || null;
+    const effectiveFileName = item.name || asset.driveFileName || asset.fileName;
+    const nextAsset: DriveMediaAsset = {
+      ...asset,
+      driveFileId,
+      driveFileName: effectiveFileName,
+      driveTypeFolderName:
+        item.driveTypeFolderName ||
+        asset.driveTypeFolderName ||
+        resolveDriveFileTypeFolder(asset.kind, asset.slotKey).key,
+      driveRelativePath: item.driveRelativePath || asset.driveRelativePath,
+      driveFolderId: effectiveFolderId,
+      driveFolderWebViewLink: effectiveFolderId
+        ? `https://drive.google.com/drive/folders/${effectiveFolderId}`
+        : asset.driveFolderWebViewLink || null,
+      driveWebViewLink: `https://drive.google.com/file/d/${driveFileId}/view`,
+      driveSyncStatus: 'synced',
+      driveError: null,
+      sizeBytes: item.sizeBytes || asset.sizeBytes,
+      updatedAt: new Date().toISOString()
+    };
+
+    const itemKey = getItemStoreKey(asset.channelId, asset.itemId);
+    const existingList = itemAssetsStore.get(itemKey) || [];
+    const updatedList = existingList.some((a) => a.id === asset.id)
+      ? existingList.map((a) => (a.id === asset.id ? nextAsset : a))
+      : [nextAsset, ...existingList];
+    itemAssetsStore.set(itemKey, updatedList);
+    touchedItemKeys.add(itemKey);
+    uploadQueue.delete(asset.id);
+    upgradedCount += 1;
+
+    firestoreUpdates.push(persistAssetMetaToFirestoreSafe(nextAsset));
+  }
+
+  if (upgradedCount > 0) {
+    persistMetaToStorage();
+    for (const itemKey of touchedItemKeys) {
+      const sepIdx = itemKey.indexOf('::');
+      if (sepIdx > 0) {
+        const cId = itemKey.slice(0, sepIdx);
+        const iId = itemKey.slice(sepIdx + 2);
+        notifyItemSubscribers(cId, iId);
+      }
+    }
+    notifySubscribers();
+    if (!currentUploadProgressSnapshot.isActive) {
+      resetDriveUploadProgressForTest();
+    }
+    await Promise.allSettled(firestoreUpdates);
+  }
+
+  return upgradedCount;
+}
+
 /**
- * Đối soát danh sách tệp đang báo `synced` với Google Drive thực tế.
- * Nếu người dùng đã xóa tệp hoặc xóa thư mục gốc/kênh/ngày trực tiếp trên Google Drive,
- * tự động hủy cache thư mục cũ và chuyển trạng thái tệp trong app về `local_only` (giữ nguyên blob trong IndexedDB)
- * để người dùng thấy đúng trạng thái chưa đồng bộ và có thể tải lại ngay.
+ * Đối soát hai chiều danh sách tệp trong ứng dụng với Google Drive thực tế:
+ * 1. Nếu tệp đang báo `synced` nhưng đã bị xóa (hoặc thư mục cha bị xóa) trên Google Drive -> hạ về `local_only` để tải lại.
+ * 2. Nếu tệp đang báo `local_only` / `queued` / `failed` nhưng thực tế đã có sẵn bản sống (`trashed = false`) trên Google Drive -> tự động khôi phục về `synced` (Đã đồng bộ).
  */
 export async function reconcileChannelDriveAssets(params: {
   channelId: string;
   itemId?: string | null;
   force?: boolean;
   promptConsent?: boolean;
+  contextHint?: {
+    channelName?: string;
+    day?: number;
+    topic?: string;
+    date?: Date | string | number | null;
+    contentStatus?: string | null;
+  };
 }): Promise<DriveReconciliationResult> {
   ensureMetaLoadedFromStorage();
   const scopeKey = `${params.channelId || '*'}::${params.itemId || '*'}`;
@@ -3416,6 +3695,7 @@ export async function reconcileChannelDriveAssets(params: {
       checkedCount: 0,
       deletedCount: 0,
       stillSyncedCount: 0,
+      restoredCount: 0,
       invalidatedFoldersCount: 0,
       skippedReason: 'cooldown'
     };
@@ -3429,6 +3709,7 @@ export async function reconcileChannelDriveAssets(params: {
         checkedCount: 0,
         deletedCount: 0,
         stillSyncedCount: 0,
+        restoredCount: 0,
         invalidatedFoldersCount: 0,
         skippedReason: 'no_token'
       };
@@ -3446,12 +3727,16 @@ export async function reconcileChannelDriveAssets(params: {
     const syncedAssets = channelAssets.filter(
       (a) => a.driveSyncStatus === 'synced' && Boolean(a.driveFileId)
     );
+    const unsyncedAssets = channelAssets.filter(
+      (a) => a.driveSyncStatus !== 'synced' || !a.driveFileId
+    );
 
     const checkedFolderStates = new Map<string, DriveRemoteFolderState>();
     let invalidatedFoldersCount = 0;
 
     // Kiểm tra thêm thư mục gốc `Channel Studio Assets` nếu đã có trong cache
     const cachedRootId = getCachedDriveFolderId(ROOT_STUDIO_FOLDER_NAME, null);
+    let activeRootIdForFallback: string | null = cachedRootId;
     if (cachedRootId && (params.force || syncedAssets.length > 0)) {
       const rootState = await verifyDriveFolderStillAliveRemote(cachedRootId, {
         retryOn401: Boolean(params.promptConsent),
@@ -3461,14 +3746,16 @@ export async function reconcileChannelDriveAssets(params: {
       if (rootState === 'deleted') {
         invalidatedFoldersCount += 1;
         clearVerifiedSessionFolderIds();
+        activeRootIdForFallback = null;
       }
     }
 
-    if (syncedAssets.length === 0) {
+    if (syncedAssets.length === 0 && unsyncedAssets.length === 0) {
       return {
         checkedCount: 0,
         deletedCount: 0,
         stillSyncedCount: 0,
+        restoredCount: 0,
         invalidatedFoldersCount,
         skippedReason: invalidatedFoldersCount > 0 ? undefined : 'nothing_to_check'
       };
@@ -3486,7 +3773,7 @@ export async function reconcileChannelDriveAssets(params: {
             asset.driveFolderId,
             asset.driveDayFolderId,
             asset.driveChannelFolderId,
-            cachedRootId
+            activeRootIdForFallback
           ];
           const verification = await verifyDriveFileExistsOnDrive(asset.driveFileId!, {
             folderIdsToVerify,
@@ -3513,10 +3800,109 @@ export async function reconcileChannelDriveAssets(params: {
     const deletedCount =
       deletedAssets.length > 0 ? await downgradeMissingDriveAssets(deletedAssets) : 0;
 
+    // Bước 2: Đối soát chiều ngược lại cho các tệp đang ở trạng thái `local_only` / `queued` / `failed`
+    // xem tệp thực tế đã tồn tại sẵn trên Google Drive hay chưa.
+    const discoveredToUpgrade: Array<{
+      asset: DriveMediaAsset;
+      driveFileId: string;
+      name?: string;
+      sizeBytes?: number;
+      folderId?: string | null;
+      driveRelativePath?: string;
+      driveTypeFolderName?: DriveFileTypeFolderKey;
+    }> = [];
+
+    for (let i = 0; i < unsyncedAssets.length; i += BATCH_SIZE) {
+      const chunk = unsyncedAssets.slice(i, i + BATCH_SIZE);
+      const discoveryResults = await Promise.all(
+        chunk.map(async (asset) => {
+          if (asset.driveFileId && !asset.driveFileId.startsWith('sim_drive_')) {
+            const verifyExistingId = await verifyDriveFileExistsOnDrive(asset.driveFileId, {
+              folderIdsToVerify: [
+                asset.driveFolderId,
+                asset.driveDayFolderId,
+                asset.driveChannelFolderId
+              ],
+              retryOn401: Boolean(params.promptConsent),
+              promptConsent: Boolean(params.promptConsent),
+              checkedFolderStates
+            });
+            if (verifyExistingId.exists && !verifyExistingId.uncertain) {
+              return {
+                asset,
+                driveFileId: asset.driveFileId,
+                name: verifyExistingId.fileMeta?.name || asset.driveFileName || asset.fileName,
+                sizeBytes: verifyExistingId.fileMeta?.sizeBytes || asset.sizeBytes,
+                folderId: verifyExistingId.fileMeta?.parentFolderId || asset.driveFolderId || null
+              };
+            }
+          }
+
+          const resolvedCtx = resolveAssetCalendarContext(asset, params.contextHint);
+          const computedPreview = buildDriveAssetHierarchyPreview({
+            channelId: asset.channelId,
+            channelName: resolvedCtx.channelName,
+            date: resolvedCtx.date,
+            day: resolvedCtx.day,
+            topic: resolvedCtx.topic,
+            kind: asset.kind,
+            slotKey: asset.slotKey,
+            originalFileName: asset.fileName,
+            contentStatus: resolvedCtx.contentStatus
+          });
+
+          const candidateFileNames = [
+            asset.driveFileName,
+            computedPreview?.driveFileName,
+            asset.fileName
+          ];
+
+          const discovered = await discoverExistingRemoteDriveFileForAsset({
+            candidateFileNames,
+            slotKey: asset.slotKey,
+            originalFileName: asset.fileName,
+            structureHint: computedPreview?.structurePath || null,
+            preferredFolderId: asset.driveFolderId || null,
+            retryOn401: Boolean(params.promptConsent),
+            promptConsent: Boolean(params.promptConsent),
+            checkedFolderStates
+          });
+
+          if (!discovered) return null;
+
+          return {
+            asset,
+            driveFileId: discovered.driveFileId,
+            name: discovered.name,
+            sizeBytes: discovered.sizeBytes,
+            folderId: discovered.folderId,
+            driveRelativePath:
+              computedPreview && discovered.name
+                ? `${computedPreview.relativeFolderPath} / ${discovered.name}`
+                : asset.driveRelativePath,
+            driveTypeFolderName:
+              computedPreview?.typeFolderKey || asset.driveTypeFolderName
+          };
+        })
+      );
+
+      for (const found of discoveryResults) {
+        if (found) {
+          discoveredToUpgrade.push(found);
+        }
+      }
+    }
+
+    const restoredCount =
+      discoveredToUpgrade.length > 0
+        ? await upgradeDiscoveredDriveAssets(discoveredToUpgrade)
+        : 0;
+
     return {
-      checkedCount: syncedAssets.length,
+      checkedCount: syncedAssets.length + unsyncedAssets.length,
       deletedCount,
-      stillSyncedCount,
+      stillSyncedCount: stillSyncedCount + restoredCount,
+      restoredCount,
       invalidatedFoldersCount
     };
   })().finally(() => {
@@ -3531,7 +3917,7 @@ export async function reconcileChannelDriveAssets(params: {
 
 /**
  * Đồng bộ toàn bộ tài sản Media của một mục lịch `(channelId, itemId)` lên cây thư mục chuẩn `Tên_Dự_Án_Kênh / YYYY-MM-DD / Loại_Tệp`:
- * - Trước khi đồng bộ, đối soát lại các tệp đang báo `synced` xem còn tồn tại trên Drive hay không (phát hiện nếu người dùng vừa xóa trên Drive).
+ * - Trước khi đồng bộ, đối soát hai chiều với Google Drive (phát hiện tệp vừa xóa trên Drive VÀ nhận diện tệp đã có sẵn trên Drive).
  * - Tự động pre-warm kiểm tra/tạo trước thư mục `Tên_Dự_Án_Kênh -> YYYY-MM-DD -> Các loại tệp` (`01_Hinh_Anh`, `02_Video_Canh_Quay`, `03_Am_Thanh`, `04_Phu_De_Va_Ban_Dung`).
  * - Tự động khôi phục các tệp đang ở trạng thái `local_only`, `queued`, hoặc `failed` từ IndexedDB/RAM và tải lên.
  */
@@ -3557,18 +3943,50 @@ export async function syncChannelItemAssetsToDrive(params: {
   await hydrateItemMediaAssetsFromStorage(params.channelId, params.itemId);
 
   const preCheckAssets = getItemMediaAssets(params.channelId, params.itemId);
-  if (preCheckAssets.some((a) => a.driveSyncStatus === 'synced') && hasValidDriveToken()) {
+  const resolvedDate = formatDriveDateFolderName(params.date || preCheckAssets[0]?.createdAt);
+
+  // Lưu ngữ cảnh ngày/chủ đề vào queueContextStore cho toàn bộ tài sản của mục lịch này
+  // để bước đối soát hai chiều tính được chính xác tên tệp chuẩn trên Google Drive.
+  for (const a of preCheckAssets) {
+    const slotStoreKey = getSlotPreviewKey(a.channelId, a.itemId, a.slotKey);
+    queueContextStore.set(slotStoreKey, {
+      channelName: params.channelName,
+      day: params.day,
+      topic: params.topic,
+      date: resolvedDate,
+      contentStatus: params.contentStatus ?? null
+    });
+  }
+
+  const shouldPreReconcile =
+    hasValidDriveToken() &&
+    (preCheckAssets.some(
+      (a) =>
+        a.driveSyncStatus === 'synced' ||
+        a.driveSyncStatus === 'failed' ||
+        Boolean(a.driveFileId) ||
+        Boolean(a.driveError)
+    ) ||
+      Boolean(getCachedDriveFolderId(ROOT_STUDIO_FOLDER_NAME, null)));
+
+  if (shouldPreReconcile) {
     await reconcileChannelDriveAssets({
       channelId: params.channelId,
       itemId: params.itemId,
-      force: true
+      force: true,
+      contextHint: {
+        channelName: params.channelName,
+        day: params.day,
+        topic: params.topic,
+        date: resolvedDate,
+        contentStatus: params.contentStatus ?? null
+      }
     });
   }
 
   const allAssets = getItemMediaAssets(params.channelId, params.itemId);
   const unsyncedAssets = allAssets.filter((a) => a.driveSyncStatus !== 'synced');
   const alreadySyncedCount = allAssets.length - unsyncedAssets.length;
-  const resolvedDate = formatDriveDateFolderName(params.date || allAssets[0]?.createdAt);
 
   let channelFolderId: string | null =
     allAssets.find((a) => a.driveChannelFolderId)?.driveChannelFolderId || null;
@@ -3640,7 +4058,11 @@ export async function syncChannelItemAssetsToDrive(params: {
         date: resolvedDate,
         day: params.day,
         topic: params.topic,
-        kinds: unsyncedAssets.map((a) => a.kind),
+        assetDescriptors: unsyncedAssets.map((a) => ({
+          kind: a.kind,
+          slotKey: a.slotKey,
+          driveTypeFolderName: a.driveTypeFolderName
+        })),
         contentStatus: params.contentStatus
       });
       channelFolderId = prewarmed.channelFolderId;
@@ -3761,31 +4183,38 @@ export async function syncChannelItemAssetsToDrive(params: {
   };
 }
 
-export async function flushAllPendingDriveUploads(channelIdFilter?: string): Promise<{
+export async function flushAllPendingDriveUploads(
+  channelIdFilter?: string,
+  options?: { skipReconcile?: boolean }
+): Promise<{
   syncedCount: number;
   failedCount: number;
+  missingBlobCount: number;
+  lastError: string | null;
 }> {
   if (isProcessingQueue) {
-    return { syncedCount: 0, failedCount: 0 };
+    return { syncedCount: 0, failedCount: 0, missingBlobCount: 0, lastError: null };
   }
   isProcessingQueue = true;
   let syncedCount = 0;
   let failedCount = 0;
+  let missingBlobCount = 0;
+  let lastError: string | null = null;
   const startedAtMs = Date.now();
   let entries: QueuedDriveUploadItem[] = [];
 
   try {
     ensureMetaLoadedFromStorage();
-    if (hasValidDriveToken()) {
-      const channelsWithSynced = new Set<string>();
+    if (hasValidDriveToken() && !options?.skipReconcile) {
+      const channelsWithAssets = new Set<string>();
       for (const [key, list] of itemAssetsStore.entries()) {
         if (channelIdFilter && !key.startsWith(`${channelIdFilter}::`)) continue;
-        if (list.some((a) => a.driveSyncStatus === 'synced')) {
+        if (list.length > 0) {
           const cid = key.split('::')[0];
-          if (cid) channelsWithSynced.add(cid);
+          if (cid) channelsWithAssets.add(cid);
         }
       }
-      for (const cid of channelsWithSynced) {
+      for (const cid of channelsWithAssets) {
         await reconcileChannelDriveAssets({ channelId: cid, force: true }).catch(
           () => undefined
         );
@@ -3799,7 +4228,20 @@ export async function flushAllPendingDriveUploads(channelIdFilter?: string): Pro
       }
       for (const asset of list) {
         if (asset.driveSyncStatus !== 'synced' && !uploadQueue.has(asset.id)) {
-          await resolveOrRecoverQueueEntry(asset.id);
+          const recovered = await resolveOrRecoverQueueEntry(asset.id);
+          if (!recovered) {
+            missingBlobCount += 1;
+            const missingMsg =
+              'Không còn dữ liệu tệp cục bộ (IndexedDB) để tải lên. Mở "Chẩn đoán & Đối soát" để đối soát hoặc tạo/tải lại tệp.';
+            if (!lastError) {
+              lastError = missingMsg;
+            }
+            upsertItemMediaAsset({
+              ...asset,
+              driveError: missingMsg,
+              updatedAt: new Date().toISOString()
+            });
+          }
         }
       }
     }
@@ -3860,18 +4302,37 @@ export async function flushAllPendingDriveUploads(channelIdFilter?: string): Pro
           day: number;
           topic: string;
           contentStatus?: string | null;
+          assetDescriptors: Array<{
+            kind: DriveMediaAsset['kind'];
+            slotKey?: string;
+            driveTypeFolderName?: DriveFileTypeFolderKey;
+          }>;
         }
       >();
       for (const e of entries) {
         const k = `${e.asset.channelId}::${e.channelName}::${e.date || ''}::${e.day}::${e.topic}`;
-        if (!uniqueContexts.has(k)) {
+        const existingCtx = uniqueContexts.get(k);
+        if (!existingCtx) {
           uniqueContexts.set(k, {
             channelId: e.asset.channelId,
             channelName: e.channelName,
             date: e.date,
             day: e.day,
             topic: e.topic,
-            contentStatus: e.contentStatus
+            contentStatus: e.contentStatus,
+            assetDescriptors: [
+              {
+                kind: e.asset.kind,
+                slotKey: e.asset.slotKey,
+                driveTypeFolderName: e.asset.driveTypeFolderName
+              }
+            ]
+          });
+        } else {
+          existingCtx.assetDescriptors.push({
+            kind: e.asset.kind,
+            slotKey: e.asset.slotKey,
+            driveTypeFolderName: e.asset.driveTypeFolderName
           });
         }
       }
@@ -3887,8 +4348,12 @@ export async function flushAllPendingDriveUploads(channelIdFilter?: string): Pro
         try {
           await flushSingleDriveUpload(entry.asset.id);
           syncedCount += 1;
-        } catch {
+        } catch (err) {
           failedCount += 1;
+          lastError =
+            err instanceof Error
+              ? err.message
+              : 'Tải tệp lên Google Drive gặp lỗi không xác định.';
         }
       }
     }
@@ -3931,7 +4396,480 @@ export async function flushAllPendingDriveUploads(channelIdFilter?: string): Pro
     }
   }
 
-  return { syncedCount, failedCount };
+  return { syncedCount, failedCount, missingBlobCount, lastError };
 }
+
+/**
+ * Kiểm toán toàn diện 3 tầng (Google Drive thực tế ↔ Firestore `assets` ↔ IndexedDB/RAM)
+ * cho toàn bộ tài sản của một kênh (hoặc 1 mục lịch cụ thể), đồng thời kiểm tra trùng lặp thư mục Ngày & 4 thư mục con.
+ */
+export async function auditChannelDriveSyncHealth(params: {
+  channelId: string;
+  channelName: string;
+  itemId?: string | null;
+  promptConsent?: boolean;
+  calendarItems?: Array<{
+    id: string;
+    day: number;
+    topic: string;
+    status?: string | null;
+    publishedAt?: string | null;
+    createdAt?: string | null;
+  }>;
+}): Promise<ChannelDriveSyncAuditReport> {
+  ensureMetaLoadedFromStorage();
+  if (params.calendarItems && params.calendarItems.length > 0) {
+    registerChannelCalendarItemsContext(
+      params.channelId,
+      params.channelName,
+      params.calendarItems
+    );
+  }
+
+  let driveTokenValid = hasValidDriveToken();
+  if (!driveTokenValid && params.promptConsent) {
+    try {
+      await requestGoogleDriveAccessToken({ promptConsent: false });
+      driveTokenValid = hasValidDriveToken();
+    } catch {
+      driveTokenValid = false;
+    }
+  }
+
+  const assets = params.itemId
+    ? getItemMediaAssets(params.channelId, params.itemId)
+    : getAllChannelMediaAssets(params.channelId);
+
+  // 1. Tải snapshot metadata từ Firestore theo từng outputId (nếu người dùng đã đăng nhập Firebase)
+  const firestoreByAssetId = new Map<string, DriveMediaAsset>();
+  const firestoreBySlotKey = new Map<string, DriveMediaAsset>();
+  let firestoreChecked = false;
+  const currentUid = auth.currentUser?.uid;
+  if (currentUid && currentUid !== 'local' && assets.length > 0) {
+    const uniqueOutputIds = Array.from(
+      new Set(assets.map((a) => a.outputId).filter((id) => Boolean(id)))
+    );
+    const loadedGroups = await Promise.all(
+      uniqueOutputIds.map((outputId) =>
+        loadOutputDriveMediaAssets({
+          uid: currentUid,
+          channelId: params.channelId,
+          outputId
+        }).catch(() => [] as DriveMediaAsset[])
+      )
+    );
+    firestoreChecked = true;
+    for (const group of loadedGroups) {
+      for (const docAsset of group) {
+        firestoreByAssetId.set(docAsset.id, docAsset);
+        firestoreBySlotKey.set(
+          getSlotPreviewKey(docAsset.channelId, docAsset.itemId, docAsset.slotKey),
+          docAsset
+        );
+      }
+    }
+  }
+
+  // 2. Kiểm tra trùng lặp thư mục Ngày & 4 thư mục con trên Google Drive
+  const dupInspection = driveTokenValid
+    ? await inspectChannelDriveDuplicateFolders({
+        channelId: params.channelId,
+        channelName: params.channelName
+      }).catch(() => ({
+        checked: false,
+        channelFolderId: null,
+        duplicateGroups: [] as DriveDuplicateFolderGroup[]
+      }))
+    : {
+        checked: false,
+        channelFolderId: null,
+        duplicateGroups: [] as DriveDuplicateFolderGroup[]
+      };
+
+  const checkedFolderStates = new Map<string, DriveRemoteFolderState>();
+  const rows: DriveAssetAuditRow[] = [];
+  const BATCH_SIZE = 4;
+
+  for (let i = 0; i < assets.length; i += BATCH_SIZE) {
+    const chunk = assets.slice(i, i + BATCH_SIZE);
+    const chunkRows = await Promise.all(
+      chunk.map(async (asset) => {
+        const ctx = resolveAssetCalendarContext(asset, {
+          channelName: params.channelName
+        });
+        const preview = buildDriveAssetHierarchyPreview({
+          channelId: asset.channelId,
+          channelName: ctx.channelName,
+          date: ctx.date,
+          day: ctx.day,
+          topic: ctx.topic,
+          kind: asset.kind,
+          slotKey: asset.slotKey,
+          originalFileName: asset.fileName,
+          contentStatus: ctx.contentStatus
+        });
+
+        let hasLocalBlob = localPreviewBlobs.has(asset.id);
+        if (!hasLocalBlob) {
+          const diskBlob = await loadBlobForAssetFromDisk(asset);
+          if (diskBlob) {
+            hasLocalBlob = true;
+            setLocalPreviewBlobForAsset(asset.id, diskBlob, {
+              channelId: asset.channelId,
+              itemId: asset.itemId,
+              slotKey: asset.slotKey
+            });
+          }
+        }
+
+        let driveState: DriveAssetAuditRow['driveState'] = driveTokenValid
+          ? 'not_uploaded'
+          : 'unverified';
+        let effectiveDriveFileId: string | null = asset.driveFileId || null;
+        let effectiveDriveFolderId: string | null = asset.driveFolderId || null;
+        let driveRemoteName: string | null = asset.driveFileName || null;
+        let driveRemoteSizeBytes: number | undefined = asset.sizeBytes;
+        let actualTypeFolderKey: DriveFileTypeFolderKey | null =
+          asset.driveTypeFolderName || null;
+
+        if (driveTokenValid) {
+          if (asset.driveFileId && !asset.driveFileId.startsWith('sim_drive_')) {
+            const ver = await verifyDriveFileExistsOnDrive(asset.driveFileId, {
+              folderIdsToVerify: [
+                asset.driveFolderId,
+                asset.driveDayFolderId,
+                asset.driveChannelFolderId
+              ],
+              retryOn401: Boolean(params.promptConsent),
+              promptConsent: Boolean(params.promptConsent),
+              checkedFolderStates
+            });
+            if (ver.exists && !ver.uncertain) {
+              driveState =
+                asset.driveSyncStatus === 'synced' ? 'alive' : 'discovered_unlinked';
+              effectiveDriveFileId = ver.fileMeta?.id || asset.driveFileId;
+              effectiveDriveFolderId =
+                ver.fileMeta?.parentFolderId || asset.driveFolderId || null;
+              driveRemoteName = ver.fileMeta?.name || asset.driveFileName || asset.fileName;
+              driveRemoteSizeBytes = ver.fileMeta?.sizeBytes || asset.sizeBytes;
+            } else if (!ver.exists) {
+              driveState = 'deleted';
+              effectiveDriveFileId = null;
+              effectiveDriveFolderId = null;
+            } else {
+              driveState = 'unverified';
+            }
+          } else {
+            const discovered = await discoverExistingRemoteDriveFileForAsset({
+              candidateFileNames: [asset.driveFileName, preview.driveFileName, asset.fileName],
+              slotKey: asset.slotKey,
+              originalFileName: asset.fileName,
+              structureHint: preview.structurePath,
+              preferredFolderId: asset.driveFolderId || null,
+              retryOn401: Boolean(params.promptConsent),
+              promptConsent: Boolean(params.promptConsent),
+              checkedFolderStates
+            });
+            if (discovered) {
+              driveState = 'discovered_unlinked';
+              effectiveDriveFileId = discovered.driveFileId;
+              effectiveDriveFolderId = discovered.folderId;
+              driveRemoteName = discovered.name;
+              driveRemoteSizeBytes = discovered.sizeBytes || asset.sizeBytes;
+            } else {
+              driveState =
+                asset.driveSyncStatus === 'synced' ? 'deleted' : 'not_uploaded';
+            }
+          }
+
+          // Kiểm tra tên thư mục cha thực tế trên Drive (nếu khác kỳ vọng thì báo `wrong_folder`)
+          if (driveState === 'alive' || driveState === 'discovered_unlinked') {
+            const remoteFolderTypeKey = effectiveDriveFolderId
+              ? await resolveRemoteDriveFolderTypeKey(effectiveDriveFolderId, {
+                  retryOn401: Boolean(params.promptConsent),
+                  promptConsent: Boolean(params.promptConsent)
+                })
+              : null;
+            if (remoteFolderTypeKey) {
+              actualTypeFolderKey = remoteFolderTypeKey;
+            } else if (!actualTypeFolderKey) {
+              actualTypeFolderKey = preview.typeFolderKey;
+            }
+          }
+        }
+
+        // So sánh với Firestore
+        let firestoreState: DriveAssetAuditRow['firestoreState'] = 'not_checked';
+        if (firestoreChecked) {
+          const fsDoc =
+            firestoreByAssetId.get(asset.id) ||
+            firestoreBySlotKey.get(
+              getSlotPreviewKey(asset.channelId, asset.itemId, asset.slotKey)
+            );
+          if (!fsDoc) {
+            firestoreState = 'missing';
+          } else {
+            const expectedSynced =
+              driveState === 'alive' || driveState === 'discovered_unlinked';
+            const sameStatus = expectedSynced
+              ? fsDoc.driveSyncStatus === 'synced' &&
+                Boolean(fsDoc.driveFileId) &&
+                (!effectiveDriveFileId || fsDoc.driveFileId === effectiveDriveFileId)
+              : fsDoc.driveSyncStatus === asset.driveSyncStatus;
+            const sameTypeFolder =
+              !fsDoc.driveTypeFolderName ||
+              fsDoc.driveTypeFolderName === preview.typeFolderKey;
+            firestoreState = sameStatus && sameTypeFolder ? 'synced_match' : 'drift';
+          }
+        }
+
+        return classifyDriveAssetAuditRow({
+          asset,
+          expectedFolderPath: preview.structurePath,
+          expectedDriveFileName: preview.driveFileName,
+          driveTokenValid,
+          driveState,
+          driveFileId: effectiveDriveFileId,
+          driveFolderId: effectiveDriveFolderId,
+          driveRemoteName,
+          driveRemoteSizeBytes,
+          actualTypeFolderKey,
+          firestoreState,
+          hasLocalBlob
+        });
+      })
+    );
+    rows.push(...chunkRows);
+  }
+
+  return {
+    channelId: params.channelId,
+    channelName: params.channelName,
+    auditedAtIso: new Date().toISOString(),
+    driveTokenValid,
+    firestoreChecked,
+    rows,
+    duplicateGroups: dupInspection.duplicateGroups,
+    summary: summarizeDriveSyncAuditRows(rows, dupInspection.duplicateGroups)
+  };
+}
+
+export interface DriveHealSingleResult {
+  assetId: string;
+  healed: boolean;
+  actionTaken: DriveAssetAuditRow['recommendedAction'];
+  messageVi: string;
+}
+
+/**
+ * Thực thi sửa lệch đồng bộ 1 chạm cho một dòng trong kết quả kiểm toán Drive.
+ */
+export async function healSingleDriveAuditRow(
+  row: DriveAssetAuditRow,
+  channelName: string
+): Promise<DriveHealSingleResult> {
+  if (row.recommendedAction === 'none') {
+    return {
+      assetId: row.assetId,
+      healed: true,
+      actionTaken: 'none',
+      messageVi: 'Tệp đã đồng bộ khớp hoàn toàn.'
+    };
+  }
+
+  if (row.recommendedAction === 'connect_drive' || !hasValidDriveToken()) {
+    await requestGoogleDriveAccessToken({ promptConsent: false });
+  }
+
+  const ctx = resolveAssetCalendarContext(row.asset, { channelName });
+
+  try {
+    switch (row.recommendedAction) {
+      case 'link_from_drive': {
+        if (!row.driveFileId) {
+          throw new Error('Không tìm thấy mã tệp Google Drive để liên kết.');
+        }
+        await upgradeDiscoveredDriveAssets([
+          {
+            asset: row.asset,
+            driveFileId: row.driveFileId,
+            name: row.driveRemoteName || row.driveFileName,
+            sizeBytes: row.driveRemoteSizeBytes || row.sizeBytes,
+            folderId: row.driveFolderId,
+            driveRelativePath: `${ROOT_STUDIO_FOLDER_NAME} / ${row.expectedFolderPath} / ${
+              row.driveRemoteName || row.driveFileName
+            }`,
+            driveTypeFolderName: row.expectedTypeFolderKey
+          }
+        ]);
+        return {
+          assetId: row.assetId,
+          healed: true,
+          actionTaken: 'link_from_drive',
+          messageVi: `Đã liên kết lại "${row.driveFileName}" từ Google Drive và cập nhật Firestore.`
+        };
+      }
+
+      case 'move_to_expected_folder': {
+        if (!row.driveFileId) {
+          throw new Error('Thiếu mã tệp Google Drive để di chuyển thư mục.');
+        }
+        const targetHierarchy = await ensureChannelItemDriveFolderHierarchy({
+          channelId: row.channelId,
+          channelName: ctx.channelName,
+          date: ctx.date,
+          day: ctx.day,
+          topic: ctx.topic,
+          kindOrSubfolder: row.expectedTypeFolderKey,
+          contentStatus: ctx.contentStatus
+        });
+        await moveDriveFileToFolder({
+          driveFileId: row.driveFileId,
+          targetFolderId: targetHierarchy.typeFolderId,
+          previousParentFolderId: row.driveFolderId,
+          newFileName: row.driveFileName
+        });
+        const movedAsset: DriveMediaAsset = {
+          ...row.asset,
+          driveFileId: row.driveFileId,
+          driveFolderId: targetHierarchy.typeFolderId,
+          driveChannelFolderId: targetHierarchy.channelFolderId,
+          driveDayFolderId: targetHierarchy.dayFolderId,
+          driveTypeFolderName: row.expectedTypeFolderKey,
+          driveRelativePath: `${targetHierarchy.relativeFolderPath} / ${row.driveFileName}`,
+          driveFolderWebViewLink: `https://drive.google.com/drive/folders/${targetHierarchy.typeFolderId}`,
+          driveWebViewLink: `https://drive.google.com/file/d/${row.driveFileId}/view`,
+          driveSyncStatus: 'synced',
+          driveError: null,
+          updatedAt: new Date().toISOString()
+        };
+        upsertItemMediaAsset(movedAsset);
+        await persistAssetMetaToFirestoreSafe(movedAsset);
+        return {
+          assetId: row.assetId,
+          healed: true,
+          actionTaken: 'move_to_expected_folder',
+          messageVi: `Đã chuyển "${row.driveFileName}" về đúng thư mục ${row.expectedTypeFolderKey}.`
+        };
+      }
+
+      case 'sync_firestore_meta': {
+        const syncedMeta: DriveMediaAsset = {
+          ...row.asset,
+          driveFileId: row.driveFileId || row.asset.driveFileId,
+          driveFolderId: row.driveFolderId || row.asset.driveFolderId,
+          driveTypeFolderName: row.expectedTypeFolderKey,
+          driveSyncStatus: 'synced',
+          driveError: null,
+          updatedAt: new Date().toISOString()
+        };
+        upsertItemMediaAsset(syncedMeta);
+        await persistAssetMetaToFirestoreSafe(syncedMeta);
+        return {
+          assetId: row.assetId,
+          healed: true,
+          actionTaken: 'sync_firestore_meta',
+          messageVi: `Đã đồng bộ lại metadata Firestore cho "${row.driveFileName}".`
+        };
+      }
+
+      case 'download_blob_from_drive': {
+        if (!row.driveFileId) {
+          throw new Error('Không tìm thấy tệp trên Google Drive để tải ngược về trình duyệt.');
+        }
+        const blob = await downloadDriveFileBlob(row.driveFileId);
+        const slotLookup = {
+          channelId: row.channelId,
+          itemId: row.itemId,
+          slotKey: row.slotKey
+        };
+        setLocalPreviewBlobForAsset(row.assetId, blob, slotLookup);
+        await persistBlobForAssetToDisk(row.asset, blob);
+        notifyItemSubscribers(row.channelId, row.itemId);
+        return {
+          assetId: row.assetId,
+          healed: true,
+          actionTaken: 'download_blob_from_drive',
+          messageVi: `Đã khôi phục bản lưu cục bộ (IndexedDB) cho "${row.driveFileName}" từ Google Drive.`
+        };
+      }
+
+      case 'reupload_to_drive':
+      case 'upload_to_drive': {
+        if (row.driveState === 'deleted') {
+          await downgradeMissingDriveAssets([row.asset]);
+        }
+        const synced = await flushSingleDriveUpload(row.assetId, {
+          channelName: ctx.channelName,
+          day: ctx.day,
+          topic: ctx.topic,
+          date: ctx.date,
+          contentStatus: ctx.contentStatus
+        });
+        return {
+          assetId: row.assetId,
+          healed: synced.driveSyncStatus === 'synced',
+          actionTaken: row.recommendedAction,
+          messageVi: `Đã tải "${synced.driveFileName || row.driveFileName}" lên ${row.expectedTypeFolderKey} thành công.`
+        };
+      }
+
+      default:
+        return {
+          assetId: row.assetId,
+          healed: false,
+          actionTaken: row.recommendedAction,
+          messageVi: 'Không thể tự động sửa cho trạng thái này.'
+        };
+    }
+  } catch (err) {
+    return {
+      assetId: row.assetId,
+      healed: false,
+      actionTaken: row.recommendedAction,
+      messageVi:
+        err instanceof Error
+          ? err.message
+          : `Không thể sửa đồng bộ cho "${row.driveFileName}".`
+    };
+  }
+}
+
+/**
+ * Sửa tự động toàn bộ các lệch đồng bộ có thể tự khắc phục trong báo cáo kiểm toán Drive (1 chạm).
+ * Lưu ý: KHÔNG tự động xóa thư mục trùng lặp trên Drive nếu chưa có xác nhận riêng từ người dùng.
+ */
+export async function autoHealChannelDriveSync(
+  report: ChannelDriveSyncAuditReport
+): Promise<{
+  healedCount: number;
+  failedCount: number;
+  results: DriveHealSingleResult[];
+}> {
+  if (!hasValidDriveToken()) {
+    await requestGoogleDriveAccessToken({ promptConsent: false });
+  }
+
+  const targetRows = report.rows.filter((r) => r.canAutoHeal);
+  const results: DriveHealSingleResult[] = [];
+  let healedCount = 0;
+  let failedCount = 0;
+
+  for (const row of targetRows) {
+    const res = await healSingleDriveAuditRow(row, report.channelName);
+    results.push(res);
+    if (res.healed) {
+      healedCount += 1;
+    } else {
+      failedCount += 1;
+    }
+  }
+
+  return { healedCount, failedCount, results };
+}
+
+export { mergeAndTrashDuplicateDriveFolderGroup };
+export type { ChannelDriveSyncAuditReport, DriveAssetAuditRow, DriveDuplicateFolderGroup };
+
 
 

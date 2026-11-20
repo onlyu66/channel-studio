@@ -263,9 +263,9 @@ export function ChannelProfileView({
         {showCreateForm && (
           <form
             onSubmit={handleCreateSubmit}
-            className="p-4 bg-slate-50 border border-slate-200 rounded-lg grid grid-cols-1 md:grid-cols-4 gap-3 items-end"
+            className="p-4 bg-slate-50 border border-slate-200 rounded-lg grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end"
           >
-            <div>
+            <div className="min-w-0">
               <label htmlFor="new-channel-name" className="block text-xs font-medium text-slate-700 mb-1">
                 Tên kênh mới *
               </label>
@@ -276,10 +276,10 @@ export function ChannelProfileView({
                 placeholder="Ví dụ: Kênh Chia sẻ Kỹ năng"
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
-                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900"
+                className="w-full min-h-[42px] sm:min-h-[38px] min-w-0 max-w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900"
               />
             </div>
-            <div>
+            <div className="min-w-0">
               <label htmlFor="new-channel-platform" className="block text-xs font-medium text-slate-700 mb-1">
                 Nền tảng (mặc định {defaultPlatform?.name})
               </label>
@@ -292,7 +292,7 @@ export function ChannelProfileView({
                   const found = platformProfiles.find((p) => p.id === pid);
                   if (found) setNewChannelType(found.channelTypes[0] || '');
                 }}
-                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900"
+                className="w-full min-h-[42px] sm:min-h-[38px] min-w-0 max-w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900 truncate"
               >
                 {platformProfiles.map((p) => (
                   <option key={p.id} value={p.id}>
@@ -301,7 +301,7 @@ export function ChannelProfileView({
                 ))}
               </select>
             </div>
-            <div>
+            <div className="min-w-0">
               <label htmlFor="new-channel-type" className="block text-xs font-medium text-slate-700 mb-1">
                 Loại kênh
               </label>
@@ -309,7 +309,7 @@ export function ChannelProfileView({
                 id="new-channel-type"
                 value={newChannelType}
                 onChange={(e) => setNewChannelType(e.target.value)}
-                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900"
+                className="w-full min-h-[42px] sm:min-h-[38px] min-w-0 max-w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900 truncate"
               >
                 {(platformProfiles.find((p) => p.id === newPlatformId)?.channelTypes || ['Kênh tiêu chuẩn']).map(
                   (ct) => (
@@ -320,17 +320,17 @@ export function ChannelProfileView({
                 )}
               </select>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
               <button
                 type="submit"
-                className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                className="flex-1 sm:flex-initial min-h-[42px] sm:min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
                 Xác nhận tạo kênh
               </button>
               <button
                 type="button"
                 onClick={() => setShowCreateForm(false)}
-                className="px-3 py-2 text-xs font-medium text-slate-600 hover:text-slate-900 bg-white border border-slate-300 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                className="min-h-[42px] sm:min-h-[38px] px-3 py-2 text-xs font-medium text-slate-600 hover:text-slate-900 bg-white border border-slate-300 rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
                 Hủy
               </button>
@@ -338,16 +338,120 @@ export function ChannelProfileView({
           </form>
         )}
 
-        {/* Bảng danh sách kênh */}
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-sm">
+        {/* Danh sách kênh — Thẻ dọc trên Mobile (< 768px) */}
+        <div data-testid="channel-profile-mobile-cards" className="md:hidden space-y-3">
+          {visibleChannels.map((ch) => {
+            const plat = platformProfiles.find((p) => p.id === ch.platformId);
+            const isSelected = activeChannel?.id === ch.id;
+            return (
+              <div
+                key={`card_${ch.id}`}
+                className={`border rounded-xl p-3.5 space-y-2.5 transition-colors ${
+                  isSelected
+                    ? 'bg-blue-50/40 border-blue-200'
+                    : 'bg-white border-slate-200'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onSelectChannel(ch.id)}
+                    className="text-left hover:text-blue-700 focus:outline-none flex flex-wrap items-center gap-1.5 min-w-0"
+                  >
+                    <span className="font-semibold text-sm text-slate-900 [overflow-wrap:anywhere]">
+                      {ch.name}
+                    </span>
+                    {isSelected && (
+                      <span className="px-1.5 py-0.5 text-[11px] font-medium text-blue-700 bg-blue-100/80 rounded whitespace-nowrap">
+                        Đang chọn
+                      </span>
+                    )}
+                    {ch.status === 'archived' && (
+                      <span className="px-1.5 py-0.5 text-[11px] font-medium text-amber-800 bg-amber-100/80 rounded whitespace-nowrap">
+                        Đã lưu trữ
+                      </span>
+                    )}
+                  </button>
+                  <span className="text-[11px] text-slate-500 tabular-nums whitespace-nowrap shrink-0">
+                    {formatDateVN(ch.updatedAt)}
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-600">
+                  <span className="font-medium text-slate-800">{plat?.name || ch.platformId}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{ch.channelType}</span>
+                </div>
+
+                <p className="text-xs text-slate-600 line-clamp-2 [overflow-wrap:anywhere]">
+                  <span className="text-slate-500">Ngách: </span>
+                  {ch.profile.niche || 'Chưa điền ngách'}
+                </p>
+
+                <div className="pt-1 flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onSelectChannel(ch.id)}
+                    aria-label={`Chọn kênh ${ch.name}`}
+                    className={`flex-1 min-h-[44px] px-3 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                      isSelected
+                        ? 'bg-blue-600 text-white hover:bg-blue-700'
+                        : 'bg-slate-900 text-white hover:bg-slate-800'
+                    }`}
+                  >
+                    {isSelected ? 'Đang chọn' : 'Chọn kênh'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onDuplicateChannel(ch)}
+                    aria-label={`Nhân bản kênh ${ch.name}`}
+                    title="Nhân bản kênh"
+                    className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors shrink-0"
+                  >
+                    <CopyPlus className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onToggleArchiveChannel(ch)}
+                    aria-label={
+                      ch.status === 'active'
+                        ? `Lưu trữ kênh ${ch.name}`
+                        : `Khôi phục kênh ${ch.name}`
+                    }
+                    title={ch.status === 'active' ? 'Lưu trữ kênh' : 'Khôi phục kênh'}
+                    className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors shrink-0"
+                  >
+                    {ch.status === 'active' ? (
+                      <Archive className="w-4 h-4" />
+                    ) : (
+                      <RotateCcw className="w-4 h-4" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteId(ch.id)}
+                    aria-label={`Xóa kênh ${ch.name}`}
+                    title="Xóa kênh"
+                    className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center text-red-600 hover:text-red-800 bg-red-50 hover:bg-red-100 rounded-lg transition-colors shrink-0"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Bảng danh sách kênh — Tablet & Desktop (>= 768px) */}
+        <div className="hidden md:block overflow-x-auto border border-slate-200 rounded-xl">
+          <table className="w-full min-w-[680px] text-left border-collapse text-sm">
             <thead>
-              <tr className="border-b border-slate-200 text-xs text-slate-500">
-                <th className="py-2.5 pr-3 font-medium">Tên kênh</th>
-                <th className="py-2.5 px-3 font-medium">Nền tảng · Loại kênh</th>
-                <th className="py-2.5 px-3 font-medium">Ngách nội dung</th>
-                <th className="py-2.5 px-3 font-medium">Cập nhật</th>
-                <th className="py-2.5 pl-3 font-medium text-right">Thao tác</th>
+              <tr className="bg-slate-50/80 border-b border-slate-200 text-xs text-slate-600">
+                <th className="py-2.5 px-3.5 font-semibold min-w-[200px]">Tên kênh</th>
+                <th className="py-2.5 px-3 font-semibold whitespace-nowrap">Nền tảng · Loại kênh</th>
+                <th className="py-2.5 px-3 font-semibold min-w-[200px]">Ngách nội dung</th>
+                <th className="py-2.5 px-3 font-semibold whitespace-nowrap">Cập nhật</th>
+                <th className="py-2.5 px-3.5 font-semibold text-right whitespace-nowrap">Thao tác</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
@@ -359,33 +463,37 @@ export function ChannelProfileView({
                     key={ch.id}
                     className={`${isSelected ? 'bg-blue-50/50' : 'hover:bg-slate-50'} transition-colors`}
                   >
-                    <td className="py-3 pr-3 font-medium text-slate-900">
+                    <td className="py-3 px-3.5 font-medium text-slate-900 min-w-[200px]">
                       <button
                         type="button"
                         onClick={() => onSelectChannel(ch.id)}
-                        className="text-left hover:text-blue-700 focus:outline-none"
+                        className="text-left hover:text-blue-700 focus:outline-none inline-flex flex-wrap items-center gap-1.5"
                       >
-                        <span>{ch.name}</span>
+                        <span className="font-semibold">{ch.name}</span>
                         {isSelected && (
-                          <span className="ml-2 text-xs font-normal text-blue-700">· Đang chọn</span>
+                          <span className="px-1.5 py-0.5 text-[11px] font-medium text-blue-700 bg-blue-100/80 rounded whitespace-nowrap">
+                            Đang chọn
+                          </span>
                         )}
                         {ch.status === 'archived' && (
-                          <span className="ml-2 text-xs font-normal text-amber-700">· Đã lưu trữ</span>
+                          <span className="px-1.5 py-0.5 text-[11px] font-medium text-amber-800 bg-amber-100/80 rounded whitespace-nowrap">
+                            Đã lưu trữ
+                          </span>
                         )}
                       </button>
                     </td>
-                    <td className="py-3 px-3 text-xs text-slate-600">
-                      <span>{plat?.name || ch.platformId}</span>
+                    <td className="py-3 px-3 text-xs text-slate-600 whitespace-nowrap">
+                      <span className="font-medium text-slate-800">{plat?.name || ch.platformId}</span>
                       <span aria-hidden="true"> · </span>
                       <span>{ch.channelType}</span>
                     </td>
-                    <td className="py-3 px-3 text-xs text-slate-600 max-w-xs truncate">
+                    <td className="py-3 px-3 text-xs text-slate-600 min-w-[200px] max-w-xs truncate">
                       {ch.profile.niche || 'Chưa điền ngách'}
                     </td>
-                    <td className="py-3 px-3 text-xs text-slate-500 tabular-nums">
+                    <td className="py-3 px-3 text-xs text-slate-500 tabular-nums whitespace-nowrap">
                       {formatDateVN(ch.updatedAt)}
                     </td>
-                    <td className="py-3 pl-3 text-right">
+                    <td className="py-3 px-3.5 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1.5">
                         <button
                           type="button"
@@ -504,8 +612,8 @@ export function ChannelProfileView({
           </div>
 
           {/* Hàng 1: Tên kênh, Nền tảng, Loại kênh, Ngôn ngữ nội dung */}
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-            <div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 items-end">
+            <div className="min-w-0">
               <label htmlFor="edit-channel-name" className="block text-xs font-medium text-slate-700 mb-1">
                 Tên kênh *
               </label>
@@ -515,11 +623,11 @@ export function ChannelProfileView({
                 required
                 value={editingName}
                 onChange={(e) => setEditingName(e.target.value)}
-                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900"
+                className="w-full min-h-[42px] sm:min-h-[38px] min-w-0 max-w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900"
               />
             </div>
 
-            <div>
+            <div className="min-w-0">
               <label htmlFor="edit-channel-platform" className="block text-xs font-medium text-slate-700 mb-1">
                 Nền tảng của kênh
               </label>
@@ -532,7 +640,7 @@ export function ChannelProfileView({
                   const found = platformProfiles.find((p) => p.id === pid);
                   if (found) setEditingChannelType(found.channelTypes[0] || '');
                 }}
-                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900"
+                className="w-full min-h-[42px] sm:min-h-[38px] min-w-0 max-w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900 truncate"
               >
                 {platformProfiles.map((p) => (
                   <option key={p.id} value={p.id}>
@@ -542,7 +650,7 @@ export function ChannelProfileView({
               </select>
             </div>
 
-            <div>
+            <div className="min-w-0">
               <label htmlFor="edit-channel-type" className="block text-xs font-medium text-slate-700 mb-1">
                 Loại kênh (từ Hồ sơ nền tảng)
               </label>
@@ -550,7 +658,7 @@ export function ChannelProfileView({
                 id="edit-channel-type"
                 value={editingChannelType}
                 onChange={(e) => setEditingChannelType(e.target.value)}
-                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900"
+                className="w-full min-h-[42px] sm:min-h-[38px] min-w-0 max-w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900 truncate"
               >
                 {(activePlatformObj?.channelTypes || ['Kênh tiêu chuẩn']).map((ct) => (
                   <option key={ct} value={ct}>
@@ -560,7 +668,7 @@ export function ChannelProfileView({
               </select>
             </div>
 
-            <div>
+            <div className="min-w-0">
               <label htmlFor="edit-content-lang" className="block text-xs font-medium text-slate-700 mb-1">
                 Ngôn ngữ nội dung
               </label>
@@ -572,7 +680,7 @@ export function ChannelProfileView({
                   setProfileForm({ ...profileForm, contentLanguage: e.target.value })
                 }
                 placeholder="Tiếng Việt"
-                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900"
+                className="w-full min-h-[42px] sm:min-h-[38px] min-w-0 max-w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900"
               />
             </div>
           </div>
@@ -895,13 +1003,13 @@ export function ChannelProfileView({
                     aria-label="Bật hoặc tắt tiền tố metadata thư mục Google Drive (01_, 02_, 03_)"
                     data-testid="toggle-drive-metadata-prefix-channel-profile"
                     onClick={() => handleToggleDriveMetadataPrefix(!drivePrefixEnabled)}
-                    className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors shrink-0 ${
+                    className={`w-full sm:w-auto justify-center inline-flex items-center gap-2 px-3 py-1.5 min-h-[44px] sm:min-h-[36px] rounded-lg text-xs font-semibold border transition-colors whitespace-normal sm:whitespace-nowrap leading-snug shrink-0 ${
                       drivePrefixEnabled
                         ? 'bg-indigo-600 text-white border-indigo-600 hover:bg-indigo-700'
                         : 'bg-slate-100 text-slate-800 border-slate-300 hover:bg-slate-200'
                     }`}
                   >
-                    <Tag className="w-3.5 h-3.5" />
+                    <Tag className="w-3.5 h-3.5 shrink-0" />
                     <span>
                       {drivePrefixEnabled
                         ? 'Đang bật tiền tố 01_, 02_, 03_'
@@ -938,7 +1046,7 @@ export function ChannelProfileView({
                     <p className="text-[11px] text-slate-600 leading-relaxed">
                       Tự động đánh số thứ tự và trạng thái cho thư mục con giúp sắp xếp khoa học trên Google Drive.
                     </p>
-                    <div className="px-2 py-1 rounded bg-white border border-slate-200 font-mono text-[10px] text-indigo-950 truncate">
+                    <div className="px-2 py-1 rounded bg-white border border-slate-200 font-mono text-[10px] text-indigo-950 min-w-0 max-w-full [overflow-wrap:anywhere]">
                       📁 01_Idea_01_Hinh_Anh · 02_Draft_02_Video_Canh_Quay · 03_Final_03_Am_Thanh
                     </div>
                   </button>

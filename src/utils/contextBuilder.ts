@@ -553,6 +553,48 @@ function projectUpstreamOutputForConsumer(
     }
   }
 
+  if (consumerAgentId === 'video_edit') {
+    if (depId === 'script') {
+      return (
+        (stripEmptyValues({
+          key_message: core.key_message,
+          script: platform.script,
+          on_screen_captions: platform.on_screen_captions
+        }) as Record<string, unknown>) || {}
+      );
+    }
+    if (depId === 'production') {
+      return (
+        (stripEmptyValues({
+          shot_list: platform.shot_list,
+          aspect_ratio_and_length: platform.aspect_ratio_and_length,
+          music_notes: platform.music_notes
+        }) as Record<string, unknown>) || {}
+      );
+    }
+    if (depId === 'image_gen') {
+      return (
+        (stripEmptyValues({
+          visual_style_guide: core.visual_style_guide,
+          aspect_ratio: platform.aspect_ratio,
+          scene_images: platform.scene_images
+        }) as Record<string, unknown>) || {}
+      );
+    }
+    if (depId === 'video_gen') {
+      return (
+        (stripEmptyValues({
+          pacing_plan: core.pacing_plan,
+          audio_direction: core.audio_direction,
+          voiceover: platform.voiceover,
+          background_music: platform.background_music,
+          scene_clips: platform.scene_clips,
+          assembly_notes: platform.assembly_notes
+        }) as Record<string, unknown>) || {}
+      );
+    }
+  }
+
   if (consumerAgentId === 'post_publisher') {
     if (depId === 'script') {
       return (
@@ -774,6 +816,8 @@ export function buildAgentContextXml(params: BuildAgentContextParams): {
       depsToInclude = ['strategy', 'script', 'packaging', 'production'];
     } else if (agentId === 'video_gen') {
       depsToInclude = ['script', 'production', 'image_gen'];
+    } else if (agentId === 'video_edit') {
+      depsToInclude = ['script', 'production', 'image_gen', 'video_gen'];
     } else if (agentId === 'qa') {
       depsToInclude = ['strategy'];
     } else if (agentId === 'post_publisher') {
@@ -915,6 +959,7 @@ export function buildAgentContextXml(params: BuildAgentContextParams): {
         agentId === 'production' ||
         agentId === 'image_gen' ||
         agentId === 'video_gen' ||
+        agentId === 'video_edit' ||
         agentId === 'post_publisher') &&
       calendarItem
     ) {
@@ -940,6 +985,7 @@ export function buildAgentContextXml(params: BuildAgentContextParams): {
       const productionOut = findApprovedOutput('production');
       const imageGenOut = findApprovedOutput('image_gen');
       const videoGenOut = findApprovedOutput('video_gen');
+      const videoEditOut = findApprovedOutput('video_edit');
       taskPayload.review_package = stripEmptyValues({
         script: scriptOut?.result
           ? { core: scriptOut.result.core, platform: scriptOut.result.platform }
@@ -955,6 +1001,9 @@ export function buildAgentContextXml(params: BuildAgentContextParams): {
           : undefined,
         video_gen: videoGenOut?.result
           ? { core: videoGenOut.result.core, platform: videoGenOut.result.platform }
+          : undefined,
+        video_edit: videoEditOut?.result
+          ? { core: videoEditOut.result.core, platform: videoEditOut.result.platform }
           : undefined
       });
       if (calendarItem) {
@@ -2018,6 +2067,61 @@ export function parseAndValidateAgentJson(
       platformObj.assembly_notes = (platformObj.assembly_timeline as Array<Record<string, unknown>>)
         .map((t) => `${t.time_range || ''}: ${t.visual_layer || ''} (${t.transition || 'Cut'})`)
         .join(' | ');
+    }
+  } else if (agentId === 'video_edit') {
+    if (!('edit_strategy' in coreObj) && coreObj.pacing_plan) {
+      coreObj.edit_strategy = String(coreObj.pacing_plan);
+    }
+    if (!('audio_mastering_plan' in coreObj) && coreObj.audio_direction) {
+      coreObj.audio_mastering_plan = String(coreObj.audio_direction);
+    }
+    if (!('master_specs' in platformObj)) {
+      platformObj.master_specs = {
+        aspect_ratio: '9:16',
+        target_fps: 30,
+        resolution_preset: '1080x1920',
+        estimated_final_duration_sec: 24,
+        silence_trim_ms: 220
+      };
+    }
+    if (!('timeline_cuts' in platformObj) && Array.isArray(platformObj.scene_clips)) {
+      let cursor = 0;
+      platformObj.timeline_cuts = (platformObj.scene_clips as Array<Record<string, unknown>>).map(
+        (c, idx) => {
+          const dur = Math.max(1, Number(c.duration_sec) || 5);
+          const start = Number(cursor.toFixed(2));
+          const end = Number((cursor + dur).toFixed(2));
+          cursor = end;
+          return {
+            scene: Number(c.scene) || idx + 1,
+            start_sec: start,
+            end_sec: end,
+            duration_sec: dur,
+            visual_source_preference: 'video_first',
+            camera_effect: idx % 2 === 0 ? 'zoom_in' : 'pan_right',
+            zoom_intensity: 1.08,
+            transition_in: idx === 0 ? 'cut' : 'crossfade',
+            transition_duration_sec: idx === 0 ? 0 : 0.35,
+            overlay_caption_vi: String(c.on_screen_caption_vi || c.spoken_line_vi || ''),
+            caption_position: 'bottom_safe',
+            sfx_cue: idx === 0 ? 'pop' : 'whoosh_soft'
+          };
+        }
+      );
+    }
+    if (!('caption_styling' in platformObj)) {
+      platformObj.caption_styling = {
+        font_family: 'Be Vietnam Pro',
+        font_weight: '700',
+        text_color: '#FFFFFF',
+        stroke_color: '#0F172A',
+        background_scrim_opacity: 0.65,
+        highlight_keywords_vi: []
+      };
+    }
+    if (!('nle_export_notes' in platformObj)) {
+      platformObj.nle_export_notes =
+        'Nhập tệp project_timeline.fcpxml kèm thư mục media và phụ đề .SRT vào CapCut Desktop / Premiere Pro / DaVinci Resolve.';
     }
   } else if (agentId === 'post_publisher') {
     if (!('cross_post_notes' in coreObj) && coreObj.target_audience_reminder) {
@@ -5759,8 +5863,8 @@ export function computeDrawerTransitionClasses(params: {
   const { isEntered, isExpanded } = params;
   const drawerState = isEntered ? 'open' : 'closing';
   const widthClass = isExpanded
-    ? 'max-w-[96vw] xl:max-w-[1220px]'
-    : 'max-w-2xl lg:max-w-[760px]';
+    ? 'max-w-full sm:max-w-[96vw] xl:max-w-[1220px] 2xl:max-w-[1440px]'
+    : 'max-w-full sm:max-w-[94vw] md:max-w-[720px] lg:max-w-[760px] xl:max-w-[920px] 2xl:max-w-[1060px]';
 
   const backdropClassName = [
     'fixed inset-0 bg-slate-900/35 backdrop-blur-[1px] transition-opacity duration-200 ease-out',
@@ -5768,7 +5872,7 @@ export function computeDrawerTransitionClasses(params: {
   ].join(' ');
 
   const panelClassName = [
-    'relative w-screen flex flex-col h-full bg-white border-l border-slate-200 shadow-2xl will-change-transform transition-all duration-200 ease-out',
+    '@container relative w-screen flex flex-col h-full bg-white border-l border-slate-200 shadow-2xl will-change-transform transition-all duration-200 ease-out min-w-0',
     widthClass,
     isEntered ? 'translate-x-0 opacity-100' : 'translate-x-full opacity-0 pointer-events-none'
   ].join(' ');
@@ -6996,8 +7100,8 @@ export function inspectAgentOutputVideoSupport(params: {
     };
   }
 
-  // Bước 6b (video_gen) là bước chuyên trách render kịch bản & tài sản video
-  if (resolvedAgentId === 'video_gen') {
+  // Bước 6b (video_gen) và 6c (video_edit) là các bước chuyên trách render kịch bản, hậu kỳ & kết xuất video
+  if (resolvedAgentId === 'video_gen' || resolvedAgentId === 'video_edit') {
     const itemKind = item
       ? resolveItemContentMediaKind({ item, itemOutputs, platformProfile })
       : null;
@@ -7140,6 +7244,7 @@ export function classifyOutputFieldGridSpan(
     'scene_images',
     'scene_clips',
     'video_clips',
+    'timeline_cuts',
     'assembly_timeline',
     'caption_options',
     'final_caption',
@@ -7338,9 +7443,94 @@ export function formatCompactDriveBannerSummaryVi(params: {
   return `${folderPath} · [${params.statusPrefix}] · ${syncPart} (${sizePart})`;
 }
 
+/**
+ * Trả về chuỗi class chuẩn cho các nút có nhãn tiếng Việt dài trên màn hình siêu nhỏ (320px-360px) và khi Zoom 200%:
+ * - Cho phép nhãn nút xuống tối đa 2 dòng trên mobile (`whitespace-normal sm:whitespace-nowrap text-left sm:text-center leading-snug`)
+ * - Rộng 100% trên mobile (`w-full sm:w-auto`) và đảm bảo vùng chạm tối thiểu `min-h-[44px]` trên điện thoại.
+ */
+export function resolveResponsiveLongCtaClasses(
+  variant: 'primary' | 'secondary' = 'primary'
+): string {
+  const spanClass = variant === 'primary' ? 'col-span-2 sm:col-span-1' : '';
+  return [
+    'w-full sm:w-auto',
+    'min-h-[44px] sm:min-h-[36px]',
+    'whitespace-normal sm:whitespace-nowrap',
+    'text-left sm:text-center leading-snug',
+    'justify-center',
+    spanClass
+  ]
+    .filter(Boolean)
+    .join(' ');
+}
 
+/**
+ * Trả về chuỗi class chuẩn cho thanh công cụ có từ 3 đến 5 nút hành động trên điện thoại:
+ * - Xếp lưới 2 cột trên mobile (`grid grid-cols-2`), chuyển sang `sm:flex sm:flex-wrap` trên màn hình từ 640px trở lên.
+ */
+export function resolveResponsiveToolbarGridClasses(): string {
+  return 'grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-1.5 w-full sm:w-auto';
+}
 
+/**
+ * Trả về chuỗi class chuẩn để tự động ngắt dòng thông minh cho các chuỗi kỹ thuật dài không có khoảng trắng
+ * (đường dẫn Google Drive 4 tầng, tên file chuẩn hóa dùng dấu gạch dưới `_`, đường dẫn Firestore, mã hash).
+ */
+export function resolveTechnicalStringWrapClasses(): string {
+  return 'min-w-0 max-w-full [overflow-wrap:anywhere] break-words';
+}
 
+export interface DrawerViewportLayoutClasses {
+  outerSlotClassName: string;
+  headerClassName: string;
+  stepTabsContainerClassName: string;
+  stepTabsClassName: string;
+  stepTabButtonClassName: string;
+  stepCardClassName: string;
+  bodyClassName: string;
+  footerClassName: string;
+  driveFoldersGridClassName: string;
+  unifiedPreviewGridClassName: string;
+  previewCardsGridClassName: string;
+  promptSlotsGridClassName: string;
+}
 
-
+/**
+ * Chuẩn hóa hệ thống class hiển thị nội dung trong Production Drawer cho mọi kích thước màn hình
+ * (Mobile 320px/360px/390px, Tablet 768px, Laptop 1024px, Desktop 1280px/1920px & Zoom 200%):
+ * - Thu gọn chiều cao Pinned Header & Pinned Footer trên mobile để phần Body cuộn đọc nội dung chiếm >= 70% chiều cao màn hình.
+ * - Thanh 8 tab bước sản xuất cuộn ngang mượt trên màn hình hẹp (< 1280px) và tự động dàn đều khi đủ rộng (`xl:flex-wrap`).
+ * - Lưới 4 thư mục Google Drive và lưới Preview tài sản tự động co giãn theo Container Query (`@container`) của Drawer thay vì chỉ dựa vào viewport.
+ */
+export function resolveDrawerViewportLayoutClasses(params?: {
+  isExpanded?: boolean;
+}): DrawerViewportLayoutClasses {
+  const isExpanded = Boolean(params?.isExpanded);
+  const stepTabsCls =
+    'flex items-center gap-1 p-1 bg-slate-100 rounded-lg overflow-x-auto xl:flex-wrap [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden';
+  const previewGridCls = isExpanded
+    ? 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2'
+    : 'grid grid-cols-1 sm:grid-cols-2 @3xl:grid-cols-3 xl:grid-cols-3 gap-2';
+  return {
+    outerSlotClassName: 'fixed inset-y-0 right-0 flex max-w-full pl-0 sm:pl-4 md:pl-8',
+    headerClassName:
+      'shrink-0 px-2.5 sm:px-4 py-1.5 sm:py-2 bg-white border-b border-slate-200 space-y-1 sm:space-y-1.5 min-w-0',
+    stepTabsContainerClassName: stepTabsCls,
+    stepTabsClassName: stepTabsCls,
+    stepTabButtonClassName:
+      'xl:flex-1 shrink-0 inline-flex items-center justify-center gap-1 px-2 sm:px-2.5 py-1 min-h-[36px] sm:min-h-[30px] text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap disabled:opacity-55 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500',
+    stepCardClassName:
+      'bg-white border border-slate-200 rounded-xl p-2.5 sm:p-3 space-y-2 shadow-2xs min-w-0',
+    bodyClassName:
+      'flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-2.5 sm:p-3.5 space-y-2.5 sm:space-y-3 bg-slate-50/40',
+    footerClassName:
+      'shrink-0 px-2.5 sm:px-4 pt-1.5 sm:pt-2 pb-[max(0.375rem,env(safe-area-inset-bottom))] bg-white border-t border-slate-200 flex flex-wrap items-center justify-between gap-1.5 sm:gap-2 min-w-0',
+    driveFoldersGridClassName: isExpanded
+      ? 'grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2'
+      : 'grid grid-cols-1 sm:grid-cols-2 @5xl:grid-cols-4 2xl:grid-cols-4 gap-2',
+    unifiedPreviewGridClassName: previewGridCls,
+    previewCardsGridClassName: previewGridCls,
+    promptSlotsGridClassName: 'grid grid-cols-1 md:grid-cols-2 gap-2'
+  };
+}
 

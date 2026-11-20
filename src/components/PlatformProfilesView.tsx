@@ -805,7 +805,7 @@ export function PlatformProfilesView({
                 </div>
                 <div className="space-y-2">
                   {formatsList.map((fmt, idx) => (
-                    <div key={idx} className="grid grid-cols-12 gap-2 items-center">
+                    <div key={idx} className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center p-2 sm:p-0 bg-slate-50/60 sm:bg-transparent border sm:border-0 border-slate-200 rounded-lg">
                       <input
                         type="text"
                         aria-label={`Mã định dạng ${idx + 1}`}
@@ -816,7 +816,7 @@ export function PlatformProfilesView({
                           next[idx] = { ...fmt, id: e.target.value };
                           setFormatsList(next);
                         }}
-                        className="col-span-3 px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded font-mono"
+                        className="sm:col-span-3 px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded font-mono min-w-0"
                       />
                       <input
                         type="text"
@@ -828,7 +828,7 @@ export function PlatformProfilesView({
                           next[idx] = { ...fmt, name: e.target.value };
                           setFormatsList(next);
                         }}
-                        className="col-span-4 px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded"
+                        className="sm:col-span-4 px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded min-w-0"
                       />
                       <input
                         type="text"
@@ -840,13 +840,13 @@ export function PlatformProfilesView({
                           next[idx] = { ...fmt, spec: e.target.value };
                           setFormatsList(next);
                         }}
-                        className="col-span-4 px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded"
+                        className="sm:col-span-4 px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded min-w-0"
                       />
                       <button
                         type="button"
                         onClick={() => setFormatsList(formatsList.filter((_, i) => i !== idx))}
                         aria-label={`Xóa định dạng ${fmt.name}`}
-                        className="col-span-1 text-xs text-red-600 hover:underline text-center"
+                        className="sm:col-span-1 py-1 text-xs text-red-600 hover:underline text-right sm:text-center"
                       >
                         Xóa
                       </button>
@@ -876,7 +876,7 @@ export function PlatformProfilesView({
                 </div>
                 <div className="space-y-2">
                   {metricsList.map((m, idx) => (
-                    <div key={idx} className="grid grid-cols-12 gap-2 items-center">
+                    <div key={idx} className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center p-2 sm:p-0 bg-slate-50/60 sm:bg-transparent border sm:border-0 border-slate-200 rounded-lg">
                       <input
                         type="text"
                         aria-label={`Mã chỉ số ${idx + 1}`}
@@ -886,7 +886,7 @@ export function PlatformProfilesView({
                           next[idx] = { ...m, id: e.target.value };
                           setMetricsList(next);
                         }}
-                        className="col-span-3 px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded font-mono"
+                        className="sm:col-span-3 px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded font-mono min-w-0"
                       />
                       <input
                         type="text"
@@ -897,7 +897,7 @@ export function PlatformProfilesView({
                           next[idx] = { ...m, label: e.target.value };
                           setMetricsList(next);
                         }}
-                        className="col-span-4 px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded"
+                        className="sm:col-span-4 px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded min-w-0"
                       />
                       <input
                         type="text"
@@ -908,13 +908,13 @@ export function PlatformProfilesView({
                           next[idx] = { ...m, hint: e.target.value };
                           setMetricsList(next);
                         }}
-                        className="col-span-4 px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded"
+                        className="sm:col-span-4 px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded min-w-0"
                       />
                       <button
                         type="button"
                         onClick={() => setMetricsList(metricsList.filter((_, i) => i !== idx))}
                         aria-label={`Xóa chỉ số ${m.label}`}
-                        className="col-span-1 text-xs text-red-600 hover:underline text-center"
+                        className="sm:col-span-1 py-1 text-xs text-red-600 hover:underline text-right sm:text-center"
                       >
                         Xóa
                       </button>

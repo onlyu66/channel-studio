@@ -68,6 +68,7 @@ const GD2_PREVIEW_AGENTS: AgentId[] = [
   'production',
   'image_gen',
   'video_gen',
+  'video_edit',
   'qa',
   'post_publisher',
   'analytics',
@@ -338,9 +339,9 @@ function AgentExecutionButton({
       data-testid={baseTestId}
       onClick={onClick}
       aria-label={ariaLabel}
-      className={`relative overflow-hidden inline-flex items-center justify-center gap-2 text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
+      className={`relative overflow-hidden inline-flex items-center justify-center gap-2 text-xs font-semibold transition-all w-full sm:w-auto min-h-[44px] sm:min-h-[36px] whitespace-normal sm:whitespace-nowrap text-left sm:text-center leading-snug shrink-0 ${
         isRunning
-          ? 'min-w-[225px] px-4 py-2 bg-blue-50 text-blue-900 border border-blue-300 rounded-lg shadow-xs cursor-wait'
+          ? 'sm:min-w-[225px] px-4 py-2 bg-blue-50 text-blue-900 border border-blue-300 rounded-lg shadow-xs cursor-wait'
           : idleVariantClasses[variant]
       }`}
     >
@@ -659,9 +660,9 @@ export function PipelineView({
                   setRebuildingState(false);
                 }
               }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 border border-slate-300 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              className="w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[44px] sm:min-h-[34px] text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 border border-slate-300 rounded-lg transition-colors whitespace-normal sm:whitespace-nowrap shrink-0"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${rebuildingState ? 'animate-spin' : ''}`} />
+              <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${rebuildingState ? 'animate-spin' : ''}`} />
               <span>{rebuildingState ? 'Đang đồng bộ trạng thái...' : 'Đồng bộ lại trạng thái'}</span>
             </button>
           )}
@@ -858,7 +859,7 @@ export function PipelineView({
                     </div>
 
                     {/* Nhóm nút điều khiển chính */}
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
                       <span
                         className={result.type !== 'video' ? 'hidden xl:inline-flex' : 'inline-flex'}
                         title={videoTooltip}
@@ -869,9 +870,9 @@ export function PipelineView({
                           data-testid={`step-render-video-btn-${agentId}`}
                           title={videoTooltip}
                           onClick={() => onNavigateTab?.('calendar')}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[38px] sm:min-h-[32px] text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed rounded-lg whitespace-nowrap shrink-0"
+                          className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 min-h-[44px] sm:min-h-[32px] text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed rounded-lg whitespace-nowrap shrink-0"
                         >
-                          <Play className="w-3.5 h-3.5" />
+                          <Play className="w-3.5 h-3.5 shrink-0" />
                           <span>Render Video</span>
                         </button>
                       </span>
@@ -885,9 +886,9 @@ export function PipelineView({
                           data-testid={`step-export-audio-video-btn-${agentId}`}
                           title={videoTooltip}
                           onClick={() => onNavigateTab?.('calendar')}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[38px] sm:min-h-[32px] text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed rounded-lg whitespace-nowrap shrink-0"
+                          className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 min-h-[44px] sm:min-h-[32px] text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed rounded-lg whitespace-nowrap shrink-0"
                         >
-                          <Play className="w-3.5 h-3.5" />
+                          <Play className="w-3.5 h-3.5 shrink-0" />
                           <span>Xuất Audio/Video</span>
                         </button>
                       </span>
@@ -896,9 +897,9 @@ export function PipelineView({
                         type="button"
                         onClick={() => openLiveContextPreview(agentId)}
                         aria-label={`Xem ngữ cảnh đã gửi của ${cfg.name}`}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[38px] sm:min-h-[32px] text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                        className="flex-1 sm:flex-initial justify-center inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[44px] sm:min-h-[32px] text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-normal sm:whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                       >
-                        <Eye className="w-3.5 h-3.5" />
+                        <Eye className="w-3.5 h-3.5 shrink-0" />
                         <span>Xem ngữ cảnh đã gửi</span>
                       </button>
 
@@ -910,9 +911,9 @@ export function PipelineView({
                             setShowRedoInputMap((prev) => ({ ...prev, [agentId]: !prev[agentId] }))
                           }
                           aria-label={`Làm lại kèm ghi chú cho ${cfg.name}`}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                          className="flex-1 sm:flex-initial justify-center inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[44px] sm:min-h-[32px] text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-lg transition-colors whitespace-normal sm:whitespace-nowrap shrink-0"
                         >
-                          <RefreshCw className="w-3.5 h-3.5" />
+                          <RefreshCw className="w-3.5 h-3.5 shrink-0" />
                           <span>Làm lại kèm ghi chú</span>
                         </button>
                       )}
@@ -935,9 +936,9 @@ export function PipelineView({
                           type="button"
                           data-testid={`cancel-button-${agentId}`}
                           onClick={() => onCancelAgent(agentId, null)}
-                          className="inline-flex items-center gap-1 px-3 py-2 text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                          className="w-full sm:w-auto justify-center inline-flex items-center gap-1 px-3 py-2 min-h-[44px] sm:min-h-[36px] text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
                         >
-                          <X className="w-3.5 h-3.5" />
+                          <X className="w-3.5 h-3.5 shrink-0" />
                           <span>Hủy</span>
                         </button>
                       )}
@@ -1174,7 +1175,7 @@ export function PipelineView({
                     </div>
 
                     {/* Nút Xem JSON, Copy, Xem ngữ cảnh của bản này, Render Video & Xuất Audio/Video (disabled={result.type !== 'video'}), Duyệt và chuyển bước */}
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 w-full sm:w-auto">
                       {(() => {
                         const videoSupport = inspectAgentOutputVideoSupport({
                           output: displayedOutput,
@@ -1191,29 +1192,29 @@ export function PipelineView({
                           : 'Mở bước Render Video cho đầu ra này';
                         return (
                           <>
-                            <span className="inline-flex" title={tooltipText}>
+                            <span className={result.type !== 'video' ? 'hidden xl:inline-flex' : 'inline-flex'} title={tooltipText}>
                               <button
                                 type="button"
                                 disabled={result.type !== 'video'}
                                 data-testid={`render-video-btn-${agentId}`}
                                 title={tooltipText}
                                 onClick={() => onNavigateTab?.('calendar')}
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed rounded-lg whitespace-nowrap shrink-0"
+                                className="w-full sm:w-auto justify-center inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[44px] sm:min-h-[34px] text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed rounded-lg whitespace-nowrap shrink-0"
                               >
-                                <Play className="w-3.5 h-3.5" />
+                                <Play className="w-3.5 h-3.5 shrink-0" />
                                 <span>Render Video</span>
                               </button>
                             </span>
-                            <span className="inline-flex" title={tooltipText}>
+                            <span className={result.type !== 'video' ? 'hidden xl:inline-flex' : 'inline-flex'} title={tooltipText}>
                               <button
                                 type="button"
                                 disabled={result.type !== 'video'}
                                 data-testid={`export-audio-video-btn-${agentId}`}
                                 title={tooltipText}
                                 onClick={() => onNavigateTab?.('calendar')}
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed rounded-lg whitespace-nowrap shrink-0"
+                                className="w-full sm:w-auto justify-center inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[44px] sm:min-h-[34px] text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed rounded-lg whitespace-nowrap shrink-0"
                               >
-                                <Play className="w-3.5 h-3.5" />
+                                <Play className="w-3.5 h-3.5 shrink-0" />
                                 <span>Xuất Audio/Video</span>
                               </button>
                             </span>
@@ -1224,7 +1225,7 @@ export function PipelineView({
                       <button
                         type="button"
                         onClick={() => openContextPreview(agentId, displayedOutput)}
-                        className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg whitespace-nowrap shrink-0"
+                        className="w-full sm:w-auto justify-center inline-flex items-center px-2.5 py-1.5 min-h-[44px] sm:min-h-[34px] text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg whitespace-normal sm:whitespace-nowrap text-center leading-snug shrink-0"
                       >
                         Ngữ cảnh bản v{displayedOutput.version}
                       </button>
@@ -1234,9 +1235,9 @@ export function PipelineView({
                         onClick={() =>
                           setShowJsonMap((prev) => ({ ...prev, [agentId]: !prev[agentId] }))
                         }
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg whitespace-nowrap shrink-0"
+                        className="w-full sm:w-auto justify-center inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[44px] sm:min-h-[34px] text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg whitespace-normal sm:whitespace-nowrap shrink-0"
                       >
-                        <Code className="w-3.5 h-3.5" />
+                        <Code className="w-3.5 h-3.5 shrink-0" />
                         <span>{showRawJson ? 'Ẩn JSON' : 'Xem JSON'}</span>
                       </button>
 
@@ -1249,12 +1250,12 @@ export function PipelineView({
                           setCopiedId(displayedOutput.id);
                           setTimeout(() => setCopiedId(null), 1500);
                         }}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg whitespace-nowrap shrink-0"
+                        className="col-span-2 sm:col-span-1 w-full sm:w-auto justify-center inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[44px] sm:min-h-[34px] text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg whitespace-normal sm:whitespace-nowrap shrink-0"
                       >
                         {copiedId === displayedOutput.id ? (
-                          <Check className="w-3.5 h-3.5 text-emerald-600" />
+                          <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                         ) : (
-                          <Copy className="w-3.5 h-3.5" />
+                          <Copy className="w-3.5 h-3.5 shrink-0" />
                         )}
                         <span>Copy JSON</span>
                       </button>
@@ -1279,12 +1280,12 @@ export function PipelineView({
                             }
                           }}
                           aria-label={`Duyệt và chuyển bước cho ${cfg.name}`}
-                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                          className="col-span-2 sm:col-span-1 w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3.5 py-1.5 min-h-[44px] sm:min-h-[36px] text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 rounded-lg transition-colors whitespace-normal sm:whitespace-nowrap text-left sm:text-center leading-snug shrink-0"
                         >
                           {approvingAgentId === agentId ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
                           ) : (
-                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                           )}
                           <span>
                             {approvingAgentId === agentId
@@ -1297,9 +1298,9 @@ export function PipelineView({
                       ) : (
                         <span
                           data-testid={`approved-badge-${agentId}`}
-                          className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg whitespace-nowrap shrink-0"
+                          className="col-span-2 sm:col-span-1 w-full sm:w-auto justify-center inline-flex items-center gap-1 px-3 py-1.5 min-h-[40px] sm:min-h-[34px] text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg whitespace-nowrap shrink-0"
                         >
-                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                           <span>Đã duyệt</span>
                         </span>
                       )}
@@ -1318,9 +1319,9 @@ export function PipelineView({
                               setSyncingPlanner(false);
                             }
                           }}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-blue-800 bg-blue-50 hover:bg-blue-100 disabled:opacity-60 border border-blue-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                          className="col-span-2 sm:col-span-1 w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[44px] sm:min-h-[36px] text-xs font-semibold text-blue-800 bg-blue-50 hover:bg-blue-100 disabled:opacity-60 border border-blue-200 rounded-lg transition-colors whitespace-normal sm:whitespace-nowrap text-left sm:text-center leading-snug shrink-0"
                         >
-                          {syncingPlanner && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                          {syncingPlanner && <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />}
                           <span>
                             {syncingPlanner
                               ? 'Đang đồng bộ 30 mục...'
@@ -1367,7 +1368,7 @@ export function PipelineView({
             onClick={() => setShowQuickNavSection((prev) => !prev)}
             className="inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[36px] sm:min-h-[32px] text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
           >
-            <span>{showQuickNavSection ? 'Thu gọn danh sách' : 'Mở danh sách 9 Agent'}</span>
+            <span>{showQuickNavSection ? 'Thu gọn danh sách' : 'Mở danh sách 10 Agent'}</span>
             {showQuickNavSection ? (
               <ChevronUp className="w-3.5 h-3.5 text-slate-600" />
             ) : (
@@ -1387,7 +1388,7 @@ export function PipelineView({
                   ? 'convert'
                   : 'calendar';
               const isVideoButtonDisabled =
-                id === 'video_gen' && !pipelineMediaSummary.hasVideoContent;
+                (id === 'video_gen' || id === 'video_edit') && !pipelineMediaSummary.hasVideoContent;
               const navSupport = inspectAgentOutputVideoSupport({
                 agentId: id,
                 channelOutputs,

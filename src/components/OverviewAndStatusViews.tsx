@@ -329,76 +329,143 @@ export function OverviewView({
               </button>
             </div>
           ) : (
-            <div className="overflow-x-auto border border-slate-200 rounded-lg">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                    <th className="py-2.5 px-3 font-semibold">Agent</th>
-                    <th className="py-2.5 px-3 font-semibold">Phạm vi</th>
-                    <th className="py-2.5 px-3 font-semibold text-right">Phiên bản</th>
-                    <th className="py-2.5 px-3 font-semibold">Trạng thái</th>
-                    <th className="py-2.5 px-3 font-semibold text-right">Cập nhật lúc</th>
-                    <th className="py-2.5 px-3 font-semibold text-right">Thao tác</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {recentChannelOutputs.map((out) => {
-                    const matchedItem = out.itemId
-                      ? channelItems.find((i) => i.id === out.itemId)
-                      : null;
-                    const agentCfg = DEFAULT_AGENTS_CONFIG[out.agentId];
-                    const statusLabel =
-                      out.status === 'approved'
-                        ? 'Đã duyệt'
-                        : out.status === 'stale'
-                        ? 'Có thể lỗi thời'
-                        : 'Chờ duyệt';
-                    const statusColor =
-                      out.status === 'approved'
-                        ? 'text-emerald-800 bg-emerald-50 border-emerald-200'
-                        : out.status === 'stale'
-                        ? 'text-amber-800 bg-amber-50 border-amber-200'
-                        : 'text-blue-800 bg-blue-50 border-blue-200';
-                    return (
-                      <tr key={out.id} className="hover:bg-slate-50/80">
-                        <td className="py-2 px-3 font-semibold text-slate-900">
+            <>
+              {/* Thẻ dọc trên Mobile (< 768px) */}
+              <div data-testid="overview-recent-outputs-mobile-cards" className="md:hidden space-y-2.5">
+                {recentChannelOutputs.map((out) => {
+                  const matchedItem = out.itemId
+                    ? channelItems.find((i) => i.id === out.itemId)
+                    : null;
+                  const agentCfg = DEFAULT_AGENTS_CONFIG[out.agentId];
+                  const statusLabel =
+                    out.status === 'approved'
+                      ? 'Đã duyệt'
+                      : out.status === 'stale'
+                      ? 'Có thể lỗi thời'
+                      : 'Chờ duyệt';
+                  const statusColor =
+                    out.status === 'approved'
+                      ? 'text-emerald-800 bg-emerald-50 border-emerald-200'
+                      : out.status === 'stale'
+                      ? 'text-amber-800 bg-amber-50 border-amber-200'
+                      : 'text-blue-800 bg-blue-50 border-blue-200';
+                  return (
+                    <div
+                      key={`card_${out.id}`}
+                      className="border border-slate-200 rounded-xl p-3.5 bg-white space-y-2 text-xs"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="font-semibold text-slate-900">
                           {agentCfg?.name || out.agentId}
-                        </td>
-                        <td className="py-2 px-3 text-slate-600 max-w-xs truncate">
-                          {matchedItem
-                            ? `Ngày ${matchedItem.day}: ${matchedItem.topic}`
-                            : 'Cấp Kênh (Pipeline)'}
-                        </td>
-                        <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-800">
-                          v{out.version}
-                        </td>
-                        <td className="py-2 px-3">
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span className="font-mono font-semibold text-slate-700 px-1.5 py-0.5 bg-slate-100 rounded tabular-nums">
+                            v{out.version}
+                          </span>
                           <span
-                            className={`inline-block px-2 py-0.5 text-[11px] font-medium rounded border ${statusColor}`}
+                            className={`inline-block px-2 py-0.5 text-[11px] font-medium rounded border whitespace-nowrap ${statusColor}`}
                           >
                             {statusLabel}
                           </span>
-                        </td>
-                        <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-600">
+                        </div>
+                      </div>
+                      <div className="text-slate-600 [overflow-wrap:anywhere]">
+                        <span className="text-slate-400">Phạm vi: </span>
+                        {matchedItem
+                          ? `Ngày ${matchedItem.day}: ${matchedItem.topic}`
+                          : 'Cấp Kênh (Pipeline)'}
+                      </div>
+                      <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-100">
+                        <span className="font-mono text-[11px] tabular-nums text-slate-500">
                           {formatDateTimeVN(out.approvedAt || out.createdAt)}
-                        </td>
-                        <td className="py-2 px-3 text-right">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onNavigateTab(out.itemId ? 'calendar' : 'pipeline')
-                            }
-                            className="text-xs font-semibold text-blue-700 hover:underline"
-                          >
-                            Mở →
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onNavigateTab(out.itemId ? 'calendar' : 'pipeline')
+                          }
+                          className="min-h-[44px] px-3.5 py-2 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg inline-flex items-center gap-1 whitespace-nowrap"
+                        >
+                          <span>Mở xem →</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Bảng chuẩn trên Tablet & Desktop (>= 768px) */}
+              <div className="hidden md:block overflow-x-auto border border-slate-200 rounded-xl">
+                <table className="w-full min-w-[680px] text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                      <th className="py-2.5 px-3 font-semibold whitespace-nowrap sticky-col-th">Agent</th>
+                      <th className="py-2.5 px-3 font-semibold min-w-[200px]">Phạm vi</th>
+                      <th className="py-2.5 px-3 font-semibold text-right whitespace-nowrap">Phiên bản</th>
+                      <th className="py-2.5 px-3 font-semibold whitespace-nowrap">Trạng thái</th>
+                      <th className="py-2.5 px-3 font-semibold text-right whitespace-nowrap">Cập nhật lúc</th>
+                      <th className="py-2.5 px-3 font-semibold text-right whitespace-nowrap">Thao tác</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {recentChannelOutputs.map((out) => {
+                      const matchedItem = out.itemId
+                        ? channelItems.find((i) => i.id === out.itemId)
+                        : null;
+                      const agentCfg = DEFAULT_AGENTS_CONFIG[out.agentId];
+                      const statusLabel =
+                        out.status === 'approved'
+                          ? 'Đã duyệt'
+                          : out.status === 'stale'
+                          ? 'Có thể lỗi thời'
+                          : 'Chờ duyệt';
+                      const statusColor =
+                        out.status === 'approved'
+                          ? 'text-emerald-800 bg-emerald-50 border-emerald-200'
+                          : out.status === 'stale'
+                          ? 'text-amber-800 bg-amber-50 border-amber-200'
+                          : 'text-blue-800 bg-blue-50 border-blue-200';
+                      return (
+                        <tr key={out.id} className="hover:bg-slate-50/80 transition-colors">
+                          <td className="py-2.5 px-3 font-semibold text-slate-900 whitespace-nowrap sticky-col-td">
+                            {agentCfg?.name || out.agentId}
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-600 min-w-[200px] max-w-xs truncate">
+                            {matchedItem
+                              ? `Ngày ${matchedItem.day}: ${matchedItem.topic}`
+                              : 'Cấp Kênh (Pipeline)'}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-800 whitespace-nowrap">
+                            v{out.version}
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            <span
+                              className={`inline-block px-2 py-0.5 text-[11px] font-medium rounded border whitespace-nowrap ${statusColor}`}
+                            >
+                              {statusLabel}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                            {formatDateTimeVN(out.approvedAt || out.createdAt)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onNavigateTab(out.itemId ? 'calendar' : 'pipeline')
+                              }
+                              className="text-xs font-semibold text-blue-700 hover:underline whitespace-nowrap"
+                            >
+                              Mở →
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </>
           )}
         </section>
       )}
@@ -745,8 +812,8 @@ export function AgentSettingsView({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-            <div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
+            <div className="min-w-0">
               <label htmlFor="agent-model-select" className="block text-xs font-medium text-slate-700 mb-1">
                 Mô hình (models.config)
               </label>
@@ -756,14 +823,14 @@ export function AgentSettingsView({
                 onChange={(e) =>
                   setModelChoice(e.target.value === 'MODEL_FLASH' ? 'MODEL_FLASH' : 'MODEL_PRO')
                 }
-                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+                className="w-full min-h-[42px] sm:min-h-[36px] min-w-0 max-w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900 truncate"
               >
                 <option value="MODEL_PRO">{getDisplayModelLabel('MODEL_PRO')}</option>
                 <option value="MODEL_FLASH">{getDisplayModelLabel('MODEL_FLASH')}</option>
               </select>
             </div>
 
-            <div>
+            <div className="min-w-0">
               <label htmlFor="agent-thinking-select" className="block text-xs font-medium text-slate-700 mb-1">
                 Mức suy nghĩ (Thinking)
               </label>
@@ -773,7 +840,7 @@ export function AgentSettingsView({
                 onChange={(e) =>
                   setThinkingLevel(e.target.value as 'minimal' | 'low' | 'medium' | 'high')
                 }
-                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+                className="w-full min-h-[42px] sm:min-h-[36px] min-w-0 max-w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900 truncate"
               >
                 <option value="minimal">Thấp nhất (Minimal)</option>
                 <option value="low">Thấp (Low)</option>
@@ -782,7 +849,7 @@ export function AgentSettingsView({
               </select>
             </div>
 
-            <div>
+            <div className="min-w-0">
               <label htmlFor="agent-temp-input" className="block text-xs font-medium text-slate-700 mb-1">
                 Nhiệt độ (0.0 – 1.0)
               </label>
@@ -794,17 +861,17 @@ export function AgentSettingsView({
                 step={0.1}
                 value={temperature}
                 onChange={(e) => setTemperature(Number(e.target.value))}
-                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg tabular-nums"
+                className="w-full min-h-[42px] sm:min-h-[36px] min-w-0 max-w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg tabular-nums focus:outline-none focus:ring-2 focus:ring-slate-900"
               />
             </div>
 
-            <div className="flex items-center pt-5">
+            <div className="min-w-0 flex items-center min-h-[36px]">
               <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={searchEnabled}
                   onChange={(e) => setSearchEnabled(e.target.checked)}
-                  className="w-4 h-4 rounded border-slate-300"
+                  className="w-4 h-4 rounded border-slate-300 shrink-0"
                 />
                 <span>Bật Google Search</span>
               </label>
@@ -1382,40 +1449,45 @@ export function SystemStatusView({
             type="button"
             data-testid="copy-usage-table-btn"
             onClick={() => void handleCopySevenDayStats()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg"
+            className="min-h-[44px] sm:min-h-0 inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg"
           >
             <Copy className="w-3.5 h-3.5" />
             <span>{copiedUsageTable ? 'Đã chép bảng Markdown' : 'Sao chép bảng Tình trạng'}</span>
           </button>
         </div>
 
-        <div className="overflow-x-auto border border-slate-200 rounded-lg">
+        <div className="md:hidden flex items-center justify-between text-[11px] text-slate-500">
+          <span>↔ Vuốt ngang để xem đủ 11 cột số liệu</span>
+          <span className="font-mono text-slate-400">Đã ghim cột Agent</span>
+        </div>
+
+        <div className="overflow-x-auto border border-slate-200 rounded-xl">
           <table
             data-testid="seven-day-usage-table"
-            className="w-full text-left border-collapse text-xs"
+            className="w-full min-w-[860px] text-left border-collapse text-xs"
           >
             <thead>
               <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                <th className="py-2.5 px-3 font-semibold">Agent</th>
-                <th className="py-2.5 px-3 font-semibold text-right">Số lượt</th>
-                <th className="py-2.5 px-3 font-semibold text-right">Token vào TB</th>
-                <th className="py-2.5 px-3 font-semibold text-right">Token ra TB</th>
-                <th className="py-2.5 px-3 font-semibold text-right">Thinking TB</th>
-                <th className="py-2.5 px-3 font-semibold">Tỷ lệ Cache</th>
-                <th className="py-2.5 px-3 font-semibold text-right">Trễ Trung vị / p95</th>
-                <th className="py-2.5 px-3 font-semibold text-right">Tỷ lệ lỗi</th>
-                <th className="py-2.5 px-3 font-semibold text-right">Thử lại</th>
-                <th className="py-2.5 px-3 font-semibold text-right">Truy vấn Search</th>
-                <th className="py-2.5 px-3 font-semibold">Ước tính chi phí</th>
+                <th className="py-2.5 px-2 font-semibold whitespace-nowrap sticky-col-th">Agent</th>
+                <th className="py-2.5 px-2 font-semibold text-right whitespace-nowrap">Số lượt</th>
+                <th className="py-2.5 px-2 font-semibold text-right whitespace-nowrap">Token vào TB</th>
+                <th className="py-2.5 px-2 font-semibold text-right whitespace-nowrap">Token ra TB</th>
+                <th className="py-2.5 px-2 font-semibold text-right whitespace-nowrap">Thinking TB</th>
+                <th className="py-2.5 px-2 font-semibold whitespace-nowrap">Tỷ lệ Cache</th>
+                <th className="py-2.5 px-2 font-semibold text-right whitespace-nowrap">Trễ TB / p95</th>
+                <th className="py-2.5 px-2 font-semibold text-right whitespace-nowrap">Tỷ lệ lỗi</th>
+                <th className="py-2.5 px-2 font-semibold text-right whitespace-nowrap">Thử lại</th>
+                <th className="py-2.5 px-2 font-semibold text-right whitespace-nowrap">Search</th>
+                <th className="py-2.5 px-2 font-semibold whitespace-nowrap">Chi phí ước tính</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {sevenDayStats.map((row) => (
-                <tr key={row.agentId} data-testid={`usage-row-${row.agentId}`}>
-                  <td className="py-2 px-3 font-mono font-semibold text-slate-900">
+                <tr key={row.agentId} data-testid={`usage-row-${row.agentId}`} className="hover:bg-slate-50/70 transition-colors">
+                  <td className="py-2 px-2 font-mono font-semibold text-slate-900 whitespace-nowrap sticky-col-td">
                     {row.agentId}
                   </td>
-                  <td className="py-2 px-3 text-right tabular-nums text-slate-800">
+                  <td className="py-2 px-2 text-right tabular-nums text-slate-800 whitespace-nowrap">
                     {row.runs}
                     {row.reusedCount > 0 && (
                       <span className="text-[11px] text-emerald-700 ml-1">
@@ -1423,36 +1495,36 @@ export function SystemStatusView({
                       </span>
                     )}
                   </td>
-                  <td className="py-2 px-3 text-right tabular-nums text-slate-800">
+                  <td className="py-2 px-2 text-right tabular-nums text-slate-800 whitespace-nowrap">
                     {row.avgPromptTokens.toLocaleString('vi-VN')}
                   </td>
-                  <td className="py-2 px-3 text-right tabular-nums text-slate-800">
+                  <td className="py-2 px-2 text-right tabular-nums text-slate-800 whitespace-nowrap">
                     {row.avgOutputTokens.toLocaleString('vi-VN')}
                   </td>
-                  <td className="py-2 px-3 text-right tabular-nums text-slate-800">
+                  <td className="py-2 px-2 text-right tabular-nums text-slate-800 whitespace-nowrap">
                     {row.avgThoughtsTokens.toLocaleString('vi-VN')}
                   </td>
                   <td
                     data-testid={`cache-label-${row.agentId}`}
-                    className="py-2 px-3 text-slate-700"
+                    className="py-2 px-2 text-slate-700 whitespace-nowrap"
                   >
                     {row.cacheHitLabel}
                   </td>
-                  <td className="py-2 px-3 text-right tabular-nums text-slate-700">
+                  <td className="py-2 px-2 text-right tabular-nums text-slate-700 whitespace-nowrap">
                     {row.medianLatencyMs}ms / {row.p95LatencyMs}ms
                   </td>
-                  <td className="py-2 px-3 text-right tabular-nums text-slate-700">
+                  <td className="py-2 px-2 text-right tabular-nums text-slate-700 whitespace-nowrap">
                     {row.errorRatePct}%
                   </td>
-                  <td className="py-2 px-3 text-right tabular-nums text-slate-700">
+                  <td className="py-2 px-2 text-right tabular-nums text-slate-700 whitespace-nowrap">
                     {row.totalRetries}
                   </td>
-                  <td className="py-2 px-3 text-right tabular-nums text-slate-700">
+                  <td className="py-2 px-2 text-right tabular-nums text-slate-700 whitespace-nowrap">
                     {row.totalSearchQueries}
                   </td>
                   <td
                     data-testid={`cost-label-${row.agentId}`}
-                    className="py-2 px-3 font-medium text-slate-700"
+                    className="py-2 px-2 font-medium text-slate-700 whitespace-nowrap"
                   >
                     {row.estimatedCostLabel}
                   </td>
@@ -1686,19 +1758,23 @@ export function SystemStatusView({
         </div>
 
         {/* Bảng thống kê đọc/ghi/realtime theo từng thao tác / màn hình */}
-        <div className="overflow-x-auto border border-slate-200 rounded-lg">
+        <div className="md:hidden flex items-center justify-between text-[11px] text-slate-500">
+          <span>↔ Vuốt ngang để xem đầy đủ 6 cột số liệu</span>
+          <span className="font-mono text-slate-400">Đã ghim cột đầu</span>
+        </div>
+        <div className="overflow-x-auto border border-slate-200 rounded-xl">
           <table
             data-testid="firestore-operations-table"
-            className="w-full text-left border-collapse text-xs"
+            className="w-full min-w-[640px] text-left border-collapse text-xs"
           >
             <thead>
               <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                <th className="py-2 px-3 font-semibold">Thao tác / Màn hình</th>
-                <th className="py-2 px-3 font-semibold text-right">Đọc (Reads)</th>
-                <th className="py-2 px-3 font-semibold text-right">Ghi (Writes)</th>
-                <th className="py-2 px-3 font-semibold text-right">Xóa (Deletes)</th>
-                <th className="py-2 px-3 font-semibold text-right">Cập nhật Realtime</th>
-                <th className="py-2 px-3 font-semibold text-right">Cache Hits (0 phí)</th>
+                <th className="py-2 px-3 font-semibold min-w-[200px] sticky-col-th">Thao tác / Màn hình</th>
+                <th className="py-2 px-3 font-semibold text-right whitespace-nowrap">Đọc (Reads)</th>
+                <th className="py-2 px-3 font-semibold text-right whitespace-nowrap">Ghi (Writes)</th>
+                <th className="py-2 px-3 font-semibold text-right whitespace-nowrap">Xóa (Deletes)</th>
+                <th className="py-2 px-3 font-semibold text-right whitespace-nowrap">Cập nhật Realtime</th>
+                <th className="py-2 px-3 font-semibold text-right whitespace-nowrap">Cache Hits (0 phí)</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
@@ -1710,38 +1786,38 @@ export function SystemStatusView({
                 </tr>
               ) : (
                 firestoreMetrics.byOperation.map((op) => (
-                  <tr key={op.operationKey}>
-                    <td className="py-2 px-3 font-medium text-slate-900">
+                  <tr key={op.operationKey} className="hover:bg-slate-50/70 transition-colors">
+                    <td className="py-2 px-3 font-medium text-slate-900 min-w-[200px] sticky-col-td">
                       <span>{op.label}</span>{' '}
                       <span className="text-[11px] font-mono text-slate-500">({op.screen})</span>
                     </td>
-                    <td className="py-2 px-3 text-right tabular-nums text-slate-800">{op.reads}</td>
-                    <td className="py-2 px-3 text-right tabular-nums text-slate-800">{op.writes}</td>
-                    <td className="py-2 px-3 text-right tabular-nums text-slate-800">{op.deletes}</td>
-                    <td className="py-2 px-3 text-right tabular-nums text-slate-700">
+                    <td className="py-2 px-3 text-right tabular-nums text-slate-800 whitespace-nowrap">{op.reads}</td>
+                    <td className="py-2 px-3 text-right tabular-nums text-slate-800 whitespace-nowrap">{op.writes}</td>
+                    <td className="py-2 px-3 text-right tabular-nums text-slate-800 whitespace-nowrap">{op.deletes}</td>
+                    <td className="py-2 px-3 text-right tabular-nums text-slate-700 whitespace-nowrap">
                       {op.realtimeUpdates}
                     </td>
-                    <td className="py-2 px-3 text-right tabular-nums text-emerald-700 font-medium">
+                    <td className="py-2 px-3 text-right tabular-nums text-emerald-700 font-medium whitespace-nowrap">
                       {op.cacheHits}
                     </td>
                   </tr>
                 ))
               )}
               <tr className="bg-slate-50 font-semibold border-t border-slate-200">
-                <td className="py-2 px-3 text-slate-900">Tổng cộng phiên hiện tại</td>
-                <td className="py-2 px-3 text-right tabular-nums text-slate-900">
+                <td className="py-2 px-3 text-slate-900 whitespace-nowrap sticky-col-th">Tổng cộng phiên hiện tại</td>
+                <td className="py-2 px-3 text-right tabular-nums text-slate-900 whitespace-nowrap">
                   {firestoreMetrics.sessionReads}
                 </td>
-                <td className="py-2 px-3 text-right tabular-nums text-slate-900">
+                <td className="py-2 px-3 text-right tabular-nums text-slate-900 whitespace-nowrap">
                   {firestoreMetrics.sessionWrites}
                 </td>
-                <td className="py-2 px-3 text-right tabular-nums text-slate-900">
+                <td className="py-2 px-3 text-right tabular-nums text-slate-900 whitespace-nowrap">
                   {firestoreMetrics.sessionDeletes}
                 </td>
-                <td className="py-2 px-3 text-right tabular-nums text-slate-900">
+                <td className="py-2 px-3 text-right tabular-nums text-slate-900 whitespace-nowrap">
                   {firestoreMetrics.sessionRealtimeUpdates}
                 </td>
-                <td className="py-2 px-3 text-right tabular-nums text-emerald-700">
+                <td className="py-2 px-3 text-right tabular-nums text-emerald-700 whitespace-nowrap">
                   {firestoreMetrics.sessionCacheHits}
                 </td>
               </tr>
@@ -1886,7 +1962,7 @@ export function SystemStatusView({
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto min-w-0">
             <AsyncAutocomplete
               id="audit-channel-autocomplete"
               ariaLabel="Chọn kênh mẫu để kiểm toán quyền sở hữu"
@@ -1896,7 +1972,7 @@ export function SystemStatusView({
               fallbackOptions={channelFallbackOptions}
               dataVersion={channels.length}
               onChange={(val) => setAuditChannelId(val)}
-              className="w-64 sm:w-72"
+              className="w-full sm:w-72 min-w-0 max-w-full"
             />
 
             <button
@@ -2047,38 +2123,41 @@ export function SystemStatusView({
                   )}
                 </div>
 
-                <div className="overflow-x-auto bg-white border border-red-200 rounded-lg">
-                  <table className="w-full text-left border-collapse text-xs">
+                <div className="md:hidden text-[11px] text-red-800">
+                  ↔ Vuốt ngang để đối chiếu đường dẫn &amp; UID
+                </div>
+                <div className="overflow-x-auto bg-white border border-red-200 rounded-xl">
+                  <table className="w-full min-w-[820px] text-left border-collapse text-xs">
                     <thead>
                       <tr className="bg-red-100/60 border-b border-red-200 text-red-950">
-                        <th className="py-2 px-3 font-semibold">Loại / ID</th>
-                        <th className="py-2 px-3 font-semibold">Nguồn</th>
-                        <th className="py-2 px-3 font-semibold">Đường dẫn (Path)</th>
-                        <th className="py-2 px-3 font-semibold">ownerId Hiện tại (Lệch)</th>
-                        <th className="py-2 px-3 font-semibold">UID Chuẩn (Expected)</th>
-                        <th className="py-2 px-3 font-semibold">Trạng thái</th>
+                        <th className="py-2 px-3 font-semibold whitespace-nowrap sticky left-0 z-10 bg-red-100 shadow-[1px_0_0_0_#fecaca]">Loại / ID</th>
+                        <th className="py-2 px-3 font-semibold whitespace-nowrap">Nguồn</th>
+                        <th className="py-2 px-3 font-semibold min-w-[260px]">Đường dẫn (Path)</th>
+                        <th className="py-2 px-3 font-semibold whitespace-nowrap">ownerId Hiện tại (Lệch)</th>
+                        <th className="py-2 px-3 font-semibold whitespace-nowrap">UID Chuẩn (Expected)</th>
+                        <th className="py-2 px-3 font-semibold whitespace-nowrap">Trạng thái</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-red-100">
                       {auditReport.mismatches.map((mm, idx) => (
                         <tr key={`${mm.docId}_${mm.source}_${idx}`} className="bg-red-50/40">
-                          <td className="py-2 px-3 font-mono font-semibold text-red-950">
+                          <td className="py-2 px-3 font-mono font-semibold text-red-950 whitespace-nowrap sticky left-0 z-10 bg-red-50 shadow-[1px_0_0_0_#fee2e2]">
                             <span className="uppercase text-[10px] px-1.5 py-0.5 rounded bg-red-200 text-red-900 mr-1.5">
                               {mm.docType}
                             </span>
                             {mm.docId}
                           </td>
-                          <td className="py-2 px-3 font-mono text-slate-700">{mm.source}</td>
-                          <td className="py-2 px-3 font-mono text-[11px] text-slate-800 break-all">
+                          <td className="py-2 px-3 font-mono text-slate-700 whitespace-nowrap">{mm.source}</td>
+                          <td className="py-2 px-3 font-mono text-[11px] text-slate-800 min-w-[260px] break-all">
                             {mm.path}
                           </td>
-                          <td className="py-2 px-3 font-mono font-bold text-red-700">
+                          <td className="py-2 px-3 font-mono font-bold text-red-700 whitespace-nowrap">
                             {mm.actualOwnerId ?? '(chưa tồn tại)'}
                           </td>
-                          <td className="py-2 px-3 font-mono font-semibold text-emerald-800">
+                          <td className="py-2 px-3 font-mono font-semibold text-emerald-800 whitespace-nowrap">
                             {mm.expectedUid ?? 'N/A'}
                           </td>
-                          <td className="py-2 px-3">
+                          <td className="py-2 px-3 whitespace-nowrap">
                             <span className="inline-flex items-center px-2 py-0.5 rounded bg-red-100 border border-red-300 text-red-900 text-[11px] font-semibold">
                               {mm.isLeakedLocalState
                                 ? 'Rò rỉ trạng thái local'
@@ -2113,58 +2192,63 @@ export function SystemStatusView({
                 Kênh <code>{auditReport.channelId}</code> hiện chưa có Output nào trong subcollection <code>outputs</code>.
               </div>
             ) : (
-              <div className="overflow-x-auto border border-slate-200 rounded-lg">
-                <table className="w-full text-left border-collapse text-xs">
-                  <thead>
-                    <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                      <th className="py-2 px-3 font-medium">Output ID</th>
-                      <th className="py-2 px-3 font-medium">Agent / Ver</th>
-                      <th className="py-2 px-3 font-medium">Nguồn lưu trữ</th>
-                      <th className="py-2 px-3 font-medium">ownerId (Firestore)</th>
-                      <th className="py-2 px-3 font-medium">ownerId (Memory / Local)</th>
-                      <th className="py-2 px-3 font-medium">Khớp Kênh cha & Auth</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {auditReport.outputs.map((item) => {
-                      const isOk =
-                        item.matchesParentOwner &&
-                        item.matchesAuthUid &&
-                        item.matchesChannelId &&
-                        !item.hasStaleLocalOwner;
-                      return (
-                        <tr key={item.outputId} className={isOk ? '' : 'bg-amber-50/40'}>
-                          <td className="py-2 px-3 font-mono font-semibold text-slate-900">
-                            {item.outputId}
-                          </td>
-                          <td className="py-2 px-3 text-slate-700">
-                            <span className="font-mono">{item.agentId}</span> · v{item.version}
-                          </td>
-                          <td className="py-2 px-3 text-slate-600 font-mono text-[11px]">
-                            {item.sources.join(', ')}
-                          </td>
-                          <td className="py-2 px-3 font-mono text-slate-800">
-                            {item.firestoreOwnerId || '(chưa lưu)'}
-                          </td>
-                          <td className="py-2 px-3 font-mono text-slate-700">
-                            Mem: {item.memoryOwnerId || '-'} / Loc: {item.localStorageOwnerId || '-'}
-                          </td>
-                          <td className="py-2 px-3">
-                            {isOk ? (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-semibold">
-                                Khớp 100%
-                              </span>
-                            ) : (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-900 text-[11px] font-semibold">
-                                Cần đồng bộ
-                              </span>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
+              <div className="space-y-1.5">
+                <div className="md:hidden text-[11px] text-slate-500">
+                  ↔ Vuốt ngang để đối chiếu quyền sở hữu từng Output
+                </div>
+                <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                  <table className="w-full min-w-[760px] text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                        <th className="py-2 px-3 font-medium whitespace-nowrap sticky-col-th">Output ID</th>
+                        <th className="py-2 px-3 font-medium whitespace-nowrap">Agent / Ver</th>
+                        <th className="py-2 px-3 font-medium whitespace-nowrap">Nguồn lưu trữ</th>
+                        <th className="py-2 px-3 font-medium whitespace-nowrap">ownerId (Firestore)</th>
+                        <th className="py-2 px-3 font-medium whitespace-nowrap">ownerId (Memory / Local)</th>
+                        <th className="py-2 px-3 font-medium whitespace-nowrap">Khớp Kênh cha &amp; Auth</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {auditReport.outputs.map((item) => {
+                        const isOk =
+                          item.matchesParentOwner &&
+                          item.matchesAuthUid &&
+                          item.matchesChannelId &&
+                          !item.hasStaleLocalOwner;
+                        return (
+                          <tr key={item.outputId} className={isOk ? 'hover:bg-slate-50/70' : 'bg-amber-50/40'}>
+                            <td className="py-2 px-3 font-mono font-semibold text-slate-900 whitespace-nowrap sticky-col-td">
+                              {item.outputId}
+                            </td>
+                            <td className="py-2 px-3 text-slate-700 whitespace-nowrap">
+                              <span className="font-mono">{item.agentId}</span> · v{item.version}
+                            </td>
+                            <td className="py-2 px-3 text-slate-600 font-mono text-[11px] whitespace-nowrap">
+                              {item.sources.join(', ')}
+                            </td>
+                            <td className="py-2 px-3 font-mono text-slate-800 whitespace-nowrap">
+                              {item.firestoreOwnerId || '(chưa lưu)'}
+                            </td>
+                            <td className="py-2 px-3 font-mono text-slate-700 whitespace-nowrap">
+                              Mem: {item.memoryOwnerId || '-'} / Loc: {item.localStorageOwnerId || '-'}
+                            </td>
+                            <td className="py-2 px-3 whitespace-nowrap">
+                              {isOk ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-semibold">
+                                  Khớp 100%
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-900 text-[11px] font-semibold">
+                                  Cần đồng bộ
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             )}
 
@@ -2231,7 +2315,7 @@ export function SystemStatusView({
                   e.target.value as 'all' | 'error' | 'success' | 'pending'
                 )
               }
-              className="px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg text-slate-800"
+              className="w-full sm:w-auto min-h-[40px] sm:min-h-[34px] min-w-0 max-w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900 truncate"
             >
               <option value="all">Tất cả trạng thái ({safeDiagnosticLogs.length})</option>
               <option value="error">
@@ -2453,30 +2537,60 @@ export function SystemStatusView({
         {!statusData?.recentErrors || statusData.recentErrors.length === 0 ? (
           <p className="text-xs text-slate-500">Chưa ghi nhận lỗi nào trong phiên làm việc hiện tại.</p>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs">
-              <thead>
-                <tr className="border-b border-slate-200 text-slate-500">
-                  <th className="py-2 pr-3 font-medium">Thời gian</th>
-                  <th className="py-2 px-3 font-medium">Agent</th>
-                  <th className="py-2 px-3 font-medium">Loại lỗi</th>
-                  <th className="py-2 pl-3 font-medium">Thông báo</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {statusData.recentErrors.map((err) => (
-                  <tr key={err.id}>
-                    <td className="py-2 pr-3 text-slate-500 tabular-nums">
+          <>
+            {/* Thẻ dọc trên Mobile (< 768px) */}
+            <div data-testid="recent-errors-mobile-cards" className="md:hidden space-y-2.5">
+              {statusData.recentErrors.map((err) => (
+                <div
+                  key={`card_${err.id}`}
+                  className="border border-red-200 bg-red-50/30 rounded-xl p-3.5 space-y-2 text-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono font-semibold text-slate-900 px-1.5 py-0.5 bg-white border border-slate-200 rounded">
+                        {err.agentId}
+                      </span>
+                      <span className="font-mono font-semibold text-red-700 px-1.5 py-0.5 bg-red-100/80 border border-red-200 rounded">
+                        {err.errorType}
+                      </span>
+                    </div>
+                    <span className="text-[11px] text-slate-500 tabular-nums whitespace-nowrap">
                       {formatDateTimeVN(err.timestamp)}
-                    </td>
-                    <td className="py-2 px-3 font-mono text-slate-800">{err.agentId}</td>
-                    <td className="py-2 px-3 font-mono text-red-700">{err.errorType}</td>
-                    <td className="py-2 pl-3 text-slate-700">{err.message}</td>
+                    </span>
+                  </div>
+                  <div className="text-slate-800 [overflow-wrap:anywhere] leading-relaxed">
+                    {err.message}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Bảng chuẩn trên Tablet & Desktop (>= 768px) */}
+            <div className="hidden md:block overflow-x-auto border border-slate-200 rounded-xl">
+              <table className="w-full min-w-[640px] text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                    <th className="py-2.5 px-3 font-semibold whitespace-nowrap sticky-col-th">Thời gian</th>
+                    <th className="py-2.5 px-3 font-semibold whitespace-nowrap">Agent</th>
+                    <th className="py-2.5 px-3 font-semibold whitespace-nowrap">Loại lỗi</th>
+                    <th className="py-2.5 px-3 font-semibold min-w-[260px]">Thông báo</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {statusData.recentErrors.map((err) => (
+                    <tr key={err.id} className="hover:bg-slate-50/70">
+                      <td className="py-2 px-3 text-slate-500 tabular-nums whitespace-nowrap align-top sticky-col-td">
+                        {formatDateTimeVN(err.timestamp)}
+                      </td>
+                      <td className="py-2 px-3 font-mono text-slate-800 whitespace-nowrap align-top">{err.agentId}</td>
+                      <td className="py-2 px-3 font-mono text-red-700 whitespace-nowrap align-top">{err.errorType}</td>
+                      <td className="py-2 px-3 text-slate-700 min-w-[260px] [overflow-wrap:anywhere] align-top">{err.message}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
       </section>
     </div>

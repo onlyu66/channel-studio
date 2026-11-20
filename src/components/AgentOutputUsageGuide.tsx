@@ -182,18 +182,18 @@ export const AgentOutputUsageGuide: React.FC<AgentOutputUsageGuideProps> = ({
       } ${compact ? 'px-2.5 py-1.5' : 'px-3 py-2'}`}
     >
       {/* Thanh tóm tắt 1 dòng gọn gàng (Default Collapsed Bar) */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0 flex-1">
+      <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+        <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5 sm:gap-2 min-w-0 w-full sm:w-auto sm:flex-1">
           <Compass className="w-3.5 h-3.5 text-blue-600 shrink-0" />
           <span className="text-xs font-semibold text-slate-800 shrink-0">
             Cách dùng Output:
           </span>
-          <span className="text-xs text-slate-600 truncate">
+          <span className="text-xs text-slate-600 min-w-0 max-w-full [overflow-wrap:anywhere] sm:truncate">
             {renderRichTextWithJumpLinks(guide.quickSummaryVi, 'quick')}
           </span>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto shrink-0">
           {jumpNotice && (
             <span
               data-testid={`guide-jump-notice-${agentId}`}
@@ -223,7 +223,7 @@ export const AgentOutputUsageGuide: React.FC<AgentOutputUsageGuideProps> = ({
             data-testid={`toggle-output-guide-${agentId}`}
             aria-expanded={expanded}
             onClick={() => setExpanded((prev) => !prev)}
-            className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-medium text-blue-700 hover:text-blue-900 bg-white hover:bg-blue-50 border border-slate-200/90 rounded transition-colors whitespace-nowrap shrink-0"
+            className="w-full sm:w-auto justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[28px] text-xs font-medium text-blue-700 hover:text-blue-900 bg-white hover:bg-blue-50 border border-slate-200/90 rounded transition-colors whitespace-nowrap shrink-0"
           >
             <BookOpen className="w-3 h-3 shrink-0" />
             <span>{expanded ? 'Thu gọn' : 'Hướng dẫn chi tiết'}</span>
@@ -365,7 +365,7 @@ export const AgentOutputUsageGuide: React.FC<AgentOutputUsageGuideProps> = ({
               <p className="text-[11px] text-slate-600 leading-relaxed">
                 Khi bước này ở trạng thái <strong className="text-emerald-700">Đã duyệt</strong>, hệ thống tự động đóng gói kết quả vào thẻ <code className="text-slate-800">&lt;approved_context&gt;</code> để gửi cho:
               </p>
-              <div className="p-1.5 bg-slate-50 border border-slate-200/80 rounded text-[11px] font-medium text-slate-800">
+              <div className="p-1.5 bg-slate-50 border border-slate-200/80 rounded text-[11px] font-medium text-slate-800 min-w-0 [overflow-wrap:anywhere]">
                 {guide.downstreamFlowVi}
               </div>
             </div>

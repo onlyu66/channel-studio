@@ -131,18 +131,18 @@ export const ThreeAgentsVerificationRunner: React.FC<ThreeAgentsVerificationRunn
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 w-full min-w-0">
           {/* Công tắc chọn nguồn dữ liệu kênh */}
           <div
             role="group"
             aria-label="Nguồn dữ liệu kênh kiểm thử"
-            className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg"
+            className="grid grid-cols-1 sm:flex items-center gap-1 p-1 bg-slate-100 rounded-lg w-full sm:w-auto min-w-0"
           >
             <button
               type="button"
               data-testid="source-mode-sandbox-btn"
               onClick={() => setSourceMode('sandbox_12_steps')}
-              className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+              className={`min-h-[40px] sm:min-h-0 px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors truncate ${
                 sourceMode === 'sandbox_12_steps'
                   ? 'bg-white text-slate-900 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900'
@@ -154,7 +154,7 @@ export const ThreeAgentsVerificationRunner: React.FC<ThreeAgentsVerificationRunn
               type="button"
               data-testid="source-mode-selected-btn"
               onClick={() => setSourceMode('selected_channel')}
-              className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+              className={`min-h-[40px] sm:min-h-0 px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors truncate ${
                 sourceMode === 'selected_channel'
                   ? 'bg-white text-slate-900 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900'
@@ -168,13 +168,13 @@ export const ThreeAgentsVerificationRunner: React.FC<ThreeAgentsVerificationRunn
           <div
             role="group"
             aria-label="Chế độ thực thi kiểm thử"
-            className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg"
+            className="grid grid-cols-1 sm:flex items-center gap-1 p-1 bg-slate-100 rounded-lg w-full sm:w-auto min-w-0"
           >
             <button
               type="button"
               data-testid="test-mode-mock-btn"
               onClick={() => setRunMode('mock')}
-              className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+              className={`min-h-[40px] sm:min-h-0 px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors truncate ${
                 runMode === 'mock'
                   ? 'bg-white text-slate-900 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900'
@@ -186,7 +186,7 @@ export const ThreeAgentsVerificationRunner: React.FC<ThreeAgentsVerificationRunn
               type="button"
               data-testid="test-mode-live-btn"
               onClick={() => setRunMode('live_api')}
-              className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+              className={`min-h-[40px] sm:min-h-0 px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors truncate ${
                 runMode === 'live_api'
                   ? 'bg-white text-slate-900 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900'
@@ -201,16 +201,16 @@ export const ThreeAgentsVerificationRunner: React.FC<ThreeAgentsVerificationRunn
             data-testid="run-three-agents-suite-btn"
             disabled={isRunning}
             onClick={() => void handleRunSuite()}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            className="w-full sm:w-auto min-h-[44px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg transition-colors"
           >
             {isRunning ? (
               <>
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
                 <span>Đang chạy 36 kịch bản...</span>
               </>
             ) : (
               <>
-                <Play className="w-3.5 h-3.5" />
+                <Play className="w-3.5 h-3.5 shrink-0" />
                 <span>Chạy Kiểm thử Toàn trình (36 Kịch bản)</span>
               </>
             )}
@@ -221,9 +221,9 @@ export const ThreeAgentsVerificationRunner: React.FC<ThreeAgentsVerificationRunn
               type="button"
               data-testid="export-three-agents-report-btn"
               onClick={handleExportReportJson}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              className="w-full sm:w-auto min-h-[44px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors"
             >
-              <Download className="w-3.5 h-3.5" />
+              <Download className="w-3.5 h-3.5 shrink-0" />
               <span>Tải Báo cáo (.JSON)</span>
             </button>
           )}
@@ -380,16 +380,57 @@ export const ThreeAgentsVerificationRunner: React.FC<ThreeAgentsVerificationRunn
             </div>
           </div>
 
-          {/* Bảng dữ liệu mật độ cao (High-Density Data Grid) */}
-          <div className="overflow-x-auto border border-slate-200 rounded-lg">
-            <table className="w-full text-left border-collapse text-xs">
+          {/* Thẻ kết quả kiểm thử trên Mobile (< 768px) */}
+          <div data-testid="three-agents-mobile-cards" className="md:hidden space-y-2.5">
+            {filteredScenarios.map((sc) => (
+              <div
+                key={`card_${sc.id}`}
+                className="border border-slate-200 rounded-xl p-3.5 bg-white space-y-2 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono font-bold text-slate-900 px-2 py-0.5 bg-slate-100 rounded">
+                      {sc.id}
+                    </span>
+                    <span className="font-mono tabular-nums text-[11px] text-slate-500">
+                      {sc.durationMs} ms
+                    </span>
+                  </div>
+                  {sc.passed ? (
+                    <span className="inline-flex items-center gap-1 font-semibold text-emerald-700">
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                      <span>ĐẠT</span>
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 font-semibold text-red-700">
+                      <XCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>LỖI</span>
+                    </span>
+                  )}
+                </div>
+                <div className="font-semibold text-slate-900">{sc.titleVi}</div>
+                <div className="text-[11px] text-slate-500 [overflow-wrap:anywhere]">
+                  <span>{sc.groupLabelVi}</span>
+                  <span aria-hidden="true"> · </span>
+                  <span>Đầu vào: {sc.inputSummaryVi}</span>
+                </div>
+                <div className="p-2 rounded-lg bg-slate-50 border border-slate-200/70 font-mono text-[11px] text-slate-700 [overflow-wrap:anywhere]">
+                  {sc.actualSummaryVi}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* Bảng dữ liệu mật độ cao (High-Density Data Grid) trên Tablet & Desktop (>= 768px) */}
+          <div className="hidden md:block overflow-x-auto border border-slate-200 rounded-xl">
+            <table className="w-full min-w-[720px] text-left border-collapse text-xs">
               <thead>
                 <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                  <th className="py-2.5 px-3 font-semibold w-20">Mã</th>
-                  <th className="py-2.5 px-3 font-semibold">Kịch bản & Điều kiện đầu vào</th>
-                  <th className="py-2.5 px-3 font-semibold">Kết quả thực tế (Actual)</th>
-                  <th className="py-2.5 px-3 font-semibold text-right w-24">Thời gian</th>
-                  <th className="py-2.5 px-3 font-semibold text-right w-24">Trạng thái</th>
+                  <th className="py-2.5 px-3 font-semibold w-20 whitespace-nowrap sticky-col-th">Mã</th>
+                  <th className="py-2.5 px-3 font-semibold min-w-[220px]">Kịch bản & Điều kiện đầu vào</th>
+                  <th className="py-2.5 px-3 font-semibold min-w-[220px]">Kết quả thực tế (Actual)</th>
+                  <th className="py-2.5 px-3 font-semibold text-right w-24 whitespace-nowrap">Thời gian</th>
+                  <th className="py-2.5 px-3 font-semibold text-right w-24 whitespace-nowrap">Trạng thái</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -399,10 +440,10 @@ export const ThreeAgentsVerificationRunner: React.FC<ThreeAgentsVerificationRunn
                     data-testid={`scenario-row-${sc.id}`}
                     className="hover:bg-slate-50/80 transition-colors"
                   >
-                    <td className="py-2.5 px-3 font-mono font-bold text-slate-900 align-top whitespace-nowrap">
+                    <td className="py-2.5 px-3 font-mono font-bold text-slate-900 align-top whitespace-nowrap sticky-col-td">
                       {sc.id}
                     </td>
-                    <td className="py-2.5 px-3 align-top space-y-0.5">
+                    <td className="py-2.5 px-3 align-top space-y-0.5 min-w-[220px]">
                       <div className="font-semibold text-slate-900">{sc.titleVi}</div>
                       <div className="text-[11px] text-slate-500">
                         <span>{sc.groupLabelVi}</span>
@@ -410,7 +451,7 @@ export const ThreeAgentsVerificationRunner: React.FC<ThreeAgentsVerificationRunn
                         <span>Đầu vào: {sc.inputSummaryVi}</span>
                       </div>
                     </td>
-                    <td className="py-2.5 px-3 font-mono text-[11px] text-slate-700 align-top">
+                    <td className="py-2.5 px-3 font-mono text-[11px] text-slate-700 align-top min-w-[220px]">
                       {sc.actualSummaryVi}
                     </td>
                     <td className="py-2.5 px-3 font-mono tabular-nums text-right text-slate-600 align-top whitespace-nowrap">

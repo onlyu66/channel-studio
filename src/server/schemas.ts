@@ -767,6 +767,102 @@ export function getAgentResponseSchema(agentId: AgentId, mode: string = 'standar
         required: ['core', 'platform', 'assumptions', 'verify_next', 'sources']
       };
 
+    case 'video_edit':
+      return {
+        type: Type.OBJECT,
+        properties: {
+          core: {
+            type: Type.OBJECT,
+            properties: {
+              edit_strategy: { type: Type.STRING },
+              audio_mastering_plan: { type: Type.STRING }
+            },
+            required: ['edit_strategy', 'audio_mastering_plan']
+          },
+          platform: {
+            type: Type.OBJECT,
+            properties: {
+              master_specs: {
+                type: Type.OBJECT,
+                properties: {
+                  aspect_ratio: { type: Type.STRING },
+                  target_fps: { type: Type.NUMBER },
+                  resolution_preset: { type: Type.STRING },
+                  estimated_final_duration_sec: { type: Type.NUMBER },
+                  silence_trim_ms: { type: Type.NUMBER }
+                },
+                required: [
+                  'aspect_ratio',
+                  'target_fps',
+                  'resolution_preset',
+                  'estimated_final_duration_sec',
+                  'silence_trim_ms'
+                ]
+              },
+              timeline_cuts: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    scene: { type: Type.NUMBER },
+                    start_sec: { type: Type.NUMBER },
+                    end_sec: { type: Type.NUMBER },
+                    duration_sec: { type: Type.NUMBER },
+                    visual_source_preference: { type: Type.STRING },
+                    camera_effect: { type: Type.STRING },
+                    zoom_intensity: { type: Type.NUMBER },
+                    transition_in: { type: Type.STRING },
+                    transition_duration_sec: { type: Type.NUMBER },
+                    overlay_caption_vi: { type: Type.STRING },
+                    caption_position: { type: Type.STRING },
+                    sfx_cue: { type: Type.STRING }
+                  },
+                  required: [
+                    'scene',
+                    'start_sec',
+                    'end_sec',
+                    'duration_sec',
+                    'visual_source_preference',
+                    'camera_effect',
+                    'zoom_intensity',
+                    'transition_in',
+                    'transition_duration_sec',
+                    'overlay_caption_vi',
+                    'caption_position',
+                    'sfx_cue'
+                  ]
+                }
+              },
+              caption_styling: {
+                type: Type.OBJECT,
+                properties: {
+                  font_family: { type: Type.STRING },
+                  font_weight: { type: Type.STRING },
+                  text_color: { type: Type.STRING },
+                  stroke_color: { type: Type.STRING },
+                  background_scrim_opacity: { type: Type.NUMBER },
+                  highlight_keywords_vi: { type: Type.ARRAY, items: { type: Type.STRING } }
+                },
+                required: [
+                  'font_family',
+                  'font_weight',
+                  'text_color',
+                  'stroke_color',
+                  'background_scrim_opacity',
+                  'highlight_keywords_vi'
+                ]
+              },
+              nle_export_notes: { type: Type.STRING }
+            },
+            required: ['master_specs', 'timeline_cuts', 'caption_styling', 'nle_export_notes']
+          },
+          assumptions: { type: Type.ARRAY, items: { type: Type.STRING } },
+          verify_next: { type: Type.ARRAY, items: { type: Type.STRING } },
+          sources: { type: Type.ARRAY, items: sourceItemSchema }
+        },
+        required: ['core', 'platform', 'assumptions', 'verify_next', 'sources']
+      };
+
     case 'post_publisher':
       return {
         type: Type.OBJECT,

@@ -135,23 +135,23 @@ export function BackupView({
               Bao gồm schemaVersion, exportedAt, kênh, kết quả Agent (kèm lịch sử phiên bản), mục lịch, thư viện thắng, số liệu, hồ sơ nền tảng và cấu hình agent. Không chứa khóa hay token.
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
             {activeChannel && (
               <button
                 type="button"
                 onClick={() => handleExport('channel')}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                className="w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[44px] sm:min-h-[36px] text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-normal sm:whitespace-nowrap text-left sm:text-center leading-snug shrink-0"
               >
-                <Download className="w-3.5 h-3.5" />
+                <Download className="w-3.5 h-3.5 shrink-0" />
                 <span>Xuất kênh hiện tại ({activeChannel.name})</span>
               </button>
             )}
             <button
               type="button"
               onClick={() => handleExport('account')}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              className="w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-4 py-2 min-h-[44px] sm:min-h-[36px] text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-normal sm:whitespace-nowrap text-left sm:text-center leading-snug shrink-0"
             >
-              <Download className="w-3.5 h-3.5" />
+              <Download className="w-3.5 h-3.5 shrink-0" />
               <span>Xuất toàn bộ tài khoản ({channels.length} kênh)</span>
             </button>
           </div>
@@ -264,9 +264,9 @@ export function BackupView({
             type="button"
             disabled={!importJsonText.trim()}
             onClick={handlePreviewText}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg"
+            className="w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-4 py-2 min-h-[44px] sm:min-h-[36px] text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg whitespace-normal sm:whitespace-nowrap leading-snug"
           >
-            <FileJson className="w-3.5 h-3.5" />
+            <FileJson className="w-3.5 h-3.5 shrink-0" />
             <span>Kiểm tra & Xem trước bản sao lưu</span>
           </button>
         </div>

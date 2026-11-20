@@ -159,6 +159,30 @@ export const CONTEXT_PROJECTION_CONFIG: Record<AgentId, AgentContextProjectionRu
     maxWinningItems: 0,
     taskFieldsDescription: ['calendar_item', 'format_detail', 'production_mode', 'notes']
   },
+  video_edit: {
+    channelFields: ['tone', 'contentLanguage', 'resources'],
+    platformFields: ['formats', 'hookGuidelines', 'restrictions'],
+    upstreamProjections: {
+      script: {
+        coreFields: ['key_message'],
+        platformFields: ['script', 'on_screen_captions']
+      },
+      production: {
+        coreFields: [],
+        platformFields: ['shot_list', 'aspect_ratio_and_length', 'music_notes']
+      },
+      image_gen: {
+        coreFields: ['visual_style_guide'],
+        platformFields: ['aspect_ratio', 'scene_images']
+      },
+      video_gen: {
+        coreFields: ['pacing_plan', 'audio_direction'],
+        platformFields: ['voiceover', 'background_music', 'scene_clips', 'assembly_notes']
+      }
+    },
+    maxWinningItems: 0,
+    taskFieldsDescription: ['calendar_item', 'format_detail', 'production_mode', 'notes']
+  },
   qa: {
     channelFields: 'none',
     platformFields: ['restrictions', 'hookGuidelines'],
@@ -174,6 +198,10 @@ export const CONTEXT_PROJECTION_CONFIG: Record<AgentId, AgentContextProjectionRu
       video_gen: {
         coreFields: ['pacing_plan'],
         platformFields: ['voiceover', 'scene_clips', 'assembly_notes']
+      },
+      video_edit: {
+        coreFields: ['edit_strategy', 'audio_mastering_plan'],
+        platformFields: ['master_specs', 'timeline_cuts', 'caption_styling']
       }
     },
     maxWinningItems: 0,

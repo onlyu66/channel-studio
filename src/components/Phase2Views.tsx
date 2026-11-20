@@ -86,6 +86,7 @@ import {
   reconcileCalendarItemsWithPlannerOutput,
   reorderCalendarItemsByDragDrop,
   resolveCalendarItemOriginMeta,
+  resolveDrawerViewportLayoutClasses,
   resolveItemContentMediaKind,
   shouldSuggestQaDeepSearch
 } from '../utils/contextBuilder';
@@ -105,6 +106,7 @@ const ITEM_PIPELINE_AGENTS: AgentId[] = [
   'production',
   'image_gen',
   'video_gen',
+  'video_edit',
   'qa',
   'post_publisher'
 ];
@@ -206,6 +208,7 @@ export function CalendarAndProductionView({
           | 'production'
           | 'image_gen'
           | 'video_gen'
+          | 'video_edit'
           | 'qa'
           | 'post_publisher';
         isDrawerOpen?: boolean;
@@ -272,6 +275,7 @@ export function CalendarAndProductionView({
     | 'production'
     | 'image_gen'
     | 'video_gen'
+    | 'video_edit'
     | 'qa'
     | 'post_publisher'
   >(() => initialDrawerPrefs?.activeProductionStep || 'script');
@@ -314,6 +318,13 @@ export function CalendarAndProductionView({
       drawerOpenRafRef.current = null;
     }
     setSelectedItemId(itemId);
+    if (channel?.id && hasValidDriveToken()) {
+      void reconcileChannelDriveAssets({
+        channelId: channel.id,
+        itemId,
+        force: true
+      });
+    }
     if (!isDrawerOpen) {
       setIsDrawerEntered(false);
       setIsDrawerOpen(true);
@@ -562,6 +573,9 @@ export function CalendarAndProductionView({
   const activeItemConflict = activeItem ? conflictMap.get(activeItem.id) || null : null;
   const drawerTransition = computeDrawerTransitionClasses({
     isEntered: isDrawerEntered,
+    isExpanded: isDrawerExpanded
+  });
+  const drawerLayoutClasses = resolveDrawerViewportLayoutClasses({
     isExpanded: isDrawerExpanded
   });
 
@@ -936,7 +950,7 @@ export function CalendarAndProductionView({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-1.5 w-full sm:w-auto">
           {onRebuildPipelineState && (
             <button
               type="button"
@@ -963,12 +977,22 @@ export function CalendarAndProductionView({
                   setRebuildingCalendarState(false);
                 }
               }}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 border border-slate-300 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              className="w-full sm:w-auto justify-center inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[44px] sm:min-h-[34px] text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 border border-slate-300 rounded-lg transition-colors whitespace-normal sm:whitespace-nowrap text-left sm:text-center leading-snug shrink-0"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${rebuildingCalendarState ? 'animate-spin' : ''}`} />
+              <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${rebuildingCalendarState ? 'animate-spin' : ''}`} />
               <span>{rebuildingCalendarState ? 'Đang đồng bộ...' : 'Đồng bộ lại trạng thái'}</span>
             </button>
           )}
+          <button
+            type="button"
+            data-testid="export-calendar-csv-btn"
+            disabled={filteredItems.length === 0}
+            onClick={handleExportCalendarCsv}
+            className="w-full sm:w-auto justify-center inline-flex items-center gap-1 px-3 py-1.5 min-h-[44px] sm:min-h-[34px] text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 border border-emerald-200 rounded-lg transition-colors whitespace-normal sm:whitespace-nowrap text-left sm:text-center leading-snug shrink-0"
+          >
+            <Download className="w-3.5 h-3.5 shrink-0" />
+            <span>Xuất CSV ({filteredItems.length} mục)</span>
+          </button>
           {plannerLatest && (
             <button
               type="button"
@@ -983,9 +1007,9 @@ export function CalendarAndProductionView({
                   setSyncingFromPlanner(false);
                 }
               }}
-              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-blue-800 bg-blue-50 hover:bg-blue-100 disabled:opacity-60 border border-blue-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              className="col-span-2 sm:col-span-1 w-full sm:w-auto justify-center inline-flex items-center gap-1 px-3 py-1.5 min-h-[44px] sm:min-h-[34px] text-xs font-semibold text-blue-800 bg-blue-50 hover:bg-blue-100 disabled:opacity-60 border border-blue-200 rounded-lg transition-colors whitespace-normal sm:whitespace-nowrap text-left sm:text-center leading-snug shrink-0"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${syncingFromPlanner ? 'animate-spin' : ''}`} />
+              <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${syncingFromPlanner ? 'animate-spin' : ''}`} />
               <span>
                 {syncingFromPlanner
                   ? 'Đang đồng bộ 30 mục...'
@@ -995,24 +1019,14 @@ export function CalendarAndProductionView({
           )}
           <button
             type="button"
-            data-testid="export-calendar-csv-btn"
-            disabled={filteredItems.length === 0}
-            onClick={handleExportCalendarCsv}
-            className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 border border-emerald-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>Xuất CSV ({filteredItems.length} mục)</span>
-          </button>
-          <button
-            type="button"
             onClick={() => {
               setNewDay(channelItems.length + 1);
               setNewFormatId(platformProfile.formats[0]?.id || 'standard');
               setShowAddForm((prev) => !prev);
             }}
-            className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            className="col-span-2 sm:col-span-1 w-full sm:w-auto justify-center inline-flex items-center gap-1 px-3 py-1.5 min-h-[44px] sm:min-h-[34px] text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-normal sm:whitespace-nowrap text-left sm:text-center leading-snug shrink-0"
           >
-            <Plus className="w-3.5 h-3.5" />
+            <Plus className="w-3.5 h-3.5 shrink-0" />
             <span>Thêm mục lịch mới</span>
           </button>
         </div>
@@ -1149,7 +1163,7 @@ export function CalendarAndProductionView({
                 className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
               />
             </div>
-            <div className="md:col-span-2">
+            <div className="md:col-span-2 min-w-0">
               <label htmlFor="cal-goal-select" className="block text-xs font-medium text-slate-700 mb-1">
                 Mục tiêu
               </label>
@@ -1159,14 +1173,14 @@ export function CalendarAndProductionView({
                 onChange={(e) =>
                   setNewGoal(e.target.value as 'tiếp cận' | 'giữ chân' | 'chuyển đổi')
                 }
-                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+                className="w-full min-h-[42px] sm:min-h-[36px] min-w-0 max-w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900 truncate"
               >
                 <option value="tiếp cận">Tiếp cận</option>
                 <option value="giữ chân">Giữ chân</option>
                 <option value="chuyển đổi">Chuyển đổi</option>
               </select>
             </div>
-            <div className="md:col-span-2">
+            <div className="md:col-span-2 min-w-0">
               <label htmlFor="cal-format-select" className="block text-xs font-medium text-slate-700 mb-1">
                 Định dạng nền tảng
               </label>
@@ -1174,7 +1188,7 @@ export function CalendarAndProductionView({
                 id="cal-format-select"
                 value={newFormatId || platformProfile.formats[0]?.id || ''}
                 onChange={(e) => setNewFormatId(e.target.value)}
-                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+                className="w-full min-h-[42px] sm:min-h-[36px] min-w-0 max-w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900 truncate"
               >
                 {platformProfile.formats.map((f) => (
                   <option key={f.id} value={f.id}>
@@ -1582,7 +1596,7 @@ export function CalendarAndProductionView({
                   setSelectedEmptyDay(nextD);
                   setActiveSuggestionDay(nextD);
                 }}
-                className="px-2 py-0.5 text-xs font-semibold text-indigo-950 bg-white border border-indigo-300 rounded-md tabular-nums"
+                className="min-h-[36px] sm:min-h-[30px] px-2.5 py-1 text-xs font-semibold text-indigo-950 bg-white border border-indigo-300 rounded-md tabular-nums focus:outline-none focus:ring-2 focus:ring-indigo-500"
               >
                 {candidateEmptyDays.map((d) => (
                   <option key={d} value={d}>
@@ -1592,7 +1606,7 @@ export function CalendarAndProductionView({
               </select>
             </div>
 
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto">
               <button
                 type="button"
                 data-testid="suggest-day-ideas-btn"
@@ -1601,16 +1615,16 @@ export function CalendarAndProductionView({
                   setShowEmptyDayPopover(true);
                   void handleRequestDaySuggestions(effectiveEmptyDay);
                 }}
-                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 rounded-md shadow-2xs transition-colors whitespace-nowrap shrink-0"
+                className="flex-1 sm:flex-initial justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[44px] sm:min-h-[32px] text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 rounded-md shadow-2xs transition-colors whitespace-normal sm:whitespace-nowrap text-left sm:text-center leading-snug shrink-0"
               >
                 {suggestingDay === effectiveEmptyDay ? (
                   <>
-                    <RefreshCw className="w-3 h-3 animate-spin" />
+                    <RefreshCw className="w-3 h-3 animate-spin shrink-0" />
                     <span>Đang gợi ý Ngày {effectiveEmptyDay}...</span>
                   </>
                 ) : (
                   <>
-                    <Sparkles className="w-3 h-3" />
+                    <Sparkles className="w-3 h-3 shrink-0" />
                     <span>Gợi ý ý tưởng (Ngày {effectiveEmptyDay})</span>
                   </>
                 )}
@@ -1622,9 +1636,9 @@ export function CalendarAndProductionView({
                   setNewFormatId(platformProfile.formats[0]?.id || 'standard');
                   setShowAddForm(true);
                 }}
-                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-indigo-900 bg-white hover:bg-indigo-100/70 border border-indigo-200 rounded-md transition-colors whitespace-nowrap shrink-0"
+                className="flex-1 sm:flex-initial justify-center inline-flex items-center gap-1 px-2 py-1 min-h-[44px] sm:min-h-[32px] text-[11px] font-medium text-indigo-900 bg-white hover:bg-indigo-100/70 border border-indigo-200 rounded-md transition-colors whitespace-normal sm:whitespace-nowrap text-left sm:text-center leading-snug shrink-0"
               >
-                <Plus className="w-3 h-3" />
+                <Plus className="w-3 h-3 shrink-0" />
                 <span>Tự nhập Ngày {effectiveEmptyDay}</span>
               </button>
             </div>
@@ -1840,9 +1854,9 @@ export function CalendarAndProductionView({
                     type="button"
                     disabled={suggestingDay !== null}
                     onClick={() => void handleRequestDaySuggestions(1)}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 rounded-lg"
+                    className="w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[44px] sm:min-h-[36px] text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 rounded-lg whitespace-normal sm:whitespace-nowrap leading-snug"
                   >
-                    <Sparkles className="w-3.5 h-3.5" />
+                    <Sparkles className="w-3.5 h-3.5 shrink-0" />
                     <span>
                       {suggestingDay === 1
                         ? 'Đang gọi Planner gợi ý Ngày 1...'
@@ -1866,10 +1880,10 @@ export function CalendarAndProductionView({
                           setSyncingFromPlanner(false);
                         }
                       }}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg"
+                      className="w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[44px] sm:min-h-[36px] text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg whitespace-normal sm:whitespace-nowrap leading-snug"
                     >
                       <RefreshCw
-                        className={`w-3.5 h-3.5 ${syncingFromPlanner ? 'animate-spin' : ''}`}
+                        className={`w-3.5 h-3.5 shrink-0 ${syncingFromPlanner ? 'animate-spin' : ''}`}
                       />
                       <span>
                         {syncingFromPlanner
@@ -1881,14 +1895,14 @@ export function CalendarAndProductionView({
                   <button
                     type="button"
                     onClick={() => onNavigateTab('pipeline')}
-                    className="px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg"
+                    className="w-full sm:w-auto justify-center px-3.5 py-2 min-h-[44px] sm:min-h-[36px] text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg whitespace-normal sm:whitespace-nowrap leading-snug"
                   >
                     Mở Pipeline chạy Planner Agent
                   </button>
                   <button
                     type="button"
                     onClick={() => setShowAddForm(true)}
-                    className="px-3.5 py-2 text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg"
+                    className="w-full sm:w-auto justify-center px-3.5 py-2 min-h-[44px] sm:min-h-[36px] text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg whitespace-normal sm:whitespace-nowrap leading-snug"
                   >
                     + Tạo mục lịch thủ công
                   </button>
@@ -1899,318 +1913,516 @@ export function CalendarAndProductionView({
         ) : (
           <div
             data-testid="calendar-table-scroll-container"
-            className="overflow-x-auto border border-slate-200 rounded-lg"
+            className="border border-slate-200 rounded-xl bg-white overflow-hidden"
           >
-            <table className="w-full text-left border-collapse text-xs">
-              <thead className="bg-slate-50">
-                <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                  <th className="py-2 px-2.5 font-medium w-20">Ngày</th>
-                  <th className="py-2 px-2.5 font-medium">Chủ đề & Phân loại</th>
-                  <th className="py-2 px-2.5 font-medium w-24">Tiến độ</th>
-                  <th className="py-2 px-2.5 font-medium w-32">Trạng thái</th>
-                  <th className="py-2 px-2.5 font-medium text-right w-36">Thao tác</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {paginatedItems.map((item) => {
-                  const isSelected = isDrawerOpen && isDrawerEntered && activeItem?.id === item.id;
-                  const itemOuts = channelOutputs.filter((o) => o.itemId === item.id);
-                  const approvedCount = ITEM_PIPELINE_AGENTS.filter((agId) =>
-                    Boolean(getLatestApprovedOutputForAgent(itemOuts, agId, item.id))
-                  ).length;
-                  const fmtName =
-                    platformProfile.formats.find((f) => f.id === item.formatId)?.name ||
-                    item.formatId;
-                  const originMeta = resolveCalendarItemOriginMeta(item);
-                  const conflictWarning = conflictMap.get(item.id);
-                  const dayMeta =
-                    originMeta.kind === 'planner' ? resolvePlannerMetaForItem(item) : undefined;
-                  const isBeingDragged = draggedItemId === item.id;
-                  const isDragOverRow =
-                    dragOverItemId === item.id && draggedItemId !== null && draggedItemId !== item.id;
+            {/* Danh sách Thẻ lịch 30 ngày trên Mobile (< 768px) */}
+            <div data-testid="calendar-mobile-cards" className="md:hidden divide-y divide-slate-200">
+              {paginatedItems.map((item) => {
+                const isSelected = isDrawerOpen && isDrawerEntered && activeItem?.id === item.id;
+                const itemOuts = channelOutputs.filter((o) => o.itemId === item.id);
+                const approvedCount = ITEM_PIPELINE_AGENTS.filter((agId) =>
+                  Boolean(getLatestApprovedOutputForAgent(itemOuts, agId, item.id))
+                ).length;
+                const fmtName =
+                  platformProfile.formats.find((f) => f.id === item.formatId)?.name ||
+                  item.formatId;
+                const originMeta = resolveCalendarItemOriginMeta(item);
+                const conflictWarning = conflictMap.get(item.id);
+                const dayMeta =
+                  originMeta.kind === 'planner' ? resolvePlannerMetaForItem(item) : undefined;
 
-                  return (
-                    <tr
-                      key={item.id}
-                      data-testid={`calendar-item-row-${item.id}`}
-                      draggable
-                      onDragStart={(e) => handleDragStartItem(e, item)}
-                      onDragEnd={handleDragEndItem}
-                      onDragOver={(e) => {
-                        e.preventDefault();
-                        e.dataTransfer.dropEffect = 'move';
-                        if (dragOverItemId !== item.id) setDragOverItemId(item.id);
-                      }}
-                      onDragLeave={() => {
-                        if (dragOverItemId === item.id) setDragOverItemId(null);
-                      }}
-                      onDrop={(e) => void handleDropOnItem(e, item)}
-                      onClick={() => openProductionDrawerForItem(item.id)}
-                      className={`cursor-pointer transition-all ${
-                        isBeingDragged
-                          ? 'opacity-45 bg-indigo-50/40'
-                          : isDragOverRow
-                            ? 'ring-2 ring-inset ring-indigo-600 bg-indigo-50/90'
-                            : isSelected
-                              ? 'bg-blue-50/80 ring-1 ring-inset ring-blue-200'
-                              : conflictWarning
-                                ? 'bg-amber-50/35 hover:bg-amber-50/60'
-                                : 'hover:bg-slate-50'
-                      }`}
-                    >
-                      <td className="py-2.5 px-3 font-mono font-semibold text-slate-900 tabular-nums whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1.5">
-                          <span
-                            title="Kéo thả hàng này để đổi thứ tự hoặc chuyển ngày xuất bản"
-                            aria-label={`Kéo thả Ngày ${item.day}`}
-                            className="text-slate-400 hover:text-indigo-600 cursor-grab active:cursor-grabbing"
-                          >
-                            <GripVertical className="w-3.5 h-3.5 shrink-0" />
-                          </span>
-                          <span>Ngày {item.day}</span>
-                          {conflictWarning && (
-                            <span
-                              title={conflictWarning.tooltipText}
-                              aria-label={conflictWarning.tooltipText}
-                              className="text-amber-600"
-                            >
-                              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                            </span>
-                          )}
-                        </div>
-                        {isDragOverRow && (
-                          <div className="text-[10px] font-sans font-semibold text-indigo-700 mt-0.5">
-                            Thả để đổi sang Ngày {item.day}
-                          </div>
-                        )}
-                        {dayMeta?.ideaId && (
-                          <div className="text-[10px] font-mono text-slate-500 font-normal mt-0.5">
-                            {dayMeta.ideaId}
-                          </div>
-                        )}
-                      </td>
-                      <td className="py-2.5 px-3 font-medium text-slate-900">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span>{item.topic}</span>
-                          <span
-                            data-testid={`calendar-origin-badge-${item.id}`}
-                            title={originMeta.description}
-                            className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium border rounded-md whitespace-nowrap shrink-0 ${originMeta.badgeClass}`}
-                          >
-                            {originMeta.kind === 'planner' ? (
-                              <Sparkles className="w-3 h-3 shrink-0" />
-                            ) : originMeta.kind === 'adapter' ? (
-                              <Repeat className="w-3 h-3 shrink-0" />
-                            ) : (
-                              <Plus className="w-3 h-3 shrink-0" />
-                            )}
-                            <span>{originMeta.label}</span>
-                          </span>
-                          {conflictWarning && (
-                            <span
-                              data-testid={`calendar-conflict-warning-${item.id}`}
-                              title={conflictWarning.tooltipText}
-                              className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold bg-amber-100 text-amber-900 border border-amber-300 rounded-md whitespace-nowrap shrink-0"
-                            >
-                              <AlertTriangle className="w-3 h-3 text-amber-700 shrink-0" />
-                              <span>{conflictWarning.summaryLabel}</span>
-                            </span>
-                          )}
-                        </div>
-                        {conflictWarning && conflictWarning.reasons.length > 0 && (
-                          <div
-                            title={conflictWarning.tooltipText}
-                            className="mt-0.5 flex items-center gap-1 text-[11px] font-normal text-amber-800"
-                          >
-                            <AlertTriangle className="w-3 h-3 text-amber-600 shrink-0" />
-                            <span className="truncate max-w-[360px]">
-                              {conflictWarning.reasons[0].message}
-                            </span>
-                            {conflictWarning.reasons.length > 1 && (
-                              <span className="text-[10px] font-semibold text-amber-900 bg-amber-100 px-1.5 py-0.5 rounded shrink-0">
-                                +{conflictWarning.reasons.length - 1} khác
-                              </span>
-                            )}
-                          </div>
-                        )}
-                        {dayMeta?.coreIdea && dayMeta.coreIdea !== item.topic && (
-                          <div className="text-[11px] font-normal text-slate-500 mt-0.5">
-                            Ý tưởng gốc ({dayMeta.ideaId}): {dayMeta.coreIdea}
-                          </div>
-                        )}
-                        {item.publishedUrl && (
-                          <a
-                            href={item.publishedUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            onClick={(e) => e.stopPropagation()}
-                            className="inline-flex items-center gap-1 text-[11px] text-blue-700 hover:underline mt-0.5"
-                          >
-                            <ExternalLink className="w-3 h-3" />
-                            <span>{item.publishedUrl}</span>
-                          </a>
-                        )}
-                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] font-normal text-slate-500">
-                          <span className="font-medium text-slate-700">{item.pillar}</span>
-                          <span aria-hidden="true">·</span>
-                          <span>Mục tiêu: {item.goal}</span>
-                          <span aria-hidden="true">·</span>
-                          <span className="px-1.5 py-0.5 bg-slate-100 text-slate-700 rounded text-[10px] font-medium">
-                            {fmtName}
-                          </span>
-                        </div>
-                      </td>
-                      <td className="py-2.5 px-2.5 whitespace-nowrap tabular-nums text-slate-700">
-                        <span className="inline-flex items-center px-2 py-0.5 rounded bg-slate-100 text-slate-800 font-mono text-[11px] font-semibold">
-                          {approvedCount}/{ITEM_PIPELINE_AGENTS.length} bước
+                return (
+                  <div
+                    key={`card_${item.id}`}
+                    onClick={() => openProductionDrawerForItem(item.id)}
+                    className={`p-3.5 space-y-2.5 text-xs cursor-pointer transition-colors ${
+                      isSelected
+                        ? 'bg-blue-50/70'
+                        : conflictWarning
+                          ? 'bg-amber-50/35'
+                          : 'bg-white hover:bg-slate-50'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono font-bold text-slate-900 px-2 py-0.5 bg-slate-100 rounded tabular-nums">
+                          Ngày {item.day}
                         </span>
-                      </td>
-                      <td className="py-2.5 px-2.5 whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
-                        <select
-                          aria-label={`Trạng thái của Ngày ${item.day}`}
-                          value={item.status}
-                          onChange={(e) =>
-                            void handleStatusChange(item, e.target.value as CalendarItemStatus)
-                          }
-                          className="px-2 py-1 text-xs font-medium bg-white border border-slate-300 rounded"
+                        {dayMeta?.ideaId && (
+                          <span className="text-[10px] font-mono text-slate-500">
+                            {dayMeta.ideaId}
+                          </span>
+                        )}
+                        <span
+                          title={originMeta.description}
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium border rounded-md whitespace-nowrap ${originMeta.badgeClass}`}
                         >
-                          <option value="idea">{CALENDAR_STATUS_LABELS.idea}</option>
-                          <option value="in_progress">{CALENDAR_STATUS_LABELS.in_progress}</option>
-                          <option value="ready">{CALENDAR_STATUS_LABELS.ready}</option>
-                          <option value="published">{CALENDAR_STATUS_LABELS.published}</option>
-                        </select>
-                      </td>
-                      <td
-                        className="py-2.5 px-3 whitespace-nowrap text-right"
-                        onClick={(e) => e.stopPropagation()}
+                          {originMeta.kind === 'planner' ? (
+                            <Sparkles className="w-3 h-3 shrink-0" />
+                          ) : originMeta.kind === 'adapter' ? (
+                            <Repeat className="w-3 h-3 shrink-0" />
+                          ) : (
+                            <Plus className="w-3 h-3 shrink-0" />
+                          )}
+                          <span>{originMeta.label}</span>
+                        </span>
+                      </div>
+                      <span className="inline-flex items-center px-2 py-0.5 rounded bg-slate-100 text-slate-800 font-mono text-[11px] font-semibold tabular-nums">
+                        {approvedCount}/{ITEM_PIPELINE_AGENTS.length} bước
+                      </span>
+                    </div>
+
+                    <div className="font-semibold text-sm text-slate-900 leading-snug [overflow-wrap:anywhere]">
+                      {item.topic}
+                    </div>
+
+                    {conflictWarning && (
+                      <div
+                        title={conflictWarning.tooltipText}
+                        className="p-2 rounded-lg bg-amber-100/70 border border-amber-300 text-[11px] text-amber-900 space-y-0.5"
                       >
-                        <div className="inline-flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            data-testid={`open-production-drawer-btn-${item.id}`}
-                            onClick={() => openProductionDrawerForItem(item.id)}
-                            className="px-2.5 py-1 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded"
-                          >
-                            Sản xuất
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleQuickSaveToWinning(item)}
-                            title="Lưu mục này vào Thư viện thắng"
-                            className="px-2 py-1 text-xs font-medium text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded"
-                          >
-                            + Thắng
-                          </button>
-                          <button
-                            type="button"
-                            aria-label={`Xóa mục Ngày ${item.day}`}
-                            onClick={() => {
-                              setDeletedDaysMap((prev) => ({
-                                ...prev,
-                                [`${channel.id}:${item.day}`]: true
-                              }));
-                              setSelectedEmptyDay(item.day);
-                              void onDeleteCalendarItem(item.id);
-                            }}
-                            className="p-1 text-slate-400 hover:text-red-600 rounded"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                        <div className="font-semibold flex items-center gap-1">
+                          <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                          <span>{conflictWarning.summaryLabel}</span>
                         </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-                {(showEmptyDayRows || draggedItemId !== null) &&
-                  statusFilter === 'all' &&
-                  originFilter === 'all' &&
-                  !showOnlyConflicts &&
-                  !debouncedSearchQuery.trim() &&
-                  candidateEmptyDays.slice(0, 5).map((emptyDay) => {
-                    const isDropOverEmptyRow = dragOverDay === emptyDay && draggedItemId !== null;
+                        {conflictWarning.reasons.length > 0 && (
+                          <div className="text-amber-800 [overflow-wrap:anywhere]">
+                            {conflictWarning.reasons[0].message}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {dayMeta?.coreIdea && dayMeta.coreIdea !== item.topic && (
+                      <div className="text-[11px] text-slate-500 [overflow-wrap:anywhere]">
+                        Ý tưởng gốc ({dayMeta.ideaId}): {dayMeta.coreIdea}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
+                      <span className="font-medium text-slate-700">{item.pillar}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>Mục tiêu: {item.goal}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="px-1.5 py-0.5 bg-slate-100 text-slate-700 rounded text-[10px] font-medium">
+                        {fmtName}
+                      </span>
+                    </div>
+
+                    <div
+                      className="pt-1.5 space-y-2 border-t border-slate-100"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <select
+                        aria-label={`Trạng thái của Ngày ${item.day} (Mobile)`}
+                        value={item.status}
+                        onChange={(e) =>
+                          void handleStatusChange(item, e.target.value as CalendarItemStatus)
+                        }
+                        className="w-full min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                      >
+                        <option value="idea">{CALENDAR_STATUS_LABELS.idea}</option>
+                        <option value="in_progress">{CALENDAR_STATUS_LABELS.in_progress}</option>
+                        <option value="ready">{CALENDAR_STATUS_LABELS.ready}</option>
+                        <option value="published">{CALENDAR_STATUS_LABELS.published}</option>
+                      </select>
+
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => openProductionDrawerForItem(item.id)}
+                          className="flex-1 min-h-[44px] px-3 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors"
+                        >
+                          Mở xưởng sản xuất
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleQuickSaveToWinning(item)}
+                          title="Lưu mục này vào Thư viện thắng"
+                          className="min-h-[44px] px-3 py-2 text-xs font-medium text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg whitespace-nowrap shrink-0"
+                        >
+                          + Thắng
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Xóa mục Ngày ${item.day}`}
+                          onClick={() => {
+                            setDeletedDaysMap((prev) => ({
+                              ...prev,
+                              [`${channel.id}:${item.day}`]: true
+                            }));
+                            setSelectedEmptyDay(item.day);
+                            void onDeleteCalendarItem(item.id);
+                          }}
+                          className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center text-slate-500 hover:text-red-600 bg-slate-100 hover:bg-red-50 rounded-lg shrink-0"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+
+              {(showEmptyDayRows || draggedItemId !== null) &&
+                statusFilter === 'all' &&
+                originFilter === 'all' &&
+                !showOnlyConflicts &&
+                !debouncedSearchQuery.trim() &&
+                candidateEmptyDays.slice(0, 5).map((emptyDay) => (
+                  <div
+                    key={`empty_day_card_${emptyDay}`}
+                    className="p-3.5 bg-indigo-50/30 space-y-2.5 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono font-semibold text-indigo-950 tabular-nums">
+                        Ngày {emptyDay}
+                      </span>
+                      <span className="px-2 py-0.5 text-[11px] font-medium bg-slate-100 text-slate-700 border border-slate-300 rounded-md">
+                        Chưa có mục lịch
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        disabled={suggestingDay !== null}
+                        onClick={() => {
+                          setSelectedEmptyDay(emptyDay);
+                          void handleRequestDaySuggestions(emptyDay);
+                        }}
+                        className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-indigo-800 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-50 border border-indigo-200 rounded-lg"
+                      >
+                        <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                        <span>Gợi ý ý tưởng</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setNewDay(emptyDay);
+                          setNewFormatId(platformProfile.formats[0]?.id || 'standard');
+                          setShowAddForm(true);
+                        }}
+                        className="min-h-[44px] inline-flex items-center justify-center px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg"
+                      >
+                        + Tạo thủ công
+                      </button>
+                    </div>
+                  </div>
+                ))}
+            </div>
+
+            {/* Bảng lịch 30 ngày trên Tablet & Desktop (>= 768px) */}
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full min-w-[740px] text-left border-collapse text-xs">
+                <thead className="bg-slate-50">
+                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                    <th className="py-2.5 px-3 font-semibold w-24 whitespace-nowrap sticky-col-th">Ngày</th>
+                    <th className="py-2.5 px-3 font-semibold min-w-[280px] sm:min-w-[340px]">Chủ đề &amp; Phân loại</th>
+                    <th className="py-2.5 px-2.5 font-semibold w-24 whitespace-nowrap">Tiến độ</th>
+                    <th className="py-2.5 px-2.5 font-semibold w-32 whitespace-nowrap">Trạng thái</th>
+                    <th className="py-2.5 px-3 font-semibold text-right w-40 whitespace-nowrap">Thao tác</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {paginatedItems.map((item) => {
+                    const isSelected = isDrawerOpen && isDrawerEntered && activeItem?.id === item.id;
+                    const itemOuts = channelOutputs.filter((o) => o.itemId === item.id);
+                    const approvedCount = ITEM_PIPELINE_AGENTS.filter((agId) =>
+                      Boolean(getLatestApprovedOutputForAgent(itemOuts, agId, item.id))
+                    ).length;
+                    const fmtName =
+                      platformProfile.formats.find((f) => f.id === item.formatId)?.name ||
+                      item.formatId;
+                    const originMeta = resolveCalendarItemOriginMeta(item);
+                    const conflictWarning = conflictMap.get(item.id);
+                    const dayMeta =
+                      originMeta.kind === 'planner' ? resolvePlannerMetaForItem(item) : undefined;
+                    const isBeingDragged = draggedItemId === item.id;
+                    const isDragOverRow =
+                      dragOverItemId === item.id && draggedItemId !== null && draggedItemId !== item.id;
+
                     return (
                       <tr
-                        key={`empty_day_row_${emptyDay}`}
-                        data-testid={`empty-calendar-day-row-${emptyDay}`}
+                        key={item.id}
+                        data-testid={`calendar-item-row-${item.id}`}
+                        draggable
+                        onDragStart={(e) => handleDragStartItem(e, item)}
+                        onDragEnd={handleDragEndItem}
                         onDragOver={(e) => {
                           e.preventDefault();
                           e.dataTransfer.dropEffect = 'move';
-                          if (dragOverDay !== emptyDay) setDragOverDay(emptyDay);
+                          if (dragOverItemId !== item.id) setDragOverItemId(item.id);
                         }}
                         onDragLeave={() => {
-                          if (dragOverDay === emptyDay) setDragOverDay(null);
+                          if (dragOverItemId === item.id) setDragOverItemId(null);
                         }}
-                        onDrop={(e) => void handleDropOnDaySlot(e, emptyDay)}
-                        className={`transition-all ${
-                          isDropOverEmptyRow
-                            ? 'ring-2 ring-inset ring-indigo-600 bg-indigo-100/80'
-                            : 'bg-indigo-50/30 hover:bg-indigo-50/60'
+                        onDrop={(e) => void handleDropOnItem(e, item)}
+                        onClick={() => openProductionDrawerForItem(item.id)}
+                        className={`cursor-pointer transition-all ${
+                          isBeingDragged
+                            ? 'opacity-45 bg-indigo-50/40'
+                            : isDragOverRow
+                              ? 'ring-2 ring-inset ring-indigo-600 bg-indigo-50/90'
+                              : isSelected
+                                ? 'bg-blue-50/80 ring-1 ring-inset ring-blue-200'
+                                : conflictWarning
+                                  ? 'bg-amber-50/35 hover:bg-amber-50/60'
+                                  : 'hover:bg-slate-50'
                         }`}
                       >
-                        <td className="py-2 px-2.5 font-mono font-semibold text-indigo-950 tabular-nums whitespace-nowrap">
-                          Ngày {emptyDay}
-                        </td>
-                        <td className="py-2 px-2.5 text-slate-600" colSpan={3}>
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium bg-slate-100 text-slate-700 border border-slate-300 rounded-md">
-                              Chưa có mục lịch
+                        <td className="py-2.5 px-3 font-mono font-semibold text-slate-900 tabular-nums whitespace-nowrap sticky-col-td">
+                          <div className="inline-flex items-center gap-1.5">
+                            <span
+                              title="Kéo thả hàng này để đổi thứ tự hoặc chuyển ngày xuất bản"
+                              aria-label={`Kéo thả Ngày ${item.day}`}
+                              className="text-slate-400 hover:text-indigo-600 cursor-grab active:cursor-grabbing"
+                            >
+                              <GripVertical className="w-3.5 h-3.5 shrink-0" />
                             </span>
-                            <span className="text-xs text-slate-500">
-                              {isDropOverEmptyRow ? (
-                                <strong className="text-indigo-800">
-                                  Thả vào đây để chuyển mục lịch đang kéo sang Ngày {emptyDay}
-                                </strong>
+                            <span>Ngày {item.day}</span>
+                            {conflictWarning && (
+                              <span
+                                title={conflictWarning.tooltipText}
+                                aria-label={conflictWarning.tooltipText}
+                                className="text-amber-600"
+                              >
+                                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                              </span>
+                            )}
+                          </div>
+                          {isDragOverRow && (
+                            <div className="text-[10px] font-sans font-semibold text-indigo-700 mt-0.5">
+                              Thả để đổi sang Ngày {item.day}
+                            </div>
+                          )}
+                          {dayMeta?.ideaId && (
+                            <div className="text-[10px] font-mono text-slate-500 font-normal mt-0.5">
+                              {dayMeta.ideaId}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 font-medium text-slate-900 min-w-[280px] sm:min-w-[340px]">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span>{item.topic}</span>
+                            <span
+                              data-testid={`calendar-origin-badge-${item.id}`}
+                              title={originMeta.description}
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium border rounded-md whitespace-nowrap shrink-0 ${originMeta.badgeClass}`}
+                            >
+                              {originMeta.kind === 'planner' ? (
+                                <Sparkles className="w-3 h-3 shrink-0" />
+                              ) : originMeta.kind === 'adapter' ? (
+                                <Repeat className="w-3 h-3 shrink-0" />
                               ) : (
-                                <>
-                                  Ngày {emptyDay} chưa có mục lịch. Kéo-thả mục lịch vào đây hoặc bấm{' '}
-                                  <strong className="text-indigo-800">Gợi ý ý tưởng</strong>.
-                                </>
+                                <Plus className="w-3 h-3 shrink-0" />
                               )}
+                              <span>{originMeta.label}</span>
+                            </span>
+                            {conflictWarning && (
+                              <span
+                                data-testid={`calendar-conflict-warning-${item.id}`}
+                                title={conflictWarning.tooltipText}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold bg-amber-100 text-amber-900 border border-amber-300 rounded-md whitespace-nowrap shrink-0"
+                              >
+                                <AlertTriangle className="w-3 h-3 text-amber-700 shrink-0" />
+                                <span>{conflictWarning.summaryLabel}</span>
+                              </span>
+                            )}
+                          </div>
+                          {conflictWarning && conflictWarning.reasons.length > 0 && (
+                            <div
+                              title={conflictWarning.tooltipText}
+                              className="mt-0.5 flex items-center gap-1 text-[11px] font-normal text-amber-800"
+                            >
+                              <AlertTriangle className="w-3 h-3 text-amber-600 shrink-0" />
+                              <span className="truncate max-w-[360px]">
+                                {conflictWarning.reasons[0].message}
+                              </span>
+                              {conflictWarning.reasons.length > 1 && (
+                                <span className="text-[10px] font-semibold text-amber-900 bg-amber-100 px-1.5 py-0.5 rounded shrink-0">
+                                  +{conflictWarning.reasons.length - 1} khác
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          {dayMeta?.coreIdea && dayMeta.coreIdea !== item.topic && (
+                            <div className="text-[11px] font-normal text-slate-500 mt-0.5">
+                              Ý tưởng gốc ({dayMeta.ideaId}): {dayMeta.coreIdea}
+                            </div>
+                          )}
+                          {item.publishedUrl && (
+                            <a
+                              href={item.publishedUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              onClick={(e) => e.stopPropagation()}
+                              className="inline-flex items-center gap-1 text-[11px] text-blue-700 hover:underline mt-0.5"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              <span>{item.publishedUrl}</span>
+                            </a>
+                          )}
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] font-normal text-slate-500">
+                            <span className="font-medium text-slate-700">{item.pillar}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>Mục tiêu: {item.goal}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="px-1.5 py-0.5 bg-slate-100 text-slate-700 rounded text-[10px] font-medium">
+                              {fmtName}
                             </span>
                           </div>
                         </td>
-                        <td className="py-2 px-2.5 whitespace-nowrap text-right">
+                        <td className="py-2.5 px-2.5 whitespace-nowrap tabular-nums text-slate-700">
+                          <span className="inline-flex items-center px-2 py-0.5 rounded bg-slate-100 text-slate-800 font-mono text-[11px] font-semibold">
+                            {approvedCount}/{ITEM_PIPELINE_AGENTS.length} bước
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-2.5 whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                          <select
+                            aria-label={`Trạng thái của Ngày ${item.day}`}
+                            value={item.status}
+                            onChange={(e) =>
+                              void handleStatusChange(item, e.target.value as CalendarItemStatus)
+                            }
+                            className="min-h-[32px] px-2.5 py-1 text-xs font-medium bg-white border border-slate-300 rounded-lg text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                          >
+                            <option value="idea">{CALENDAR_STATUS_LABELS.idea}</option>
+                            <option value="in_progress">{CALENDAR_STATUS_LABELS.in_progress}</option>
+                            <option value="ready">{CALENDAR_STATUS_LABELS.ready}</option>
+                            <option value="published">{CALENDAR_STATUS_LABELS.published}</option>
+                          </select>
+                        </td>
+                        <td
+                          className="py-2.5 px-3 whitespace-nowrap text-right"
+                          onClick={(e) => e.stopPropagation()}
+                        >
                           <div className="inline-flex items-center gap-1.5">
                             <button
                               type="button"
-                              data-testid={`suggest-day-ideas-row-btn-${emptyDay}`}
-                              disabled={suggestingDay !== null}
-                              onClick={() => {
-                                setSelectedEmptyDay(emptyDay);
-                                void handleRequestDaySuggestions(emptyDay);
-                              }}
-                              className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold text-indigo-800 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-50 border border-indigo-200 rounded transition-colors"
+                              data-testid={`open-production-drawer-btn-${item.id}`}
+                              onClick={() => openProductionDrawerForItem(item.id)}
+                              className="px-2.5 py-1 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded"
                             >
-                              {suggestingDay === emptyDay ? (
-                                <>
-                                  <RefreshCw className="w-3 h-3 animate-spin" />
-                                  <span>Đang gợi ý...</span>
-                                </>
-                              ) : (
-                                <>
-                                  <Sparkles className="w-3 h-3" />
-                                  <span>Gợi ý ý tưởng</span>
-                                </>
-                              )}
+                              Sản xuất
                             </button>
                             <button
                               type="button"
-                              onClick={() => {
-                                setNewDay(emptyDay);
-                                setNewFormatId(platformProfile.formats[0]?.id || 'standard');
-                                setShowAddForm(true);
-                              }}
-                              className="px-2 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded"
+                              onClick={() => void handleQuickSaveToWinning(item)}
+                              title="Lưu mục này vào Thư viện thắng"
+                              className="px-2 py-1 text-xs font-medium text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded"
                             >
-                              + Tạo thủ công
+                              + Thắng
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`Xóa mục Ngày ${item.day}`}
+                              onClick={() => {
+                                setDeletedDaysMap((prev) => ({
+                                  ...prev,
+                                  [`${channel.id}:${item.day}`]: true
+                                }));
+                                setSelectedEmptyDay(item.day);
+                                void onDeleteCalendarItem(item.id);
+                              }}
+                              className="p-1 text-slate-400 hover:text-red-600 rounded"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
                             </button>
                           </div>
                         </td>
                       </tr>
                     );
                   })}
-              </tbody>
-            </table>
+                  {(showEmptyDayRows || draggedItemId !== null) &&
+                    statusFilter === 'all' &&
+                    originFilter === 'all' &&
+                    !showOnlyConflicts &&
+                    !debouncedSearchQuery.trim() &&
+                    candidateEmptyDays.slice(0, 5).map((emptyDay) => {
+                      const isDropOverEmptyRow = dragOverDay === emptyDay && draggedItemId !== null;
+                      return (
+                        <tr
+                          key={`empty_day_row_${emptyDay}`}
+                          data-testid={`empty-calendar-day-row-${emptyDay}`}
+                          onDragOver={(e) => {
+                            e.preventDefault();
+                            e.dataTransfer.dropEffect = 'move';
+                            if (dragOverDay !== emptyDay) setDragOverDay(emptyDay);
+                          }}
+                          onDragLeave={() => {
+                            if (dragOverDay === emptyDay) setDragOverDay(null);
+                          }}
+                          onDrop={(e) => void handleDropOnDaySlot(e, emptyDay)}
+                          className={`transition-all ${
+                            isDropOverEmptyRow
+                              ? 'ring-2 ring-inset ring-indigo-600 bg-indigo-100/80'
+                              : 'bg-indigo-50/30 hover:bg-indigo-50/60'
+                          }`}
+                        >
+                          <td className="py-2 px-2.5 font-mono font-semibold text-indigo-950 tabular-nums whitespace-nowrap sticky-col-td">
+                            Ngày {emptyDay}
+                          </td>
+                          <td className="py-2 px-2.5 text-slate-600" colSpan={3}>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium bg-slate-100 text-slate-700 border border-slate-300 rounded-md">
+                                Chưa có mục lịch
+                              </span>
+                              <span className="text-xs text-slate-500">
+                                {isDropOverEmptyRow ? (
+                                  <strong className="text-indigo-800">
+                                    Thả vào đây để chuyển mục lịch đang kéo sang Ngày {emptyDay}
+                                  </strong>
+                                ) : (
+                                  <>
+                                    Ngày {emptyDay} chưa có mục lịch. Kéo-thả mục lịch vào đây hoặc bấm{' '}
+                                    <strong className="text-indigo-800">Gợi ý ý tưởng</strong>.
+                                  </>
+                                )}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="py-2 px-2.5 whitespace-nowrap text-right">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                data-testid={`suggest-day-ideas-row-btn-${emptyDay}`}
+                                disabled={suggestingDay !== null}
+                                onClick={() => {
+                                  setSelectedEmptyDay(emptyDay);
+                                  void handleRequestDaySuggestions(emptyDay);
+                                }}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold text-indigo-800 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-50 border border-indigo-200 rounded transition-colors"
+                              >
+                                {suggestingDay === emptyDay ? (
+                                  <>
+                                    <RefreshCw className="w-3 h-3 animate-spin" />
+                                  </>
+                                ) : (
+                                  <>
+                                    <Sparkles className="w-3 h-3" />
+                                    <span>Gợi ý ý tưởng</span>
+                                  </>
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setNewDay(emptyDay);
+                                  setNewFormatId(platformProfile.formats[0]?.id || 'standard');
+                                  setShowAddForm(true);
+                                }}
+                                className="px-2 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded"
+                              >
+                                + Tạo thủ công
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                </tbody>
+              </table>
+            </div>
 
             {/* Thanh Phân trang Bảng Lịch (7 / 10 / 30 dòng) giúp loại bỏ hoàn toàn scrollbar con */}
             <div
@@ -2292,33 +2504,35 @@ export function CalendarAndProductionView({
             className={drawerTransition.backdropClassName}
           />
 
-          <div className="fixed inset-y-0 right-0 flex max-w-full pl-0 sm:pl-10">
+          <div className={drawerLayoutClasses.outerSlotClassName}>
             <aside
               role="dialog"
               aria-modal="true"
               aria-label={`Xưởng Sản xuất Ngày ${activeItem.day}: ${activeItem.topic}`}
               data-testid="item-production-workbench"
               data-drawer-state={drawerTransition.drawerState}
-              className={drawerTransition.panelClassName}
+              className={`${drawerTransition.panelClassName} h-dvh max-h-dvh`}
             >
               {/* HEADER CỐ ĐỊNH CỦA DRAWER (Pinned Header) */}
               <div
                 data-testid="production-drawer-header"
-                className="shrink-0 px-4 py-2 bg-white border-b border-slate-200 space-y-1.5"
+                className={drawerLayoutClasses.headerClassName}
               >
                 {/* Hàng điều hướng & điều khiển kích thước / đóng Drawer */}
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-blue-700 font-semibold">
+                <div className="flex flex-wrap items-center justify-between gap-1 sm:gap-2 min-w-0">
+                  <div className="flex items-center gap-1 sm:gap-1.5 text-[11px] sm:text-xs text-blue-700 font-semibold min-w-0 overflow-x-auto sm:flex-wrap [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
                     <Film className="w-3.5 h-3.5 shrink-0" />
-                    <span>Xưởng Sản xuất · Ngày {activeItem.day}</span>
+                    <span className="whitespace-nowrap">
+                      <span className="hidden sm:inline">Xưởng Sản xuất · </span>Ngày {activeItem.day}
+                    </span>
                     <span aria-hidden="true">·</span>
-                    <span>{CALENDAR_STATUS_LABELS[activeItem.status]}</span>
+                    <span className="whitespace-nowrap">{CALENDAR_STATUS_LABELS[activeItem.status]}</span>
                     {activeItemOriginMeta && (
                       <>
-                        <span aria-hidden="true">·</span>
+                        <span aria-hidden="true" className="hidden sm:inline">·</span>
                         <span
                           title={activeItemOriginMeta.description}
-                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium border rounded-md ${activeItemOriginMeta.badgeClass}`}
+                          className={`hidden sm:inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium border rounded-md whitespace-nowrap ${activeItemOriginMeta.badgeClass}`}
                         >
                           {activeItemOriginMeta.kind === 'planner' ? (
                             <Sparkles className="w-3 h-3 shrink-0" />
@@ -2336,7 +2550,7 @@ export function CalendarAndProductionView({
                         <span aria-hidden="true">·</span>
                         <span
                           title={activeItemConflict.tooltipText}
-                          className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold bg-amber-100 text-amber-900 border border-amber-300 rounded-md"
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold bg-amber-100 text-amber-900 border border-amber-300 rounded-md whitespace-nowrap shrink-0"
                         >
                           <AlertTriangle className="w-3 h-3 text-amber-700 shrink-0" />
                           <span>{activeItemConflict.summaryLabel}</span>
@@ -2346,7 +2560,7 @@ export function CalendarAndProductionView({
                   </div>
 
                   {/* Cụm tiện ích: Chuyển nhanh Ngày trước / Ngày tiếp + Mở rộng Drawer + Đóng (Esc) */}
-                  <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="flex items-center justify-end gap-1 sm:gap-1.5 shrink-0 ml-auto">
                     <div className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5">
                       <button
                         type="button"
@@ -2358,14 +2572,14 @@ export function CalendarAndProductionView({
                             ? `Chuyển sang Ngày ${prevDrawerItem.day}: ${prevDrawerItem.topic}`
                             : 'Đang ở mục lịch đầu tiên'
                         }
-                        className="inline-flex items-center gap-0.5 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-white rounded-md disabled:opacity-40 transition-colors whitespace-nowrap"
+                        className="inline-flex items-center gap-0.5 px-1.5 sm:px-2 py-0.5 min-h-[30px] sm:min-h-[28px] text-[11px] font-medium text-slate-700 hover:bg-white rounded-md disabled:opacity-40 transition-colors whitespace-nowrap"
                       >
-                        <ChevronLeft className="w-3.5 h-3.5" />
-                        <span>Ngày trước</span>
+                        <ChevronLeft className="w-3.5 h-3.5 shrink-0" />
+                        <span className="hidden sm:inline">Ngày trước</span>
                       </button>
                       <span
                         data-testid="drawer-item-position"
-                        className="px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-600 tabular-nums border-x border-slate-200"
+                        className="px-1.5 sm:px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-600 tabular-nums border-x border-slate-200"
                       >
                         {activeDrawerIndex >= 0
                           ? `${activeDrawerIndex + 1}/${drawerNavigationList.length}`
@@ -2381,46 +2595,50 @@ export function CalendarAndProductionView({
                             ? `Chuyển sang Ngày ${nextDrawerItem.day}: ${nextDrawerItem.topic}`
                             : 'Đang ở mục lịch cuối cùng'
                         }
-                        className="inline-flex items-center gap-0.5 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-white rounded-md disabled:opacity-40 transition-colors whitespace-nowrap"
+                        className="inline-flex items-center gap-0.5 px-1.5 sm:px-2 py-0.5 min-h-[30px] sm:min-h-[28px] text-[11px] font-medium text-slate-700 hover:bg-white rounded-md disabled:opacity-40 transition-colors whitespace-nowrap"
                       >
-                        <span>Ngày tiếp</span>
-                        <ChevronRight className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline">Ngày tiếp</span>
+                        <ChevronRight className="w-3.5 h-3.5 shrink-0" />
                       </button>
                     </div>
 
-                    <button
-                      type="button"
-                      data-testid="drawer-expand-toggle-btn"
-                      onClick={() => setIsDrawerExpanded((prev) => !prev)}
-                      title={
-                        isDrawerExpanded
-                          ? 'Thu hẹp về kích thước ngăn kéo tiêu chuẩn'
-                          : 'Mở rộng ngăn kéo gần toàn màn hình để đọc kịch bản rộng hơn'
-                      }
-                      className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
-                    >
-                      {isDrawerExpanded ? (
-                        <>
-                          <Minimize2 className="w-3.5 h-3.5" />
-                          <span>Thu hẹp</span>
-                        </>
-                      ) : (
-                        <>
-                          <Maximize2 className="w-3.5 h-3.5" />
-                          <span>Mở rộng</span>
-                        </>
-                      )}
-                    </button>
+                    <div className="inline-flex items-center gap-1 sm:gap-1.5">
+                      <button
+                        type="button"
+                        data-testid="drawer-expand-toggle-btn"
+                        onClick={() => setIsDrawerExpanded((prev) => !prev)}
+                        title={
+                          isDrawerExpanded
+                            ? 'Thu hẹp về kích thước ngăn kéo tiêu chuẩn'
+                            : 'Mở rộng ngăn kéo gần toàn màn hình để đọc kịch bản rộng hơn'
+                        }
+                        className="hidden md:inline-flex items-center gap-1 px-2.5 py-1 min-h-[30px] text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                      >
+                        {isDrawerExpanded ? (
+                          <>
+                            <Minimize2 className="w-3.5 h-3.5" />
+                            <span>Thu hẹp</span>
+                          </>
+                        ) : (
+                          <>
+                            <Maximize2 className="w-3.5 h-3.5" />
+                            <span>Mở rộng</span>
+                          </>
+                        )}
+                      </button>
 
-                    <button
-                      type="button"
-                      data-testid="close-production-drawer-btn"
-                      onClick={closeProductionDrawer}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[36px] sm:min-h-[30px] text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                      <span>Đóng (Esc)</span>
-                    </button>
+                      <button
+                        type="button"
+                        data-testid="close-production-drawer-btn"
+                        onClick={closeProductionDrawer}
+                        aria-label="Đóng (Esc)"
+                        className="inline-flex items-center gap-1 px-2 sm:px-2.5 py-0.5 min-h-[30px] text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                      >
+                        <X className="w-3.5 h-3.5 shrink-0" />
+                        <span>Đóng</span>
+                        <span className="hidden sm:inline">(Esc)</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
 
@@ -2436,11 +2654,14 @@ export function CalendarAndProductionView({
 
                   return (
                     <>
-                      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-                        <h3 className="text-sm font-semibold text-slate-900 leading-snug">
+                      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 min-w-0">
+                        <h3
+                          title={activeItem.topic}
+                          className="text-xs sm:text-sm font-semibold text-slate-900 leading-snug min-w-0 [overflow-wrap:anywhere] line-clamp-1 sm:line-clamp-none"
+                        >
                           {activeItem.topic}
                         </h3>
-                        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-slate-500">
+                        <div className="flex items-center gap-x-1.5 gap-y-0.5 text-[10px] sm:text-[11px] text-slate-500 overflow-x-auto sm:flex-wrap w-full sm:w-auto whitespace-nowrap sm:whitespace-normal [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
                           <span>
                             Trụ cột: <strong className="text-slate-800">{activeItem.pillar}</strong>
                           </span>
@@ -2454,7 +2675,7 @@ export function CalendarAndProductionView({
                           </span>
                           <span
                             data-testid="item-format-media-badge"
-                            className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium border ${
+                            className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium border shrink-0 ${
                               formatMediaReq.category === 'video'
                                 ? 'bg-blue-50 text-blue-800 border-blue-200'
                                 : 'bg-slate-100 text-slate-700 border-slate-200'
@@ -2465,7 +2686,7 @@ export function CalendarAndProductionView({
                           {!formatMediaReq.needsVideoGen && (
                             <span
                               data-testid="drawer-no-video-badge"
-                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-300"
+                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-300 shrink-0"
                             >
                               <AlertCircle className="w-3 h-3 text-amber-600 shrink-0" />
                               <span>Không hỗ trợ video</span>
@@ -2474,10 +2695,10 @@ export function CalendarAndProductionView({
                         </div>
                       </div>
 
-                      {/* Thanh chuyển Tab ngang cho các Agent sản xuất (cuộn ngang mượt trên điện thoại, tự động giãn đều trên màn hình lớn) */}
+                      {/* Thanh chuyển Tab ngang cho các Agent sản xuất (cuộn ngang mượt trên điện thoại/tablet, tự động giãn đều trên màn hình rộng) */}
                       <div
                         data-testid="production-studio-step-tabs"
-                        className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg overflow-x-auto sm:flex-wrap"
+                        className={drawerLayoutClasses.stepTabsClassName}
                       >
                         {ITEM_PIPELINE_AGENTS.map((agId, idx) => {
                           const stepOuts = itemOutputsForMedia.filter((o) => o.agentId === agId);
@@ -2487,13 +2708,16 @@ export function CalendarAndProductionView({
                           const hasAny = stepOuts.length > 0;
                           const isTabActive = activeProductionStep === agId;
                           const isVideoStepDisabled =
-                            agId === 'video_gen' && !formatMediaReq.needsVideoGen && !hasAny;
+                            (agId === 'video_gen' || agId === 'video_edit') &&
+                            !formatMediaReq.needsVideoGen &&
+                            !hasAny;
                           const shortNames: Record<string, string> = {
                             script: '4. Script',
                             packaging: '5. Packaging',
                             production: '6. Production',
                             image_gen: '6a. Ảnh & Canvas',
                             video_gen: '6b. Video & Audio',
+                            video_edit: '6c. Edit Video',
                             qa: '7. QA',
                             post_publisher: '7b. Bài đăng'
                           };
@@ -2509,14 +2733,14 @@ export function CalendarAndProductionView({
                                   : undefined
                               }
                               onClick={() => setActiveProductionStep(agId as typeof activeProductionStep)}
-                              className={`sm:flex-1 shrink-0 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 min-h-[38px] sm:min-h-[32px] text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap disabled:opacity-55 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+                              className={`xl:flex-1 shrink-0 inline-flex items-center justify-center gap-1 px-2.5 py-1 min-h-[36px] sm:min-h-[30px] text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap disabled:opacity-55 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
                                 isTabActive
                                   ? 'bg-slate-900 text-white shadow-2xs'
                                   : 'bg-white/70 text-slate-700 hover:bg-white'
                               }`}
                             >
                               <span>{shortNames[agId] || `${idx + 4}. ${agId}`}</span>
-                              {agId === 'video_gen' && !formatMediaReq.needsVideoGen && (
+                              {(agId === 'video_gen' || agId === 'video_edit') && !formatMediaReq.needsVideoGen && (
                                 <span
                                   className={`px-1 py-0.5 rounded text-[10px] font-semibold ${
                                     isTabActive
@@ -2547,13 +2771,13 @@ export function CalendarAndProductionView({
                           type="button"
                           data-testid="production-step-tab-all"
                           onClick={() => setActiveProductionStep('all')}
-                          className={`shrink-0 px-2.5 py-1.5 min-h-[38px] sm:min-h-[32px] text-[11px] font-medium rounded-md transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+                          className={`shrink-0 px-2.5 py-1 min-h-[36px] sm:min-h-[30px] text-[11px] font-medium rounded-md transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
                             activeProductionStep === 'all'
                               ? 'bg-slate-900 text-white shadow-2xs'
                               : 'bg-white/60 text-slate-600 hover:bg-white'
                           }`}
                         >
-                          Cả 7 bước
+                          Cả 8 bước
                         </button>
                       </div>
                     </>
@@ -2564,7 +2788,7 @@ export function CalendarAndProductionView({
               {/* THÂN GIỮA CUỘN MƯỢT ĐỘC LẬP CỦA DRAWER (Scrollable Body) */}
               <div
                 data-testid="production-drawer-body"
-                className="flex-1 overflow-y-auto p-3.5 space-y-3 bg-slate-50/40"
+                className={drawerLayoutClasses.bodyClassName}
               >
                 {!strategyApproved && (
                   <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950">
@@ -2645,6 +2869,7 @@ export function CalendarAndProductionView({
                     const hasMediaStudio =
                       agentId === 'image_gen' ||
                       agentId === 'video_gen' ||
+                      agentId === 'video_edit' ||
                       agentId === 'post_publisher';
                     const stepViewMode: DrawerStepSubViewMode =
                       stepViewModeMap[stepKey] || 'compact_both';
@@ -2653,12 +2878,12 @@ export function CalendarAndProductionView({
                       <article
                         key={stepKey}
                         data-testid={`item-step-card-${agentId}`}
-                        className="bg-white border border-slate-200 rounded-xl p-3 space-y-2 shadow-2xs"
+                        className={drawerLayoutClasses.stepCardClassName}
                       >
                         <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-200/80 pb-2">
-                          <div className="space-y-0.5">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <h4 className="text-sm font-semibold text-slate-900">{cfg.name}</h4>
+                          <div className="space-y-0.5 min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                              <h4 className="text-xs sm:text-sm font-semibold text-slate-900">{cfg.name}</h4>
                               <span aria-hidden="true" className="text-slate-300">·</span>
                               <span className={`text-xs ${statusMeta.colorClass}`}>
                                 {statusMeta.label}
@@ -2666,24 +2891,24 @@ export function CalendarAndProductionView({
                               {displayedOutput && (
                                 <>
                                   <span aria-hidden="true" className="text-slate-300">·</span>
-                                  <span className="text-xs text-slate-500 tabular-nums">
+                                  <span className="text-[11px] sm:text-xs text-slate-500 tabular-nums">
                                     v{displayedOutput.version} ({formatDateTimeVN(displayedOutput.createdAt)})
                                   </span>
                                 </>
                               )}
                             </div>
-                            <p className="text-xs text-slate-500">{cfg.shortDescription}</p>
+                            <p className="text-[11px] sm:text-xs text-slate-500">{cfg.shortDescription}</p>
                           </div>
 
-                          <div className="flex flex-wrap items-center gap-2">
+                          <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-1.5 sm:gap-2 w-full sm:w-auto">
                             <button
                               type="button"
                               onClick={() =>
                                 openItemContextPreview(activeItem, agentId, displayedOutput)
                               }
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg whitespace-nowrap shrink-0"
+                              className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[32px] text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg whitespace-normal sm:whitespace-nowrap shrink-0"
                             >
-                              <Eye className="w-3.5 h-3.5" />
+                              <Eye className="w-3.5 h-3.5 shrink-0" />
                               <span>Xem ngữ cảnh</span>
                             </button>
 
@@ -2696,9 +2921,9 @@ export function CalendarAndProductionView({
                                     [stepKey]: !prev[stepKey]
                                   }))
                                 }
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg whitespace-nowrap shrink-0"
+                                className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[32px] text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg whitespace-normal sm:whitespace-nowrap shrink-0"
                               >
-                                <RefreshCw className="w-3.5 h-3.5" />
+                                <RefreshCw className="w-3.5 h-3.5 shrink-0" />
                                 <span>Làm lại kèm ghi chú</span>
                               </button>
                             )}
@@ -2713,9 +2938,9 @@ export function CalendarAndProductionView({
                                     forceSearch: true
                                   })
                                 }
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-blue-800 bg-blue-50 hover:bg-blue-100 disabled:opacity-50 border border-blue-200 rounded-lg whitespace-nowrap shrink-0"
+                                className="col-span-2 sm:col-span-1 w-full sm:w-auto justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[32px] text-xs font-semibold text-blue-800 bg-blue-50 hover:bg-blue-100 disabled:opacity-50 border border-blue-200 rounded-lg whitespace-normal sm:whitespace-nowrap shrink-0"
                               >
-                                <Sparkles className="w-3.5 h-3.5" />
+                                <Sparkles className="w-3.5 h-3.5 shrink-0" />
                                 <span>Kiểm tra sâu (Search)</span>
                               </button>
                             )}
@@ -2725,9 +2950,9 @@ export function CalendarAndProductionView({
                                 type="button"
                                 data-testid={`cancel-item-agent-${agentId}`}
                                 onClick={() => onCancelAgent(agentId, activeItem.id)}
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg whitespace-nowrap shrink-0"
+                                className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[32px] text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg whitespace-nowrap shrink-0"
                               >
-                                <X className="w-3.5 h-3.5" />
+                                <X className="w-3.5 h-3.5 shrink-0" />
                                 <span>Hủy</span>
                               </button>
                             )}
@@ -2742,7 +2967,8 @@ export function CalendarAndProductionView({
                                 platformProfile
                               });
                               const isVideoBlocked =
-                                agentId === 'video_gen' && !formatMediaReq.needsVideoGen;
+                                (agentId === 'video_gen' || agentId === 'video_edit') &&
+                                !formatMediaReq.needsVideoGen;
                               return (
                                 <>
                                   {isVideoBlocked && (
@@ -2764,14 +2990,14 @@ export function CalendarAndProductionView({
                                         : undefined
                                     }
                                     onClick={() => void onRunItemAgent(activeItem, agentId, redoNotes)}
-                                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed rounded-lg whitespace-nowrap shrink-0"
+                                    className="col-span-2 sm:col-span-1 w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[38px] sm:min-h-[34px] text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed rounded-lg whitespace-normal sm:whitespace-nowrap shrink-0"
                                   >
                                     {!lockCheck.allowed || isVideoBlocked ? (
-                                      <Lock className="w-3.5 h-3.5" />
+                                      <Lock className="w-3.5 h-3.5 shrink-0" />
                                     ) : isRunning ? (
-                                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                                      <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
                                     ) : (
-                                      <Play className="w-3.5 h-3.5" />
+                                      <Play className="w-3.5 h-3.5 shrink-0" />
                                     )}
                                     <span>
                                       {isVideoBlocked
@@ -2807,7 +3033,8 @@ export function CalendarAndProductionView({
                             platformProfile
                           );
                           const skipReason =
-                            agentId === 'video_gen' && !formatMediaReq.needsVideoGen
+                            (agentId === 'video_gen' || agentId === 'video_edit') &&
+                            !formatMediaReq.needsVideoGen
                               ? formatMediaReq.skipReasonForVideoVi
                               : agentId === 'image_gen' && !formatMediaReq.needsImageGen
                               ? formatMediaReq.skipReasonForImageVi
@@ -2920,12 +3147,12 @@ export function CalendarAndProductionView({
                         {hasMediaStudio && displayedOutput && (
                           <div
                             data-testid={`drawer-step-view-tabs-${agentId}`}
-                            className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 bg-slate-100/90 border border-slate-200 rounded-lg"
+                            className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1.5 bg-slate-100/90 border border-slate-200 rounded-lg min-w-0"
                           >
                             <span className="text-[11px] font-semibold text-slate-700">
                               Chế độ hiển thị bước này:
                             </span>
-                            <div className="inline-flex flex-wrap items-center gap-1">
+                            <div className="flex items-center gap-1 overflow-x-auto sm:flex-wrap w-full sm:w-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
                               {(
                                 [
                                   { id: 'compact_both', label: '⚡ Gọn cả 2 (Mặc định)' },
@@ -2943,7 +3170,7 @@ export function CalendarAndProductionView({
                                       [stepKey]: tab.id
                                     }))
                                   }
-                                  className={`px-2 py-0.5 rounded-md text-[11px] font-semibold transition-colors ${
+                                  className={`px-2 py-0.5 min-h-[34px] sm:min-h-[26px] rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors ${
                                     stepViewMode === tab.id
                                       ? 'bg-slate-900 text-white shadow-2xs'
                                       : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
@@ -2957,10 +3184,10 @@ export function CalendarAndProductionView({
                         )}
 
                         {displayedOutput && (!hasMediaStudio || stepViewMode !== 'studio_only') && (
-                          <div className="space-y-2">
-                            <div className="flex flex-wrap items-center justify-between gap-2 p-2 bg-slate-50 border border-slate-200 rounded-lg">
-                              <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                                <History className="w-3.5 h-3.5 text-slate-500" />
+                          <div className="space-y-2 min-w-0">
+                            <div className="flex flex-wrap items-center justify-between gap-2 p-2 bg-slate-50 border border-slate-200 rounded-lg min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5 text-xs min-w-0">
+                                <History className="w-3.5 h-3.5 text-slate-500 shrink-0" />
                                 <span className="font-medium text-slate-700">Phiên bản:</span>
                                 {versions.map((ver) => (
                                   <button
@@ -3005,7 +3232,7 @@ export function CalendarAndProductionView({
                                 })()}
                               </div>
 
-                              <div className="flex flex-wrap items-center gap-1.5">
+                              <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-1.5 w-full sm:w-auto">
                                 {(() => {
                                   const itemOutputsForMedia =
                                     itemOutputsByIdMap.get(activeItem.id) || EMPTY_AGENT_OUTPUTS;
@@ -3025,29 +3252,29 @@ export function CalendarAndProductionView({
                                     : 'Mở bước 6b. Render Video / Xuất Audio/Video';
                                   return (
                                     <>
-                                      <span className="inline-flex" title={tooltipText}>
+                                      <span className={result.type !== 'video' ? 'hidden xl:inline-flex' : 'inline-flex'} title={tooltipText}>
                                         <button
                                           type="button"
                                           disabled={result.type !== 'video'}
                                           data-testid={`item-output-render-video-btn-${agentId}`}
                                           title={tooltipText}
                                           onClick={() => setActiveProductionStep('video_gen')}
-                                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed rounded"
+                                          className="w-full justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[30px] text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed rounded"
                                         >
-                                          <Film className="w-3.5 h-3.5" />
+                                          <Film className="w-3.5 h-3.5 shrink-0" />
                                           <span>Render Video</span>
                                         </button>
                                       </span>
-                                      <span className="inline-flex" title={tooltipText}>
+                                      <span className={result.type !== 'video' ? 'hidden xl:inline-flex' : 'inline-flex'} title={tooltipText}>
                                         <button
                                           type="button"
                                           disabled={result.type !== 'video'}
                                           data-testid={`item-output-export-audio-video-btn-${agentId}`}
                                           title={tooltipText}
                                           onClick={() => setActiveProductionStep('video_gen')}
-                                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed rounded"
+                                          className="w-full justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[30px] text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed rounded"
                                         >
-                                          <Play className="w-3.5 h-3.5" />
+                                          <Play className="w-3.5 h-3.5 shrink-0" />
                                           <span>Xuất Audio/Video</span>
                                         </button>
                                       </span>
@@ -3062,9 +3289,9 @@ export function CalendarAndProductionView({
                                       [stepKey]: !prev[stepKey]
                                     }))
                                   }
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded"
+                                  className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[30px] text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded"
                                 >
-                                  <Code className="w-3.5 h-3.5" />
+                                  <Code className="w-3.5 h-3.5 shrink-0" />
                                   <span>{showRawJson ? 'Ẩn JSON' : 'Xem JSON'}</span>
                                 </button>
 
@@ -3077,12 +3304,12 @@ export function CalendarAndProductionView({
                                     setCopiedId(displayedOutput.id);
                                     setTimeout(() => setCopiedId(null), 1500);
                                   }}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded"
+                                  className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[30px] text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded"
                                 >
                                   {copiedId === displayedOutput.id ? (
-                                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                    <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                                   ) : (
-                                    <Copy className="w-3.5 h-3.5" />
+                                    <Copy className="w-3.5 h-3.5 shrink-0" />
                                   )}
                                   <span>Copy JSON</span>
                                 </button>
@@ -3098,14 +3325,14 @@ export function CalendarAndProductionView({
                                         await handleStatusChange(activeItem, 'in_progress');
                                       }
                                     }}
-                                    className="inline-flex items-center gap-1 px-3 py-1 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded"
+                                    className="col-span-2 sm:col-span-1 w-full sm:w-auto justify-center inline-flex items-center gap-1 px-3 py-1 min-h-[38px] sm:min-h-[32px] text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded"
                                   >
-                                    <CheckCircle2 className="w-3.5 h-3.5" />
+                                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                                     <span>Duyệt bước này</span>
                                   </button>
                                 ) : (
-                                  <span className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded">
-                                    <CheckCircle2 className="w-3.5 h-3.5" />
+                                  <span className="col-span-2 sm:col-span-1 justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[36px] sm:min-h-[30px] text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded">
+                                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                                     <span>Đã duyệt</span>
                                   </span>
                                 )}
@@ -3135,9 +3362,14 @@ export function CalendarAndProductionView({
                                 <div className="flex flex-wrap items-center gap-2">
                                   {!qaPass &&
                                     qaAgentToRedo &&
-                                    (['script', 'packaging', 'production'] as AgentId[]).includes(
-                                      qaAgentToRedo
-                                    ) && (
+                                    ([
+                                      'script',
+                                      'packaging',
+                                      'production',
+                                      'image_gen',
+                                      'video_gen',
+                                      'video_edit'
+                                    ] as AgentId[]).includes(qaAgentToRedo) && (
                                       <button
                                         type="button"
                                         onClick={() =>
@@ -3199,12 +3431,12 @@ export function CalendarAndProductionView({
               {/* FOOTER CỐ ĐỊNH CỦA DRAWER (Pinned Footer) — Chỉ giữ tác vụ Trạng thái & Lưu Thư viện thắng, lược bỏ các nút điều hướng/đóng bị trùng với Header */}
               <div
                 data-testid="production-drawer-footer"
-                className="shrink-0 px-4 py-2 bg-white border-t border-slate-200 flex flex-wrap items-center justify-between gap-2"
+                className={drawerLayoutClasses.footerClassName}
               >
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1 sm:flex-initial">
                   <label
                     htmlFor="drawer-item-status-select"
-                    className="text-xs font-medium text-slate-600"
+                    className="sr-only sm:not-sr-only text-[11px] sm:text-xs font-medium text-slate-600 shrink-0"
                   >
                     Trạng thái Ngày {activeItem.day}:
                   </label>
@@ -3215,7 +3447,7 @@ export function CalendarAndProductionView({
                     onChange={(e) =>
                       void handleStatusChange(activeItem, e.target.value as CalendarItemStatus)
                     }
-                    className="px-2.5 py-1 text-xs font-semibold bg-slate-50 border border-slate-300 rounded-lg text-slate-900"
+                    className="px-2 sm:px-2.5 py-1 min-h-[34px] sm:min-h-[32px] text-xs font-semibold bg-slate-50 border border-slate-300 rounded-lg text-slate-900 min-w-0 max-w-full"
                   >
                     <option value="idea">{CALENDAR_STATUS_LABELS.idea}</option>
                     <option value="in_progress">{CALENDAR_STATUS_LABELS.in_progress}</option>
@@ -3230,7 +3462,7 @@ export function CalendarAndProductionView({
                       placeholder="Dán URL bài đã đăng (https://...)"
                       value={activeItem.publishedUrl || ''}
                       onChange={(e) => void handlePublishedUrlChange(activeItem, e.target.value)}
-                      className="px-2.5 py-1 text-xs bg-white border border-slate-300 rounded-lg w-52"
+                      className="px-2.5 py-1 min-h-[34px] sm:min-h-[32px] text-xs bg-white border border-slate-300 rounded-lg w-full sm:w-52 min-w-0"
                     />
                   )}
                 </div>
@@ -3239,9 +3471,9 @@ export function CalendarAndProductionView({
                   type="button"
                   data-testid="drawer-save-winning-btn"
                   onClick={() => void handleQuickSaveToWinning(activeItem)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg whitespace-nowrap shrink-0"
+                  className="inline-flex items-center justify-center gap-1 px-2.5 py-1 min-h-[34px] sm:min-h-[32px] text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg whitespace-nowrap shrink-0"
                 >
-                  <BookMarked className="w-3.5 h-3.5" />
+                  <BookMarked className="w-3.5 h-3.5 shrink-0" />
                   <span>+ Thư viện thắng</span>
                 </button>
               </div>
@@ -4033,48 +4265,54 @@ export function AnalyticsView({
             Chưa có bản chụp số liệu nào. Hãy nhập số liệu kỳ đầu tiên ở biểu mẫu trên trước khi chạy Analytics Agent.
           </p>
         ) : (
-          <div className="overflow-x-auto border border-slate-200 rounded-lg">
-            <table className="w-full text-left border-collapse text-xs">
-              <thead>
-                <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                  <th className="py-2 px-3 font-medium">Ngày</th>
-                  <th className="py-2 px-3 font-medium">Kỳ đo</th>
-                  <th className="py-2 px-3 font-medium">Các chỉ số ({platformProfile.name})</th>
-                  <th className="py-2 px-3 font-medium">Ghi chú</th>
-                  <th className="py-2 px-3 font-medium text-right">Xóa</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {channelMetrics.map((m) => (
-                  <tr key={m.id}>
-                    <td className="py-2 px-3 font-mono tabular-nums whitespace-nowrap">{m.date}</td>
-                    <td className="py-2 px-3 font-medium text-slate-900 whitespace-nowrap">
-                      {m.period}
-                    </td>
-                    <td className="py-2 px-3 text-slate-700">
-                      <div className="flex flex-wrap gap-x-3 gap-y-1">
-                        {Object.entries(m.values).map(([k, v]) => (
-                          <span key={k} className="tabular-nums">
-                            <strong className="text-slate-900">{k}:</strong> {String(v)}
-                          </span>
-                        ))}
-                      </div>
-                    </td>
-                    <td className="py-2 px-3 text-slate-600">{m.notes || '—'}</td>
-                    <td className="py-2 px-3 text-right">
-                      <button
-                        type="button"
-                        aria-label={`Xóa bản chụp số liệu ${m.date}`}
-                        onClick={() => void onDeleteMetricEntry(m.id)}
-                        className="p-1 text-slate-400 hover:text-red-600 rounded"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </td>
+          <div className="space-y-1.5">
+            <div className="md:hidden flex items-center justify-between text-[11px] text-slate-500">
+              <span>↔ Vuốt ngang để xem chi tiết chỉ số &amp; ghi chú</span>
+              <span className="font-mono text-slate-400">Đã ghim cột Ngày</span>
+            </div>
+            <div className="overflow-x-auto border border-slate-200 rounded-xl">
+              <table className="w-full min-w-[660px] text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                    <th className="py-2.5 px-3 font-semibold whitespace-nowrap sticky-col-th">Ngày</th>
+                    <th className="py-2.5 px-3 font-semibold whitespace-nowrap">Kỳ đo</th>
+                    <th className="py-2.5 px-3 font-semibold min-w-[220px]">Các chỉ số ({platformProfile.name})</th>
+                    <th className="py-2.5 px-3 font-semibold min-w-[160px]">Ghi chú</th>
+                    <th className="py-2.5 px-3 font-semibold text-right whitespace-nowrap">Xóa</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {channelMetrics.map((m) => (
+                    <tr key={m.id} className="hover:bg-slate-50/70 transition-colors">
+                      <td className="py-2.5 px-3 font-mono tabular-nums whitespace-nowrap align-top sticky-col-td">{m.date}</td>
+                      <td className="py-2.5 px-3 font-medium text-slate-900 whitespace-nowrap align-top">
+                        {m.period}
+                      </td>
+                      <td className="py-2.5 px-3 text-slate-700 min-w-[220px] align-top">
+                        <div className="flex flex-wrap gap-x-3 gap-y-1">
+                          {Object.entries(m.values).map(([k, v]) => (
+                            <span key={k} className="tabular-nums whitespace-nowrap">
+                              <strong className="text-slate-900">{k}:</strong> {String(v)}
+                            </span>
+                          ))}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-3 text-slate-600 min-w-[160px] align-top">{m.notes || '—'}</td>
+                      <td className="py-2.5 px-3 text-right whitespace-nowrap align-top">
+                        <button
+                          type="button"
+                          aria-label={`Xóa bản chụp số liệu ${m.date}`}
+                          onClick={() => void onDeleteMetricEntry(m.id)}
+                          className="min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 sm:p-1 inline-flex items-center justify-center text-slate-400 hover:text-red-600 rounded"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
       </section>

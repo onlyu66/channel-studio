@@ -2009,6 +2009,28 @@ export async function repairChannelOwnershipStructure(params: {
       }
       localStorage.setItem(LOCAL_WORKSPACE_STORAGE_KEY, JSON.stringify(parsed));
     }
+    const rawMediaMeta =
+      typeof window !== 'undefined'
+        ? localStorage.getItem('channel_studio_media_assets_meta_v1')
+        : null;
+    if (rawMediaMeta) {
+      const parsedMedia = JSON.parse(rawMediaMeta) as {
+        itemsByKey?: Record<string, Array<Record<string, unknown>>>;
+        [k: string]: unknown;
+      };
+      if (parsedMedia.itemsByKey && typeof parsedMedia.itemsByKey === 'object') {
+        for (const [k, list] of Object.entries(parsedMedia.itemsByKey)) {
+          if (Array.isArray(list)) {
+            parsedMedia.itemsByKey[k] = list.map((asset) =>
+              asset.channelId === channel.id || asset.ownerId === 'local'
+                ? { ...asset, ownerId: effectiveUid }
+                : asset
+            );
+          }
+        }
+        localStorage.setItem('channel_studio_media_assets_meta_v1', JSON.stringify(parsedMedia));
+      }
+    }
   } catch {
     // ignore
   }

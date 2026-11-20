@@ -156,6 +156,32 @@ const FIELD_LABELS_VI: Record<string, string> = {
   speaking_style_prompt: 'Chỉ dẫn ngữ điệu & tốc độ đọc',
   clean_text_vi: 'Lời thoại tiếng Việt sạch dấu cho TTS',
   estimated_duration_sec: 'Thời lượng ước tính (Giây)',
+  edit_strategy: 'Chiến lược nhịp dựng & giữ chân (3 giây đầu)',
+  audio_mastering_plan: 'Kế hoạch cắt khoảng lặng & Auto-Ducking',
+  master_specs: 'Thông số kỹ thuật bản dựng Master',
+  target_fps: 'Tốc độ khung hình (FPS)',
+  resolution_preset: 'Độ phân giải đầu ra',
+  estimated_final_duration_sec: 'Tổng thời lượng sau cắt dựng (Giây)',
+  silence_trim_ms: 'Ngưỡng nén khoảng lặng tối đa (ms)',
+  timeline_cuts: 'Bảng điểm cắt EDL & Hiệu ứng từng cảnh',
+  start_sec: 'Bắt đầu (s)',
+  end_sec: 'Kết thúc (s)',
+  visual_source_preference: 'Nguồn hình ưu tiên',
+  camera_effect: 'Hiệu ứng máy (Ken Burns)',
+  zoom_intensity: 'Cường độ Zoom',
+  transition_in: 'Chuyển cảnh đầu vào',
+  transition_duration_sec: 'Thời lượng chuyển cảnh (s)',
+  overlay_caption_vi: 'Phụ đề tiếng Việt vùng an toàn',
+  caption_position: 'Vị trí phụ đề (Safe Zone)',
+  sfx_cue: 'Hiệu ứng âm thanh điểm nhấn (SFX)',
+  caption_styling: 'Thiết kế chữ phụ đề tiếng Việt',
+  font_family: 'Phông chữ phụ đề',
+  font_weight: 'Độ đậm chữ',
+  text_color: 'Màu chữ',
+  stroke_color: 'Màu viền chữ',
+  background_scrim_opacity: 'Độ mờ nền khung phụ đề',
+  highlight_keywords_vi: 'Từ khóa nhấn mạnh trên phụ đề',
+  nle_export_notes: 'Hướng dẫn mở gói dự án (.SRT / EDL / FCPXML)',
   background_music: 'Cấu hình Nhạc nền (Lyria 3 & Auto-Ducking)',
   lyria_prompt_en: 'Prompt tạo nhạc nền Instrumental (Lyria 3)',
   ducking_gain: 'Mức âm lượng nhạc khi có giọng đọc (Auto-Ducking)',
@@ -267,13 +293,13 @@ function RenderValue({ fieldKey, value }: { fieldKey: string; value: unknown }) 
         id={`output-field-${fieldKey}`}
         data-output-field={fieldKey}
         data-output-card={fieldKey}
-        className="p-3.5 bg-white border border-slate-200 rounded-lg transition-all duration-300 scroll-mt-24"
+        className="p-2.5 sm:p-3.5 bg-white border border-slate-200 rounded-lg transition-all duration-300 scroll-mt-24 min-w-0"
       >
-        <div className="flex items-center justify-between gap-2 mb-1.5">
-          <h5 className="text-xs font-semibold text-slate-600">{formatKeyLabel(fieldKey)}</h5>
+        <div className="flex items-center justify-between gap-2 mb-1.5 min-w-0">
+          <h5 className="text-xs font-semibold text-slate-600 min-w-0 [overflow-wrap:anywhere]">{formatKeyLabel(fieldKey)}</h5>
           <CopyBlockButton value={value} label={formatKeyLabel(fieldKey)} fieldKey={fieldKey} />
         </div>
-        <p className="text-sm text-slate-900 whitespace-pre-wrap leading-relaxed">{String(value)}</p>
+        <p className="text-xs sm:text-sm text-slate-900 whitespace-pre-wrap leading-relaxed min-w-0 [overflow-wrap:anywhere]">{String(value)}</p>
       </div>
     );
   }
@@ -292,7 +318,7 @@ function RenderValue({ fieldKey, value }: { fieldKey: string; value: unknown }) 
           id={`output-field-${fieldKey}`}
           data-output-field={fieldKey}
           data-output-card={fieldKey}
-          className="p-3.5 bg-white border border-slate-200 rounded-lg transition-all duration-300 scroll-mt-24"
+          className="p-2.5 sm:p-3.5 bg-white border border-slate-200 rounded-lg transition-all duration-300 scroll-mt-24 min-w-0"
         >
           <div className="flex items-center justify-between gap-2 mb-2">
             <h5 className="text-xs font-semibold text-slate-600">
@@ -358,18 +384,24 @@ function RenderValue({ fieldKey, value }: { fieldKey: string; value: unknown }) 
       );
 
       if (allPrimitive && sampleKeys.length <= 6) {
+        const tableMinWidthClass =
+          sampleKeys.length <= 2
+            ? 'min-w-[270px]'
+            : sampleKeys.length <= 4
+              ? 'min-w-[420px]'
+              : 'min-w-[540px]';
         return (
           <div
             id={`output-field-${fieldKey}`}
             data-output-field={fieldKey}
             data-output-card={fieldKey}
-            className="p-3.5 bg-white border border-slate-200 rounded-lg overflow-hidden transition-all duration-300 scroll-mt-24"
+            className="p-2.5 sm:p-3.5 bg-white border border-slate-200 rounded-lg overflow-hidden transition-all duration-300 scroll-mt-24 min-w-0"
           >
-            <div className="flex items-center justify-between gap-2 mb-2.5">
-              <h5 className="text-xs font-semibold text-slate-600">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-2 min-w-0">
+              <h5 className="text-xs font-semibold text-slate-600 min-w-0 [overflow-wrap:anywhere]">
                 {formatKeyLabel(fieldKey)} ({value.length})
               </h5>
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 shrink-0">
                 {canCollapse && (
                   <button
                     type="button"
@@ -393,13 +425,19 @@ function RenderValue({ fieldKey, value }: { fieldKey: string; value: unknown }) 
                 <CopyBlockButton value={value} label={formatKeyLabel(fieldKey)} fieldKey={fieldKey} />
               </div>
             </div>
-            <div className="overflow-x-auto -mx-3.5 px-3.5">
-              <table className="w-full text-left border-collapse text-sm">
+            {sampleKeys.length >= 3 && (
+              <div className="md:hidden mb-1.5 flex items-center justify-between text-[11px] text-slate-500">
+                <span>↔ Vuốt ngang để xem đầy đủ các cột dữ liệu</span>
+                <span className="font-mono text-slate-400">{sampleKeys.length + 1} cột</span>
+              </div>
+            )}
+            <div className="overflow-x-auto border border-slate-200 rounded-xl">
+              <table className={`w-full ${tableMinWidthClass} text-left border-collapse text-xs sm:text-sm`}>
                 <thead>
-                  <tr className="border-b border-slate-200 text-xs text-slate-500">
-                    <th className="py-2 pr-3 font-medium w-10">#</th>
+                  <tr className="bg-slate-50/80 border-b border-slate-200 text-xs text-slate-600">
+                    <th className="py-2 px-2.5 sm:px-3 font-semibold w-9 whitespace-nowrap sticky-col-th">#</th>
                     {sampleKeys.map((k) => (
-                      <th key={k} data-output-field={k} className="py-2 px-3 font-medium">
+                      <th key={k} data-output-field={k} className="py-2 px-2.5 sm:px-3 font-semibold whitespace-nowrap">
                         {formatKeyLabel(k)}
                       </th>
                     ))}
@@ -409,10 +447,10 @@ function RenderValue({ fieldKey, value }: { fieldKey: string; value: unknown }) 
                   {visibleItems.map((row, idx) => {
                     const r = row as Record<string, unknown>;
                     return (
-                      <tr key={idx} className="hover:bg-slate-50/80 align-top">
-                        <td className="py-2 pr-3 text-xs text-slate-400 tabular-nums">{idx + 1}</td>
+                      <tr key={idx} className="hover:bg-slate-50/80 align-top transition-colors">
+                        <td className="py-2 px-2.5 sm:px-3 text-xs text-slate-400 tabular-nums whitespace-nowrap sticky-col-td">{idx + 1}</td>
                         {sampleKeys.map((k) => (
-                          <td key={k} className="py-2 px-3 text-slate-800 leading-relaxed">
+                          <td key={k} className="py-2 px-2.5 sm:px-3 text-slate-800 leading-relaxed min-w-[105px] sm:min-w-[130px] [overflow-wrap:anywhere]">
                             {String(r[k] ?? '')}
                           </td>
                         ))}
@@ -430,7 +468,7 @@ function RenderValue({ fieldKey, value }: { fieldKey: string; value: unknown }) 
                 <button
                   type="button"
                   onClick={() => setIsExpanded((prev) => !prev)}
-                  className="font-semibold text-blue-700 hover:underline inline-flex items-center gap-1"
+                  className="min-h-[44px] sm:min-h-0 font-semibold text-blue-700 hover:underline inline-flex items-center gap-1"
                 >
                   {isExpanded ? (
                     <>
@@ -455,13 +493,13 @@ function RenderValue({ fieldKey, value }: { fieldKey: string; value: unknown }) 
           id={`output-field-${fieldKey}`}
           data-output-field={fieldKey}
           data-output-card={fieldKey}
-          className="p-3.5 bg-white border border-slate-200 rounded-lg space-y-2.5 transition-all duration-300 scroll-mt-24"
+          className="p-2.5 sm:p-3.5 bg-white border border-slate-200 rounded-lg space-y-2 transition-all duration-300 scroll-mt-24 min-w-0"
         >
-          <div className="flex items-center justify-between gap-2">
-            <h5 className="text-xs font-semibold text-slate-600">
+          <div className="flex items-center justify-between gap-2 min-w-0">
+            <h5 className="text-xs font-semibold text-slate-600 min-w-0 [overflow-wrap:anywhere]">
               {formatKeyLabel(fieldKey)} ({value.length})
             </h5>
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1.5 shrink-0">
               {canCollapse && (
                 <button
                   type="button"
@@ -485,12 +523,12 @@ function RenderValue({ fieldKey, value }: { fieldKey: string; value: unknown }) 
               <CopyBlockButton value={value} label={formatKeyLabel(fieldKey)} fieldKey={fieldKey} />
             </div>
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
             {visibleItems.map((item, idx) => (
-              <div key={idx} className="p-3 bg-slate-50 border border-slate-200/80 rounded-md space-y-1">
+              <div key={idx} className="p-2.5 sm:p-3 bg-slate-50 border border-slate-200/80 rounded-md space-y-1 min-w-0">
                 {Object.entries(item as Record<string, unknown>).map(([k, v]) =>
                   isEmptyValue(v) ? null : (
-                    <div key={k} data-output-field={k} className="text-xs">
+                    <div key={k} data-output-field={k} className="text-xs min-w-0 [overflow-wrap:anywhere]">
                       <span className="font-semibold text-slate-600">{formatKeyLabel(k)}: </span>
                       <span className="text-slate-900">
                         {typeof v === 'object' ? JSON.stringify(v) : String(v)}
@@ -526,15 +564,15 @@ function RenderValue({ fieldKey, value }: { fieldKey: string; value: unknown }) 
         id={`output-field-${fieldKey}`}
         data-output-field={fieldKey}
         data-output-card={fieldKey}
-        className="p-3 bg-white border border-slate-200 rounded-lg space-y-2 transition-all duration-300 scroll-mt-24"
+        className="p-2.5 sm:p-3 bg-white border border-slate-200 rounded-lg space-y-2 transition-all duration-300 scroll-mt-24 min-w-0"
       >
-        <div className="flex items-center justify-between gap-2">
-          <h5 className="text-xs font-semibold text-slate-700">{formatKeyLabel(fieldKey)}</h5>
+        <div className="flex items-center justify-between gap-2 min-w-0">
+          <h5 className="text-xs font-semibold text-slate-700 min-w-0 [overflow-wrap:anywhere]">{formatKeyLabel(fieldKey)}</h5>
           <CopyBlockButton value={value} label={formatKeyLabel(fieldKey)} fieldKey={fieldKey} />
         </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pl-2.5 border-l border-slate-200">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pl-2 sm:pl-2.5 border-l border-slate-200 min-w-0">
           {entries.map(([subKey, subVal]) => (
-            <div key={subKey} className={classifyOutputFieldGridSpan(subKey, subVal)}>
+            <div key={subKey} className={`${classifyOutputFieldGridSpan(subKey, subVal)} min-w-0`}>
               <RenderValue fieldKey={subKey} value={subVal} />
             </div>
           ))}
@@ -571,23 +609,23 @@ export function UniversalOutputViewer({
   const hasBothLayers = coreEntries.length > 0 && platformEntries.length > 0;
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-3 min-w-0">
       {/* Thanh chuyển nhanh Lớp Output (Giúp xem riêng Lớp LÕI hoặc Lớp NỀN TẢNG mà không cần cuộn dài) */}
       {hasBothLayers && (
         <div
           data-testid="output-layer-filter-tabs"
-          className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 bg-slate-100/90 border border-slate-200 rounded-lg"
+          className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1.5 bg-slate-100/90 border border-slate-200 rounded-lg min-w-0"
         >
-          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-600">
+          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-600 shrink-0">
             <Layers className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
             <span>Bố cục kết quả:</span>
           </div>
-          <div className="flex flex-wrap items-center gap-1">
+          <div className="flex items-center gap-1 overflow-x-auto max-w-full sm:flex-wrap [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
             <button
               type="button"
               data-testid="output-layer-tab-all"
               onClick={() => setLayerFilter('all')}
-              className={`px-2 py-0.5 rounded text-[11px] font-semibold transition-colors ${
+              className={`shrink-0 whitespace-nowrap px-2 py-1 sm:py-0.5 rounded text-[11px] font-semibold transition-colors ${
                 layerFilter === 'all'
                   ? 'bg-slate-900 text-white shadow-2xs'
                   : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
@@ -599,7 +637,7 @@ export function UniversalOutputViewer({
               type="button"
               data-testid="output-layer-tab-core"
               onClick={() => setLayerFilter('core')}
-              className={`px-2 py-0.5 rounded text-[11px] font-semibold transition-colors ${
+              className={`shrink-0 whitespace-nowrap px-2 py-1 sm:py-0.5 rounded text-[11px] font-semibold transition-colors ${
                 layerFilter === 'core'
                   ? 'bg-slate-900 text-white shadow-2xs'
                   : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
@@ -611,7 +649,7 @@ export function UniversalOutputViewer({
               type="button"
               data-testid="output-layer-tab-platform"
               onClick={() => setLayerFilter('platform')}
-              className={`px-2 py-0.5 rounded text-[11px] font-semibold transition-colors ${
+              className={`shrink-0 whitespace-nowrap px-2 py-1 sm:py-0.5 rounded text-[11px] font-semibold transition-colors ${
                 layerFilter === 'platform'
                   ? 'bg-blue-700 text-white shadow-2xs'
                   : 'bg-white text-blue-900 border border-blue-200 hover:bg-blue-50'
@@ -741,14 +779,14 @@ export function UniversalOutputViewer({
                     {safeSources.map((src, idx) => (
                       <li
                         key={idx}
-                        className="flex items-center gap-1.5 text-blue-700 hover:underline truncate"
+                        className="flex items-center gap-1.5 text-blue-700 hover:underline min-w-0 [overflow-wrap:anywhere]"
                       >
                         <ExternalLink className="w-3.5 h-3.5 shrink-0" />
                         <a
                           href={src.url}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="truncate"
+                          className="min-w-0 [overflow-wrap:anywhere]"
                         >
                           {src.title || src.url}
                         </a>

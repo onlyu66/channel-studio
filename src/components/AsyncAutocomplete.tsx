@@ -441,7 +441,7 @@ export const AsyncAutocomplete: React.FC<AsyncAutocompleteProps> = ({
   const showLoadingState = isLoading || isDebouncing;
 
   return (
-    <div ref={containerRef} className={`relative ${className}`}>
+    <div ref={containerRef} className={`relative min-w-0 max-w-full ${className}`}>
       <button
         id={controlId}
         type="button"
@@ -452,11 +452,11 @@ export const AsyncAutocomplete: React.FC<AsyncAutocompleteProps> = ({
         aria-controls={listboxId}
         onClick={handleOpenDropdown}
         onKeyDown={handleKeyDown}
-        className={`w-full flex items-center justify-between gap-2 text-left bg-white border rounded-lg px-3 py-2 text-xs text-slate-900 transition-colors focus:outline-none focus:ring-2 focus:ring-slate-900 ${
+        className={`w-full min-h-[42px] sm:min-h-[36px] min-w-0 max-w-full flex items-center justify-between gap-2 text-left bg-white border rounded-lg px-3 py-1.5 text-xs text-slate-900 transition-colors focus:outline-none focus:ring-2 focus:ring-slate-900 ${
           isOpen ? 'border-slate-900 ring-1 ring-slate-900/20' : 'border-slate-300 hover:border-slate-400'
         } ${disabled ? 'opacity-60 cursor-not-allowed bg-slate-50' : 'cursor-pointer'}`}
       >
-        <span className="truncate">
+        <span className="min-w-0 flex-1 truncate">
           {resolvedSelectedOption ? (
             <span className="text-slate-900">{resolvedSelectedOption.label}</span>
           ) : (
@@ -480,7 +480,7 @@ export const AsyncAutocomplete: React.FC<AsyncAutocompleteProps> = ({
           id={listboxId}
           role="listbox"
           aria-label={ariaLabel ? `Danh sách ${ariaLabel}` : 'Danh sách kết quả tìm kiếm'}
-          className="absolute left-0 right-0 mt-1.5 bg-white border border-slate-200 rounded-xl shadow-xl z-50 overflow-hidden"
+          className="absolute left-0 right-0 mt-1.5 min-w-full max-w-[calc(100vw-1.5rem)] bg-white border border-slate-200 rounded-xl shadow-xl z-50 overflow-hidden"
         >
           {/* Thanh tìm kiếm có Debounce 300ms + Enter tìm ngay + Xóa reset ngay */}
           <div className="p-2 border-b border-slate-200 bg-slate-50">
@@ -527,13 +527,13 @@ export const AsyncAutocomplete: React.FC<AsyncAutocompleteProps> = ({
                 )
               )}
             </div>
-            <div className="flex items-center justify-between mt-1.5 px-1 text-[10px] text-slate-500">
+            <div className="flex flex-wrap items-center justify-between gap-1 mt-1.5 px-1 text-[10px] text-slate-500">
               <span>
                 {showLoadingState
                   ? 'Đang tìm kiếm (debounce 300ms)...'
                   : `Hiển thị ${items.length}/${total} kết quả`}
               </span>
-              <span>↑↓ chọn · Enter xác nhận · Esc đóng</span>
+              <span className="hidden sm:inline">↑↓ chọn · Enter xác nhận · Esc đóng</span>
             </div>
           </div>
 
@@ -588,13 +588,13 @@ export const AsyncAutocomplete: React.FC<AsyncAutocompleteProps> = ({
                     }`}
                   >
                     <div className="min-w-0 flex-1">
-                      <div className="truncate flex items-center gap-1.5">
-                        {isSelected && <Check className="w-3.5 h-3.5 text-white shrink-0" />}
-                        <span className="truncate">{opt.label}</span>
+                      <div className="flex items-start gap-1.5">
+                        {isSelected && <Check className="w-3.5 h-3.5 text-white shrink-0 mt-0.5" />}
+                        <span className="whitespace-normal [overflow-wrap:anywhere] leading-snug">{opt.label}</span>
                       </div>
                       {opt.sublabel && (
                         <div
-                          className={`text-[11px] truncate mt-0.5 ${
+                          className={`text-[11px] whitespace-normal [overflow-wrap:anywhere] leading-snug mt-0.5 ${
                             isSelected ? 'text-slate-300' : 'text-slate-500'
                           }`}
                         >
