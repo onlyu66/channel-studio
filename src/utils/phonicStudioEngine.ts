@@ -1,4 +1,29 @@
 import { AgentOutput } from '../types/domain';
+import {
+  BGM_GROOVE_OPTIONS,
+  BgmArrangementPlan,
+  BgmGrooveOption,
+  BgmGrooveSelection,
+  BgmGrooveStyle,
+  BgmSynthProfile,
+  composeBgmArrangement,
+  deriveBgmSynthProfileFromPayload,
+  encodeStereoPcmToWavBytes,
+  midiToFreq
+} from './bgmSynthComposer';
+
+export {
+  BGM_GROOVE_OPTIONS,
+  composeBgmArrangement,
+  encodeStereoPcmToWavBytes
+};
+export type {
+  BgmArrangementPlan,
+  BgmGrooveOption,
+  BgmGrooveSelection,
+  BgmGrooveStyle,
+  BgmSynthProfile
+};
 
 export type PhonicVoicePreset = 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr';
 export type PhonicTtsMode = 'single' | 'dual';
@@ -454,47 +479,11 @@ export function serializeBgmJsonPayload(payload: BgmScriptPayload): string {
   );
 }
 
-export interface BgmSynthProfile {
-  groove: 'lofi-corporate' | 'driving-synth' | 'ambient-pad';
-  label: string;
-  filterCutoffHz: number;
-  swingRatio: number;
-}
-
-export function deriveBgmSynthProfile(payload: BgmScriptPayload): BgmSynthProfile {
-  const lower = `${payload.lyria_prompt_en} ${payload.mood}`.toLowerCase();
-  if (
-    lower.includes('ambient') ||
-    lower.includes('calm') ||
-    lower.includes('chill') ||
-    payload.bpm < 85
-  ) {
-    return {
-      groove: 'ambient-pad',
-      label: 'Ambient Warm Synth',
-      filterCutoffHz: 1800,
-      swingRatio: 0.02
-    };
-  }
-  if (
-    lower.includes('lo-fi') ||
-    lower.includes('lofi') ||
-    lower.includes('hip hop') ||
-    lower.includes('corporate')
-  ) {
-    return {
-      groove: 'lofi-corporate',
-      label: 'Lo-Fi Productivity Beat',
-      filterCutoffHz: 2600,
-      swingRatio: 0.06
-    };
-  }
-  return {
-    groove: 'driving-synth',
-    label: 'Upbeat Driving Synth',
-    filterCutoffHz: 3600,
-    swingRatio: 0.02
-  };
+export function deriveBgmSynthProfile(
+  payload: BgmScriptPayload,
+  overrideGroove: BgmGrooveSelection = 'auto'
+): BgmSynthProfile {
+  return deriveBgmSynthProfileFromPayload(payload, overrideGroove);
 }
 
 export function formatTimeClock(seconds: number): string {
@@ -1121,19 +1110,26 @@ export async function decodeAndStitchMp3SegmentsToWav(
 }
 
 /**
- * Tổng hợp bản nhạc nền Instrumental WAV 24kHz hoàn toàn miễn phí ngay trên trình duyệt
- * bằng Web Audio OfflineAudioContext (ported từ Phonic Studio).
+ * Tổng hợp bản nhạc nền Instrumental Stereo WAV 24kHz hoàn toàn miễn phí ngay trên trình duyệt
+ * bằng Web Audio OfflineAudioContext — hỗ trợ 8 phong cách beat, đa tông/hợp âm, bassline,
+ * drum fills, cấu trúc Intro-Groove-Hook-Outro và biến thể mới mỗi lần tạo.
  */
 export async function synthesizeBgmTrackWav(
   payload: BgmScriptPayload,
   durationSec = 30,
-  applyDuckingGain = false
+  applyDuckingGain = false,
+  options?: {
+    overrideGroove?: BgmGrooveSelection;
+    variationSeed?: number;
+    variationNumber?: number;
+  }
 ): Promise<{
   blob: Blob;
   blobUrl: string;
   sizeBytes: number;
   durationSec: number;
   styleLabel: string;
+  arrangement: BgmArrangementPlan;
 }> {
   const OfflineCtx =
     window.OfflineAudioContext ||
@@ -1146,150 +1142,457 @@ export async function synthesizeBgmTrackWav(
   const sampleRate = 24000;
   const safeDuration = Math.max(5, Math.min(90, Math.round(durationSec || 30)));
   const totalFrames = sampleRate * safeDuration;
-  const ctx = new OfflineCtx(1, totalFrames, sampleRate);
-  const profile = deriveBgmSynthProfile(payload);
+  const ctx = new OfflineCtx(2, totalFrames, sampleRate);
+
+  const plan = composeBgmArrangement({
+    payload,
+    durationSec: safeDuration,
+    overrideGroove: options?.overrideGroove ?? 'auto',
+    variationSeed: options?.variationSeed,
+    variationNumber: options?.variationNumber ?? 1
+  });
+
+  // Master bus with gentle dynamics compressor to keep mix cohesive and punchy
+  const compressor = ctx.createDynamicsCompressor();
+  compressor.threshold.setValueAtTime(-14, 0);
+  compressor.knee.setValueAtTime(18, 0);
+  compressor.ratio.setValueAtTime(3.2, 0);
+  compressor.attack.setValueAtTime(0.008, 0);
+  compressor.release.setValueAtTime(0.18, 0);
 
   const masterGain = ctx.createGain();
-  const baseLevel = applyDuckingGain ? Math.max(0.08, Math.min(1, payload.ducking_gain)) : 0.72;
+  const baseLevel = applyDuckingGain ? Math.max(0.08, Math.min(1, payload.ducking_gain)) : 0.78;
   masterGain.gain.setValueAtTime(0.001, 0);
   masterGain.gain.linearRampToValueAtTime(baseLevel, 0.35);
-  masterGain.gain.setValueAtTime(baseLevel, Math.max(0.4, safeDuration - 1.2));
+  masterGain.gain.setValueAtTime(baseLevel, Math.max(0.5, safeDuration - 1.4));
   masterGain.gain.linearRampToValueAtTime(0.001, safeDuration);
+
+  compressor.connect(masterGain);
   masterGain.connect(ctx.destination);
 
-  const lowpass = ctx.createBiquadFilter();
-  lowpass.type = 'lowpass';
-  lowpass.frequency.setValueAtTime(profile.filterCutoffHz, 0);
-  lowpass.connect(masterGain);
+  const masterFilter = ctx.createBiquadFilter();
+  masterFilter.type = 'lowpass';
+  masterFilter.frequency.setValueAtTime(plan.filterCutoffHz, 0);
+  masterFilter.Q.setValueAtTime(0.7, 0);
+  masterFilter.connect(compressor);
 
-  const noiseBuf = ctx.createBuffer(1, sampleRate, sampleRate);
-  const noiseData = noiseBuf.getChannelData(0);
-  let seed = 4219;
-  for (let i = 0; i < noiseData.length; i++) {
-    seed = (seed * 16807) % 2147483647;
-    noiseData[i] = (seed / 2147483647) * 2 - 1;
+  // Subtle stereo delay send for spacious synth/lead/pad depth
+  const delaySend = ctx.createGain();
+  delaySend.gain.setValueAtTime(
+    plan.groove === 'ambient-pad' || plan.groove === 'cinematic-epic' ? 0.34 : 0.2,
+    0
+  );
+  const step16Sec = 60 / plan.bpm / 4;
+  const delayL = ctx.createDelay(1.0);
+  const delayR = ctx.createDelay(1.0);
+  delayL.delayTime.setValueAtTime(Math.min(0.6, step16Sec * 3), 0); // dotted-8th feel
+  delayR.delayTime.setValueAtTime(Math.min(0.75, step16Sec * 4.5), 0);
+  const delayFbL = ctx.createGain();
+  const delayFbR = ctx.createGain();
+  delayFbL.gain.setValueAtTime(0.28, 0);
+  delayFbR.gain.setValueAtTime(0.24, 0);
+  const delayTone = ctx.createBiquadFilter();
+  delayTone.type = 'lowpass';
+  delayTone.frequency.setValueAtTime(2200, 0);
+  const panDelayL = ctx.createStereoPanner ? ctx.createStereoPanner() : null;
+  const panDelayR = ctx.createStereoPanner ? ctx.createStereoPanner() : null;
+  if (panDelayL) panDelayL.pan.setValueAtTime(-0.55, 0);
+  if (panDelayR) panDelayR.pan.setValueAtTime(0.55, 0);
+
+  delaySend.connect(delayTone);
+  delayTone.connect(delayL);
+  delayTone.connect(delayR);
+  delayL.connect(delayFbL);
+  delayFbL.connect(delayR);
+  delayR.connect(delayFbR);
+  delayFbR.connect(delayL);
+  if (panDelayL && panDelayR) {
+    delayL.connect(panDelayL);
+    delayR.connect(panDelayR);
+    panDelayL.connect(compressor);
+    panDelayR.connect(compressor);
+  } else {
+    delayL.connect(compressor);
+    delayR.connect(compressor);
   }
 
-  const stepSec = 60 / Math.max(40, Math.min(220, payload.bpm || 115)) / 2;
-  const totalSteps = Math.floor(safeDuration / stepSec);
+  // Helper to route a node through optional stereo panner
+  const connectPanned = (srcNode: AudioNode, panVal: number, dest: AudioNode) => {
+    if (ctx.createStereoPanner && Math.abs(panVal) > 0.01) {
+      const p = ctx.createStereoPanner();
+      p.pan.setValueAtTime(Math.max(-1, Math.min(1, panVal)), 0);
+      srcNode.connect(p);
+      p.connect(dest);
+    } else {
+      srcNode.connect(dest);
+    }
+  };
 
-  const chords: number[][] = [
-    [174.61, 220.0, 261.63, 329.63], // Fmaj7
-    [196.0, 246.94, 293.66, 329.63], // G6
-    [164.81, 196.0, 246.94, 293.66], // Em7
-    [220.0, 261.63, 329.63, 392.0] // Am7
-  ];
-  const melodyNotes = [523.25, 587.33, 659.25, 783.99, 659.25, 587.33, 523.25, 440.0];
+  // Seeded noise buffer for drums/shaker/clap
+  const noiseBuf = ctx.createBuffer(1, sampleRate, sampleRate);
+  const noiseData = noiseBuf.getChannelData(0);
+  let noiseSeed = (plan.seed ^ 0x9e3779b9) >>> 0 || 4219;
+  for (let i = 0; i < noiseData.length; i++) {
+    noiseSeed = (Math.imul(noiseSeed, 1664525) + 1013904223) >>> 0;
+    noiseData[i] = (noiseSeed / 4294967296) * 2 - 1;
+  }
 
-  const triggerKick = (time: number) => {
+  // --- INSTRUMENTS ---
+  const triggerKick = (time: number, vel: number) => {
     const osc = ctx.createOscillator();
     const g = ctx.createGain();
     osc.type = 'sine';
-    osc.frequency.setValueAtTime(125, time);
-    osc.frequency.exponentialRampToValueAtTime(42, time + 0.14);
-    g.gain.setValueAtTime(0.85, time);
-    g.gain.exponentialRampToValueAtTime(0.001, time + 0.22);
+    const isTrap = plan.groove === 'trap-modern';
+    const isEpic = plan.groove === 'cinematic-epic';
+    const startHz = isTrap ? 150 : isEpic ? 110 : plan.groove === 'house-upbeat' ? 148 : 128;
+    const endHz = isTrap ? 36 : isEpic ? 34 : 44;
+    const decay = isTrap ? 0.36 : isEpic ? 0.42 : plan.groove === 'acoustic-folk' ? 0.16 : 0.22;
+    osc.frequency.setValueAtTime(startHz, time);
+    osc.frequency.exponentialRampToValueAtTime(endHz, time + (isTrap ? 0.12 : 0.09));
+    g.gain.setValueAtTime(Math.min(0.95, 0.85 * vel), time);
+    g.gain.exponentialRampToValueAtTime(0.001, time + decay);
     osc.connect(g);
-    g.connect(lowpass);
+    g.connect(masterFilter);
     osc.start(time);
-    osc.stop(time + 0.24);
+    osc.stop(time + decay + 0.02);
   };
 
-  const triggerSnare = (time: number) => {
+  const triggerSnare = (time: number, vel: number) => {
+    const isLofi = plan.groove === 'lofi-corporate';
+    const isTrapOrHouse = plan.groove === 'trap-modern' || plan.groove === 'house-upbeat' || plan.groove === 'funk-pop';
     const src = ctx.createBufferSource();
     src.buffer = noiseBuf;
     const bp = ctx.createBiquadFilter();
     bp.type = 'bandpass';
-    bp.frequency.setValueAtTime(1750, time);
-    bp.Q.setValueAtTime(0.9, time);
+    bp.frequency.setValueAtTime(isLofi ? 1450 : isTrapOrHouse ? 2200 : 1850, time);
+    bp.Q.setValueAtTime(isTrapOrHouse ? 1.1 : 0.8, time);
     const g = ctx.createGain();
-    g.gain.setValueAtTime(0.32, time);
-    g.gain.exponentialRampToValueAtTime(0.001, time + 0.14);
+    const decay = isLofi ? 0.13 : plan.groove === 'driving-synth' ? 0.22 : 0.16;
+    g.gain.setValueAtTime(0.36 * vel, time);
+    g.gain.exponentialRampToValueAtTime(0.001, time + decay);
     src.connect(bp);
     bp.connect(g);
-    g.connect(lowpass);
+    connectPanned(g, -0.06, masterFilter);
     src.start(time);
-    src.stop(time + 0.15);
+    src.stop(time + decay + 0.02);
+
+    // Tonal body punch
+    const body = ctx.createOscillator();
+    const bg = ctx.createGain();
+    body.type = 'triangle';
+    body.frequency.setValueAtTime(isLofi ? 165 : 210, time);
+    body.frequency.exponentialRampToValueAtTime(95, time + 0.06);
+    bg.gain.setValueAtTime(0.24 * vel, time);
+    bg.gain.exponentialRampToValueAtTime(0.001, time + 0.08);
+    body.connect(bg);
+    bg.connect(masterFilter);
+    body.start(time);
+    body.stop(time + 0.09);
   };
 
-  const triggerHat = (time: number, accent: boolean) => {
+  const triggerHat = (time: number, vel: number, open: boolean) => {
     const src = ctx.createBufferSource();
     src.buffer = noiseBuf;
     const hp = ctx.createBiquadFilter();
     hp.type = 'highpass';
-    hp.frequency.setValueAtTime(6200, time);
+    hp.frequency.setValueAtTime(plan.groove === 'lofi-corporate' ? 5200 : 6800, time);
     const g = ctx.createGain();
-    g.gain.setValueAtTime(accent ? 0.12 : 0.06, time);
-    g.gain.exponentialRampToValueAtTime(0.001, time + 0.045);
+    const dur = open ? 0.17 : 0.042;
+    g.gain.setValueAtTime(Math.min(0.22, (open ? 0.16 : 0.14) * vel), time);
+    g.gain.exponentialRampToValueAtTime(0.001, time + dur);
     src.connect(hp);
     hp.connect(g);
-    g.connect(lowpass);
+    connectPanned(g, 0.22, masterFilter);
     src.start(time);
-    src.stop(time + 0.05);
+    src.stop(time + dur + 0.015);
   };
 
-  const triggerChord = (time: number, freqs: number[], lengthSec: number) => {
-    for (const freq of freqs) {
-      const osc = ctx.createOscillator();
-      const g = ctx.createGain();
-      osc.type = profile.groove === 'driving-synth' ? 'triangle' : 'sine';
-      osc.frequency.setValueAtTime(freq, time);
-      g.gain.setValueAtTime(0.001, time);
-      g.gain.linearRampToValueAtTime(0.085, time + 0.08);
-      g.gain.exponentialRampToValueAtTime(0.015, time + lengthSec);
-      osc.connect(g);
-      g.connect(lowpass);
-      osc.start(time);
-      osc.stop(time + lengthSec + 0.02);
-    }
-  };
-
-  const triggerSynthPluck = (time: number, freq: number) => {
+  const triggerPerc = (time: number, vel: number, pitchBoost = 1) => {
+    const isTom = plan.groove === 'cinematic-epic' || plan.groove === 'driving-synth';
     const osc = ctx.createOscillator();
     const g = ctx.createGain();
-    osc.type = 'triangle';
-    osc.frequency.setValueAtTime(freq, time);
-    g.gain.setValueAtTime(0.001, time);
-    g.gain.linearRampToValueAtTime(0.11, time + 0.015);
-    g.gain.exponentialRampToValueAtTime(0.001, time + stepSec * 1.4);
+    osc.type = isTom ? 'sine' : 'triangle';
+    const baseHz = isTom ? 135 * pitchBoost : 520 * pitchBoost;
+    const dur = isTom ? 0.24 : 0.055;
+    osc.frequency.setValueAtTime(baseHz, time);
+    osc.frequency.exponentialRampToValueAtTime(baseHz * 0.48, time + dur);
+    g.gain.setValueAtTime(0.22 * vel, time);
+    g.gain.exponentialRampToValueAtTime(0.001, time + dur);
     osc.connect(g);
-    g.connect(lowpass);
+    connectPanned(g, -0.26, masterFilter);
     osc.start(time);
-    osc.stop(time + stepSec * 1.5);
+    osc.stop(time + dur + 0.015);
   };
 
-  for (let step = 0; step < totalSteps; step++) {
-    const isOffbeat = step % 2 === 1;
-    const swingOffset = isOffbeat ? stepSec * profile.swingRatio : 0;
-    const t = step * stepSec + swingOffset;
-    if (t >= safeDuration - 0.1) break;
-    const barStep = step % 8;
+  const triggerBass = (time: number, midi: number, durSec: number, vel = 0.8) => {
+    const freq = midiToFreq(midi);
+    const osc = ctx.createOscillator();
+    const lp = ctx.createBiquadFilter();
+    const g = ctx.createGain();
 
-    if (profile.groove !== 'ambient-pad') {
-      if (barStep === 0 || barStep === 3 || barStep === 4) {
-        triggerKick(t);
-      }
-      if (barStep === 2 || barStep === 6) {
-        triggerSnare(t);
-      }
-      triggerHat(t, barStep % 2 === 0);
+    const isSawBass =
+      plan.groove === 'driving-synth' ||
+      plan.groove === 'house-upbeat' ||
+      plan.groove === 'funk-pop';
+    osc.type = isSawBass ? 'sawtooth' : plan.groove === 'trap-modern' ? 'sine' : 'triangle';
+    osc.frequency.setValueAtTime(freq, time);
+    if (plan.groove === 'trap-modern') {
+      // Subtle 808 punch attack
+      osc.frequency.setValueAtTime(freq * 1.6, time);
+      osc.frequency.exponentialRampToValueAtTime(freq, time + 0.045);
     }
 
-    if (barStep === 0) {
-      const barIndex = Math.floor(step / 8);
-      const chord = chords[barIndex % chords.length];
-      triggerChord(t, chord, stepSec * 7.8);
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(isSawBass ? 680 : 320, time);
+    lp.frequency.exponentialRampToValueAtTime(isSawBass ? 240 : 180, time + Math.min(durSec, 0.28));
+
+    const peak = (plan.groove === 'trap-modern' ? 0.44 : 0.32) * vel;
+    g.gain.setValueAtTime(0.001, time);
+    g.gain.linearRampToValueAtTime(peak, time + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.001, time + durSec);
+
+    osc.connect(lp);
+    lp.connect(g);
+    g.connect(masterFilter);
+    osc.start(time);
+    osc.stop(time + durSec + 0.02);
+  };
+
+  const triggerChordVoice = (
+    time: number,
+    midis: number[],
+    lengthSec: number,
+    style: 'pad' | 'rhodes' | 'strum' | 'stab',
+    intensity: number
+  ) => {
+    midis.forEach((midi, idx) => {
+      const freq = midiToFreq(midi);
+      const startAt = style === 'strum' ? time + idx * 0.018 : time;
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+
+      if (style === 'pad') {
+        osc.type = 'sawtooth';
+        const osc2 = ctx.createOscillator();
+        osc2.type = 'triangle';
+        osc2.frequency.setValueAtTime(freq * 1.004, startAt);
+        const lp = ctx.createBiquadFilter();
+        lp.type = 'lowpass';
+        lp.frequency.setValueAtTime(1250 + intensity * 700, startAt);
+        osc.frequency.setValueAtTime(freq * 0.996, startAt);
+        g.gain.setValueAtTime(0.001, startAt);
+        g.gain.linearRampToValueAtTime(0.042 * intensity, startAt + Math.min(0.45, lengthSec * 0.3));
+        g.gain.exponentialRampToValueAtTime(0.006, startAt + lengthSec);
+        osc.connect(lp);
+        osc2.connect(lp);
+        lp.connect(g);
+        const pan = ((idx % 2 === 0 ? -1 : 1) * 0.32);
+        connectPanned(g, pan, masterFilter);
+        g.connect(delaySend);
+        osc.start(startAt);
+        osc2.start(startAt);
+        osc.stop(startAt + lengthSec + 0.04);
+        osc2.stop(startAt + lengthSec + 0.04);
+        return;
+      }
+
+      osc.type = style === 'stab' ? 'sawtooth' : 'triangle';
+      osc.frequency.setValueAtTime(freq, startAt);
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(style === 'rhodes' ? 1650 : style === 'strum' ? 2400 : 2100, startAt);
+      lp.frequency.exponentialRampToValueAtTime(680, startAt + Math.min(lengthSec, 0.9));
+
+      const atk = style === 'strum' ? 0.008 : style === 'stab' ? 0.012 : 0.035;
+      const peak = (style === 'stab' ? 0.068 : style === 'strum' ? 0.075 : 0.062) * intensity;
+      g.gain.setValueAtTime(0.001, startAt);
+      g.gain.linearRampToValueAtTime(peak, startAt + atk);
+      g.gain.exponentialRampToValueAtTime(0.002, startAt + lengthSec);
+
+      osc.connect(lp);
+      lp.connect(g);
+      const pan = -0.3 + (idx / Math.max(1, midis.length - 1)) * 0.6;
+      connectPanned(g, pan, masterFilter);
+      if (style === 'rhodes' || style === 'strum') {
+        g.connect(delaySend);
+      }
+      osc.start(startAt);
+      osc.stop(startAt + lengthSec + 0.03);
+    });
+  };
+
+  const triggerLeadNote = (time: number, midi: number, durSec: number, vel: number, pan: number) => {
+    const freq = midiToFreq(midi);
+    const osc = ctx.createOscillator();
+    const lp = ctx.createBiquadFilter();
+    const g = ctx.createGain();
+
+    osc.type =
+      plan.groove === 'driving-synth' || plan.groove === 'house-upbeat'
+        ? 'sawtooth'
+        : plan.groove === 'ambient-pad' || plan.groove === 'cinematic-epic'
+          ? 'sine'
+          : 'triangle';
+    osc.frequency.setValueAtTime(freq, time);
+
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(3200, time);
+    lp.frequency.exponentialRampToValueAtTime(950, time + Math.min(durSec, 0.45));
+
+    const peak = (plan.groove === 'ambient-pad' ? 0.075 : 0.095) * vel;
+    g.gain.setValueAtTime(0.001, time);
+    g.gain.linearRampToValueAtTime(peak, time + 0.014);
+    g.gain.exponentialRampToValueAtTime(0.001, time + durSec);
+
+    osc.connect(lp);
+    lp.connect(g);
+    connectPanned(g, pan, masterFilter);
+    g.connect(delaySend);
+    osc.start(time);
+    osc.stop(time + durSec + 0.03);
+  };
+
+  // --- RENDER ARRANGEMENT BAR BY BAR (16-STEP RESOLUTION) ---
+  const chordStyle: 'pad' | 'rhodes' | 'strum' | 'stab' =
+    plan.groove === 'ambient-pad' || plan.groove === 'cinematic-epic'
+      ? 'pad'
+      : plan.groove === 'acoustic-folk'
+        ? 'strum'
+        : plan.groove === 'house-upbeat' || plan.groove === 'funk-pop'
+          ? 'stab'
+          : 'rhodes';
+
+  const melodyMap = new Map(plan.melodySteps.map((m) => [m.step, m]));
+  const arpMap = new Map(plan.arpSteps.map((a) => [a.step, a]));
+  const hatRollSet = new Set(plan.drumPattern.hatRollSteps || []);
+
+  for (const bar of plan.bars) {
+    const barStart = bar.barIndex * 16 * step16Sec;
+    if (barStart >= safeDuration - 0.08) break;
+
+    const isIntro = bar.section === 'intro';
+    const isHook = bar.section === 'hook';
+    const isOutro = bar.section === 'outro';
+
+    // Gently lift filter brightness during hook section
+    const sectionCutoff = isHook
+      ? Math.min(6800, plan.filterCutoffHz * 1.25)
+      : isIntro || isOutro
+        ? plan.filterCutoffHz * 0.78
+        : plan.filterCutoffHz;
+    masterFilter.frequency.setTargetAtTime(sectionCutoff, barStart, 0.25);
+
+    const chordIntensity = isHook ? 1.1 : isIntro || isOutro ? 0.78 : 0.95;
+
+    // Trigger bar chords according to genre style
+    if (chordStyle === 'stab') {
+      const stabSteps = plan.groove === 'funk-pop' ? [0, 3, 6, 10, 14] : [0, 6, 12];
+      for (const s of stabSteps) {
+        const t = barStart + s * step16Sec;
+        if (t >= safeDuration - 0.08) break;
+        triggerChordVoice(t, bar.chordMidis, step16Sec * 2.2, 'stab', chordIntensity);
+      }
+    } else if (chordStyle === 'strum') {
+      const strumSteps = [0, 6, 10, 14];
+      for (const s of strumSteps) {
+        const t = barStart + s * step16Sec;
+        if (t >= safeDuration - 0.08) break;
+        triggerChordVoice(t, bar.chordMidis, step16Sec * 4.5, 'strum', chordIntensity);
+      }
+    } else {
+      triggerChordVoice(barStart, bar.chordMidis, step16Sec * 15.6, chordStyle, chordIntensity);
     }
 
-    if (barStep === 0 || barStep === 3 || barStep === 5 || barStep === 7) {
-      const noteFreq = melodyNotes[(step + Math.floor(step / 8)) % melodyNotes.length];
-      triggerSynthPluck(t, noteFreq);
+    // Step through 16 sixteenth-notes in this bar
+    for (let s = 0; s < 16; s++) {
+      const swingOffset = s % 2 === 1 ? step16Sec * plan.swingRatio : 0;
+      const t = barStart + s * step16Sec + swingOffset;
+      if (t >= safeDuration - 0.06) break;
+
+      // 1. Drums (reduced in intro/outro; fill on steps 12-15 of bar 4/8)
+      const drumsActive = !isOutro && plan.groove !== 'ambient-pad';
+      if (drumsActive) {
+        const kickVel = plan.drumPattern.kick[s];
+        const snareVel = plan.drumPattern.snare[s];
+        const hatVel = plan.drumPattern.hat[s];
+        const percVel = plan.drumPattern.perc[s];
+
+        if (kickVel > 0 && (!isIntro || s === 0 || s === 8)) {
+          triggerKick(t, isIntro ? kickVel * 0.7 : kickVel);
+        }
+        if (snareVel > 0 && !isIntro) {
+          triggerSnare(t, snareVel);
+        }
+        if (hatVel > 0) {
+          const isOpen = hatVel >= 0.75;
+          triggerHat(t, isIntro ? hatVel * 0.65 : hatVel, isOpen);
+          // 32nd-note Trap hi-hat roll
+          if (isHook && hatRollSet.has(s) && t + step16Sec * 0.5 < safeDuration - 0.05) {
+            triggerHat(t + step16Sec * 0.33, hatVel * 0.82, false);
+            triggerHat(t + step16Sec * 0.66, hatVel * 0.95, false);
+          }
+        }
+        if (percVel > 0 && !isIntro) {
+          triggerPerc(t, percVel, 1);
+        }
+        // Subtle 4-bar rhythmic turnaround fill
+        if (bar.hasFill && s >= 12) {
+          const fillPitch = 1.35 - (s - 12) * 0.14;
+          triggerPerc(t, 0.55 + (s - 12) * 0.08, fillPitch);
+        }
+      } else if (plan.groove === 'ambient-pad' && plan.drumPattern.perc[s] > 0 && isHook) {
+        triggerPerc(t, plan.drumPattern.perc[s], 0.8);
+      }
+
+      // 2. Bassline
+      const bassOffset = plan.bassSteps[s];
+      if (typeof bassOffset === 'number' && bassOffset >= 0 && (!isIntro || s === 0)) {
+        const bassDur =
+          plan.groove === 'driving-synth' || plan.groove === 'house-upbeat'
+            ? step16Sec * 1.4
+            : step16Sec * 3.2;
+        triggerBass(t, bar.bassMidi + bassOffset, bassDur, isHook ? 0.92 : 0.78);
+      }
+
+      // 3. Arpeggio shimmer (active on driving-synth, ambient-pad, acoustic-folk, and hook lifts)
+      const arp = arpMap.get(s);
+      if (
+        arp &&
+        (isHook ||
+          plan.groove === 'driving-synth' ||
+          plan.groove === 'ambient-pad' ||
+          plan.groove === 'cinematic-epic')
+      ) {
+        const toneMidi = bar.chordMidis[arp.chordToneIdx % bar.chordMidis.length] + arp.octaveShift;
+        triggerLeadNote(
+          t,
+          toneMidi,
+          step16Sec * 1.6,
+          arp.velocity * (isHook ? 0.85 : 0.55),
+          s % 4 < 2 ? -0.3 : 0.3
+        );
+      }
+
+      // 4. Melodic motif (steps up slightly in hook bars for momentum)
+      const mel = melodyMap.get(s);
+      if (mel && !isIntro) {
+        const octaveLift = isHook && bar.barIndex % 2 === 1 ? 12 : 0;
+        const barColorShift = bar.barIndex % 4 === 3 && s >= 10 ? 2 : 0;
+        triggerLeadNote(
+          t,
+          mel.midi + octaveLift + barColorShift,
+          step16Sec * (mel.durationSteps + 0.6),
+          mel.velocity * (isOutro ? 0.65 : isHook ? 1.0 : 0.82),
+          -0.18
+        );
+      }
     }
   }
 
   const rendered = await ctx.startRendering();
-  const pcm = rendered.getChannelData(0);
-  const wavBytes = encodePcmToWavBytes(pcm, sampleRate);
+  const leftPcm = rendered.getChannelData(0);
+  const rightPcm = rendered.numberOfChannels > 1 ? rendered.getChannelData(1) : leftPcm;
+  const wavBytes = encodeStereoPcmToWavBytes(leftPcm, rightPcm, sampleRate);
   const blob = new Blob([wavBytes.buffer as ArrayBuffer], { type: 'audio/wav' });
   const blobUrl = URL.createObjectURL(blob);
 
@@ -1298,7 +1601,8 @@ export async function synthesizeBgmTrackWav(
     blobUrl,
     sizeBytes: wavBytes.byteLength,
     durationSec: safeDuration,
-    styleLabel: `${profile.label} · ${payload.bpm} BPM`
+    styleLabel: plan.signatureSummary,
+    arrangement: plan
   };
 }
 

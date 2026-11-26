@@ -12,6 +12,7 @@ import {
   canRunAgentStep,
   computeAgentProcessingProgress,
   computeChannelHoverMetadata,
+  computeElapsedSecondsFromStart,
   createDebouncedSearchUpdater,
   createDefaultChannelProfile,
   deduplicateChannelCalendarItems,
@@ -39,7 +40,9 @@ import {
   reconcileWorkspaceForAuthenticatedUser,
   reorderCalendarItemsByDragDrop,
   resolveCalendarItemOriginMeta,
+  resolveDefaultDrawerStepSubViewMode,
   resolveEffectiveFirestoreUid,
+  resolvePersistedChannelId,
   resolveRecentChannels,
   shiftIsoDateByDays,
   updateRecentChannelIds,
@@ -2505,5 +2508,92 @@ test('reorderCalendarItemsByDragDrop supports swapping days, moving to empty day
   });
   const conflictsAfterMoveAway = detectCalendarItemConflicts(moveAwayRes.items);
   assert.equal(conflictsAfterMoveAway.size, 0);
+});
+
+test('resolvePersistedChannelId giữ đúng kênh đã chọn sau khi reload trang (F5) và fallback an toàn khi kênh bị xóa', () => {
+  const channels = [
+    { id: 'ch_archived', status: 'archived' },
+    { id: 'ch_default', status: 'active' },
+    { id: 'ch_second', status: 'active' }
+  ];
+
+  // 1. Khi reload, currentSelectedId đã được khởi tạo từ localStorage -> giữ nguyên kênh đang chọn
+  assert.equal(
+    resolvePersistedChannelId({
+      channels,
+      currentSelectedId: 'ch_second',
+      savedSelectedId: 'ch_second'
+    }),
+    'ch_second'
+  );
+
+  // 2. Khi currentSelectedId rỗng hoặc thuộc kênh cũ không tồn tại trong Firestore -> khôi phục từ savedSelectedId
+  assert.equal(
+    resolvePersistedChannelId({
+      channels,
+      currentSelectedId: 'ch_initial_1',
+      savedSelectedId: 'ch_second'
+    }),
+    'ch_second'
+  );
+
+  // 3. Khi kênh đã lưu bị xóa khỏi danh sách -> fallback sang kênh active đầu tiên (bỏ qua kênh archived)
+  assert.equal(
+    resolvePersistedChannelId({
+      channels,
+      currentSelectedId: 'ch_deleted',
+      savedSelectedId: 'ch_deleted'
+    }),
+    'ch_default'
+  );
+
+  // 4. Khi tất cả kênh đều archived -> fallback về kênh đầu tiên
+  assert.equal(
+    resolvePersistedChannelId({
+      channels: [{ id: 'ch_arch_1', status: 'archived' }, { id: 'ch_arch_2', status: 'archived' }],
+      currentSelectedId: '',
+      savedSelectedId: ''
+    }),
+    'ch_arch_1'
+  );
+
+  // 5. Khi danh sách kênh rỗng -> trả về chuỗi rỗng
+  assert.equal(
+    resolvePersistedChannelId({
+      channels: [],
+      currentSelectedId: 'ch_second',
+      savedSelectedId: 'ch_second'
+    }),
+    ''
+  );
+});
+
+test('computeElapsedSecondsFromStart giữ nguyên tiến độ thẻ progress khi chuyển tab rồi quay lại Pipeline', () => {
+  const startedAtMs = 1_700_000_000_000;
+
+  // Khi vừa bắt đầu (t=0s)
+  const elapsed0 = computeElapsedSecondsFromStart(startedAtMs, startedAtMs);
+  assert.equal(elapsed0, 0);
+  const prog0 = computeAgentProcessingProgress('research', elapsed0);
+  assert.equal(prog0.percent, 15);
+  assert.equal(prog0.activeStageIndex, 0);
+
+  // Chuyển sang Hồ sơ kênh lúc 4s, ở đó 8s rồi quay lại Pipeline lúc 12s -> tiếp tục từ 12s thay vì reset về 0s
+  const elapsedAfterReturn = computeElapsedSecondsFromStart(startedAtMs, startedAtMs + 12_400);
+  assert.equal(elapsedAfterReturn, 12);
+  const progAfterReturn = computeAgentProcessingProgress('research', elapsedAfterReturn);
+  assert.equal(progAfterReturn.formattedElapsed, '00:12');
+  assert.ok(progAfterReturn.percent > prog0.percent);
+  assert.ok(progAfterReturn.activeStageIndex >= 2);
+
+  // Mốc thời gian rỗng / không hợp lệ / ở tương lai -> trả về 0 an toàn
+  assert.equal(computeElapsedSecondsFromStart(undefined, startedAtMs + 5000), 0);
+  assert.equal(computeElapsedSecondsFromStart(null, startedAtMs + 5000), 0);
+  assert.equal(computeElapsedSecondsFromStart(startedAtMs + 10_000, startedAtMs), 0);
+});
+
+test('resolveDefaultDrawerStepSubViewMode mặc định studio_only cho các bước có Xưởng Media & Drive', () => {
+  assert.equal(resolveDefaultDrawerStepSubViewMode(true), 'studio_only');
+  assert.equal(resolveDefaultDrawerStepSubViewMode(false), 'compact_both');
 });
 

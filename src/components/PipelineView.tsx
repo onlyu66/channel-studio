@@ -32,11 +32,11 @@ import {
   buildAgentContextXml,
   canRunAgentStep,
   computeAgentProcessingProgress,
+  computeElapsedSecondsFromStart,
   formatDateTimeVN,
   getContentTypeBadgeMeta,
   inspectAgentOutputVideoSupport,
-  resolvePipelineContentMediaSummary,
-  VIDEO_ONLY_FEATURE_TOOLTIP_VI
+  resolvePipelineContentMediaSummary
 } from '../utils/contextBuilder';
 import { UniversalOutputViewer } from './UniversalOutputViewer';
 import { AgentOutputUsageGuide } from './AgentOutputUsageGuide';
@@ -51,6 +51,9 @@ interface PipelineViewProps {
   platformProfile?: PlatformProfile;
   outputs: AgentOutput[];
   runningAgents: Record<string, boolean>;
+  runningAgentStartedAt?: Record<string, number>;
+  activeStepTab?: 'all' | AgentId;
+  onActiveStepTabChange?: (tab: 'all' | AgentId) => void;
   agentErrors: Record<string, { message: string; retryable: boolean } | null>;
   onRunAgent: (agentId: AgentId, notes: string) => Promise<void>;
   onCancelAgent?: (agentId: AgentId, itemId?: string | null) => void;
@@ -62,6 +65,8 @@ interface PipelineViewProps {
 }
 
 const GD1_ACTIVE_AGENTS: AgentId[] = ['research', 'strategy', 'planner'];
+// Bộ nhớ mốc thời gian dự phòng ở cấp module cho trường hợp simulateRunning hoặc caller không truyền runningAgentStartedAt
+const fallbackRunningStartedAtMap = new Map<string, number>();
 const GD2_PREVIEW_AGENTS: AgentId[] = [
   'script',
   'packaging',
@@ -92,7 +97,7 @@ function getStatusText(status?: AgentOutput['status'], isRunning?: boolean): {
     case 'draft':
       return { label: 'Bản nháp', colorClass: 'text-slate-600' };
     default:
-      return { label: 'Chưa chạy', colorClass: 'text-slate-500' };
+      return { label: 'Chưa chạy', colorClass: 'text-slate-500 dark:text-[#8B98AB]' };
   }
 }
 
@@ -106,10 +111,10 @@ function ContentTypeBadge({
   const meta = getContentTypeBadgeMeta(category);
   const styleClass =
     category === 'video'
-      ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+      ? 'bg-indigo-50 dark:bg-indigo-500/15 text-indigo-800 dark:text-indigo-300 border-indigo-200 dark:border-indigo-500/35'
       : category === 'image'
-      ? 'bg-purple-50 text-purple-800 border-purple-200'
-      : 'bg-slate-100 text-slate-700 border-slate-300';
+      ? 'bg-purple-50 dark:bg-purple-500/15 text-purple-800 dark:text-purple-300 border-purple-200 dark:border-purple-500/35'
+      : 'bg-slate-100 dark:bg-[#1F2631] text-slate-700 dark:text-slate-300 border-slate-300 dark:border-[#394457]';
 
   return (
     <span
@@ -118,11 +123,11 @@ function ContentTypeBadge({
       className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold border shrink-0 ${styleClass}`}
     >
       {category === 'video' ? (
-        <Video className="w-3 h-3 text-indigo-600 shrink-0" />
+        <Video className="w-3 h-3 text-indigo-600 dark:text-indigo-400 shrink-0" />
       ) : category === 'image' ? (
-        <ImageIcon className="w-3 h-3 text-purple-600 shrink-0" />
+        <ImageIcon className="w-3 h-3 text-purple-600 dark:text-purple-400 shrink-0" />
       ) : (
-        <FileText className="w-3 h-3 text-slate-600 shrink-0" />
+        <FileText className="w-3 h-3 text-slate-600 dark:text-slate-400 shrink-0" />
       )}
       <span>{meta.labelVi}</span>
     </span>
@@ -148,7 +153,7 @@ function AgentProcessingIndicator({
       aria-live="polite"
       aria-busy="true"
       data-testid={`processing-state-${progress.agentId}`}
-      className="p-4 bg-blue-50/40 border border-blue-200 rounded-xl space-y-4"
+      className="p-4 bg-blue-50/40 dark:bg-blue-500/15 border border-blue-200 dark:border-blue-500/35 rounded-xl space-y-4"
     >
       {/* Thanh tiến trình & Trạng thái thời gian thực */}
       <div className="space-y-2">
@@ -158,18 +163,18 @@ function AgentProcessingIndicator({
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
             </span>
             <div>
-              <div className="text-xs font-semibold text-slate-900">
+              <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
                 Đang tạo phiên bản v{nextVersion} cho {agentName}
               </div>
-              <div className="text-[11px] text-blue-800">
+              <div className="text-[11px] text-blue-800 dark:text-blue-300">
                 {activeStage.label}: {activeStage.detail}
               </div>
             </div>
           </div>
 
           <div className="flex items-center gap-2 text-xs tabular-nums">
-            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white border border-blue-200 text-slate-700 font-medium">
-              <Clock className="w-3.5 h-3.5 text-blue-600" />
+            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white dark:bg-[#161B22] border border-blue-200 dark:border-blue-500/35 text-slate-700 dark:text-slate-300 font-medium">
+              <Clock className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
               <span>{progress.formattedElapsed}</span>
             </span>
             <span
@@ -188,7 +193,7 @@ function AgentProcessingIndicator({
           aria-valuenow={progress.percent}
           aria-valuemin={0}
           aria-valuemax={100}
-          className="w-full h-2 bg-blue-100 rounded-full overflow-hidden"
+          className="w-full h-2 bg-blue-100 dark:bg-blue-500/20 rounded-full overflow-hidden"
         >
           <div
             data-testid={`progress-bar-fill-${progress.agentId}`}
@@ -207,17 +212,17 @@ function AgentProcessingIndicator({
               key={stage.id}
               className={`p-2.5 rounded-lg border text-xs transition-colors ${
                 isActive
-                  ? 'bg-white border-blue-300 text-slate-900 shadow-xs'
+                  ? 'bg-white dark:bg-[#262F3F] border-blue-300 dark:border-blue-500/45 text-slate-900 dark:text-slate-100 shadow-xs'
                   : isCompleted
-                  ? 'bg-emerald-50/60 border-emerald-200 text-emerald-950'
-                  : 'bg-white/60 border-slate-200 text-slate-400'
+                  ? 'bg-emerald-50/60 dark:bg-emerald-500/15 border-emerald-200 dark:border-emerald-500/35 text-emerald-950 dark:text-emerald-200'
+                  : 'bg-white/60 dark:bg-[#161B22]/60 border-slate-200 dark:border-[#2A3240] text-slate-400 dark:text-slate-500'
               }`}
             >
               <div className="flex items-center gap-1.5 font-semibold">
                 {isCompleted ? (
-                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                 ) : isActive ? (
-                  <RefreshCw className="w-3.5 h-3.5 text-blue-600 animate-spin shrink-0" />
+                  <RefreshCw className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 animate-spin shrink-0" />
                 ) : (
                   <Sparkles className="w-3.5 h-3.5 text-slate-300 shrink-0" />
                 )}
@@ -236,12 +241,12 @@ function AgentProcessingIndicator({
         data-testid={`skeleton-loader-${progress.agentId}`}
         className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-1"
       >
-        <div className="p-3.5 bg-white border border-slate-200 rounded-lg space-y-2.5">
-          <div className="flex items-center justify-between border-b border-slate-100 pb-2">
-            <span className="text-xs font-semibold text-slate-700">
+        <div className="p-3.5 bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-lg space-y-2.5">
+          <div className="flex items-center justify-between border-b border-slate-100 dark:border-[#212836] pb-2">
+            <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
               Lớp Core — Tài sản chiến lược dùng lại
             </span>
-            <span className="text-[11px] text-blue-600 font-medium animate-pulse">
+            <span className="text-[11px] text-blue-600 dark:text-blue-400 font-medium animate-pulse">
               Đang tổng hợp ({progress.expectedCoreFields.length} mục)...
             </span>
           </div>
@@ -249,25 +254,25 @@ function AgentProcessingIndicator({
             {progress.expectedCoreFields.map((field) => (
               <div
                 key={field.key}
-                className="p-2.5 bg-slate-50 border border-slate-100 rounded-md space-y-1.5 animate-pulse"
+                className="p-2.5 bg-slate-50 dark:bg-[#1C222D] border border-slate-100 dark:border-[#212836] rounded-md space-y-1.5 animate-pulse"
               >
                 <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-medium text-slate-600">{field.label}</span>
-                  <span className="h-2 w-12 bg-slate-200 rounded" />
+                  <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">{field.label}</span>
+                  <span className="h-2 w-12 bg-slate-200 dark:bg-[#2A3240] rounded" />
                 </div>
-                <div className="h-2.5 w-5/6 bg-slate-200 rounded" />
-                <div className="h-2.5 w-2/3 bg-slate-200/70 rounded" />
+                <div className="h-2.5 w-5/6 bg-slate-200 dark:bg-[#2A3240] rounded" />
+                <div className="h-2.5 w-2/3 bg-slate-200/70 dark:bg-[#2A3240]/70 rounded" />
               </div>
             ))}
           </div>
         </div>
 
-        <div className="p-3.5 bg-white border border-slate-200 rounded-lg space-y-2.5">
-          <div className="flex items-center justify-between border-b border-slate-100 pb-2">
-            <span className="text-xs font-semibold text-slate-700">
+        <div className="p-3.5 bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-lg space-y-2.5">
+          <div className="flex items-center justify-between border-b border-slate-100 dark:border-[#212836] pb-2">
+            <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
               Lớp Nền tảng — Thiết lập riêng cho {platformName}
             </span>
-            <span className="text-[11px] text-blue-600 font-medium animate-pulse">
+            <span className="text-[11px] text-blue-600 dark:text-blue-400 font-medium animate-pulse">
               Đang chuẩn hóa ({progress.expectedPlatformFields.length} mục)...
             </span>
           </div>
@@ -275,14 +280,14 @@ function AgentProcessingIndicator({
             {progress.expectedPlatformFields.map((field) => (
               <div
                 key={field.key}
-                className="p-2.5 bg-slate-50 border border-slate-100 rounded-md space-y-1.5 animate-pulse"
+                className="p-2.5 bg-slate-50 dark:bg-[#1C222D] border border-slate-100 dark:border-[#212836] rounded-md space-y-1.5 animate-pulse"
               >
                 <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-medium text-slate-600">{field.label}</span>
-                  <span className="h-2 w-14 bg-slate-200 rounded" />
+                  <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">{field.label}</span>
+                  <span className="h-2 w-14 bg-slate-200 dark:bg-[#2A3240] rounded" />
                 </div>
-                <div className="h-2.5 w-4/5 bg-slate-200 rounded" />
-                <div className="h-2.5 w-3/5 bg-slate-200/70 rounded" />
+                <div className="h-2.5 w-4/5 bg-slate-200 dark:bg-[#2A3240] rounded" />
+                <div className="h-2.5 w-3/5 bg-slate-200/70 dark:bg-[#2A3240]/70 rounded" />
               </div>
             ))}
           </div>
@@ -319,13 +324,13 @@ function AgentExecutionButton({
 }) {
   const idleVariantClasses: Record<'primary' | 'redo' | 'stale' | 'retry', string> = {
     primary:
-      'px-4 py-2 text-white bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 disabled:text-slate-500 rounded-lg',
+      'px-4 py-2 text-white bg-blue-600 hover:bg-blue-700 disabled:bg-slate-200 dark:disabled:bg-[#232B39] disabled:text-slate-500 dark:disabled:text-slate-500 rounded-lg cursor-pointer',
     redo:
-      'px-3.5 py-2 text-white bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 disabled:text-slate-500 rounded-lg',
+      'px-3.5 py-2 text-white bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 dark:disabled:bg-[#232B39] disabled:text-slate-500 dark:disabled:text-slate-500 rounded-lg',
     stale:
-      'px-3 py-1.5 text-white bg-orange-600 hover:bg-orange-700 disabled:bg-slate-300 disabled:text-slate-500 rounded-lg',
+      'px-3 py-1.5 text-white bg-orange-600 hover:bg-orange-700 disabled:bg-slate-300 dark:disabled:bg-[#232B39] disabled:text-slate-500 dark:disabled:text-slate-500 rounded-lg',
     retry:
-      'px-3.5 py-1.5 text-white bg-red-600 hover:bg-red-700 disabled:bg-slate-300 disabled:text-slate-500 rounded-lg'
+      'px-3.5 py-1.5 text-white bg-red-600 hover:bg-red-700 disabled:bg-slate-300 dark:disabled:bg-[#232B39] disabled:text-slate-500 dark:disabled:text-slate-500 rounded-lg'
   };
 
   const baseTestId = testId || `run-button-${agentId}`;
@@ -341,7 +346,7 @@ function AgentExecutionButton({
       aria-label={ariaLabel}
       className={`relative overflow-hidden inline-flex items-center justify-center gap-2 text-xs font-semibold transition-all w-full sm:w-auto min-h-[44px] sm:min-h-[36px] whitespace-normal sm:whitespace-nowrap text-left sm:text-center leading-snug shrink-0 ${
         isRunning
-          ? 'sm:min-w-[225px] px-4 py-2 bg-blue-50 text-blue-900 border border-blue-300 rounded-lg shadow-xs cursor-wait'
+          ? 'sm:min-w-[225px] px-4 py-2 bg-blue-50 dark:bg-blue-500/15 text-blue-900 dark:text-blue-200 border border-blue-300 dark:border-blue-500/45 rounded-lg shadow-xs cursor-wait'
           : idleVariantClasses[variant]
       }`}
     >
@@ -351,7 +356,7 @@ function AgentExecutionButton({
           <span
             aria-hidden="true"
             data-testid={`${baseTestId}-skeleton`}
-            className="absolute inset-0 bg-blue-100/60 animate-pulse pointer-events-none"
+            className="absolute inset-0 bg-blue-100/60 dark:bg-blue-500/20 animate-pulse pointer-events-none"
           />
           {/* Lớp phủ tiến trình mở rộng theo phần trăm bên trong nút thực thi */}
           <span
@@ -378,7 +383,7 @@ function AgentExecutionButton({
 
       <span className="relative z-10 inline-flex items-center gap-1.5 tabular-nums">
         {isRunning ? (
-          <Loader2 className="w-3.5 h-3.5 text-blue-600 animate-spin shrink-0" />
+          <Loader2 className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 animate-spin shrink-0" />
         ) : idleIcon === 'lock' ? (
           <Lock className="w-3.5 h-3.5 shrink-0" />
         ) : idleIcon === 'refresh' ? (
@@ -401,6 +406,9 @@ export function PipelineView({
   platformProfile,
   outputs,
   runningAgents,
+  runningAgentStartedAt,
+  activeStepTab: controlledActiveStepTab,
+  onActiveStepTabChange,
   agentErrors,
   onRunAgent,
   onCancelAgent,
@@ -417,7 +425,7 @@ export function PipelineView({
   const [showRedoInputMap, setShowRedoInputMap] = useState<Record<string, boolean>>({});
   const [showJsonMap, setShowJsonMap] = useState<Record<string, boolean>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [elapsedSecondsMap, setElapsedSecondsMap] = useState<Record<string, number>>({});
+  const [clockNowMs, setClockNowMs] = useState<number>(() => Date.now());
   const [approvingAgentId, setApprovingAgentId] = useState<AgentId | null>(null);
   const [syncingPlanner, setSyncingPlanner] = useState(false);
   const [rebuildingState, setRebuildingState] = useState(false);
@@ -426,7 +434,9 @@ export function PipelineView({
     title: string;
     contextXml: string;
   } | null>(null);
-  const [activeStepTab, setActiveStepTab] = useState<'all' | AgentId>('research');
+  const [localActiveStepTab, setLocalActiveStepTab] = useState<'all' | AgentId>('research');
+  const activeStepTab = controlledActiveStepTab ?? localActiveStepTab;
+  const setActiveStepTab = onActiveStepTabChange ?? setLocalActiveStepTab;
   const [showQuickNavSection, setShowQuickNavSection] = useState<boolean>(false);
   const runningBaseVersionRef = React.useRef<Record<string, number>>({});
   const prevLatestVersionRef = React.useRef<Record<string, number>>({});
@@ -519,41 +529,33 @@ export function PipelineView({
 
   const hasAnyRunning = GD1_ACTIVE_AGENTS.some((id) => Boolean(effectiveRunningAgents[id]));
 
+  // Đồng bộ mốc thời gian dự phòng cho các agent đang chạy (kể cả simulateRunning) và dọn khi chạy xong
   useEffect(() => {
-    // Khởi tạo hoặc reset bộ đếm thời gian khi trạng thái chạy của từng Agent thay đổi
-    setElapsedSecondsMap((prev) => {
-      const next = { ...prev };
-      for (const id of GD1_ACTIVE_AGENTS) {
-        if (!effectiveRunningAgents[id]) {
-          delete next[id];
-        } else if (next[id] === undefined) {
-          next[id] = 0;
-        }
+    const now = Date.now();
+    for (const id of GD1_ACTIVE_AGENTS) {
+      if (!effectiveRunningAgents[id]) {
+        fallbackRunningStartedAtMap.delete(id);
+      } else if (!runningAgentStartedAt?.[id] && !fallbackRunningStartedAtMap.has(id)) {
+        fallbackRunningStartedAtMap.set(id, now);
       }
-      return next;
-    });
-  }, [effectiveRunningAgents]);
+    }
+    if (hasAnyRunning) {
+      setClockNowMs(now);
+    }
+  }, [effectiveRunningAgents, runningAgentStartedAt, hasAnyRunning]);
 
   useEffect(() => {
     if (!hasAnyRunning) return;
     const timer = window.setInterval(() => {
-      setElapsedSecondsMap((prev) => {
-        const next = { ...prev };
-        for (const id of GD1_ACTIVE_AGENTS) {
-          if (effectiveRunningAgents[id]) {
-            next[id] = (next[id] || 0) + 1;
-          }
-        }
-        return next;
-      });
+      setClockNowMs(Date.now());
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [hasAnyRunning, effectiveRunningAgents]);
+  }, [hasAnyRunning]);
 
   if (!channel || !platformProfile) {
     return (
-      <div className="bg-white border border-slate-200 rounded-xl p-8 text-center">
-        <p className="text-sm text-slate-600">
+      <div className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl p-8 text-center">
+        <p className="text-sm text-slate-600 dark:text-slate-400">
           Vui lòng chọn hoặc tạo một kênh trước khi vận hành Pipeline.
         </p>
       </div>
@@ -609,27 +611,26 @@ export function PipelineView({
   return (
     <div className="space-y-3">
       {/* Tiêu đề Pipeline + Thanh Stepper Ngang 3 Bước (Research -> Strategy -> Planner) */}
-      <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 space-y-3">
+      <div className="bg-white dark:bg-[#161B22] border border-slate-200/90 dark:border-[#2A3240]/90 rounded-xl px-4 py-3.5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-base font-semibold text-slate-900">
-                Pipeline Điều phối Kênh: {channel.name}
+              <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100 tracking-tight">
+                Pipeline Điều phối · {channel.name}
               </h2>
               <span
                 data-testid="pipeline-media-summary-badge"
-                className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-medium border ${
+                className={`inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-medium border ${
                   pipelineMediaSummary.hasVideoContent
-                    ? 'bg-blue-50 text-blue-800 border-blue-200'
-                    : 'bg-slate-100 text-slate-700 border-slate-200'
+                    ? 'bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300 border-blue-200/80 dark:border-blue-500/35'
+                    : 'bg-slate-50 dark:bg-[#1C222D] text-slate-600 dark:text-slate-400 border-slate-200/80 dark:border-[#2A3240]/80'
                 }`}
               >
                 {pipelineMediaSummary.summaryBadgeVi}
               </span>
             </div>
-            <p className="text-[11px] text-slate-500 mt-0.5">
-              Nền tảng: <strong className="text-slate-800">{platformProfile.name}</strong> · Loại kênh:{' '}
-              <strong className="text-slate-800">{channel.channelType}</strong> · Chọn từng bước bên dưới để làm việc gọn trên một màn hình mà không cần cuộn trang dài.
+            <p className="text-xs text-slate-500 dark:text-[#8B98AB] mt-0.5">
+              {platformProfile.name} · {channel.channelType}
             </p>
           </div>
 
@@ -660,7 +661,7 @@ export function PipelineView({
                   setRebuildingState(false);
                 }
               }}
-              className="w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[44px] sm:min-h-[34px] text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 border border-slate-300 rounded-lg transition-colors whitespace-normal sm:whitespace-nowrap shrink-0"
+              className="w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[40px] sm:min-h-[34px] text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-[#161B22] hover:bg-slate-50 dark:hover:bg-[#1F2631] disabled:opacity-50 border border-slate-200/90 dark:border-[#2A3240]/90 rounded-lg transition-colors whitespace-normal sm:whitespace-nowrap shrink-0 cursor-pointer"
             >
               <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${rebuildingState ? 'animate-spin' : ''}`} />
               <span>{rebuildingState ? 'Đang đồng bộ trạng thái...' : 'Đồng bộ lại trạng thái'}</span>
@@ -671,7 +672,7 @@ export function PipelineView({
         {/* Thanh Stepper Ngang chuyển nhanh giữa 3 bước GĐ1 hoặc xem tất cả */}
         <div
           data-testid="pipeline-horizontal-stepper"
-          className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-1.5 p-1 bg-slate-100 rounded-lg"
+          className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-1 p-1 bg-slate-100/90 dark:bg-[#1F2631]/90 border border-slate-200/70 dark:border-[#2A3240]/70 rounded-lg"
         >
           {GD1_ACTIVE_AGENTS.map((agId) => {
             const cfg = DEFAULT_AGENTS_CONFIG[agId];
@@ -687,30 +688,22 @@ export function PipelineView({
                 type="button"
                 data-testid={`pipeline-step-tab-${agId}`}
                 onClick={() => setActiveStepTab(agId)}
-                className={`flex items-center justify-between gap-2 px-3 py-2 min-h-[42px] sm:min-h-[38px] rounded-md text-xs font-semibold transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+                className={`flex items-center justify-between gap-2 px-3 py-2 min-h-[40px] sm:min-h-[36px] rounded-md text-xs font-semibold transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
                   isTabSelected
-                    ? 'bg-slate-900 text-white shadow-2xs'
-                    : 'bg-white/80 text-slate-700 hover:bg-white'
+                    ? 'bg-white dark:bg-[#262F3F] text-slate-900 dark:text-slate-100 shadow-2xs ring-1 ring-slate-200/90 dark:ring-[#394457]'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-white/60 dark:hover:bg-[#1F2631]/60'
                 }`}
               >
                 <span className="truncate">{cfg.name}</span>
                 <span
                   className={`inline-flex items-center gap-1 text-[11px] font-mono tabular-nums font-medium shrink-0 ${
                     isRun
-                      ? isTabSelected
-                        ? 'text-blue-200'
-                        : 'text-blue-700'
+                      ? 'text-blue-600 dark:text-blue-400'
                       : latest?.status === 'approved'
-                        ? isTabSelected
-                          ? 'text-emerald-300'
-                          : 'text-emerald-700'
+                        ? 'text-emerald-700 dark:text-emerald-300'
                         : latest
-                          ? isTabSelected
-                            ? 'text-amber-300'
-                            : 'text-amber-700'
-                          : isTabSelected
-                            ? 'text-slate-300'
-                            : 'text-slate-500'
+                          ? 'text-amber-700 dark:text-amber-300'
+                          : 'text-slate-400 dark:text-slate-500'
                   }`}
                 >
                   {isRun
@@ -728,10 +721,10 @@ export function PipelineView({
             type="button"
             data-testid="pipeline-step-tab-all"
             onClick={() => setActiveStepTab('all')}
-            className={`px-3 py-2 min-h-[42px] sm:min-h-[38px] rounded-md text-xs font-medium transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+            className={`px-3 py-2 min-h-[40px] sm:min-h-[36px] rounded-md text-xs font-medium transition-all whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
               activeStepTab === 'all'
-                ? 'bg-slate-900 text-white shadow-2xs'
-                : 'bg-white/60 text-slate-600 hover:bg-white'
+                ? 'bg-white dark:bg-[#262F3F] text-slate-900 dark:text-slate-100 font-semibold shadow-2xs ring-1 ring-slate-200/90 dark:ring-[#394457]'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-white/60 dark:hover:bg-[#1F2631]/60'
             }`}
           >
             Xem cả 3 bước
@@ -745,17 +738,17 @@ export function PipelineView({
       {syncFeedbackBanner && (
         <div
           data-testid="pipeline-sync-feedback-banner"
-          className="p-2.5 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-900 flex flex-wrap items-center justify-between gap-2"
+          className="p-2.5 bg-emerald-50 dark:bg-emerald-500/15 border border-emerald-200 dark:border-emerald-500/35 rounded-lg text-xs text-emerald-900 dark:text-emerald-200 flex flex-wrap items-center justify-between gap-2"
         >
           <span className="flex items-center gap-1.5 font-medium">
-            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
             <span>{syncFeedbackBanner}</span>
           </span>
           {onNavigateTab && (
             <button
               type="button"
               onClick={() => onNavigateTab('calendar')}
-              className="font-semibold text-emerald-800 hover:text-emerald-950 underline whitespace-nowrap"
+              className="font-semibold text-emerald-800 dark:text-emerald-300 hover:text-emerald-950 dark:hover:text-emerald-200 underline whitespace-nowrap"
             >
               Mở Lịch nội dung 30 ngày →
             </button>
@@ -776,7 +769,18 @@ export function PipelineView({
             versions.find((v) => v.version === selectedVerNum) || latestVersion;
 
           const isRunning = Boolean(effectiveRunningAgents[agentId]);
-          const elapsedSecs = elapsedSecondsMap[agentId] || 0;
+          const startedAtMs = isRunning
+            ? runningAgentStartedAt?.[agentId] ??
+              fallbackRunningStartedAtMap.get(agentId) ??
+              (() => {
+                const now = Date.now();
+                fallbackRunningStartedAtMap.set(agentId, now);
+                return now;
+              })()
+            : null;
+          const elapsedSecs = isRunning
+            ? computeElapsedSecondsFromStart(startedAtMs, clockNowMs)
+            : 0;
           const processingProgress = computeAgentProcessingProgress(agentId, elapsedSecs);
           const nextVersionNum = (latestVersion?.version || 0) + 1;
           const lockCheck = canRunAgentStep(agentId, channelOutputs, null);
@@ -792,8 +796,8 @@ export function PipelineView({
             <article
               key={agentId}
               data-testid={`step-card-${agentId}`}
-              className={`${isHiddenByStepTab ? 'hidden' : ''} bg-white border rounded-xl p-4 space-y-3.5 transition-colors ${
-                isRunning ? 'border-blue-300 ring-1 ring-blue-100' : 'border-slate-200'
+              className={`${isHiddenByStepTab ? 'hidden' : ''} bg-white dark:bg-[#161B22] border rounded-xl p-4 space-y-3.5 transition-colors ${
+                isRunning ? 'border-blue-300 dark:border-blue-500/45 ring-1 ring-blue-100' : 'border-slate-200 dark:border-[#2A3240]'
               }`}
             >
               {/* Header của thẻ bước */}
@@ -808,16 +812,12 @@ export function PipelineView({
                   ...(displayedOutput?.result || {}),
                   type: displayedOutput?.result?.type ?? stepSupport.outputCategory
                 };
-                const isVideoDisabled = result.type !== 'video';
-                const videoTooltip = isVideoDisabled
-                  ? 'Tính năng này chỉ khả dụng cho các nội dung định dạng video'
-                  : 'Mở bước Render Video / Xuất Audio/Video';
 
                 return (
-                  <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-4">
+                  <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 dark:border-[#212836] pb-4">
                     <div className="space-y-1.5">
                       <div className="flex flex-wrap items-center gap-2">
-                        <h3 className="text-base font-semibold text-slate-900">{cfg.name}</h3>
+                        <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">{cfg.name}</h3>
                         <span aria-hidden="true" className="text-slate-300">·</span>
                         <span className={`text-xs ${statusMeta.colorClass}`} data-testid={`status-${agentId}`}>
                           {statusMeta.label}
@@ -825,26 +825,16 @@ export function PipelineView({
                         {displayedOutput?.inherited && (
                           <>
                             <span aria-hidden="true" className="text-slate-300">·</span>
-                            <span className="text-xs text-blue-700">Đã duyệt (kế thừa)</span>
+                            <span className="text-xs text-blue-700 dark:text-blue-300">Đã duyệt (kế thừa)</span>
                           </>
                         )}
                         {displayedOutput && (
                           <>
                             <span aria-hidden="true" className="text-slate-300">·</span>
-                            <span className="text-xs text-slate-500 tabular-nums">
+                            <span className="text-xs text-slate-500 dark:text-[#8B98AB] tabular-nums">
                               Phiên bản v{displayedOutput.version} ({formatDateTimeVN(displayedOutput.createdAt)})
                             </span>
                           </>
-                        )}
-                        {result.type !== 'video' && (
-                          <span
-                            data-testid={`step-no-video-badge-${agentId}`}
-                            title={VIDEO_ONLY_FEATURE_TOOLTIP_VI}
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-300"
-                          >
-                            <AlertCircle className="w-3 h-3 text-amber-600 shrink-0" />
-                            <span>Không hỗ trợ video</span>
-                          </span>
                         )}
                       </div>
 
@@ -854,50 +844,17 @@ export function PipelineView({
                           category={result.type}
                           testId={`content-type-badge-${agentId}`}
                         />
-                        <p className="text-xs text-slate-500">{cfg.shortDescription}</p>
+                        <p className="text-xs text-slate-500 dark:text-[#8B98AB]">{cfg.shortDescription}</p>
                       </div>
                     </div>
 
                     {/* Nhóm nút điều khiển chính */}
                     <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
-                      <span
-                        className={result.type !== 'video' ? 'hidden xl:inline-flex' : 'inline-flex'}
-                        title={videoTooltip}
-                      >
-                        <button
-                          type="button"
-                          disabled={result.type !== 'video'}
-                          data-testid={`step-render-video-btn-${agentId}`}
-                          title={videoTooltip}
-                          onClick={() => onNavigateTab?.('calendar')}
-                          className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 min-h-[44px] sm:min-h-[32px] text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed rounded-lg whitespace-nowrap shrink-0"
-                        >
-                          <Play className="w-3.5 h-3.5 shrink-0" />
-                          <span>Render Video</span>
-                        </button>
-                      </span>
-                      <span
-                        className={result.type !== 'video' ? 'hidden xl:inline-flex' : 'inline-flex'}
-                        title={videoTooltip}
-                      >
-                        <button
-                          type="button"
-                          disabled={result.type !== 'video'}
-                          data-testid={`step-export-audio-video-btn-${agentId}`}
-                          title={videoTooltip}
-                          onClick={() => onNavigateTab?.('calendar')}
-                          className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 min-h-[44px] sm:min-h-[32px] text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed rounded-lg whitespace-nowrap shrink-0"
-                        >
-                          <Play className="w-3.5 h-3.5 shrink-0" />
-                          <span>Xuất Audio/Video</span>
-                        </button>
-                      </span>
-
                       <button
                         type="button"
                         onClick={() => openLiveContextPreview(agentId)}
                         aria-label={`Xem ngữ cảnh đã gửi của ${cfg.name}`}
-                        className="flex-1 sm:flex-initial justify-center inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[44px] sm:min-h-[32px] text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-normal sm:whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                        className="flex-1 sm:flex-initial justify-center inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[44px] sm:min-h-[32px] text-xs font-medium text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-[#1F2631] hover:bg-slate-200 dark:hover:bg-[#2E384A] rounded-lg transition-colors whitespace-normal sm:whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                       >
                         <Eye className="w-3.5 h-3.5 shrink-0" />
                         <span>Xem ngữ cảnh đã gửi</span>
@@ -911,7 +868,7 @@ export function PipelineView({
                             setShowRedoInputMap((prev) => ({ ...prev, [agentId]: !prev[agentId] }))
                           }
                           aria-label={`Làm lại kèm ghi chú cho ${cfg.name}`}
-                          className="flex-1 sm:flex-initial justify-center inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[44px] sm:min-h-[32px] text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-lg transition-colors whitespace-normal sm:whitespace-nowrap shrink-0"
+                          className="flex-1 sm:flex-initial justify-center inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[44px] sm:min-h-[32px] text-xs font-medium text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-[#1F2631] hover:bg-slate-200 dark:hover:bg-[#2E384A] disabled:opacity-50 rounded-lg transition-colors whitespace-normal sm:whitespace-nowrap shrink-0"
                         >
                           <RefreshCw className="w-3.5 h-3.5 shrink-0" />
                           <span>Làm lại kèm ghi chú</span>
@@ -936,7 +893,7 @@ export function PipelineView({
                           type="button"
                           data-testid={`cancel-button-${agentId}`}
                           onClick={() => onCancelAgent(agentId, null)}
-                          className="w-full sm:w-auto justify-center inline-flex items-center gap-1 px-3 py-2 min-h-[44px] sm:min-h-[36px] text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                          className="w-full sm:w-auto justify-center inline-flex items-center gap-1 px-3 py-2 min-h-[44px] sm:min-h-[36px] text-xs font-semibold text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-500/15 hover:bg-red-100 dark:hover:bg-red-500/25 border border-red-200 dark:border-red-500/35 rounded-lg transition-colors whitespace-nowrap shrink-0"
                         >
                           <X className="w-3.5 h-3.5 shrink-0" />
                           <span>Hủy</span>
@@ -961,16 +918,16 @@ export function PipelineView({
               {!lockCheck.allowed && !isRunning && (
                 <div
                   data-testid={`lock-notice-${agentId}`}
-                  className="p-3 bg-slate-50 border border-slate-200 rounded-lg flex items-center gap-2 text-xs text-slate-600"
+                  className="p-3 bg-slate-50 dark:bg-[#1C222D] border border-slate-200 dark:border-[#2A3240] rounded-lg flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400"
                 >
-                  <Lock className="w-4 h-4 text-slate-400 shrink-0" />
+                  <Lock className="w-4 h-4 text-slate-400 dark:text-slate-500 shrink-0" />
                   <span>{lockCheck.reason}</span>
                 </div>
               )}
 
               {/* Cảnh báo Có thể lỗi thời (stale) */}
               {displayedOutput?.status === 'stale' && (
-                <div className="p-3 bg-orange-50 border border-orange-200 rounded-lg flex items-center justify-between gap-3 text-xs text-orange-900">
+                <div className="p-3 bg-orange-50 dark:bg-orange-500/15 border border-orange-200 dark:border-orange-500/35 rounded-lg flex items-center justify-between gap-3 text-xs text-orange-900 dark:text-orange-200">
                   <span>
                     <strong>Có thể lỗi thời:</strong> Bước phụ thuộc phía trước hoặc nền tảng kênh đã thay đổi. Bạn nên chạy lại hoặc duyệt lại bước này.
                   </span>
@@ -1000,10 +957,10 @@ export function PipelineView({
 
               {/* Ô nhập ghi chú khi chạy hoặc Làm lại kèm ghi chú */}
               {(showRedo || versions.length === 0) && lockCheck.allowed && (
-                <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
+                <div className="p-3.5 bg-slate-50 dark:bg-[#1C222D] border border-slate-200 dark:border-[#2A3240] rounded-lg space-y-2">
                   <label
                     htmlFor={`notes-${agentId}`}
-                    className="block text-xs font-medium text-slate-700"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300"
                   >
                     Ghi chú / Yêu cầu bổ sung cho lần chạy này (sẽ được đưa vào thẻ &lt;task&gt; trong ngữ cảnh):
                   </label>
@@ -1017,7 +974,7 @@ export function PipelineView({
                       onChange={(e) =>
                         setRedoNotesMap((prev) => ({ ...prev, [agentId]: e.target.value }))
                       }
-                      className="flex-1 px-3 py-2 text-xs bg-white border border-slate-300 disabled:bg-slate-100 disabled:text-slate-500 rounded-lg"
+                      className="flex-1 px-3 py-2 text-xs bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] disabled:bg-slate-100 dark:disabled:bg-[#1B212C] disabled:text-slate-500 dark:disabled:text-slate-500 rounded-lg"
                     />
                     {versions.length > 0 && (
                       <AgentExecutionButton
@@ -1040,13 +997,13 @@ export function PipelineView({
               {errObj && (
                 <div
                   data-testid={`error-banner-${agentId}`}
-                  className="p-4 bg-red-50 border border-red-200 rounded-lg flex flex-wrap items-center justify-between gap-3"
+                  className="p-4 bg-red-50 dark:bg-red-500/15 border border-red-200 dark:border-red-500/35 rounded-lg flex flex-wrap items-center justify-between gap-3"
                 >
-                  <div className="flex items-start gap-2.5 text-xs text-red-900">
-                    <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
-                    <div>
+                  <div className="flex items-start gap-2.5 text-xs text-red-900 dark:text-red-200 min-w-0 flex-1">
+                    <AlertCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+                    <div className="min-w-0 flex-1">
                       <div className="font-semibold">Không thể hoàn tất lượt chạy Agent</div>
-                      <div className="mt-0.5">{errObj.message}</div>
+                      <div className="mt-1 whitespace-pre-line break-words leading-relaxed">{errObj.message}</div>
                     </div>
                   </div>
                   <AgentExecutionButton
@@ -1066,11 +1023,11 @@ export function PipelineView({
               {/* Thanh công cụ phiên bản & Duyệt khi đã có kết quả */}
               {displayedOutput && (
                 <div className="space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-3 p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                  <div className="flex flex-wrap items-center justify-between gap-3 p-3 bg-slate-50 dark:bg-[#1C222D] border border-slate-200 dark:border-[#2A3240] rounded-lg">
                     {/* Tiêu đề Kết quả Agent + Nhãn loại nội dung ('Văn bản', 'Ảnh', 'Video') phía dưới tiêu đề + Bộ chọn lịch sử phiên bản */}
                     <div className="space-y-1.5">
                       <div className="flex flex-wrap items-center gap-2 text-xs">
-                        <span className="font-semibold text-slate-900">
+                        <span className="font-semibold text-slate-900 dark:text-slate-100">
                           Kết quả {cfg.name} (v{displayedOutput.version})
                         </span>
                         <span aria-hidden="true" className="text-slate-300">·</span>
@@ -1083,9 +1040,9 @@ export function PipelineView({
                             }));
                             void handleTriggerLoadVersionHistory(agentId);
                           }}
-                          className="inline-flex items-center gap-1 font-medium text-slate-700 hover:text-slate-900"
+                          className="inline-flex items-center gap-1 font-medium text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100"
                         >
-                          <History className="w-3.5 h-3.5 text-slate-500" />
+                          <History className="w-3.5 h-3.5 text-slate-500 dark:text-[#8B98AB]" />
                           <span>Lịch sử phiên bản ({versions.length}):</span>
                         </button>
                         <div className="flex flex-wrap items-center gap-1">
@@ -1104,8 +1061,8 @@ export function PipelineView({
                                 aria-label={`Xem phiên bản v${ver.version} của ${cfg.name}`}
                                 className={`px-2.5 py-1 rounded text-xs font-medium transition-colors tabular-nums ${
                                   displayedOutput.version === ver.version
-                                    ? 'bg-slate-900 text-white'
-                                    : 'bg-white border border-slate-300 text-slate-700 hover:bg-slate-100'
+                                    ? 'bg-blue-600 text-white shadow-2xs'
+                                    : 'bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#252E3D]'
                                 }`}
                               >
                                 v{ver.version}
@@ -1123,7 +1080,7 @@ export function PipelineView({
                                 }));
                                 void handleTriggerLoadVersionHistory(agentId);
                               }}
-                              className="px-2 py-1 text-[11px] font-medium text-blue-700 hover:underline"
+                              className="px-2 py-1 text-[11px] font-medium text-blue-700 dark:text-blue-300 hover:underline"
                             >
                               {loadingVersionHistoryMap[agentId]
                                 ? 'Đang tải...'
@@ -1136,7 +1093,7 @@ export function PipelineView({
                           )}
                         </div>
                         {displayedOutput.notes && (
-                          <span className="text-slate-600">
+                          <span className="text-slate-600 dark:text-slate-400">
                             · Ghi chú: <em>"{displayedOutput.notes}"</em>
                           </span>
                         )}
@@ -1163,9 +1120,9 @@ export function PipelineView({
                               <span
                                 data-testid={`no-video-support-badge-${agentId}`}
                                 title="Tính năng này chỉ khả dụng cho các nội dung định dạng video"
-                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-300"
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-amber-50 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-500/45"
                               >
-                                <AlertCircle className="w-3 h-3 text-amber-600 shrink-0" />
+                                <AlertCircle className="w-3 h-3 text-amber-600 dark:text-amber-400 shrink-0" />
                                 <span>{videoSupport.warningBadgeVi}</span>
                               </span>
                             )}
@@ -1174,58 +1131,12 @@ export function PipelineView({
                       })()}
                     </div>
 
-                    {/* Nút Xem JSON, Copy, Xem ngữ cảnh của bản này, Render Video & Xuất Audio/Video (disabled={result.type !== 'video'}), Duyệt và chuyển bước */}
+                    {/* Nút Xem JSON, Copy, Xem ngữ cảnh của bản này, Duyệt và chuyển bước */}
                     <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 w-full sm:w-auto">
-                      {(() => {
-                        const videoSupport = inspectAgentOutputVideoSupport({
-                          output: displayedOutput,
-                          channelOutputs,
-                          platformProfile
-                        });
-                        const result = {
-                          ...displayedOutput.result,
-                          type: displayedOutput.result.type ?? videoSupport.outputCategory
-                        };
-                        const isVideoDisabled = result.type !== 'video';
-                        const tooltipText = isVideoDisabled
-                          ? 'Tính năng này chỉ khả dụng cho các nội dung định dạng video'
-                          : 'Mở bước Render Video cho đầu ra này';
-                        return (
-                          <>
-                            <span className={result.type !== 'video' ? 'hidden xl:inline-flex' : 'inline-flex'} title={tooltipText}>
-                              <button
-                                type="button"
-                                disabled={result.type !== 'video'}
-                                data-testid={`render-video-btn-${agentId}`}
-                                title={tooltipText}
-                                onClick={() => onNavigateTab?.('calendar')}
-                                className="w-full sm:w-auto justify-center inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[44px] sm:min-h-[34px] text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed rounded-lg whitespace-nowrap shrink-0"
-                              >
-                                <Play className="w-3.5 h-3.5 shrink-0" />
-                                <span>Render Video</span>
-                              </button>
-                            </span>
-                            <span className={result.type !== 'video' ? 'hidden xl:inline-flex' : 'inline-flex'} title={tooltipText}>
-                              <button
-                                type="button"
-                                disabled={result.type !== 'video'}
-                                data-testid={`export-audio-video-btn-${agentId}`}
-                                title={tooltipText}
-                                onClick={() => onNavigateTab?.('calendar')}
-                                className="w-full sm:w-auto justify-center inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[44px] sm:min-h-[34px] text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed rounded-lg whitespace-nowrap shrink-0"
-                              >
-                                <Play className="w-3.5 h-3.5 shrink-0" />
-                                <span>Xuất Audio/Video</span>
-                              </button>
-                            </span>
-                          </>
-                        );
-                      })()}
-
                       <button
                         type="button"
                         onClick={() => openContextPreview(agentId, displayedOutput)}
-                        className="w-full sm:w-auto justify-center inline-flex items-center px-2.5 py-1.5 min-h-[44px] sm:min-h-[34px] text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg whitespace-normal sm:whitespace-nowrap text-center leading-snug shrink-0"
+                        className="w-full sm:w-auto justify-center inline-flex items-center px-2.5 py-1.5 min-h-[44px] sm:min-h-[34px] text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] hover:bg-slate-100 dark:hover:bg-[#252E3D] rounded-lg whitespace-normal sm:whitespace-nowrap text-center leading-snug shrink-0"
                       >
                         Ngữ cảnh bản v{displayedOutput.version}
                       </button>
@@ -1235,7 +1146,7 @@ export function PipelineView({
                         onClick={() =>
                           setShowJsonMap((prev) => ({ ...prev, [agentId]: !prev[agentId] }))
                         }
-                        className="w-full sm:w-auto justify-center inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[44px] sm:min-h-[34px] text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg whitespace-normal sm:whitespace-nowrap shrink-0"
+                        className="w-full sm:w-auto justify-center inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[44px] sm:min-h-[34px] text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] hover:bg-slate-100 dark:hover:bg-[#252E3D] rounded-lg whitespace-normal sm:whitespace-nowrap shrink-0"
                       >
                         <Code className="w-3.5 h-3.5 shrink-0" />
                         <span>{showRawJson ? 'Ẩn JSON' : 'Xem JSON'}</span>
@@ -1250,10 +1161,10 @@ export function PipelineView({
                           setCopiedId(displayedOutput.id);
                           setTimeout(() => setCopiedId(null), 1500);
                         }}
-                        className="col-span-2 sm:col-span-1 w-full sm:w-auto justify-center inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[44px] sm:min-h-[34px] text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg whitespace-normal sm:whitespace-nowrap shrink-0"
+                        className="col-span-2 sm:col-span-1 w-full sm:w-auto justify-center inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[44px] sm:min-h-[34px] text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] hover:bg-slate-100 dark:hover:bg-[#252E3D] rounded-lg whitespace-normal sm:whitespace-nowrap shrink-0"
                       >
                         {copiedId === displayedOutput.id ? (
-                          <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                          <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                         ) : (
                           <Copy className="w-3.5 h-3.5 shrink-0" />
                         )}
@@ -1298,7 +1209,7 @@ export function PipelineView({
                       ) : (
                         <span
                           data-testid={`approved-badge-${agentId}`}
-                          className="col-span-2 sm:col-span-1 w-full sm:w-auto justify-center inline-flex items-center gap-1 px-3 py-1.5 min-h-[40px] sm:min-h-[34px] text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg whitespace-nowrap shrink-0"
+                          className="col-span-2 sm:col-span-1 w-full sm:w-auto justify-center inline-flex items-center gap-1 px-3 py-1.5 min-h-[40px] sm:min-h-[34px] text-xs font-semibold text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-500/15 border border-emerald-200 dark:border-emerald-500/35 rounded-lg whitespace-nowrap shrink-0"
                         >
                           <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                           <span>Đã duyệt</span>
@@ -1319,7 +1230,7 @@ export function PipelineView({
                               setSyncingPlanner(false);
                             }
                           }}
-                          className="col-span-2 sm:col-span-1 w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[44px] sm:min-h-[36px] text-xs font-semibold text-blue-800 bg-blue-50 hover:bg-blue-100 disabled:opacity-60 border border-blue-200 rounded-lg transition-colors whitespace-normal sm:whitespace-nowrap text-left sm:text-center leading-snug shrink-0"
+                          className="col-span-2 sm:col-span-1 w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[44px] sm:min-h-[36px] text-xs font-semibold text-blue-800 dark:text-blue-300 bg-blue-50 dark:bg-blue-500/15 hover:bg-blue-100 dark:hover:bg-blue-500/25 disabled:opacity-60 border border-blue-200 dark:border-blue-500/35 rounded-lg transition-colors whitespace-normal sm:whitespace-nowrap text-left sm:text-center leading-snug shrink-0"
                         >
                           {syncingPlanner && <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />}
                           <span>
@@ -1334,7 +1245,7 @@ export function PipelineView({
 
                   {/* Trình hiển thị JSON thô (nếu bật) hoặc Trình hiển thị chung hiển thị tự nhiên theo trang */}
                   {showRawJson ? (
-                    <pre className="p-4 bg-slate-900 text-slate-100 text-xs rounded-lg overflow-x-auto font-mono">
+                    <pre className="p-4 bg-slate-900 dark:bg-[#090C11] border border-slate-800 dark:border-[#2A3240] text-slate-100 text-xs rounded-lg overflow-x-auto font-mono">
                       {JSON.stringify(displayedOutput.result, null, 2)}
                     </pre>
                   ) : (
@@ -1351,35 +1262,47 @@ export function PipelineView({
       </div>
 
       {/* Điều hướng nhanh sang các không gian làm việc Giai đoạn B, C, D (Thu gọn thành Accordion mặc định để không rối mắt) */}
-      <div className="bg-white border border-slate-200 rounded-xl px-4 py-2.5 space-y-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <span className="text-xs font-semibold text-slate-800">
-              Chuyển nhanh sang Agent Giai đoạn B · C · D ({GD2_PREVIEW_AGENTS.length} Agent)
-            </span>
-            <span className="hidden sm:inline text-[11px] text-slate-500">
-              · Kịch bản, Đóng gói, Ảnh/Canvas, Video/Audio, QA, Xuất bản, Analytics & Chuyển đổi
-            </span>
-          </div>
-          <button
-            type="button"
-            data-testid="toggle-pipeline-quick-nav-btn"
-            aria-expanded={showQuickNavSection}
-            onClick={() => setShowQuickNavSection((prev) => !prev)}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[36px] sm:min-h-[32px] text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
-          >
-            <span>{showQuickNavSection ? 'Thu gọn danh sách' : 'Mở danh sách 10 Agent'}</span>
-            {showQuickNavSection ? (
-              <ChevronUp className="w-3.5 h-3.5 text-slate-600" />
-            ) : (
-              <ChevronDown className="w-3.5 h-3.5 text-slate-600" />
-            )}
-          </button>
-        </div>
+      <div className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl px-4 py-2.5 space-y-2.5">
+        {(() => {
+          const visibleQuickNavAgents = GD2_PREVIEW_AGENTS.filter(
+            (id) => pipelineMediaSummary.hasVideoContent || (id !== 'video_gen' && id !== 'video_edit')
+          );
+          return (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                    Chuyển nhanh sang Agent Giai đoạn B · C · D ({visibleQuickNavAgents.length} Agent)
+                  </span>
+                  <span className="hidden sm:inline text-[11px] text-slate-500 dark:text-[#8B98AB]">
+                    {pipelineMediaSummary.hasVideoContent
+                      ? '· Kịch bản, Đóng gói, Ảnh/Canvas, Video/Audio, QA, Xuất bản, Analytics & Chuyển đổi'
+                      : '· Kịch bản, Đóng gói, Ảnh/Canvas, QA, Xuất bản, Analytics & Chuyển đổi'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  data-testid="toggle-pipeline-quick-nav-btn"
+                  aria-expanded={showQuickNavSection}
+                  onClick={() => setShowQuickNavSection((prev) => !prev)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[36px] sm:min-h-[32px] text-xs font-semibold text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-[#1F2631] hover:bg-slate-200 dark:hover:bg-[#2E384A] border border-slate-200 dark:border-[#2A3240] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                >
+                  <span>
+                    {showQuickNavSection
+                      ? 'Thu gọn danh sách'
+                      : `Mở danh sách ${visibleQuickNavAgents.length} Agent`}
+                  </span>
+                  {showQuickNavSection ? (
+                    <ChevronUp className="w-3.5 h-3.5 text-slate-600 dark:text-slate-400" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5 text-slate-600 dark:text-slate-400" />
+                  )}
+                </button>
+              </div>
 
-        {showQuickNavSection && (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 pt-2 border-t border-slate-100">
-            {GD2_PREVIEW_AGENTS.map((id) => {
+              {showQuickNavSection && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 pt-2 border-t border-slate-100 dark:border-[#212836]">
+                  {visibleQuickNavAgents.map((id) => {
               const c = DEFAULT_AGENTS_CONFIG[id];
               const targetTab =
                 id === 'analytics'
@@ -1387,8 +1310,7 @@ export function PipelineView({
                   : id === 'adapter'
                   ? 'convert'
                   : 'calendar';
-              const isVideoButtonDisabled =
-                (id === 'video_gen' || id === 'video_edit') && !pipelineMediaSummary.hasVideoContent;
+              const isVideoButtonDisabled = false;
               const navSupport = inspectAgentOutputVideoSupport({
                 agentId: id,
                 channelOutputs,
@@ -1406,16 +1328,16 @@ export function PipelineView({
                       ? 'Tính năng này chỉ khả dụng cho các nội dung định dạng video'
                       : c.shortDescription
                   }
-                  className="flex flex-col items-start justify-between gap-1.5 p-2.5 min-h-[44px] text-left text-xs font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed border border-slate-200 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                  className="flex flex-col items-start justify-between gap-1.5 p-2.5 min-h-[44px] text-left text-xs font-medium text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-[#1C222D] hover:bg-slate-100 dark:hover:bg-[#252E3D] disabled:bg-slate-100 dark:disabled:bg-[#1B212C] disabled:text-slate-400 dark:disabled:text-slate-500 disabled:border-slate-200 dark:disabled:border-[#262F3E] disabled:cursor-not-allowed border border-slate-200 dark:border-[#2A3240] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                 >
-                  <span className="w-full flex items-center justify-between gap-1.5 font-semibold text-slate-900">
+                  <span className="w-full flex items-center justify-between gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
                     <span className="truncate">{c.name}</span>
                     {isVideoButtonDisabled ? (
-                      <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200 shrink-0">
+                      <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-50 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-500/35 shrink-0">
                         Không hỗ trợ video
                       </span>
                     ) : (
-                      <span className="text-blue-600 font-semibold shrink-0">→</span>
+                      <span className="text-blue-600 dark:text-blue-400 font-semibold shrink-0">→</span>
                     )}
                   </span>
                   <div className="flex items-center justify-between w-full gap-2">
@@ -1423,13 +1345,16 @@ export function PipelineView({
                       category={navSupport.outputCategory}
                       testId={`quick-nav-content-type-badge-${id}`}
                     />
-                    <span className="text-[11px] text-slate-500 truncate">{c.shortDescription}</span>
+                    <span className="text-[11px] text-slate-500 dark:text-[#8B98AB] truncate">{c.shortDescription}</span>
                   </div>
                 </button>
               );
-            })}
-          </div>
-        )}
+                  })}
+                </div>
+              )}
+            </>
+          );
+        })()}
       </div>
 
       {/* Modal Xem ngữ cảnh đã gửi (Mục 8 & T3) */}
@@ -1440,11 +1365,11 @@ export function PipelineView({
           aria-label={contextModalData.title}
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
         >
-          <div className="bg-white border border-slate-200 rounded-xl max-w-4xl w-full max-h-[85vh] flex flex-col shadow-xl">
-            <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-200">
+          <div className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl max-w-4xl w-full max-h-[85vh] flex flex-col shadow-xl">
+            <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-200 dark:border-[#2A3240]">
               <div>
-                <h3 className="text-sm font-semibold text-slate-900">{contextModalData.title}</h3>
-                <p className="text-xs text-slate-500">
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{contextModalData.title}</h3>
+                <p className="text-xs text-slate-500 dark:text-[#8B98AB]">
                   Chỉ chứa &lt;channel_profile&gt;, &lt;platform_profile&gt;, &lt;approved_context&gt; và &lt;task&gt;. Tuyệt đối không chứa khóa API hay lịch sử hội thoại.
                 </p>
               </div>
@@ -1452,7 +1377,7 @@ export function PipelineView({
                 type="button"
                 onClick={() => setContextModalData(null)}
                 aria-label="Đóng cửa sổ ngữ cảnh"
-                className="p-1.5 text-slate-500 hover:text-slate-900 rounded-lg"
+                className="p-1.5 text-slate-500 dark:text-[#8B98AB] hover:text-slate-900 dark:hover:text-slate-100 rounded-lg"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1460,19 +1385,19 @@ export function PipelineView({
             <div className="p-5 overflow-y-auto flex-1">
               <pre
                 data-testid="context-xml-preview"
-                className="p-4 bg-slate-900 text-slate-100 text-xs rounded-lg overflow-x-auto whitespace-pre-wrap font-mono leading-relaxed"
+                className="p-4 bg-slate-900 dark:bg-[#090C11] border border-slate-800 dark:border-[#2A3240] text-slate-100 text-xs rounded-lg overflow-x-auto whitespace-pre-wrap font-mono leading-relaxed"
               >
                 {contextModalData.contextXml}
               </pre>
             </div>
-            <div className="px-5 py-3 border-t border-slate-200 flex items-center justify-between">
-              <span className="text-xs text-slate-500 tabular-nums">
+            <div className="px-5 py-3 border-t border-slate-200 dark:border-[#2A3240] flex items-center justify-between">
+              <span className="text-xs text-slate-500 dark:text-[#8B98AB] tabular-nums">
                 Độ dài: {contextModalData.contextXml.length} ký tự
               </span>
               <button
                 type="button"
                 onClick={() => setContextModalData(null)}
-                className="px-4 py-1.5 text-xs font-semibold text-white bg-slate-900 rounded-lg"
+                className="px-4 py-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200 bg-white dark:bg-[#262F3F] hover:bg-slate-50 dark:hover:bg-[#1F2631] border border-slate-300 dark:border-[#394457] rounded-lg shadow-2xs transition-colors"
               >
                 Đóng
               </button>

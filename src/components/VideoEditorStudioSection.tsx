@@ -1127,7 +1127,7 @@ export const VideoEditorStudioSection: React.FC<VideoEditorStudioSectionProps> =
               disabled={!allowVideoRender || effectivePlan.cuts.length === 0}
               data-testid="nle-render-master-video-btn"
               onClick={() => void handleRenderMasterVideo()}
-              className="flex-1 sm:flex-initial justify-center inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[38px] sm:min-h-[34px] rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 disabled:text-slate-500 text-white text-xs font-semibold transition-colors whitespace-nowrap"
+              className="flex-1 sm:flex-initial justify-center inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[38px] sm:min-h-[34px] rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 dark:disabled:bg-[#232B39] disabled:text-slate-500 dark:disabled:text-slate-500 text-white text-xs font-semibold transition-colors whitespace-nowrap"
             >
               <Wand2 className="w-3.5 h-3.5 shrink-0" />
               <span>Kết xuất Video Hoàn chỉnh</span>
@@ -1200,7 +1200,7 @@ export const VideoEditorStudioSection: React.FC<VideoEditorStudioSectionProps> =
           </div>
 
           <div className="space-y-1">
-            <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono tabular-nums">
+            <div className="flex items-center justify-between text-[11px] text-slate-400 dark:text-slate-500 font-mono tabular-nums">
               <span>
                 {activeCut
                   ? `${formatTimecodeShort(activeCut.startSec)} -> ${formatTimecodeShort(activeCut.endSec)}`
@@ -1289,7 +1289,7 @@ export const VideoEditorStudioSection: React.FC<VideoEditorStudioSectionProps> =
                 disabled={!allowVideoRender || isTrimmingSilence}
                 data-testid="nle-trim-silence-btn"
                 onClick={() => void handleAutoTrimVoiceSilence()}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[34px] rounded-lg bg-slate-900 hover:bg-slate-800 dark:bg-slate-100 dark:hover:bg-white dark:text-slate-900 text-white text-xs font-semibold disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[34px] rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-2xs transition-colors disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/35"
               >
                 {isTrimmingSilence ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
@@ -1458,7 +1458,7 @@ export const VideoEditorStudioSection: React.FC<VideoEditorStudioSectionProps> =
                       <div className="font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
                         <Play
                           className={`w-3 h-3 shrink-0 ${
-                            isSelected ? 'text-indigo-600 dark:text-indigo-400' : 'text-slate-400'
+                            isSelected ? 'text-indigo-600 dark:text-indigo-400' : 'text-slate-400 dark:text-slate-500'
                           }`}
                         />
                         <span>Cảnh {cut.scene}</span>

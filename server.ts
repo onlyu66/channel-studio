@@ -66,6 +66,15 @@ async function startServer() {
     persistUsageToDisk: true
   });
 
+  // Gắn dấu nhận diện API và tắt cache cho mọi phản hồi /api/* để client phân biệt chắc chắn
+  // phản hồi thật từ Express với trang HTML 200/502/503 do proxy preview chặn khi server vừa khởi động lại
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('X-Channel-Studio-Api', '1');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    next();
+  });
+
   app.use('/api', apiRouter);
 
   // Đảm bảo mọi đường dẫn /api/* không khớp hoặc gặp lỗi middleware luôn trả về JSON chuẩn (không bao giờ rơi xuống HTML)
@@ -83,6 +92,8 @@ async function startServer() {
       res: express.Response,
       _next: express.NextFunction
     ) => {
+      res.setHeader('X-Channel-Studio-Api', '1');
+      res.setHeader('Cache-Control', 'no-store');
       const status =
         typeof err.status === 'number'
           ? err.status

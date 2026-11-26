@@ -1310,6 +1310,38 @@ export async function removeItemMediaAsset(
   }
 }
 
+/**
+ * Dọn sạch toàn bộ siêu dữ liệu & bộ đệm ảnh/video/audio cục bộ (RAM, localStorage, IndexedDB và metadata Firestore)
+ * cho danh sách mục lịch vừa bị đặt lại/xóa khi đồng bộ sang bản Kế hoạch Planner mới.
+ * Không xóa tệp đã lưu trên Google Drive cá nhân của người dùng (skipRemoteTrash = true).
+ */
+export async function clearItemsMediaAssetsForReplan(
+  channelId: string,
+  itemIds: Iterable<string>
+): Promise<number> {
+  ensureMetaLoadedFromStorage();
+  const targetItemIds = Array.from(new Set(Array.from(itemIds).filter(Boolean)));
+  if (!channelId || targetItemIds.length === 0) return 0;
+
+  let removedCount = 0;
+  for (const itemId of targetItemIds) {
+    const key = getItemStoreKey(channelId, itemId);
+    const existing = itemAssetsStore.get(key) || [];
+    if (existing.length === 0) continue;
+    const slotKeys = Array.from(new Set(existing.map((a) => a.slotKey)));
+    for (const slotKey of slotKeys) {
+      await removeItemMediaAsset(channelId, itemId, slotKey, { skipRemoteTrash: true });
+      removedCount += 1;
+    }
+    itemAssetsStore.delete(key);
+  }
+  if (removedCount > 0) {
+    persistMetaToStorage();
+    notifySubscribers();
+  }
+  return removedCount;
+}
+
 export function clearLocalMediaStoreForTest(): void {
   uploadQueue.clear();
   localPreviewUrls.clear();

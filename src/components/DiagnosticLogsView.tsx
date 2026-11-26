@@ -154,29 +154,29 @@ export function DiagnosticLogsView({
   return (
     <section
       data-testid="diagnostic-logs-view"
-      className="bg-white border border-slate-200 rounded-xl p-5 space-y-4"
+      className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl p-3.5 sm:p-5 space-y-4 min-w-0"
     >
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
-            <Database className="w-4 h-4 text-blue-700" />
-            <span>
+      <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-3">
+        <div className="min-w-0">
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-start sm:items-center gap-2">
+            <Database className="w-4 h-4 text-blue-700 dark:text-blue-300 shrink-0 mt-0.5 sm:mt-0" />
+            <span className="leading-snug">
               Nhật ký Chẩn đoán <code>{DIAGNOSTIC_LOGS_COLLECTION}</code> (20 bản ghi gần nhất: {entries.length}/20)
             </span>
           </h3>
-          <p className="text-xs text-slate-500 mt-0.5">
+          <p className="text-xs text-slate-500 dark:text-[#8B98AB] mt-1 leading-relaxed">
             Hiển thị 20 bản ghi gần nhất từ bộ sưu tập Firestore <code>{DIAGNOSTIC_LOGS_COLLECTION}</code> kèm biểu tượng cảnh báo màu đỏ cho các dòng có định dạng đường dẫn (Document Path) hoặc UID bất thường để hỗ trợ gỡ lỗi <code>Missing or insufficient permissions</code>.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto min-w-0">
+        <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2 w-full lg:w-auto min-w-0 shrink-0">
           <select
             aria-label="Lọc bản ghi logs_diagnostic"
             value={viewFilter}
             onChange={(e) =>
               setViewFilter(e.target.value as 'all' | 'suspicious' | 'error')
             }
-            className="w-full sm:w-auto min-h-[40px] sm:min-h-[34px] min-w-0 max-w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg text-slate-800 font-medium focus:outline-none focus:ring-2 focus:ring-slate-900 truncate"
+            className="w-full sm:w-auto min-h-[40px] sm:min-h-[34px] min-w-0 max-w-full px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-[#1C222D] border border-slate-300 dark:border-[#394457] rounded-lg text-slate-800 dark:text-slate-200 font-medium focus:outline-none focus:ring-2 focus:ring-blue-500/40 truncate"
           >
             <option value="all">Tất cả 20 bản ghi ({entries.length})</option>
             <option value="suspicious">Chỉ dòng bất thường ({suspiciousCount})</option>
@@ -188,40 +188,40 @@ export function DiagnosticLogsView({
             data-testid="refresh-diagnostic-logs-btn"
             onClick={() => void handleFetchLast20()}
             disabled={loading}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-lg"
+            className="w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[40px] sm:min-h-[34px] text-xs font-semibold text-slate-800 dark:text-slate-200 bg-slate-100 dark:bg-[#1F2631] border border-slate-200 dark:border-[#2A3240] hover:bg-slate-200 dark:hover:bg-[#2E384A] disabled:opacity-50 rounded-lg whitespace-nowrap transition-colors"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${loading ? 'animate-spin' : ''}`} />
             <span>{loading ? 'Đang tải...' : 'Làm mới 20 bản ghi gần nhất'}</span>
           </button>
         </div>
       </div>
 
       {/* Tóm tắt nhanh số dòng bất thường */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-        <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between">
-          <span className="text-slate-600">Bản ghi từ {DIAGNOSTIC_LOGS_COLLECTION}</span>
-          <strong className="text-slate-900 font-mono text-sm tabular-nums">
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 sm:gap-3 text-xs">
+        <div className="p-3 bg-slate-50 dark:bg-[#1C222D] border border-slate-200 dark:border-[#2A3240] rounded-lg flex items-center justify-between">
+          <span className="text-slate-600 dark:text-slate-400">Bản ghi từ {DIAGNOSTIC_LOGS_COLLECTION}</span>
+          <strong className="text-slate-900 dark:text-slate-100 font-mono text-sm tabular-nums">
             {entries.length} / 20
           </strong>
         </div>
-        <div className="p-3 bg-red-50/70 border border-red-200 rounded-lg flex items-center justify-between">
-          <span className="text-red-900 font-medium flex items-center gap-1.5">
-            <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0" />
+        <div className="p-3 bg-red-50/70 dark:bg-red-500/15 border border-red-200 dark:border-red-500/35 rounded-lg flex items-center justify-between">
+          <span className="text-red-900 dark:text-red-200 font-medium flex items-center gap-1.5">
+            <AlertTriangle className="w-3.5 h-3.5 text-red-600 dark:text-red-400 shrink-0" />
             <span>Dòng có Path / UID bất thường</span>
           </span>
           <strong
             data-testid="suspicious-rows-count"
-            className="text-red-700 font-mono text-sm tabular-nums"
+            className="text-red-700 dark:text-red-300 font-mono text-sm tabular-nums"
           >
             {suspiciousCount}
           </strong>
         </div>
-        <div className="p-3 bg-amber-50/70 border border-amber-200 rounded-lg flex items-center justify-between">
-          <span className="text-amber-900 font-medium flex items-center gap-1.5">
-            <ShieldAlert className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+        <div className="p-3 bg-amber-50/70 dark:bg-amber-500/15 border border-amber-200 dark:border-amber-500/35 rounded-lg flex items-center justify-between">
+          <span className="text-amber-900 dark:text-amber-200 font-medium flex items-center gap-1.5">
+            <ShieldAlert className="w-3.5 h-3.5 text-amber-700 dark:text-amber-300 shrink-0" />
             <span>Lỗi Missing/Insufficient Permissions</span>
           </span>
-          <strong className="text-amber-900 font-mono text-sm tabular-nums">
+          <strong className="text-amber-900 dark:text-amber-200 font-mono text-sm tabular-nums">
             {errorCount}
           </strong>
         </div>
@@ -230,35 +230,35 @@ export function DiagnosticLogsView({
       {lastCopiedPreview && (
         <div
           data-testid="copied-diagnostic-preview"
-          className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-950 space-y-1"
+          className="p-3 bg-emerald-50 dark:bg-emerald-500/15 border border-emerald-200 dark:border-emerald-500/35 rounded-lg text-xs text-emerald-950 dark:text-emerald-200 space-y-1"
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="font-semibold flex items-center gap-1.5 text-emerald-800">
-              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+            <span className="font-semibold flex items-center gap-1.5 text-emerald-800 dark:text-emerald-300">
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
               <span>Đã sao chép thông tin chẩn đoán vào bộ nhớ tạm (Clipboard):</span>
             </span>
             <button
               type="button"
               onClick={() => setLastCopiedPreview(null)}
-              className="text-[11px] text-emerald-700 hover:underline"
+              className="text-[11px] text-emerald-700 dark:text-emerald-300 hover:underline"
             >
               Đóng
             </button>
           </div>
-          <pre className="p-2 bg-white/90 border border-emerald-200 rounded font-mono text-[11px] text-slate-800 overflow-x-auto whitespace-pre-wrap">
+          <pre className="p-2 bg-white/90 dark:bg-[#161B22]/90 border border-emerald-200 dark:border-emerald-500/35 rounded font-mono text-[11px] text-slate-800 dark:text-slate-200 overflow-x-auto whitespace-pre-wrap">
             {lastCopiedPreview}
           </pre>
         </div>
       )}
 
       {displayedEntries.length === 0 ? (
-        <p className="text-xs text-slate-500">
+        <p className="text-xs text-slate-500 dark:text-[#8B98AB]">
           Chưa có bản ghi nào khớp với bộ lọc hiện tại trong bộ sưu tập <code>{DIAGNOSTIC_LOGS_COLLECTION}</code>.
         </p>
       ) : (
         <>
-          {/* Danh sách Thẻ chẩn đoán trên Mobile (< 768px) */}
-          <div data-testid="diagnostic-logs-mobile-cards" className="md:hidden space-y-3">
+          {/* Danh sách Thẻ chẩn đoán trên Mobile, Tablet & Laptop nhỏ (< 1280px) */}
+          <div data-testid="diagnostic-logs-mobile-cards" className="xl:hidden space-y-3">
             {displayedEntries.map(({ entry, evaluation }) => {
               const { isSuspicious, pathSuspicious, uidSuspicious, reasons } = evaluation;
               const isCopied = copiedEntryId === entry.id;
@@ -267,8 +267,8 @@ export function DiagnosticLogsView({
                   key={`card_${entry.id}`}
                   className={`border rounded-xl p-3.5 space-y-2.5 text-xs ${
                     isSuspicious
-                      ? 'bg-red-50/40 border-red-200'
-                      : 'bg-white border-slate-200'
+                      ? 'bg-red-50/40 dark:bg-red-500/15 border-red-200 dark:border-red-500/35'
+                      : 'bg-white dark:bg-[#161B22] border-slate-200 dark:border-[#2A3240]'
                   }`}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -276,27 +276,27 @@ export function DiagnosticLogsView({
                       {isSuspicious ? (
                         <span
                           title={reasons.join(' | ')}
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-red-100 border border-red-300 text-red-700 font-semibold"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-red-100 dark:bg-red-500/20 border border-red-300 dark:border-red-500/45 text-red-700 dark:text-red-300 font-semibold"
                         >
-                          <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                          <AlertTriangle className="w-3.5 h-3.5 text-red-600 dark:text-red-400 shrink-0" />
                           <span className="text-[11px]">Bất thường</span>
                         </span>
                       ) : (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 font-medium">
-                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-500/15 border border-emerald-200 dark:border-emerald-500/35 text-emerald-700 dark:text-emerald-300 font-medium">
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                           <span className="text-[11px]">Hợp lệ</span>
                         </span>
                       )}
-                      <span className="font-mono font-semibold uppercase text-slate-800 px-1.5 py-0.5 bg-slate-100 rounded">
+                      <span className="font-mono font-semibold uppercase text-slate-800 dark:text-slate-200 px-1.5 py-0.5 bg-slate-100 dark:bg-[#1F2631] rounded">
                         {entry.operation}
                       </span>
                       <span
                         className={`inline-flex items-center px-2 py-0.5 rounded border text-[11px] font-semibold ${
                           entry.status === 'success'
-                            ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                            ? 'bg-emerald-50 dark:bg-emerald-500/15 border-emerald-200 dark:border-emerald-500/35 text-emerald-800 dark:text-emerald-300'
                             : entry.status === 'error'
-                            ? 'bg-red-50 border-red-200 text-red-800'
-                            : 'bg-amber-50 border-amber-200 text-amber-800'
+                            ? 'bg-red-50 dark:bg-red-500/15 border-red-200 dark:border-red-500/35 text-red-800 dark:text-red-300'
+                            : 'bg-amber-50 dark:bg-amber-500/15 border-amber-200 dark:border-amber-500/35 text-amber-800 dark:text-amber-300'
                         }`}
                       >
                         {entry.status === 'success'
@@ -306,7 +306,7 @@ export function DiagnosticLogsView({
                           : 'Đang xử lý'}
                       </span>
                     </div>
-                    <span className="text-[11px] text-slate-500 tabular-nums whitespace-nowrap">
+                    <span className="text-[11px] text-slate-500 dark:text-[#8B98AB] tabular-nums whitespace-nowrap">
                       {formatDateTimeVN(entry.timestamp)}
                     </span>
                   </div>
@@ -314,47 +314,47 @@ export function DiagnosticLogsView({
                   {(pathSuspicious || uidSuspicious) && (
                     <div className="flex flex-wrap gap-1.5">
                       {pathSuspicious && (
-                        <span className="inline-block px-1.5 py-0.5 rounded bg-red-50 border border-red-200 text-[10px] font-mono text-red-800">
+                        <span className="inline-block px-1.5 py-0.5 rounded bg-red-50 dark:bg-red-500/15 border border-red-200 dark:border-red-500/35 text-[10px] font-mono text-red-800 dark:text-red-300">
                           Path lỗi
                         </span>
                       )}
                       {uidSuspicious && (
-                        <span className="inline-block px-1.5 py-0.5 rounded bg-red-50 border border-red-200 text-[10px] font-mono text-red-800">
+                        <span className="inline-block px-1.5 py-0.5 rounded bg-red-50 dark:bg-red-500/15 border border-red-200 dark:border-red-500/35 text-[10px] font-mono text-red-800 dark:text-red-300">
                           UID lệch/local
                         </span>
                       )}
                     </div>
                   )}
 
-                  <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200/80 space-y-1">
-                    <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                  <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-[#1C222D] border border-slate-200/80 dark:border-[#2A3240]/80 space-y-1">
+                    <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:text-[#8B98AB]">
                       Đường dẫn Tài liệu (Document Path)
                     </div>
-                    <div className="font-mono font-semibold text-slate-900 [overflow-wrap:anywhere] break-all">
+                    <div className="font-mono font-semibold text-slate-900 dark:text-slate-100 [overflow-wrap:anywhere] break-all">
                       {entry.path}
                     </div>
                     {reasons.length > 0 && (
-                      <ul className="mt-1 space-y-0.5 text-[11px] text-red-700 font-sans list-disc list-inside leading-relaxed">
+                      <ul className="mt-1 space-y-0.5 text-[11px] text-red-700 dark:text-red-300 font-sans list-disc list-inside leading-relaxed">
                         {reasons.map((reason, idx) => (
                           <li key={idx}>{reason}</li>
                         ))}
                       </ul>
                     )}
                     {entry.errorMessage && (
-                      <div className="mt-1 p-2 rounded bg-red-100/80 border border-red-200 text-[11px] font-mono text-red-800 [overflow-wrap:anywhere] leading-relaxed">
+                      <div className="mt-1 p-2 rounded bg-red-100/80 dark:bg-red-500/20 border border-red-200 dark:border-red-500/35 text-[11px] font-mono text-red-800 dark:text-red-300 [overflow-wrap:anywhere] leading-relaxed">
                         Lỗi: {entry.errorMessage}
                       </div>
                     )}
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 p-2 rounded-lg bg-slate-50/70 border border-slate-200/70 font-mono text-[11px] text-slate-700">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 p-2 rounded-lg bg-slate-50/70 dark:bg-[#1C222D]/70 border border-slate-200/70 dark:border-[#2A3240]/70 font-mono text-[11px] text-slate-700 dark:text-slate-300">
                     <div className="truncate" title={entry.authUid || 'null'}>
                       authUid:{' '}
                       <strong
                         className={
                           !entry.authUid || entry.authUid === 'local'
-                            ? 'text-red-700'
-                            : 'text-slate-900'
+                            ? 'text-red-700 dark:text-red-300'
+                            : 'text-slate-900 dark:text-slate-100'
                         }
                       >
                         {entry.authUid || 'null'}
@@ -367,8 +367,8 @@ export function DiagnosticLogsView({
                           !entry.pathUid ||
                           entry.pathUid === 'local' ||
                           (entry.authUid && entry.pathUid !== entry.authUid)
-                            ? 'text-red-700'
-                            : 'text-slate-900'
+                            ? 'text-red-700 dark:text-red-300'
+                            : 'text-slate-900 dark:text-slate-100'
                         }
                       >
                         {entry.pathUid || 'null'}
@@ -382,8 +382,8 @@ export function DiagnosticLogsView({
                           (entry.authUid &&
                             entry.payloadOwnerId &&
                             entry.payloadOwnerId !== entry.authUid)
-                            ? 'text-red-700'
-                            : 'text-slate-600'
+                            ? 'text-red-700 dark:text-red-300'
+                            : 'text-slate-600 dark:text-slate-400'
                         }
                       >
                         {entry.payloadOwnerId || 'N/A'}
@@ -397,18 +397,18 @@ export function DiagnosticLogsView({
                     onClick={() => void handleCopyEntry(entry, reasons)}
                     className={`w-full min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-semibold transition-colors ${
                       isCopied
-                        ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
-                        : 'bg-white hover:bg-slate-100 border-slate-300 text-slate-700'
+                        ? 'bg-emerald-50 dark:bg-emerald-500/15 border-emerald-300 dark:border-emerald-500/45 text-emerald-800 dark:text-emerald-300'
+                        : 'bg-white dark:bg-[#161B22] hover:bg-slate-100 dark:hover:bg-[#252E3D] border-slate-300 dark:border-[#394457] text-slate-700 dark:text-slate-300'
                     }`}
                   >
                     {isCopied ? (
                       <>
-                        <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
                         <span>Đã sao chép chi tiết chẩn đoán</span>
                       </>
                     ) : (
                       <>
-                        <Copy className="w-4 h-4 text-slate-600 shrink-0" />
+                        <Copy className="w-4 h-4 text-slate-600 dark:text-slate-400 shrink-0" />
                         <span>Sao chép chi tiết chẩn đoán</span>
                       </>
                     )}
@@ -418,11 +418,11 @@ export function DiagnosticLogsView({
             })}
           </div>
 
-          {/* Bảng chẩn đoán trên Tablet & Desktop (>= 768px) */}
-          <div className="hidden md:block overflow-x-auto border border-slate-200 rounded-xl">
-            <table className="w-full min-w-[820px] text-left border-collapse text-xs">
+          {/* Bảng chẩn đoán trên Desktop rộng (>= 1280px) */}
+          <div className="hidden xl:block overflow-x-auto border border-slate-200 dark:border-[#2A3240] rounded-xl">
+            <table className="w-full min-w-[780px] text-left border-collapse text-xs">
               <thead>
-                <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                <tr className="bg-slate-50 dark:bg-[#1C222D] border-b border-slate-200 dark:border-[#2A3240] text-slate-600 dark:text-slate-400">
                   <th className="py-2.5 px-2.5 font-semibold whitespace-nowrap sticky-col-th">Chỉ báo</th>
                   <th className="py-2.5 px-2.5 font-semibold whitespace-nowrap">Thời gian</th>
                   <th className="py-2.5 px-2.5 font-semibold whitespace-nowrap">Thao tác</th>
@@ -439,7 +439,7 @@ export function DiagnosticLogsView({
                   <th className="py-2.5 px-2.5 font-semibold text-right whitespace-nowrap">Gỡ lỗi</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
+              <tbody className="divide-y divide-slate-100 dark:divide-[#212836]">
                 {displayedEntries.map(({ entry, evaluation }) => {
                   const { isSuspicious, pathSuspicious, uidSuspicious, reasons } = evaluation;
                   const isCopied = copiedEntryId === entry.id;
@@ -449,8 +449,8 @@ export function DiagnosticLogsView({
                       data-testid={`diagnostic-log-row-${entry.id}`}
                       className={
                         isSuspicious
-                          ? 'bg-red-50/50 hover:bg-red-50/80 transition-colors'
-                          : 'hover:bg-slate-50 transition-colors'
+                          ? 'bg-red-50/50 dark:bg-red-500/15 hover:bg-red-50/80 dark:hover:bg-red-500/15 transition-colors'
+                          : 'hover:bg-slate-50 dark:hover:bg-[#1F2631] transition-colors'
                       }
                     >
                       <td className="py-2.5 px-2.5 whitespace-nowrap align-top sticky-col-td">
@@ -459,19 +459,19 @@ export function DiagnosticLogsView({
                             <span
                               data-testid="suspicious-row-indicator"
                               title={reasons.join(' | ')}
-                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-red-100 border border-red-300 text-red-700 font-semibold"
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-red-100 dark:bg-red-500/20 border border-red-300 dark:border-red-500/45 text-red-700 dark:text-red-300 font-semibold"
                             >
-                              <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                              <AlertTriangle className="w-3.5 h-3.5 text-red-600 dark:text-red-400 shrink-0" />
                               <span className="text-[11px]">Bất thường</span>
                             </span>
                             <div className="flex flex-wrap gap-1">
                               {pathSuspicious && (
-                                <span className="inline-block px-1.5 py-0.5 rounded bg-red-50 border border-red-200 text-[10px] font-mono text-red-800">
+                                <span className="inline-block px-1.5 py-0.5 rounded bg-red-50 dark:bg-red-500/15 border border-red-200 dark:border-red-500/35 text-[10px] font-mono text-red-800 dark:text-red-300">
                                   Path lỗi
                                 </span>
                               )}
                               {uidSuspicious && (
-                                <span className="inline-block px-1.5 py-0.5 rounded bg-red-50 border border-red-200 text-[10px] font-mono text-red-800">
+                                <span className="inline-block px-1.5 py-0.5 rounded bg-red-50 dark:bg-red-500/15 border border-red-200 dark:border-red-500/35 text-[10px] font-mono text-red-800 dark:text-red-300">
                                   UID lệch/local
                                 </span>
                               )}
@@ -480,77 +480,77 @@ export function DiagnosticLogsView({
                         ) : (
                           <span
                             data-testid="valid-row-indicator"
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 font-medium"
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-500/15 border border-emerald-200 dark:border-emerald-500/35 text-emerald-700 dark:text-emerald-300 font-medium"
                           >
-                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                             <span className="text-[11px]">Hợp lệ</span>
                           </span>
                         )}
                       </td>
 
-                      <td className="py-2.5 px-2.5 text-slate-600 tabular-nums whitespace-nowrap align-top">
+                      <td className="py-2.5 px-2.5 text-slate-600 dark:text-slate-400 tabular-nums whitespace-nowrap align-top">
                         <div>{formatDateTimeVN(entry.timestamp)}</div>
                         <div
-                          className="text-[10px] font-mono text-slate-400 mt-0.5 max-w-[115px] truncate"
+                          className="text-[10px] font-mono text-slate-400 dark:text-slate-500 mt-0.5 max-w-[115px] truncate"
                           title={`Hash: ${entry.payloadHash}`}
                         >
                           Hash: {entry.payloadHash}
                         </div>
                       </td>
 
-                      <td className="py-2.5 px-2.5 font-mono font-semibold uppercase text-slate-800 whitespace-nowrap align-top">
+                      <td className="py-2.5 px-2.5 font-mono font-semibold uppercase text-slate-800 dark:text-slate-200 whitespace-nowrap align-top">
                         <div>{entry.operation}</div>
                         {typeof entry.retryCount === 'number' && entry.retryCount > 0 && (
-                          <div className="text-[10px] text-amber-700 font-sans font-medium mt-0.5">
+                          <div className="text-[10px] text-amber-700 dark:text-amber-300 font-sans font-medium mt-0.5">
                             Thử lại: {entry.retryCount}/3
                           </div>
                         )}
                       </td>
 
-                      <td className="py-2.5 px-2.5 font-mono text-slate-900 min-w-[245px] max-w-xl [overflow-wrap:anywhere] align-top">
-                        <div className="font-semibold text-slate-900 break-all">{entry.path}</div>
+                      <td className="py-2.5 px-2.5 font-mono text-slate-900 dark:text-slate-100 min-w-[245px] max-w-xl [overflow-wrap:anywhere] align-top">
+                        <div className="font-semibold text-slate-900 dark:text-slate-100 break-all">{entry.path}</div>
                         {reasons.length > 0 && (
-                          <ul className="mt-1 space-y-0.5 text-[11px] text-red-700 font-sans list-disc list-inside leading-relaxed">
+                          <ul className="mt-1 space-y-0.5 text-[11px] text-red-700 dark:text-red-300 font-sans list-disc list-inside leading-relaxed">
                             {reasons.map((reason, idx) => (
                               <li key={idx}>{reason}</li>
                             ))}
                           </ul>
                         )}
                         {entry.errorMessage && (
-                          <div className="mt-1 p-1.5 rounded bg-red-100/80 border border-red-200 text-[11px] font-mono text-red-800 [overflow-wrap:anywhere] leading-relaxed">
+                          <div className="mt-1 p-1.5 rounded bg-red-100/80 dark:bg-red-500/20 border border-red-200 dark:border-red-500/35 text-[11px] font-mono text-red-800 dark:text-red-300 [overflow-wrap:anywhere] leading-relaxed">
                             Lỗi: {entry.errorMessage}
                           </div>
                         )}
                       </td>
 
-                      <td className="py-2.5 px-2.5 font-mono text-[11px] text-slate-700 align-top whitespace-nowrap">
-                        <div>
+                      <td className="py-2.5 px-2.5 font-mono text-[11px] text-slate-700 dark:text-slate-300 align-top max-w-[190px]">
+                        <div className="truncate" title={entry.authUid || 'null'}>
                           authUid:{' '}
                           <strong
                             className={
                               !entry.authUid || entry.authUid === 'local'
-                                ? 'text-red-700'
-                                : 'text-slate-900'
+                                ? 'text-red-700 dark:text-red-300'
+                                : 'text-slate-900 dark:text-slate-100'
                             }
                           >
                             {entry.authUid || 'null'}
                           </strong>
                         </div>
-                        <div>
+                        <div className="truncate" title={entry.pathUid || 'null'}>
                           pathUid:{' '}
                           <strong
                             className={
                               !entry.pathUid ||
                               entry.pathUid === 'local' ||
                               (entry.authUid && entry.pathUid !== entry.authUid)
-                                ? 'text-red-700'
-                                : 'text-slate-900'
+                                ? 'text-red-700 dark:text-red-300'
+                                : 'text-slate-900 dark:text-slate-100'
                             }
                           >
                             {entry.pathUid || 'null'}
                           </strong>
                         </div>
-                        <div>
+                        <div className="truncate" title={entry.payloadOwnerId || 'N/A'}>
                           ownerId:{' '}
                           <strong
                             className={
@@ -558,8 +558,8 @@ export function DiagnosticLogsView({
                               (entry.authUid &&
                                 entry.payloadOwnerId &&
                                 entry.payloadOwnerId !== entry.authUid)
-                                ? 'text-red-700'
-                                : 'text-slate-600'
+                                ? 'text-red-700 dark:text-red-300'
+                                : 'text-slate-600 dark:text-slate-400'
                             }
                           >
                             {entry.payloadOwnerId || 'N/A'}
@@ -571,10 +571,10 @@ export function DiagnosticLogsView({
                         <span
                           className={`inline-flex items-center px-2 py-0.5 rounded border text-[11px] font-semibold ${
                             entry.status === 'success'
-                              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                              ? 'bg-emerald-50 dark:bg-emerald-500/15 border-emerald-200 dark:border-emerald-500/35 text-emerald-800 dark:text-emerald-300'
                               : entry.status === 'error'
-                              ? 'bg-red-50 border-red-200 text-red-800'
-                              : 'bg-amber-50 border-amber-200 text-amber-800'
+                              ? 'bg-red-50 dark:bg-red-500/15 border-red-200 dark:border-red-500/35 text-red-800 dark:text-red-300'
+                              : 'bg-amber-50 dark:bg-amber-500/15 border-amber-200 dark:border-amber-500/35 text-amber-800 dark:text-amber-300'
                           }`}
                         >
                           {entry.status === 'success'
@@ -594,18 +594,18 @@ export function DiagnosticLogsView({
                           onClick={() => void handleCopyEntry(entry, reasons)}
                           className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-semibold transition-colors ${
                             isCopied
-                              ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
-                              : 'bg-white hover:bg-slate-100 border-slate-300 text-slate-700'
+                              ? 'bg-emerald-50 dark:bg-emerald-500/15 border-emerald-300 dark:border-emerald-500/45 text-emerald-800 dark:text-emerald-300'
+                              : 'bg-white dark:bg-[#161B22] hover:bg-slate-100 dark:hover:bg-[#252E3D] border-slate-300 dark:border-[#394457] text-slate-700 dark:text-slate-300'
                           }`}
                         >
                           {isCopied ? (
                             <>
-                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                               <span>Đã chép</span>
                             </>
                           ) : (
                             <>
-                              <Copy className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                              <Copy className="w-3.5 h-3.5 text-slate-600 dark:text-slate-400 shrink-0" />
                               <span>Chép</span>
                             </>
                           )}

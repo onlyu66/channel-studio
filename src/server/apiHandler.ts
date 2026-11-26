@@ -1,8 +1,13 @@
 import express, { Request, Response, NextFunction } from 'express';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
+import {
+  formatGeminiQuotaErrorMessage,
+  parseGeminiQuotaErrorDetails
+} from '../utils/geminiQuotaError';
 import {
   DEFAULT_AGENTS_CONFIG,
   PLATFORM_PROFILE_DRAFT_INSTRUCTION,
@@ -10,13 +15,21 @@ import {
   getEffectiveAgentConfig
 } from '../config/agents.config';
 import {
-  MODEL_FLASH,
-  MODEL_PRO,
-  getFallbackModels,
+  clearRuntimeModelTierOverrides,
+  getConfiguredFlashModel,
+  getConfiguredImageModel,
+  getConfiguredLiteModel,
+  getConfiguredMusicModel,
+  getConfiguredProModel,
+  getConfiguredTtsModel,
+  getEnvConfiguredModels,
+  getModelThinkingSpec,
+  hasActiveRuntimeModelOverrides,
   lowerThinkingTierByOneStep,
   markModelThinkingUnsupported,
   resolveModelName,
-  resolveThinkingParameterForModel
+  resolveThinkingParameterForModel,
+  setRuntimeModelTierOverrides
 } from '../config/models.config';
 import {
   OPTIMIZATION_CONSTANTS,
@@ -29,10 +42,13 @@ import { DEFAULT_PRICING_CONFIG, PricingConfig } from '../config/pricing.config'
 import {
   APP_VERSION,
   AgentId,
+  AgentModelTier,
   AgentOutput,
+  AgentResultPayload,
   AgentThinkingTier,
   CalendarItem,
   Channel,
+  GeminiModelsDiscoveryResponse,
   GroundingSource,
   PlatformProfile,
   SCHEMA_VERSION,
@@ -66,6 +82,11 @@ import {
   resolveGroundingRedirectUrls,
   sanitizeResearchCompetitorUrls
 } from '../utils/groundingSources';
+import {
+  RawGeminiApiModel,
+  classifyDiscoveredModels,
+  recommendModelTiersFromAvailable
+} from '../utils/modelDiscovery';
 
 export interface VerifiedUser {
   uid: string;
@@ -108,6 +129,7 @@ export interface GeminiGenerateResult {
 }
 
 export type GeminiGenerateFn = (params: GeminiGenerateParams) => Promise<GeminiGenerateResult>;
+export type GeminiModelListerFn = () => Promise<RawGeminiApiModel[]>;
 
 export interface ServerRuntimeConfig {
   dailyRunLimit: number;
@@ -214,9 +236,16 @@ export function createDefaultGeminiGenerator(): GeminiGenerateFn {
           flags.enableThinkingMapping
         );
 
+    const modelSpec = getModelThinkingSpec(params.model);
     if (resolvedThinking.thinkingConfig) {
-      config.thinkingConfig = resolvedThinking.thinkingConfig;
-    } else {
+      if (resolvedThinking.thinkingConfig.thinkingLevel) {
+        const lvlKey = resolvedThinking.thinkingConfig.thinkingLevel as keyof typeof ThinkingLevel;
+        const enumValue = ThinkingLevel[lvlKey] ?? (resolvedThinking.thinkingConfig.thinkingLevel as ThinkingLevel);
+        config.thinkingConfig = { thinkingLevel: enumValue };
+      } else {
+        config.thinkingConfig = resolvedThinking.thinkingConfig;
+      }
+    } else if (!modelSpec.omitTemperature) {
       config.temperature = Math.max(0, Math.min(1, params.temperature));
     }
 
@@ -229,15 +258,9 @@ export function createDefaultGeminiGenerator(): GeminiGenerateFn {
       config.responseMimeType = 'application/json';
     }
 
-    const sdkModel =
-      params.model === 'gemini-3.8-flash' || params.model === 'gemini-4-argon'
-        ? 'gemini-3-flash-preview'
-        : params.model === 'gemini-3.1-flash-lite'
-          ? 'gemini-flash-lite-latest'
-          : params.model;
-
+    // Luôn gọi đúng model được cấu hình trong env, tuyệt đối không tự động đổi tên sang model khác
     const response = await ai.models.generateContent({
-      model: sdkModel,
+      model: params.model,
       contents: params.contents,
       config
     });
@@ -302,16 +325,57 @@ export function createDefaultGeminiGenerator(): GeminiGenerateFn {
   };
 }
 
+export function createDefaultGeminiModelLister(): GeminiModelListerFn {
+  return async () => {
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+      const err = new Error('Chưa cấu hình khóa GEMINI_API_KEY trong Secrets trên server.');
+      (err as Error & { code?: string; status?: number }).code = 'MISSING_API_KEY';
+      (err as Error & { code?: string; status?: number }).status = 401;
+      throw err;
+    }
+
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        timeout: 25000,
+        headers: {
+          'User-Agent': 'aistudio-build'
+        }
+      }
+    });
+
+    const pager = await ai.models.list({ config: { pageSize: 100 } });
+    const rawList: RawGeminiApiModel[] = [];
+    for await (const m of pager) {
+      rawList.push({
+        name: m.name,
+        displayName: m.displayName,
+        description: m.description,
+        inputTokenLimit: m.inputTokenLimit,
+        outputTokenLimit: m.outputTokenLimit,
+        supportedActions: m.supportedActions
+      });
+    }
+    return rawList;
+  };
+}
+
 export function createApiRouter(options?: {
   tokenVerifier?: TokenVerifierFn;
   geminiGenerator?: GeminiGenerateFn;
+  modelLister?: GeminiModelListerFn;
   initialConfig?: Partial<ServerRuntimeConfig>;
   persistUsageToDisk?: boolean;
 }) {
   const router = express.Router();
   const tokenVerifier = options?.tokenVerifier || createDefaultTokenVerifier();
   const geminiGenerator = options?.geminiGenerator || createDefaultGeminiGenerator();
+  const modelLister = options?.modelLister || createDefaultGeminiModelLister();
   const persistUsageToDisk = options?.persistUsageToDisk ?? false;
+
+  let cachedRawModels: { fetchedAtMs: number; models: RawGeminiApiModel[] } | null = null;
+  const MODEL_DISCOVERY_CACHE_TTL_MS = 60 * 1000;
 
   const rawAllowed = process.env.ALLOWED_EMAILS || 'ngoclinhthai8@gmail.com';
   const defaultAllowedEmails = rawAllowed
@@ -346,9 +410,93 @@ export function createApiRouter(options?: {
   const userDailyTokensMap = new Map<string, number>(); // key: `${dateId}:${uid}`
   const userMinuteTimestamps = new Map<string, number[]>(); // key: uid -> timestamps ms
 
-  // Mục 5: Khóa theo (uid, channelId, agentId, itemId) khi đang chạy
+  // Mục 5: Khóa theo (uid, channelId, agentId, itemId) khi đang chạy & sổ theo dõi phiên chạy trên server
+  interface ServerAgentRunRecord {
+    runId: string;
+    uid: string;
+    lockKey: string;
+    channelId: string;
+    agentId: AgentId;
+    itemId: string | null;
+    mode: string;
+    status: 'running' | 'completed' | 'failed' | 'cancelled';
+    startedAt: number;
+    updatedAt: number;
+    completedAt: number | null;
+    modelUsed: string;
+    result?: AgentResultPayload | null;
+    error?: string | null;
+    errorType?: string | null;
+    retryable?: boolean;
+    durationMs?: number;
+  }
+
+  const FINISHED_RUN_TTL_MS = 10 * 60 * 1000;
+  const MAX_FINISHED_RUNS_PER_USER = 30;
+  const MAX_FINISHED_RUNS_GLOBAL = 300;
+
   const activeStepLocks = new Set<string>(); // key: `${uid}:${channelId}:${agentId}:${itemId || 'channel'}`
   const activeAbortControllers = new Map<string, AbortController>(); // key: lockKey -> AbortController
+  const activeRunIdByLockKey = new Map<string, string>(); // key: lockKey -> runId
+  const agentRunRegistry = new Map<string, ServerAgentRunRecord>(); // key: runId -> record
+
+  const toPublicRunSnapshot = (rec: ServerAgentRunRecord) => ({
+    runId: rec.runId,
+    channelId: rec.channelId,
+    agentId: rec.agentId,
+    itemId: rec.itemId,
+    mode: rec.mode,
+    status: rec.status,
+    startedAt: rec.startedAt,
+    updatedAt: rec.updatedAt,
+    completedAt: rec.completedAt,
+    modelUsed: rec.modelUsed,
+    ...(rec.status === 'completed' ? { result: rec.result ?? null } : {}),
+    ...(rec.status === 'failed'
+      ? {
+          error: rec.error ?? null,
+          errorType: rec.errorType ?? null,
+          retryable: Boolean(rec.retryable ?? true)
+        }
+      : {}),
+    ...(typeof rec.durationMs === 'number' ? { durationMs: rec.durationMs } : {})
+  });
+
+  const pruneAgentRunRegistry = (nowMs: number = Date.now()) => {
+    const finishedByUser = new Map<string, ServerAgentRunRecord[]>();
+    const allFinished: ServerAgentRunRecord[] = [];
+
+    for (const [id, rec] of agentRunRegistry.entries()) {
+      if (rec.status === 'running') continue;
+      const doneAt = rec.completedAt ?? rec.updatedAt;
+      if (rec.status === 'cancelled' || nowMs - doneAt > FINISHED_RUN_TTL_MS) {
+        agentRunRegistry.delete(id);
+        continue;
+      }
+      const userList = finishedByUser.get(rec.uid) || [];
+      userList.push(rec);
+      finishedByUser.set(rec.uid, userList);
+      allFinished.push(rec);
+    }
+
+    for (const list of finishedByUser.values()) {
+      if (list.length > MAX_FINISHED_RUNS_PER_USER) {
+        list.sort((a, b) => (a.completedAt ?? a.updatedAt) - (b.completedAt ?? b.updatedAt));
+        const excess = list.length - MAX_FINISHED_RUNS_PER_USER;
+        for (let i = 0; i < excess; i += 1) {
+          agentRunRegistry.delete(list[i].runId);
+        }
+      }
+    }
+
+    if (allFinished.length > MAX_FINISHED_RUNS_GLOBAL) {
+      allFinished.sort((a, b) => (a.completedAt ?? a.updatedAt) - (b.completedAt ?? b.updatedAt));
+      const excess = allFinished.length - MAX_FINISHED_RUNS_GLOBAL;
+      for (let i = 0; i < excess; i += 1) {
+        agentRunRegistry.delete(allFinished[i].runId);
+      }
+    }
+  };
 
   // Mục 1: Lưu trữ đo lường usage/{yyyy-mm-dd} (chỉ server ghi, KHÔNG lưu nội dung prompt/output/API key)
   const usageByDate = new Map<string, UsageCallRecord[]>(); // key: dateId -> records
@@ -403,31 +551,11 @@ export function createApiRouter(options?: {
   let circuitBreakerOpenUntilMs: number = 0;
 
   const recentErrors: ServerErrorLog[] = [];
-  const degradedModelsUntil = new Map<string, number>(); // model -> timestamp ms
   const degradedSearchUntil = new Map<string, number>(); // model -> timestamp ms
-
-  function isModelDegraded(modelName: string): boolean {
-    const until = degradedModelsUntil.get(modelName);
-    return Boolean(until && Date.now() < until);
-  }
 
   function isSearchDegraded(modelName: string): boolean {
     const until = degradedSearchUntil.get(modelName);
     return Boolean(until && Date.now() < until);
-  }
-
-  function pickHealthyModel(requestedModel: string): string {
-    const allCandidates = [requestedModel, ...getFallbackModels(requestedModel)];
-    for (const candidate of allCandidates) {
-      if (!isModelDegraded(candidate)) {
-        return candidate;
-      }
-    }
-    return getFallbackModels(requestedModel)[0] || requestedModel;
-  }
-
-  function markModelDegraded(modelName: string) {
-    degradedModelsUntil.set(modelName, Date.now() + 5 * 60 * 1000);
   }
 
   function markSearchDegraded(modelName: string) {
@@ -876,8 +1004,14 @@ export function createApiRouter(options?: {
       userTokens >= runtimeConfig.dailyTokenLimit * 0.8;
 
     const statusPayload: SystemStatusResponse = {
-      modelPro: MODEL_PRO,
-      modelFlash: MODEL_FLASH,
+      modelPro: getConfiguredProModel(),
+      modelFlash: getConfiguredFlashModel(),
+      modelLite: getConfiguredLiteModel(),
+      modelImage: getConfiguredImageModel(),
+      modelTts: getConfiguredTtsModel(),
+      modelMusic: getConfiguredMusicModel(),
+      envModels: getEnvConfiguredModels(),
+      runtimeModelOverridesActive: hasActiveRuntimeModelOverrides(),
       userDailyRuns: effectiveUserDailyRuns,
       dailyRunLimit: runtimeConfig.dailyRunLimit,
       globalDailyRuns: user.isAdmin ? Math.max(globalRuns, effectiveUserDailyRuns) : undefined,
@@ -1047,7 +1181,7 @@ export function createApiRouter(options?: {
   // Ghi nhận tái sử dụng kết quả (Mục 5 & O4: resultStatus = 'reused', không tốn lượt chạy ngày)
   router.post('/agent/reuse', requireAuth, (req: Request, res: Response) => {
     const user = (req as Request & { user: VerifiedUser }).user;
-    const { agentId, modelUsed = MODEL_FLASH } = req.body || {};
+    const { agentId, modelUsed = getConfiguredFlashModel() } = req.body || {};
     if (!agentId || !(agentId in DEFAULT_AGENTS_CONFIG)) {
       res.status(400).json({ error: 'Agent không hợp lệ.' });
       return;
@@ -1076,18 +1210,90 @@ export function createApiRouter(options?: {
     });
   });
 
+  // Danh sách phiên Agent đang chạy và các kết quả vừa hoàn tất sau khi người dùng tải lại trang
+  router.get('/agent/runs', requireAuth, (req: Request, res: Response) => {
+    const user = (req as Request & { user: VerifiedUser }).user;
+    pruneAgentRunRegistry();
+
+    const rawChannelId = typeof req.query.channelId === 'string' ? req.query.channelId.trim() : '';
+    if (rawChannelId.length > 128) {
+      res.status(400).json({ error: 'channelId không hợp lệ.' });
+      return;
+    }
+
+    const runs = Array.from(agentRunRegistry.values())
+      .filter((rec) => {
+        if (rec.uid !== user.uid) return false;
+        if (rec.status === 'cancelled') return false;
+        if (rawChannelId && rec.channelId !== rawChannelId) return false;
+        return true;
+      })
+      .sort((a, b) => a.startedAt - b.startedAt)
+      .map(toPublicRunSnapshot);
+
+    res.json({
+      ok: true,
+      serverTimeMs: Date.now(),
+      runs
+    });
+  });
+
+  // Xác nhận client đã nhận kết quả hoặc lỗi của phiên chạy nền sau khi tải lại trang
+  router.post('/agent/runs/ack', requireAuth, (req: Request, res: Response) => {
+    const user = (req as Request & { user: VerifiedUser }).user;
+    const { runId, channelId, agentId, itemId = null } = req.body || {};
+
+    let acknowledged = false;
+
+    if (typeof runId === 'string' && runId.trim() && runId.trim().length <= 128) {
+      const rec = agentRunRegistry.get(runId.trim());
+      if (rec && rec.uid === user.uid && rec.status !== 'running') {
+        agentRunRegistry.delete(rec.runId);
+        acknowledged = true;
+      }
+    } else if (typeof channelId === 'string' && typeof agentId === 'string') {
+      const safeChannelId = channelId.trim() || 'default';
+      const safeItemId = typeof itemId === 'string' && itemId.trim() ? itemId.trim() : null;
+      const targetLockKey = `${user.uid}:${safeChannelId}:${agentId}:${safeItemId || 'channel'}`;
+      for (const [id, rec] of agentRunRegistry.entries()) {
+        if (rec.uid === user.uid && rec.lockKey === targetLockKey && rec.status !== 'running') {
+          agentRunRegistry.delete(id);
+          acknowledged = true;
+        }
+      }
+    }
+
+    res.json({ ok: true, acknowledged });
+  });
+
   // Hủy yêu cầu đang chạy (Mục 6: nút "Hủy")
   router.post('/agent/cancel', requireAuth, (req: Request, res: Response) => {
     const user = (req as Request & { user: VerifiedUser }).user;
-    const { channelId = 'default', agentId, itemId = null } = req.body || {};
-    const lockKey = `${user.uid}:${channelId}:${agentId}:${itemId || 'channel'}`;
+    const rawChannelId = typeof req.body?.channelId === 'string' ? req.body.channelId.trim() : 'default';
+    const rawAgentId = typeof req.body?.agentId === 'string' ? req.body.agentId.trim() : '';
+    const rawItemId = typeof req.body?.itemId === 'string' && req.body.itemId.trim() ? req.body.itemId.trim() : null;
+    if (!rawAgentId || !(rawAgentId in DEFAULT_AGENTS_CONFIG)) {
+      res.status(400).json({ error: 'agentId không hợp lệ.' });
+      return;
+    }
+    const lockKey = `${user.uid}:${rawChannelId || 'default'}:${rawAgentId}:${rawItemId || 'channel'}`;
     const controller = activeAbortControllers.get(lockKey);
     if (controller) {
       controller.abort();
       activeAbortControllers.delete(lockKey);
     }
+    const activeRunId = activeRunIdByLockKey.get(lockKey);
+    if (activeRunId) {
+      const rec = agentRunRegistry.get(activeRunId);
+      if (rec && rec.uid === user.uid) {
+        rec.status = 'cancelled';
+        rec.completedAt = Date.now();
+        agentRunRegistry.delete(activeRunId);
+      }
+      activeRunIdByLockKey.delete(lockKey);
+    }
     activeStepLocks.delete(lockKey);
-    res.json({ ok: true, cancelled: Boolean(controller) });
+    res.json({ ok: true, cancelled: Boolean(controller || activeRunId) });
   });
 
   // Mục 3.7: Xóa kênh và dọn sạch dữ liệu con trên server theo đúng firestoreDatabaseId
@@ -1120,18 +1326,171 @@ export function createApiRouter(options?: {
     });
   });
 
-  router.post('/gemini/ping', requireAuth, async (req: Request, res: Response) => {
-    const started = Date.now();
-    const requested = req.body?.modelType === 'pro' ? MODEL_PRO : MODEL_FLASH;
-    const candidates = [pickHealthyModel(requested), ...getFallbackModels(requested)];
-    const uniqueCandidates = Array.from(new Set(candidates));
+  // Quét danh sách model khả dụng trực tiếp từ GEMINI_API_KEY trong .env & gợi ý phân tầng 3 lớp
+  router.get('/gemini/models', requireAuth, async (req: Request, res: Response) => {
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const now = Date.now();
+    let fromCache = false;
+    let rawModels: RawGeminiApiModel[] = [];
 
-    let lastErr: unknown = null;
-    for (let i = 0; i < uniqueCandidates.length; i++) {
-      const candidateModel = uniqueCandidates[i];
+    try {
+      if (
+        !forceRefresh &&
+        cachedRawModels &&
+        now - cachedRawModels.fetchedAtMs < MODEL_DISCOVERY_CACHE_TTL_MS
+      ) {
+        rawModels = cachedRawModels.models;
+        fromCache = true;
+      } else {
+        rawModels = await modelLister();
+        cachedRawModels = { fetchedAtMs: now, models: rawModels };
+      }
+
+      const currentPro = getConfiguredProModel();
+      const currentFlash = getConfiguredFlashModel();
+      const currentLite = getConfiguredLiteModel();
+      const currentImage = getConfiguredImageModel();
+      const currentTts = getConfiguredTtsModel();
+      const currentMusic = getConfiguredMusicModel();
+      const classified = classifyDiscoveredModels(rawModels);
+      const { recommendations, annotatedModels, suggestedEnvSnippet } =
+        recommendModelTiersFromAvailable({
+          models: classified,
+          currentConfig: {
+            modelPro: currentPro,
+            modelFlash: currentFlash,
+            modelLite: currentLite,
+            modelImage: currentImage,
+            modelTts: currentTts,
+            modelMusic: currentMusic
+          }
+        });
+
+      const payload: GeminiModelsDiscoveryResponse = {
+        ok: true,
+        fetchedAt: new Date(cachedRawModels?.fetchedAtMs || now).toISOString(),
+        fromCache,
+        totalModels: annotatedModels.length,
+        textAgentCount: annotatedModels.filter((m) => m.category === 'text_agent').length,
+        imageGenCount: annotatedModels.filter((m) => Boolean(m.isImageGenerationModel)).length,
+        ttsCount: annotatedModels.filter((m) => Boolean(m.isTtsModel)).length,
+        musicCount: annotatedModels.filter((m) => Boolean(m.isMusicModel)).length,
+        mediaCount: annotatedModels.filter((m) => m.category === 'media_or_specialized').length,
+        currentConfig: {
+          modelPro: currentPro,
+          modelFlash: currentFlash,
+          modelLite: currentLite,
+          modelImage: currentImage,
+          modelTts: currentTts,
+          modelMusic: currentMusic,
+          envModels: getEnvConfiguredModels(),
+          runtimeOverrideActive: hasActiveRuntimeModelOverrides()
+        },
+        recommendations,
+        suggestedEnvSnippet,
+        models: annotatedModels
+      };
+
+      res.json(payload);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const errStatus = Number((err as { status?: number })?.status || 0);
+      const isUnauth = errStatus === 401 || /\b401\b|UNAUTHENTICATED|API_KEY/i.test(msg);
+      const isPerm = errStatus === 403 || /\b403\b|PERMISSION_DENIED/i.test(msg);
+      const httpStatus = isUnauth ? 401 : isPerm ? 403 : 502;
+      const friendlyError = isUnauth
+        ? `Không thể đọc danh sách model do GEMINI_API_KEY chưa hợp lệ hoặc chưa cấu hình trong Secrets. Chi tiết: ${msg}`
+        : isPerm
+          ? `GEMINI_API_KEY không có quyền liệt kê model (403 PERMISSION_DENIED). Chi tiết: ${msg}`
+          : `Không thể lấy danh sách model từ Gemini API: ${msg}`;
+      recordErrorLog('models_list', 'MODELS_LIST_FAILED', friendlyError);
+      res.status(httpStatus).json({
+        ok: false,
+        error: friendlyError
+      });
+    }
+  });
+
+  // Áp dụng tạm lựa chọn phân tầng model (PRO / FLASH / LITE / IMAGE / TTS / MUSIC) cho phiên server hiện tại (hoặc khôi phục nguyên bản về .env)
+  router.post('/gemini/models/apply-tiers', requireAuth, (req: Request, res: Response) => {
+    const user = (req as Request & { user: VerifiedUser }).user;
+    if (!user.isAdmin) {
+      res.status(403).json({ error: 'Chỉ quản trị viên mới có quyền đổi phân tầng model phiên hiện tại.' });
+      return;
+    }
+
+    const { reset, modelPro, modelFlash, modelLite, modelImage, modelTts, modelMusic } =
+      req.body || {};
+    if (reset === true) {
+      clearRuntimeModelTierOverrides();
+      res.json({
+        ok: true,
+        modelPro: getConfiguredProModel(),
+        modelFlash: getConfiguredFlashModel(),
+        modelLite: getConfiguredLiteModel(),
+        modelImage: getConfiguredImageModel(),
+        modelTts: getConfiguredTtsModel(),
+        modelMusic: getConfiguredMusicModel(),
+        envModels: getEnvConfiguredModels(),
+        runtimeModelOverridesActive: hasActiveRuntimeModelOverrides()
+      });
+      return;
+    }
+
+    const validModelId = (val: unknown): string | undefined => {
+      if (typeof val !== 'string') return undefined;
+      const clean = val.trim().replace(/^models\//i, '');
+      if (!clean) return undefined;
+      if (clean.length > 128 || !/^[a-zA-Z0-9._-]+$/.test(clean)) {
+        throw new Error(`Tên model không hợp lệ: "${clean}"`);
+      }
+      return clean;
+    };
+
+    try {
+      const nextPro = validModelId(modelPro);
+      const nextFlash = validModelId(modelFlash);
+      const nextLite = validModelId(modelLite);
+      const nextImage = validModelId(modelImage);
+      const nextTts = validModelId(modelTts);
+      const nextMusic = validModelId(modelMusic);
+      if (!nextPro && !nextFlash && !nextLite && !nextImage && !nextTts && !nextMusic) {
+        res.status(400).json({
+          error:
+            'Cần truyền ít nhất một tầng model (modelPro, modelFlash, modelLite, modelImage, modelTts hoặc modelMusic).'
+        });
+        return;
+      }
+      setRuntimeModelTierOverrides({
+        modelPro: nextPro,
+        modelFlash: nextFlash,
+        modelLite: nextLite,
+        modelImage: nextImage,
+        modelTts: nextTts,
+        modelMusic: nextMusic
+      });
+      res.json({
+        ok: true,
+        modelPro: getConfiguredProModel(),
+        modelFlash: getConfiguredFlashModel(),
+        modelLite: getConfiguredLiteModel(),
+        modelImage: getConfiguredImageModel(),
+        modelTts: getConfiguredTtsModel(),
+        modelMusic: getConfiguredMusicModel(),
+        envModels: getEnvConfiguredModels(),
+        runtimeModelOverridesActive: hasActiveRuntimeModelOverrides()
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Tên model không hợp lệ.' });
+    }
+  });
+
+  router.post('/gemini/ping', requireAuth, async (req: Request, res: Response) => {
+    const pingSingleTier = async (tier: AgentModelTier, modelName: string) => {
+      const started = Date.now();
       try {
         const result = await geminiGenerator({
-          model: candidateModel,
+          model: modelName,
           contents: 'Trả về đúng chuỗi JSON: {"ok": true}',
           systemInstruction: 'Chỉ trả về JSON {"ok": true}',
           temperature: 0.1,
@@ -1139,30 +1498,123 @@ export function createApiRouter(options?: {
           maxOutputTokens: 64,
           agentId: 'research',
           mode: 'ping',
-          attempt: i + 1,
+          attempt: 1,
           thinkingTier: 'minimal'
         });
         const latencyMs = Date.now() - started;
         recordSuccessLog('ping', latencyMs);
-        res.json({
-          ok: true,
-          model: candidateModel,
+        return {
+          ok: true as const,
+          httpStatus: 200,
+          tier,
+          model: modelName,
           latencyMs,
           sample: result.text.slice(0, 120)
-        });
-        return;
+        };
       } catch (err) {
-        lastErr = err;
-        markModelDegraded(candidateModel);
+        const msg = err instanceof Error ? err.message : String(err);
+        const errStatus = Number((err as { status?: number })?.status || 0);
+        const isNotFound = errStatus === 404 || /\b404\b|NOT_FOUND|is not found/i.test(msg);
+        const isPerm = errStatus === 403 || /\b403\b|PERMISSION_DENIED/i.test(msg);
+        const isUnauth = errStatus === 401 || /\b401\b|UNAUTHENTICATED|API_KEY/i.test(msg);
+        const isBadReq = errStatus === 400 || /\b400\b|INVALID_ARGUMENT/i.test(msg);
+        const isQuota = errStatus === 429 || /\b429\b|RESOURCE_EXHAUSTED|quota/i.test(msg);
+        const httpStatus = isNotFound
+          ? 404
+          : isPerm
+            ? 403
+            : isUnauth
+              ? 401
+              : isBadReq
+                ? 400
+                : isQuota
+                  ? 429
+                  : 502;
+        const formattedQuota = isQuota ? formatGeminiQuotaErrorMessage(modelName, err) : null;
+        const errorText = isNotFound
+          ? `Model "${modelName}" cấu hình trong env không tồn tại hoặc không khả dụng (404 NOT_FOUND): ${msg}`
+          : formattedQuota
+            ? formattedQuota.message
+            : `Không thể kết nối model "${modelName}" cấu hình trong env: ${msg}`;
+        const pingErrType = isNotFound
+          ? 'MODEL_NOT_FOUND'
+          : isQuota
+            ? 'QUOTA_EXCEEDED'
+            : 'PING_FAILED';
+        recordErrorLog('ping', pingErrType, errorText);
+        return {
+          ok: false as const,
+          httpStatus,
+          tier,
+          model: modelName,
+          errorType: pingErrType,
+          error: errorText,
+          ...(formattedQuota ? { quotaDetails: formattedQuota.details } : {})
+        };
       }
+    };
+
+    const rawType = String(req.body?.modelType || req.body?.tier || 'flash').toLowerCase();
+
+    if (rawType === 'all') {
+      const tierModels: Array<{ tier: AgentModelTier; model: string }> = [
+        { tier: 'MODEL_PRO', model: getConfiguredProModel() },
+        { tier: 'MODEL_FLASH', model: getConfiguredFlashModel() },
+        { tier: 'MODEL_LITE', model: getConfiguredLiteModel() }
+      ];
+      const byModelCache = new Map<string, Awaited<ReturnType<typeof pingSingleTier>>>();
+      const results = {} as Record<AgentModelTier, Awaited<ReturnType<typeof pingSingleTier>>>;
+
+      for (const item of tierModels) {
+        const cached = byModelCache.get(item.model);
+        if (cached) {
+          results[item.tier] = { ...cached, tier: item.tier };
+        } else {
+          const outcome = await pingSingleTier(item.tier, item.model);
+          byModelCache.set(item.model, outcome);
+          results[item.tier] = outcome;
+        }
+      }
+      const allOk =
+        results.MODEL_PRO.ok && results.MODEL_FLASH.ok && results.MODEL_LITE.ok;
+      res.status(allOk ? 200 : 207).json({
+        ok: allOk,
+        results
+      });
+      return;
     }
 
-    const msg = lastErr instanceof Error ? lastErr.message : String(lastErr);
-    recordErrorLog('ping', 'PING_FAILED', msg);
-    res.status(500).json({
-      ok: false,
-      error: `Không thể kết nối Gemini API: ${msg}`
-    });
+    const tier: AgentModelTier =
+      rawType === 'pro' || rawType === 'model_pro'
+        ? 'MODEL_PRO'
+        : rawType === 'lite' || rawType === 'model_lite'
+          ? 'MODEL_LITE'
+          : 'MODEL_FLASH';
+    const requestedModel =
+      tier === 'MODEL_PRO'
+        ? getConfiguredProModel()
+        : tier === 'MODEL_LITE'
+          ? getConfiguredLiteModel()
+          : getConfiguredFlashModel();
+
+    const outcome = await pingSingleTier(tier, requestedModel);
+    if (outcome.ok) {
+      res.json({
+        ok: true,
+        tier: outcome.tier,
+        model: outcome.model,
+        latencyMs: outcome.latencyMs,
+        sample: outcome.sample
+      });
+    } else {
+      res.status(outcome.httpStatus).json({
+        ok: false,
+        tier: outcome.tier,
+        model: outcome.model,
+        errorType: outcome.errorType,
+        error: outcome.error
+      });
+    }
   });
 
   router.post('/agent/run', requireAuth, async (req: Request, res: Response) => {
@@ -1218,13 +1670,23 @@ export function createApiRouter(options?: {
       return;
     }
 
+    const safeChannelId =
+      typeof channelId === 'string' && channelId.trim() ? channelId.trim().slice(0, 128) : 'default';
+    const safeItemId =
+      typeof itemId === 'string' && itemId.trim() ? itemId.trim().slice(0, 128) : null;
+
     // Khóa không cho chạy trùng cùng một bước theo (channelId, agentId, itemId) (Mục 5 & O3)
-    const lockKey = `${user.uid}:${channelId}:${agentId}:${itemId || 'channel'}`;
+    const lockKey = `${user.uid}:${safeChannelId}:${agentId}:${safeItemId || 'channel'}`;
     if (flags.enableDuplicateCallLock && activeStepLocks.has(lockKey)) {
+      const existingRunId = activeRunIdByLockKey.get(lockKey);
+      const existingRec = existingRunId ? agentRunRegistry.get(existingRunId) : undefined;
       res.status(409).json({
         error: 'Bước này đang được chạy, vui lòng đợi hoàn tất trước khi bấm chạy lại.',
         errorType: 'CONCURRENT_RUN',
-        retryable: false
+        retryable: false,
+        serverTimeMs: Date.now(),
+        activeRun:
+          existingRec && existingRec.uid === user.uid ? toPublicRunSnapshot(existingRec) : null
       });
       return;
     }
@@ -1294,12 +1756,19 @@ export function createApiRouter(options?: {
     activeStepLocks.add(lockKey);
     const abortController = new AbortController();
     activeAbortControllers.set(lockKey, abortController);
-    const onClientClose = () => {
+    const runId = `run_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`;
+    activeRunIdByLockKey.set(lockKey, runId);
+
+    // Không tự động hủy Gemini khi trình duyệt reload/đứt kết nối HTTP: giữ phiên chạy tiếp trên server
+    // để người dùng sau khi tải lại trang thấy tiến trình đang chạy và nhận lại kết quả tự động.
+    // Chỉ lệnh chủ động POST /api/agent/cancel mới gọi abortController.abort().
+    let clientDisconnected = false;
+    const onResClose = () => {
       if (!res.writableEnded) {
-        abortController.abort();
+        clientDisconnected = true;
       }
     };
-    req.on('close', onClientClose);
+    res.on('close', onResClose);
 
     const startTime = Date.now();
     let totalPromptTokens = 0;
@@ -1315,9 +1784,64 @@ export function createApiRouter(options?: {
       economyMode: flags.enableEconomyMode
     });
     const configuredModel = resolveModelName(effectiveCfg.modelKey);
-    let targetModel = pickHealthyModel(configuredModel);
+    // Luôn gọi đúng model đã cấu hình trong env; không tự động chuyển sang model dự phòng
+    const targetModel = configuredModel;
     const targetTemperature = Math.max(0, Math.min(1, effectiveCfg.temperature));
     const targetSearch = mode === 'platform_profile_draft' ? true : effectiveCfg.search;
+
+    const runRecord: ServerAgentRunRecord = {
+      runId,
+      uid: user.uid,
+      lockKey,
+      channelId: safeChannelId,
+      agentId: agentId as AgentId,
+      itemId: safeItemId,
+      mode: String(mode || 'standard'),
+      status: 'running',
+      startedAt: startTime,
+      updatedAt: startTime,
+      completedAt: null,
+      modelUsed: targetModel
+    };
+    agentRunRegistry.set(runId, runRecord);
+    pruneAgentRunRegistry(startTime);
+
+    const finalizeRunRecord = (outcome: {
+      status: 'completed' | 'failed' | 'cancelled';
+      result?: AgentResultPayload | null;
+      error?: string | null;
+      errorType?: string | null;
+      retryable?: boolean;
+      durationMs?: number;
+    }) => {
+      if (outcome.status === 'cancelled' || abortController.signal.aborted) {
+        agentRunRegistry.delete(runId);
+        return;
+      }
+      const canRespondDirectly = !clientDisconnected && !res.headersSent && !res.destroyed;
+      if (canRespondDirectly) {
+        // Kết quả sẽ được trả trực tiếp qua HTTP response hiện tại -> không cần giữ bản sao khôi phục
+        agentRunRegistry.delete(runId);
+        return;
+      }
+      const nowDone = Date.now();
+      runRecord.status = outcome.status;
+      runRecord.updatedAt = nowDone;
+      runRecord.completedAt = nowDone;
+      runRecord.durationMs = outcome.durationMs;
+      if (outcome.status === 'completed') {
+        runRecord.result = outcome.result ?? null;
+        runRecord.error = null;
+        runRecord.errorType = null;
+      } else {
+        runRecord.result = null;
+        runRecord.error = outcome.error ?? 'Lỗi không xác định khi chạy Agent.';
+        runRecord.errorType = outcome.errorType ?? 'API_ERROR';
+        runRecord.retryable = Boolean(outcome.retryable ?? true);
+      }
+      agentRunRegistry.set(runId, runRecord);
+      pruneAgentRunRegistry(nowDone);
+    };
 
     let systemInstruction =
       mode === 'platform_profile_draft'
@@ -1362,24 +1886,6 @@ export function createApiRouter(options?: {
         const maxTransientRetries = flags.enableSelectiveRetryWithJitter
           ? OPTIMIZATION_CONSTANTS.MAX_TRANSIENT_RETRIES
           : 2;
-        const allCandidateModels = Array.from(
-          new Set([targetModel, configuredModel, ...getFallbackModels(configuredModel)])
-        );
-        const triedModels = new Set<string>();
-
-        const pickNextUntriedModel = (): string | null => {
-          for (const candidate of allCandidateModels) {
-            if (!triedModels.has(candidate) && !isModelDegraded(candidate)) {
-              return candidate;
-            }
-          }
-          for (const candidate of allCandidateModels) {
-            if (!triedModels.has(candidate)) {
-              return candidate;
-            }
-          }
-          return null;
-        };
 
         while (true) {
           if (abortController.signal.aborted) {
@@ -1405,31 +1911,40 @@ export function createApiRouter(options?: {
             searchActiveOnAnyAttempt = true;
           }
 
+          let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
           try {
-            const resGen = await Promise.race([
-              geminiGenerator({
-                model: targetModel,
-                contents: opts.promptContents,
-                systemInstruction,
-                temperature: targetTemperature,
-                search: useSearchThisAttempt,
-                maxOutputTokens: opts.maxOutputTokens,
-                agentId: agentId as AgentId,
-                mode,
-                attempt: currentAttemptNum,
-                thinkingTier: opts.thinkingTier,
-                forceDisableThinking,
-                signal: abortController.signal
-              }),
-              new Promise<never>((_, reject) => {
-                setTimeout(() => {
-                  const err = new Error(`Yêu cầu vượt quá thời gian chờ (${runtimeConfig.agentTimeoutMs}ms).`);
-                  (err as Error & { code?: string; status?: number }).code = 'TIMEOUT';
-                  (err as Error & { code?: string; status?: number }).status = 504;
-                  reject(err);
-                }, runtimeConfig.agentTimeoutMs);
-              })
-            ]);
+            let resGen: GeminiGenerateResult;
+            try {
+              resGen = await Promise.race([
+                geminiGenerator({
+                  model: targetModel,
+                  contents: opts.promptContents,
+                  systemInstruction,
+                  temperature: targetTemperature,
+                  search: useSearchThisAttempt,
+                  maxOutputTokens: opts.maxOutputTokens,
+                  agentId: agentId as AgentId,
+                  mode,
+                  attempt: currentAttemptNum,
+                  thinkingTier: opts.thinkingTier,
+                  forceDisableThinking,
+                  signal: abortController.signal
+                }),
+                new Promise<never>((_, reject) => {
+                  timeoutHandle = setTimeout(() => {
+                    const err = new Error(`Yêu cầu vượt quá thời gian chờ (${runtimeConfig.agentTimeoutMs}ms).`);
+                    (err as Error & { code?: string; status?: number }).code = 'TIMEOUT';
+                    (err as Error & { code?: string; status?: number }).status = 504;
+                    reject(err);
+                  }, runtimeConfig.agentTimeoutMs);
+                })
+              ]);
+            } finally {
+              if (timeoutHandle) {
+                clearTimeout(timeoutHandle);
+                timeoutHandle = null;
+              }
+            }
 
             totalPromptTokens +=
               resGen.promptTokens ??
@@ -1482,19 +1997,7 @@ export function createApiRouter(options?: {
               continue;
             }
 
-            // Nếu tên model không tồn tại trên endpoint (404 NOT_FOUND) -> chuyển ngay sang model dự phòng kế tiếp
-            const isModelNotFound404 =
-              status === 404 || /\b404\b|NOT_FOUND|is not found for API version/i.test(message);
-            if (isModelNotFound404) {
-              triedModels.add(targetModel);
-              markModelDegraded(targetModel);
-              const nextFallback = pickNextUntriedModel();
-              if (nextFallback && nextFallback !== targetModel) {
-                targetModel = nextFallback;
-                continue;
-              }
-            }
-
+            // Nếu tên model không tồn tại trên endpoint (404 NOT_FOUND) -> báo lỗi ngay, KHÔNG chuyển sang model dự phòng
             // Mục 6 & O6: KHÔNG thử lại với 400, 401, 403, 404, SAFETY_BLOCKED
             const isNonRetryable =
               code === 'SAFETY_BLOCKED' ||
@@ -1503,7 +2006,7 @@ export function createApiRouter(options?: {
               status === 401 ||
               status === 403 ||
               status === 404 ||
-              /\b(400|401|403|404)\b|INVALID_ARGUMENT|PERMISSION_DENIED|UNAUTHENTICATED|NOT_FOUND|safety|blocked/i.test(
+              /\b(400|401|403|404)\b|INVALID_ARGUMENT|PERMISSION_DENIED|UNAUTHENTICATED|NOT_FOUND|is not found for API version|safety|blocked/i.test(
                 message
               );
 
@@ -1521,10 +2024,14 @@ export function createApiRouter(options?: {
                 message
               );
 
-            const isTransient =
-              isOverloadOrServerErr ||
-              status === 429 ||
-              /429|RESOURCE_EXHAUSTED|quota/i.test(message);
+            const isQuotaErr = status === 429 || /429|RESOURCE_EXHAUSTED|quota/i.test(message);
+            const parsedQuota = isQuotaErr ? parseGeminiQuotaErrorDetails(err) : null;
+            // Nếu Google báo giới hạn cứng bằng 0 hoặc đã hết lượt trong ngày (RPD) -> dừng ngay, không retry vô ích
+            if (parsedQuota && (parsedQuota.isZeroLimit || parsedQuota.isDailyLimit)) {
+              throw err;
+            }
+
+            const isTransient = isOverloadOrServerErr || isQuotaErr;
 
             if (!isTransient) {
               throw err;
@@ -1532,30 +2039,19 @@ export function createApiRouter(options?: {
 
             recordCircuitBreakerOutcome(true);
 
-            const effectiveMaxRetries = isOverloadOrServerErr
-              ? Math.max(maxTransientRetries, allCandidateModels.length)
-              : maxTransientRetries;
-
-            if (transientRetryCount >= effectiveMaxRetries) {
+            if (transientRetryCount >= maxTransientRetries) {
               throw err;
             }
 
             transientRetryCount += 1;
-            // KHÔNG tắt Google Search khi chỉ gặp 503/429 tạm thời: chuyển sang model dự phòng và giữ nguyên Google Search để vẫn thu được nguồn thực tế
-            triedModels.add(targetModel);
-            markModelDegraded(targetModel);
-            const nextHealthy = pickNextUntriedModel() || pickHealthyModel(configuredModel);
-            if (nextHealthy) {
-              targetModel = nextHealthy;
-            }
-            if (isOverloadOrServerErr) {
-              forceDisableThinking = true;
-            }
+            // Thử lại trên ĐÚNG model đã cấu hình trong env (tuyệt đối không chuyển sang model dự phòng khác) và giữ nguyên Google Search
 
-            // Mục 6: Thời gian chờ có jitter và tôn trọng Retry-After (trần 20s)
+            // Mục 6: Thời gian chờ có jitter và tôn trọng Retry-After / RetryInfo từ Google (trần maxRetryDelayMs)
+            const effectiveRetryAfterMs =
+              retryAfterMs > 0 ? retryAfterMs : parsedQuota?.retryAfterMs || 0;
             const baseWait =
-              retryAfterMs > 0
-                ? retryAfterMs
+              effectiveRetryAfterMs > 0
+                ? effectiveRetryAfterMs
                 : isOverloadOrServerErr
                   ? 250 * transientRetryCount
                   : 400 * Math.pow(2, transientRetryCount - 1);
@@ -1654,15 +2150,25 @@ export function createApiRouter(options?: {
           finishReason: 'MAX_TOKENS',
           resultStatus: 'truncated'
         });
+        const truncatedMsg =
+          'Đầu ra bị cắt giữa chừng do đạt giới hạn độ dài (MAX_TOKENS), không phải lỗi cú pháp JSON thông thường. Hãy bấm Thử lại hoặc thu gọn yêu cầu.';
         recordErrorLog(agentId, 'OUTPUT_TRUNCATED', 'Đầu ra bị cắt do vượt MAX_TOKENS');
-        res.status(422).json({
-          error:
-            'Đầu ra bị cắt giữa chừng do đạt giới hạn độ dài (MAX_TOKENS), không phải lỗi cú pháp JSON thông thường. Hãy bấm Thử lại hoặc thu gọn yêu cầu.',
+        finalizeRunRecord({
+          status: 'failed',
+          error: truncatedMsg,
           errorType: 'OUTPUT_TRUNCATED',
-          resultStatus: 'truncated',
-          maxTokensRetried,
-          retryable: true
+          retryable: true,
+          durationMs
         });
+        if (!res.headersSent && !res.destroyed) {
+          res.status(422).json({
+            error: truncatedMsg,
+            errorType: 'OUTPUT_TRUNCATED',
+            resultStatus: 'truncated',
+            maxTokensRetried,
+            retryable: true
+          });
+        }
         return;
       }
 
@@ -1738,14 +2244,24 @@ export function createApiRouter(options?: {
           finishReason: lastFinishReason,
           resultStatus: 'json_error'
         });
+        const invalidJsonMsg = `Đầu ra JSON từ mô hình không hợp lệ sau khi đã tự động thử lại 1 lần: ${validation.error}`;
         recordErrorLog(agentId, 'INVALID_JSON', validation.error);
-        res.status(422).json({
-          error: `Đầu ra JSON từ mô hình không hợp lệ sau khi đã tự động thử lại 1 lần: ${validation.error}`,
+        finalizeRunRecord({
+          status: 'failed',
+          error: invalidJsonMsg,
           errorType: 'INVALID_JSON',
-          resultStatus: 'json_error',
-          jsonRetried: true,
-          retryable: true
+          retryable: true,
+          durationMs
         });
+        if (!res.headersSent && !res.destroyed) {
+          res.status(422).json({
+            error: invalidJsonMsg,
+            errorType: 'INVALID_JSON',
+            resultStatus: 'json_error',
+            jsonRetried: true,
+            retryable: true
+          });
+        }
         return;
       }
 
@@ -1798,33 +2314,42 @@ export function createApiRouter(options?: {
         runtimeConfig.dailyTokenLimit > 0 &&
         updatedUserTokens >= runtimeConfig.dailyTokenLimit * 0.8;
 
-      res.json({
-        ok: true,
-        agentId,
-        mode,
-        modelUsed: targetModel,
-        thinkingParamUsed: lastThinkingParamUsed,
-        jsonRetried,
-        locallyRepaired,
-        maxTokensRetried,
-        durationMs,
-        usage: {
-          promptTokens: usageRec.promptTokens,
-          outputTokens: usageRec.outputTokens,
-          thoughtsTokens: usageRec.thoughtsTokens,
-          cachedTokens: usageRec.cachedTokens,
-          searchQueryCount: usageRec.searchQueryCount,
-          attempts: usageRec.attempts,
-          finishReason: usageRec.finishReason,
-          resultStatus: usageRec.resultStatus
-        },
-        userDailyRuns: userDailyCounts.get(userDayKey) || 0,
-        dailyRunLimit: runtimeConfig.dailyRunLimit,
-        userDailyTokens: updatedUserTokens,
-        dailyTokenLimit: runtimeConfig.dailyTokenLimit,
-        dailyTokenWarning80Pct: tokenWarning80Pct,
-        result: validation.data
+      finalizeRunRecord({
+        status: 'completed',
+        result: validation.data,
+        durationMs
       });
+
+      if (!res.headersSent && !res.destroyed) {
+        res.json({
+          ok: true,
+          runId,
+          agentId,
+          mode,
+          modelUsed: targetModel,
+          thinkingParamUsed: lastThinkingParamUsed,
+          jsonRetried,
+          locallyRepaired,
+          maxTokensRetried,
+          durationMs,
+          usage: {
+            promptTokens: usageRec.promptTokens,
+            outputTokens: usageRec.outputTokens,
+            thoughtsTokens: usageRec.thoughtsTokens,
+            cachedTokens: usageRec.cachedTokens,
+            searchQueryCount: usageRec.searchQueryCount,
+            attempts: usageRec.attempts,
+            finishReason: usageRec.finishReason,
+            resultStatus: usageRec.resultStatus
+          },
+          userDailyRuns: userDailyCounts.get(userDayKey) || 0,
+          dailyRunLimit: runtimeConfig.dailyRunLimit,
+          userDailyTokens: updatedUserTokens,
+          dailyTokenLimit: runtimeConfig.dailyTokenLimit,
+          dailyTokenWarning80Pct: tokenWarning80Pct,
+          result: validation.data
+        });
+      }
     } catch (err) {
       const durationMs = Date.now() - startTime;
       const rawMsg = err instanceof Error ? err.message : String(err);
@@ -1847,7 +2372,8 @@ export function createApiRouter(options?: {
           finishReason: 'ABORTED',
           resultStatus: 'api_error'
         });
-        if (!res.headersSent) {
+        finalizeRunRecord({ status: 'cancelled', durationMs });
+        if (!res.headersSent && !res.destroyed) {
           res.status(499).json({
             error: 'Đã hủy lệnh chạy theo yêu cầu của người dùng (lượt chạy vẫn được tính vào giới hạn ngày).',
             errorType: 'CANCELLED',
@@ -1857,11 +2383,13 @@ export function createApiRouter(options?: {
         return;
       }
 
-      let vietnameseError = `Lỗi khi gọi Gemini API: ${rawMsg}`;
+      let vietnameseError = `Lỗi khi gọi model "${targetModel}": ${rawMsg}`;
       let errorType = 'API_ERROR';
       let resultStatus: UsageCallResultStatus = 'api_error';
       let httpStatus = 502;
       let retryable = true;
+
+      let quotaDetails: ReturnType<typeof parseGeminiQuotaErrorDetails> | undefined;
 
       if (code === 'SAFETY_BLOCKED' || /safety|blocked/i.test(rawMsg)) {
         vietnameseError =
@@ -1871,24 +2399,37 @@ export function createApiRouter(options?: {
         httpStatus = 422;
         retryable = false;
       } else if (code === 'TIMEOUT' || /timeout|thời gian chờ/i.test(rawMsg)) {
-        vietnameseError =
-          'Kết nối tới Gemini API bị quá thời gian chờ (Timeout) sau khi đã tự thử lại. Vui lòng bấm Thử lại.';
+        vietnameseError = `Kết nối tới model "${targetModel}" bị quá thời gian chờ (Timeout) sau khi đã tự thử lại. Vui lòng bấm Thử lại.`;
         errorType = 'TIMEOUT';
       } else if (/503|UNAVAILABLE|high demand/i.test(rawMsg)) {
-        vietnameseError =
-          'Máy chủ mô hình Gemini hiện đang quá tải tạm thời (503 High Demand) sau khi đã tự động thử chuyển sang các model dự phòng. Vui lòng đợi ít giây rồi bấm Thử lại.';
+        vietnameseError = `Model "${targetModel}" cấu hình trong env hiện đang quá tải tạm thời (503 High Demand). Hệ thống không tự chuyển sang model khác — vui lòng đợi ít giây rồi bấm Thử lại hoặc đổi cấu hình MODEL_PRO/MODEL_FLASH trong env.`;
         errorType = 'MODEL_OVERLOADED';
+        httpStatus = 503;
       } else if (status === 429 || /429|RESOURCE_EXHAUSTED|quota/i.test(rawMsg)) {
-        vietnameseError =
-          'Hết hạn mức gọi Gemini API (Quota 429) sau khi đã tự thử lại. Vui lòng đợi ít phút hoặc kiểm tra khóa API.';
+        const formattedQuota = formatGeminiQuotaErrorMessage(targetModel, err);
+        vietnameseError = formattedQuota.message;
+        quotaDetails = formattedQuota.details;
         errorType = 'QUOTA_EXCEEDED';
+        httpStatus = 429;
       } else if (code === 'MISSING_API_KEY' || /API_KEY/i.test(rawMsg)) {
         vietnameseError = 'Chưa cấu hình khóa GEMINI_API_KEY hợp lệ trong mục Secrets trên server.';
         errorType = 'MISSING_API_KEY';
         httpStatus = 401;
         retryable = false;
-      } else if (status === 400 || status === 401 || status === 403 || status === 404) {
-        httpStatus = status;
+      } else if (status === 404 || /\b404\b|NOT_FOUND|is not found for API version/i.test(rawMsg)) {
+        vietnameseError = `Model "${targetModel}" cấu hình trong env không tồn tại hoặc không khả dụng trên Gemini API (404 NOT_FOUND). Hệ thống không tự động chuyển sang model dự phòng — vui lòng kiểm tra lại MODEL_PRO / MODEL_FLASH trong .env. Chi tiết: ${rawMsg}`;
+        errorType = 'MODEL_NOT_FOUND';
+        httpStatus = 404;
+        retryable = false;
+      } else if (status === 403 || /\b403\b|PERMISSION_DENIED/i.test(rawMsg)) {
+        vietnameseError = `Khóa API hiện tại không có quyền sử dụng model "${targetModel}" (403 PERMISSION_DENIED). Hệ thống không tự động chuyển sang model dự phòng — vui lòng kiểm tra lại khóa API hoặc cấu hình model trong .env. Chi tiết: ${rawMsg}`;
+        errorType = 'MODEL_PERMISSION_DENIED';
+        httpStatus = 403;
+        retryable = false;
+      } else if (status === 400 || status === 401 || /\b(400|401)\b|INVALID_ARGUMENT|UNAUTHENTICATED/i.test(rawMsg)) {
+        httpStatus = status === 401 || /\b401\b|UNAUTHENTICATED/i.test(rawMsg) ? 401 : 400;
+        errorType = httpStatus === 401 ? 'UNAUTHENTICATED' : 'INVALID_ARGUMENT';
+        vietnameseError = `Model "${targetModel}" từ chối yêu cầu (HTTP ${httpStatus}): ${rawMsg}`;
         retryable = false;
       }
 
@@ -1909,22 +2450,34 @@ export function createApiRouter(options?: {
       });
 
       recordErrorLog(agentId, errorType, vietnameseError);
-      if (!res.headersSent) {
+      finalizeRunRecord({
+        status: 'failed',
+        error: vietnameseError,
+        errorType,
+        retryable,
+        durationMs
+      });
+      if (!res.headersSent && !res.destroyed) {
         res.status(httpStatus).json({
           error: vietnameseError,
           errorType,
+          modelUsed: targetModel,
           resultStatus,
           attempts: Math.max(1, totalApiAttempts),
-          retryable
+          retryable,
+          ...(quotaDetails ? { quotaDetails } : {})
         });
       }
     } finally {
-      req.off('close', onClientClose);
+      res.off('close', onResClose);
       if (releaseSlot) {
         releaseSlot();
       }
-      activeAbortControllers.delete(lockKey);
-      activeStepLocks.delete(lockKey);
+      if (activeRunIdByLockKey.get(lockKey) === runId) {
+        activeRunIdByLockKey.delete(lockKey);
+        activeAbortControllers.delete(lockKey);
+        activeStepLocks.delete(lockKey);
+      }
     }
   });
 

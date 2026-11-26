@@ -1,4 +1,8 @@
 import { DEFAULT_AGENTS_CONFIG } from '../config/agents.config';
+import {
+  buildContentGenreBlueprintForAgent,
+  normalizeContentGenreId
+} from '../config/contentGenres.config';
 import { CONTEXT_PROJECTION_CONFIG } from '../config/context.config';
 import {
   OptimizationFlags,
@@ -26,6 +30,7 @@ import {
   BackupPreview,
   CalendarItem,
   Channel,
+  ChannelCharacter,
   ChannelProfile,
   DailyRunHistoryItem,
   DriveMediaAsset,
@@ -93,6 +98,8 @@ export function createDefaultChannelProfile(): ChannelProfile {
     audience: '',
     tone: 'Chuyên nghiệp, gần gũi, thực tế',
     contentLanguage: 'Tiếng Việt',
+    contentGenre: 'auto_from_profile',
+    contentGenreNotes: '',
     goals90d: '',
     monetization: '',
     resources: {
@@ -450,6 +457,8 @@ function projectUpstreamOutputForConsumer(
     return (
       (stripEmptyValues({
         key_message: core.key_message,
+        content_genre: core.content_genre,
+        script_mode: core.script_mode,
         script: platform.script,
         hooks: platform.hooks
       }) as Record<string, unknown>) || {}
@@ -468,7 +477,10 @@ function projectUpstreamOutputForConsumer(
   if (consumerAgentId === 'production' && depId === 'script') {
     return (
       (stripEmptyValues({
+        content_genre: core.content_genre,
+        script_mode: core.script_mode,
         script: platform.script,
+        dialogue_lines: platform.dialogue_lines,
         on_screen_captions: platform.on_screen_captions
       }) as Record<string, unknown>) || {}
     );
@@ -504,7 +516,10 @@ function projectUpstreamOutputForConsumer(
       return (
         (stripEmptyValues({
           key_message: core.key_message,
+          content_genre: core.content_genre,
+          script_mode: core.script_mode,
           story_beats: core.story_beats,
+          dialogue_lines: platform.dialogue_lines,
           on_screen_captions: platform.on_screen_captions,
           format_id: platform.format_id
         }) as Record<string, unknown>) || {}
@@ -529,7 +544,10 @@ function projectUpstreamOutputForConsumer(
       return (
         (stripEmptyValues({
           key_message: core.key_message,
+          content_genre: core.content_genre,
+          script_mode: core.script_mode,
           script: platform.script,
+          dialogue_lines: platform.dialogue_lines,
           voiceover_clean: platform.voiceover_clean,
           on_screen_captions: platform.on_screen_captions
         }) as Record<string, unknown>) || {}
@@ -548,6 +566,8 @@ function projectUpstreamOutputForConsumer(
       return (
         (stripEmptyValues({
           visual_style_guide: core.visual_style_guide,
+          character_consistency_notes: core.character_consistency_notes,
+          cast_sheet: core.cast_sheet,
           scene_images: platform.scene_images
         }) as Record<string, unknown>) || {}
       );
@@ -559,7 +579,10 @@ function projectUpstreamOutputForConsumer(
       return (
         (stripEmptyValues({
           key_message: core.key_message,
+          content_genre: core.content_genre,
+          script_mode: core.script_mode,
           script: platform.script,
+          dialogue_lines: platform.dialogue_lines,
           on_screen_captions: platform.on_screen_captions
         }) as Record<string, unknown>) || {}
       );
@@ -601,6 +624,8 @@ function projectUpstreamOutputForConsumer(
       return (
         (stripEmptyValues({
           key_message: core.key_message,
+          content_genre: core.content_genre,
+          script_mode: core.script_mode,
           hooks: platform.hooks,
           script: platform.script
         }) as Record<string, unknown>) || {}
@@ -658,6 +683,7 @@ export interface BuildAgentContextParams {
   calendarItem?: CalendarItem;
   winningItems?: WinningItem[];
   metricEntries?: MetricEntry[];
+  channelCharacters?: ChannelCharacter[];
   notes?: string;
   taskInput?: Record<string, unknown>;
   maxInputChars?: number;
@@ -667,7 +693,7 @@ export interface BuildAgentContextParams {
 /**
  * Đóng gói ngữ cảnh gửi cho Agent (Mục 2 & Mục 3):
  * - Mục 2: Chiếu (project) chỉ các trường cần thiết theo context.config, bỏ trường rỗng/null, bỏ assumptions/verify_next/sources/version của kết quả upstream, giới hạn winning_library tối đa 3 mục, chuyển các trường phụ thuộc mục lịch vào <task>.
- * - Mục 3: Thứ tự cố định ổn định từng byte: <security_notice> -> <platform_profile> -> <channel_profile> -> <approved_context> -> <task>.
+ * - Mục 3: Thứ tự cố định ổn định từng byte: <security_notice> -> <platform_profile> -> <channel_profile> -> <channel_characters> (nếu có) -> <approved_context> -> <task>.
  * - Nếu vượt MAX_INPUT_CHARS: không cắt ngầm, trả về exceedsLimit = true kèm exceedsLimitReason chỉ rõ phần nào quá dài và gợi ý rút gọn.
  */
 export function buildAgentContextXml(params: BuildAgentContextParams): {
@@ -689,6 +715,7 @@ export function buildAgentContextXml(params: BuildAgentContextParams): {
     calendarItem,
     winningItems = [],
     metricEntries = [],
+    channelCharacters = [],
     notes = '',
     taskInput = {},
     maxInputChars = OPTIMIZATION_CONSTANTS.MAX_INPUT_CHARS,
@@ -943,7 +970,8 @@ export function buildAgentContextXml(params: BuildAgentContextParams): {
         id: calendarItem.id,
         day: calendarItem.day,
         topic: calendarItem.topic,
-        goal: calendarItem.goal
+        goal: calendarItem.goal,
+        ...(calendarItem.contentGenre ? { contentGenre: calendarItem.contentGenre } : {})
       };
       taskPayload.pillar = matchedPillar
         ? { name: matchedPillar.name, description: matchedPillar.description }
@@ -969,7 +997,8 @@ export function buildAgentContextXml(params: BuildAgentContextParams): {
         day: calendarItem.day,
         topic: calendarItem.topic,
         goal: calendarItem.goal,
-        pillar: calendarItem.pillar
+        pillar: calendarItem.pillar,
+        ...(calendarItem.contentGenre ? { contentGenre: calendarItem.contentGenre } : {})
       };
       if (matchedFormat) {
         taskPayload.format = {
@@ -1074,12 +1103,52 @@ export function buildAgentContextXml(params: BuildAgentContextParams): {
   const approvedContextStr = serializeBlock(approvedContextMap);
   const taskStr = serializeBlock(taskPayload);
 
+  const shouldIncludeChannelCharacters =
+    channelCharacters.length > 0 &&
+    (agentId === 'script' ||
+      agentId === 'production' ||
+      agentId === 'image_gen' ||
+      agentId === 'video_gen');
+
+  const channelCharactersStr = shouldIncludeChannelCharacters
+    ? serializeBlock(
+        channelCharacters.map((ch) =>
+          stripEmptyValues({
+            code: ch.code,
+            name: ch.name,
+            role_vi: ch.roleVi,
+            visual_dna_vi: ch.visualDnaVi,
+            visual_dna_en: ch.visualDnaEn,
+            default_outfit_en: ch.defaultOutfitEn,
+            signature_props_en: ch.signaturePropsEn,
+            negative_traits_en: ch.negativeTraitsEn,
+            has_locked_reference_sheet: Boolean(
+              ch.isLocked && (ch.referenceSheetLocalKey || ch.referenceSheetDriveFileId)
+            )
+          })
+        )
+      )
+    : '';
+
+  const genreBlueprintObj = buildContentGenreBlueprintForAgent({
+    agentId,
+    channel,
+    calendarItem
+  });
+  const genreBlueprintStr = genreBlueprintObj ? serializeBlock(genreBlueprintObj) : '';
+
   const sectionLengths: Record<string, number> = {
     platform_profile: platformStr.length,
     channel_profile: channelStr.length,
     approved_context: approvedContextStr.length,
     task: taskStr.length
   };
+  if (genreBlueprintStr) {
+    sectionLengths.content_genre_blueprint = genreBlueprintStr.length;
+  }
+  if (channelCharactersStr) {
+    sectionLengths.channel_characters = channelCharactersStr.length;
+  }
   if (targetPlatformStr) {
     sectionLengths.target_platform_profile = targetPlatformStr.length;
   }
@@ -1091,7 +1160,7 @@ export function buildAgentContextXml(params: BuildAgentContextParams): {
   ];
 
   // Mục 3: Thứ tự cố định để tận dụng Implicit Cache:
-  // <platform_profile> -> <channel_profile> -> <approved_context> -> <task>
+  // <platform_profile> -> <channel_profile> -> <content_genre_blueprint> (nếu có) -> <channel_characters> (nếu có) -> <approved_context> -> <task>
   if (usePrefixOrdering) {
     prefixSections.push(
       `<platform_profile>`,
@@ -1101,6 +1170,20 @@ export function buildAgentContextXml(params: BuildAgentContextParams): {
       channelStr || '{}',
       `</channel_profile>`
     );
+    if (genreBlueprintStr) {
+      prefixSections.push(
+        `<content_genre_blueprint>`,
+        genreBlueprintStr,
+        `</content_genre_blueprint>`
+      );
+    }
+    if (channelCharactersStr) {
+      prefixSections.push(
+        `<channel_characters>`,
+        channelCharactersStr,
+        `</channel_characters>`
+      );
+    }
     if (targetPlatformStr) {
       prefixSections.push(
         `<target_platform_profile>`,
@@ -1118,6 +1201,20 @@ export function buildAgentContextXml(params: BuildAgentContextParams): {
       platformStr,
       `</platform_profile>`
     );
+    if (genreBlueprintStr) {
+      prefixSections.push(
+        `<content_genre_blueprint>`,
+        genreBlueprintStr,
+        `</content_genre_blueprint>`
+      );
+    }
+    if (channelCharactersStr) {
+      prefixSections.push(
+        `<channel_characters>`,
+        channelCharactersStr,
+        `</channel_characters>`
+      );
+    }
     if (targetPlatformStr) {
       prefixSections.push(
         `<target_platform_profile>`,
@@ -1247,8 +1344,14 @@ export function extractCalendarItemsFromPlannerOutput(params: {
     ? (plannerOutput.result.platform.calendar as Array<Record<string, unknown>>)
     : [];
 
-  const exactIdeaMap = new Map<string, { id: string; idea: string; pillar: string; goal: string }>();
-  const numericIdeaMap = new Map<number, { id: string; idea: string; pillar: string; goal: string }>();
+  const exactIdeaMap = new Map<
+    string,
+    { id: string; idea: string; pillar: string; goal: string; content_genre?: unknown }
+  >();
+  const numericIdeaMap = new Map<
+    number,
+    { id: string; idea: string; pillar: string; goal: string; content_genre?: unknown }
+  >();
 
   rawIdeas.forEach((row, idx) => {
     const rawId = String(row.id || `idea_${idx + 1}`).trim();
@@ -1256,7 +1359,8 @@ export function extractCalendarItemsFromPlannerOutput(params: {
       id: rawId,
       idea: String(row.idea || row.title || row.topic || `Ý tưởng ngày ${idx + 1}`).trim(),
       pillar: String(row.pillar || 'Trụ cột cốt lõi').trim(),
-      goal: normalizeCalendarGoal(row.goal)
+      goal: normalizeCalendarGoal(row.goal),
+      content_genre: row.content_genre ?? row.contentGenre
     };
     exactIdeaMap.set(rawId, parsedIdea);
     exactIdeaMap.set(rawId.toLowerCase(), parsedIdea);
@@ -1334,6 +1438,9 @@ export function extractCalendarItemsFromPlannerOutput(params: {
       )
         .trim()
         .slice(0, 490);
+      const suggestedGenre = normalizeContentGenreId(
+        entry.content_genre || (matchedIdea as Record<string, unknown>).content_genre
+      );
       extracted.push({
         id: `item_${channelId}_d${dayNum}`,
         ownerId,
@@ -1343,6 +1450,9 @@ export function extractCalendarItemsFromPlannerOutput(params: {
         formatId: formatId || 'standard',
         goal: goal || 'tiếp cận',
         pillar: pillar || 'Trụ cột cốt lõi',
+        ...(suggestedGenre && suggestedGenre !== 'auto_from_profile'
+          ? { contentGenre: suggestedGenre }
+          : {}),
         origin: 'planner',
         status: 'idea',
         ...(plannerOutput.platformIdAtCreation
@@ -1367,6 +1477,7 @@ export function extractCalendarItemsFromPlannerOutput(params: {
       const rawTopic = String(
         row.idea || row.title || row.topic || `Nội dung ngày ${dayNum}`
       ).trim();
+      const suggestedGenre = normalizeContentGenreId(row.content_genre);
       extracted.push({
         id: `item_${channelId}_d${dayNum}`,
         ownerId,
@@ -1376,6 +1487,9 @@ export function extractCalendarItemsFromPlannerOutput(params: {
         formatId: resolveFormatId(row.format_id),
         goal: normalizeCalendarGoal(row.goal),
         pillar: String(row.pillar || 'Trụ cột cốt lõi').trim().slice(0, 490),
+        ...(suggestedGenre && suggestedGenre !== 'auto_from_profile'
+          ? { contentGenre: suggestedGenre }
+          : {}),
         origin: 'planner',
         status: 'idea',
         ...(plannerOutput.platformIdAtCreation
@@ -1423,7 +1537,7 @@ export function resolveCalendarItemOriginMeta(
       label: 'Từ Adapter',
       shortLabel: 'Adapter',
       description: 'Mục lịch được khởi tạo từ kế hoạch chuyển đổi đa nền tảng (9. Adapter Agent).',
-      badgeClass: 'bg-purple-50 text-purple-800 border-purple-200'
+      badgeClass: 'bg-purple-50 dark:bg-purple-500/15 text-purple-800 dark:text-purple-300 border-purple-200 dark:border-purple-500/35'
     };
   }
 
@@ -1439,7 +1553,7 @@ export function resolveCalendarItemOriginMeta(
       label: 'Tạo thủ công',
       shortLabel: 'Thủ công',
       description: 'Mục lịch do người dùng tự thêm thủ công.',
-      badgeClass: 'bg-amber-50 text-amber-800 border-amber-200'
+      badgeClass: 'bg-amber-50 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-500/35'
     };
   }
 
@@ -1448,7 +1562,7 @@ export function resolveCalendarItemOriginMeta(
     label: 'Đồng bộ từ Planner',
     shortLabel: 'Từ Planner',
     description: 'Mục lịch được đồng bộ từ Kế hoạch 30 ngày (3. Planner Agent).',
-    badgeClass: 'bg-blue-50 text-blue-800 border-blue-200'
+    badgeClass: 'bg-blue-50 dark:bg-blue-500/15 text-blue-800 dark:text-blue-300 border-blue-200 dark:border-blue-500/35'
   };
 }
 
@@ -1743,26 +1857,61 @@ export function deduplicateChannelCalendarItems(items: CalendarItem[]): {
 }
 
 /**
+ * Chọn bản Planner được phép dùng cho đối soát/đồng bộ thụ động lúc đọc hoặc hiển thị.
+ * - Luôn ưu tiên bản Planner đã được duyệt (`status === 'approved'`).
+ * - Chỉ fallback sang bản Planner mới nhất chưa duyệt khi kênh chưa có bất kỳ mục lịch nào
+ *   (tránh việc bản Planner v2 đang `awaiting_approval` tự động ghi đè ngầm dữ liệu hoặc đóng dấu
+ *   `basedOn.planner` lên các mục lịch cũ của v1 trước khi người dùng bấm Duyệt/Đồng bộ).
+ */
+export function selectAutoBackfillPlannerOutput<
+  T extends Pick<AgentOutput, 'status' | 'version'> & { result?: AgentOutput['result'] }
+>(
+  plannerOutputs: T[],
+  existingChannelItemsCount: number
+): T | undefined {
+  if (!Array.isArray(plannerOutputs) || plannerOutputs.length === 0) {
+    return undefined;
+  }
+  const sorted = [...plannerOutputs]
+    .filter((o) => Boolean(o && o.result))
+    .sort((a, b) => (b.version || 0) - (a.version || 0));
+  if (sorted.length === 0) return undefined;
+
+  const approved = sorted.find((o) => o.status === 'approved');
+  if (approved) return approved;
+
+  return existingChannelItemsCount === 0 ? sorted[0] : undefined;
+}
+
+/**
  * Đối chiếu & đồng bộ danh sách CalendarItem của một kênh với kết quả Planner Agent hiện hành:
- * - Đảm bảo cả 30 ngày trong Lịch nội dung luôn khớp 100% về `topic`, `formatId`, `goal`, `pillar` với Planner Agent,
- *   kể cả khi kênh đã có sẵn 30 mục lịch cũ từ phiên bản Planner trước.
- * - Bảo toàn trạng thái sản xuất (`in_progress`, `ready`, `published`) và `publishedUrl`/`publishedAt` của người dùng.
+ * - Đảm bảo các mục lịch từ Planner luôn khớp 100% về `day`, `topic`, `formatId`, `goal`, `pillar` với Planner Agent.
+ * - Khi đối soát ngầm lúc đọc (`resetStatusOnContentChange = false`), bảo toàn trạng thái sản xuất (`in_progress`, `ready`, `published`),
+ *   ngày đã kéo-thả và `publishedUrl`/`publishedAt`, đồng thời KHÔNG tự ý đóng dấu `basedOn.planner` của phiên bản mới hơn
+ *   để lần bấm Đồng bộ chủ động sau đó vẫn đặt lại trạng thái chính xác.
+ * - Khi người dùng chủ động duyệt hoặc đồng bộ một bản Kế hoạch mới (`resetStatusOnContentChange = true`),
+ *   mọi mục lịch Planner thuộc các ngày của kế hoạch cũ không còn nằm trong kế hoạch mới đều được loại bỏ khỏi lịch
+ *   và đưa vào `duplicateIdsToDelete` (bất kể trạng thái cũ), các mục thay đổi nội dung hoặc thuộc phiên bản Planner khác
+ *   đều được đặt lại về đúng ngày mới, trạng thái `idea` và xóa `publishedAt`/`publishedUrl` cũ; chỉ bảo toàn mục thủ công/Adapter.
  * - Chỉ đưa vào `itemsToPersist` những mục thực sự thay đổi hoặc mới hoàn toàn để tránh ghi thừa lên Firestore.
  */
 export function reconcileCalendarItemsWithPlannerOutput(params: {
   existingItems: CalendarItem[];
-  plannerOutput?: Pick<
+  plannerOutput?: (Pick<
     AgentOutput,
     'result' | 'createdAt' | 'approvedAt' | 'platformIdAtCreation'
-  > | null;
+  > & { version?: number }) | null;
   ownerId: string;
   channelId: string;
   defaultFormatId?: string;
   availableFormatIds?: string[];
+  resetStatusOnContentChange?: boolean;
+  forceResetItemIds?: Iterable<string>;
 }): {
   items: CalendarItem[];
   itemsToPersist: CalendarItem[];
   duplicateIdsToDelete: string[];
+  resetItemIds: string[];
   changed: boolean;
 } {
   const {
@@ -1771,9 +1920,12 @@ export function reconcileCalendarItemsWithPlannerOutput(params: {
     ownerId,
     channelId,
     defaultFormatId = 'standard',
-    availableFormatIds
+    availableFormatIds,
+    resetStatusOnContentChange = false,
+    forceResetItemIds
   } = params;
 
+  const forceResetIdSet = new Set<string>(forceResetItemIds || []);
   const channelExisting = (existingItems || []).filter((i) => i.channelId === channelId);
   const { items: dedupedExisting, duplicateIdsToDelete: initialDups } =
     deduplicateChannelCalendarItems(channelExisting);
@@ -1783,6 +1935,7 @@ export function reconcileCalendarItemsWithPlannerOutput(params: {
       items: dedupedExisting,
       itemsToPersist: [],
       duplicateIdsToDelete: initialDups,
+      resetItemIds: [],
       changed: initialDups.length > 0
     };
   }
@@ -1800,14 +1953,27 @@ export function reconcileCalendarItemsWithPlannerOutput(params: {
       items: dedupedExisting,
       itemsToPersist: [],
       duplicateIdsToDelete: initialDups,
+      resetItemIds: [],
       changed: initialDups.length > 0
     };
   }
 
+  const plannerVersion =
+    typeof plannerOutput.version === 'number' && plannerOutput.version >= 1
+      ? plannerOutput.version
+      : undefined;
+  const normalizeComparable = (val?: string | null) =>
+    String(val || '')
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, ' ');
+
   const duplicateIdsSet = new Set<string>(initialDups);
   const itemsToPersist: CalendarItem[] = [];
   const reconciledItems: CalendarItem[] = [];
+  const resetItemIdsSet = new Set<string>();
   const matchedExistingIds = new Set<string>();
+  const generatedIdsSet = new Set<string>(generatedItems.map((g) => g.id));
   const nowIso = new Date().toISOString();
 
   // Nhóm các mục hiện có theo day (ưu tiên mục có tiến độ sản xuất cao nhất hoặc ID chuẩn)
@@ -1822,26 +1988,57 @@ export function reconcileCalendarItemsWithPlannerOutput(params: {
 
   for (const gen of generatedItems) {
     const dayCandidates = existingByDay.get(gen.day) || [];
-    const byExactId = existingById.get(gen.id);
+    const byExactIdRaw = existingById.get(gen.id);
+    const byExactId =
+      byExactIdRaw && !matchedExistingIds.has(byExactIdRaw.id) ? byExactIdRaw : undefined;
     const sameDayPlannerCandidate = dayCandidates.find(
-      (c) => isPlannerGeneratedItemId(c) && !existingById.has(c.id)
+      (c) =>
+        isPlannerGeneratedItemId(c) &&
+        c.day === gen.day &&
+        !matchedExistingIds.has(c.id) &&
+        !generatedIdsSet.has(c.id)
     );
-    const primaryExisting =
-      byExactId ||
-      sameDayPlannerCandidate ||
-      dayCandidates.find((c) => isPlannerGeneratedItemId(c) && c.day === gen.day);
+    const primaryExisting = byExactId || sameDayPlannerCandidate;
 
     if (primaryExisting) {
       matchedExistingIds.add(primaryExisting.id);
       const isMovedToDifferentDay =
         byExactId !== undefined && byExactId.id === primaryExisting.id && byExactId.day !== gen.day;
 
-      if (!isMovedToDifferentDay) {
+      const hasSubstantivePlanChange =
+        normalizeComparable(primaryExisting.topic) !== normalizeComparable(gen.topic) ||
+        primaryExisting.formatId !== gen.formatId ||
+        normalizeComparable(primaryExisting.goal) !== normalizeComparable(gen.goal) ||
+        normalizeComparable(primaryExisting.pillar) !== normalizeComparable(gen.pillar);
+      const existingPlannerVersion =
+        typeof primaryExisting.basedOn?.planner === 'number'
+          ? primaryExisting.basedOn.planner
+          : undefined;
+      const isFromDifferentPlannerVersion =
+        plannerVersion !== undefined && existingPlannerVersion !== plannerVersion;
+      const isForcedReset =
+        forceResetIdSet.has(primaryExisting.id) || forceResetIdSet.has(gen.id);
+      const shouldResetStatus = Boolean(
+        resetStatusOnContentChange &&
+          (hasSubstantivePlanChange || isFromDifferentPlannerVersion || isForcedReset)
+      );
+      if (shouldResetStatus) {
+        resetItemIdsSet.add(primaryExisting.id);
+        resetItemIdsSet.add(gen.id);
+      }
+
+      // Khi chủ động đồng bộ kế hoạch mới (shouldResetStatus = true), đưa mục về đúng ngày của bản kế hoạch mới
+      // thay vì giữ ngày kéo-thả cũ gây chồng chéo giữa ngày plan cũ và ngày plan mới.
+      const preserveMovedDay = isMovedToDifferentDay && !shouldResetStatus;
+
+      if (!preserveMovedDay) {
         for (const extra of dayCandidates) {
           if (
             extra.id !== primaryExisting.id &&
+            !matchedExistingIds.has(extra.id) &&
             isPlannerGeneratedItemId(extra) &&
-            extra.id.startsWith(`item_${channelId}_d${gen.day}`)
+            (extra.id.startsWith(`item_${channelId}_d${gen.day}`) ||
+              (resetStatusOnContentChange && !generatedIdsSet.has(extra.id)))
           ) {
             matchedExistingIds.add(extra.id);
             duplicateIdsSet.add(extra.id);
@@ -1849,13 +2046,39 @@ export function reconcileCalendarItemsWithPlannerOutput(params: {
         }
       }
 
-      // Nếu mục đã được người dùng kéo-thả sang ngày khác (isMovedToDifferentDay), giữ nguyên day mới và id hiện tại.
-      // Nếu mục đang ở trạng thái 'idea' trên đúng ngày gốc, chuẩn hóa sang ID xác định item_${channelId}_d${day}.
-      const effectiveDay = isMovedToDifferentDay ? primaryExisting.day : gen.day;
+      const effectiveDay = preserveMovedDay ? primaryExisting.day : gen.day;
       const targetId =
-        isMovedToDifferentDay || primaryExisting.status !== 'idea'
+        preserveMovedDay || (!shouldResetStatus && primaryExisting.status !== 'idea')
           ? primaryExisting.id
           : gen.id;
+      const nextStatus: CalendarItem['status'] = shouldResetStatus ? 'idea' : primaryExisting.status;
+      const nextPublishedAt = shouldResetStatus ? null : primaryExisting.publishedAt;
+      const nextPublishedUrl = shouldResetStatus ? null : primaryExisting.publishedUrl;
+
+      // Chỉ đóng dấu basedOn.planner của phiên bản mới khi chủ động đồng bộ hoặc khi nội dung/phiên bản vốn đã khớp;
+      // tránh đối soát ngầm làm kẹt trạng thái cũ trước khi người dùng bấm Đồng bộ.
+      const shouldStampPlannerVersion =
+        plannerVersion !== undefined &&
+        (resetStatusOnContentChange ||
+          existingPlannerVersion === plannerVersion ||
+          (existingPlannerVersion === undefined && !hasSubstantivePlanChange));
+      const nextBasedOn = shouldStampPlannerVersion
+        ? { ...(primaryExisting.basedOn || {}), planner: plannerVersion }
+        : primaryExisting.basedOn;
+
+      const nextContentGenre = shouldResetStatus
+        ? gen.contentGenre
+        : primaryExisting.contentGenre ?? gen.contentGenre;
+
+      const statusOrMetaDiffers =
+        primaryExisting.status !== nextStatus ||
+        (primaryExisting.publishedAt ?? null) !== (nextPublishedAt ?? null) ||
+        (primaryExisting.publishedUrl ?? null) !== (nextPublishedUrl ?? null) ||
+        (primaryExisting.contentGenre ?? undefined) !== (nextContentGenre ?? undefined) ||
+        (shouldStampPlannerVersion &&
+          plannerVersion !== undefined &&
+          existingPlannerVersion !== plannerVersion);
+
       const contentDiffers =
         primaryExisting.id !== targetId ||
         primaryExisting.ownerId !== ownerId ||
@@ -1863,7 +2086,8 @@ export function reconcileCalendarItemsWithPlannerOutput(params: {
         primaryExisting.topic !== gen.topic ||
         primaryExisting.formatId !== gen.formatId ||
         primaryExisting.goal !== gen.goal ||
-        primaryExisting.pillar !== gen.pillar;
+        primaryExisting.pillar !== gen.pillar ||
+        statusOrMetaDiffers;
 
       if (contentDiffers) {
         if (primaryExisting.id !== targetId) {
@@ -1880,12 +2104,21 @@ export function reconcileCalendarItemsWithPlannerOutput(params: {
           goal: gen.goal,
           pillar: gen.pillar,
           origin: 'planner',
+          status: nextStatus,
+          publishedAt: nextPublishedAt,
+          publishedUrl: nextPublishedUrl,
+          ...(nextBasedOn ? { basedOn: nextBasedOn } : {}),
           ...(gen.platformIdAtCreation
             ? { platformIdAtCreation: gen.platformIdAtCreation }
             : {}),
           createdAt: primaryExisting.createdAt || gen.createdAt || nowIso,
           updatedAt: nowIso
         };
+        if (nextContentGenre) {
+          updated.contentGenre = nextContentGenre;
+        } else {
+          delete updated.contentGenre;
+        }
         reconciledItems.push(updated);
         itemsToPersist.push(updated);
       } else {
@@ -1895,6 +2128,7 @@ export function reconcileCalendarItemsWithPlannerOutput(params: {
       const created: CalendarItem = {
         ...gen,
         ownerId,
+        ...(plannerVersion !== undefined ? { basedOn: { planner: plannerVersion } } : {}),
         createdAt: gen.createdAt || nowIso,
         updatedAt: nowIso
       };
@@ -1903,14 +2137,25 @@ export function reconcileCalendarItemsWithPlannerOutput(params: {
     }
   }
 
-  // Giữ lại các mục thêm thủ công (không phải ID Planner) hoặc các mục đang sản xuất ngoài phạm vi 30 ngày
+  // Giữ lại các mục thêm thủ công / từ Adapter (không phải mục sinh bởi Planner).
+  // Với các mục Planner không còn nằm trong ngày của kế hoạch mới:
+  // - Khi chủ động đồng bộ kế hoạch mới (`resetStatusOnContentChange = true`): luôn xóa bỏ (bất kể trạng thái cũ)
+  //   để không còn tồn tại lẫn lộn các ngày của plan cũ với plan mới.
+  // - Khi đối soát thụ động lúc đọc (`resetStatusOnContentChange = false`): chỉ xóa mục ở trạng thái `idea`.
   for (const ex of dedupedExisting) {
     if (matchedExistingIds.has(ex.id) || duplicateIdsSet.has(ex.id)) continue;
-    if (!isPlannerGeneratedItemId(ex) || ex.status !== 'idea') {
+    const isPlannerItem = isPlannerGeneratedItemId(ex);
+    if (!isPlannerItem || (!resetStatusOnContentChange && ex.status !== 'idea')) {
       reconciledItems.push(ex);
     } else {
       duplicateIdsSet.add(ex.id);
     }
+  }
+
+  // Bảo đảm không bao giờ xóa nhầm một ID vẫn đang tồn tại trong danh sách kết quả cuối cùng
+  const activeReconciledIds = new Set(reconciledItems.map((i) => i.id));
+  for (const activeId of activeReconciledIds) {
+    duplicateIdsSet.delete(activeId);
   }
 
   reconciledItems.sort(
@@ -1920,6 +2165,7 @@ export function reconcileCalendarItemsWithPlannerOutput(params: {
   );
 
   const duplicateIdsToDelete = Array.from(duplicateIdsSet);
+  const resetItemIds = Array.from(resetItemIdsSet);
   const changed =
     itemsToPersist.length > 0 ||
     duplicateIdsToDelete.length > 0 ||
@@ -1929,7 +2175,113 @@ export function reconcileCalendarItemsWithPlannerOutput(params: {
     items: reconciledItems,
     itemsToPersist,
     duplicateIdsToDelete,
+    resetItemIds,
     changed
+  };
+}
+
+/**
+ * Xác định toàn bộ kết quả Agent cấp mục lịch (`itemId !== null`: Script 4, Packaging 5,
+ * Production 6, Ảnh 6a, Video 6b, Edit 6c, QA 7, Bài đăng 7b) thuộc kế hoạch Planner cũ
+ * cần dọn sạch khi đồng bộ sang bản Planner mới, tránh việc các mục ngày mới vẫn hiển thị
+ * kịch bản / hình ảnh / phiên bản cũ bị `stale` từ kế hoạch trước.
+ * - Không bao giờ chạm tới kết quả cấp kênh (`itemId === null`) hoặc mục tạo thủ công / Adapter.
+ * - Giữ nguyên các kết quả sản xuất hợp lệ đã tạo CHO CHÍNH phiên bản Planner hiện hành.
+ */
+export function findObsoleteItemOutputsForPlannerSync(params: {
+  outputs: Array<
+    Pick<AgentOutput, 'id' | 'channelId' | 'itemId' | 'status' | 'createdAt' | 'basedOn'>
+  >;
+  channelId: string;
+  plannerOutput?: { version?: number; createdAt?: string | null } | null;
+  resetItemIds?: Iterable<string>;
+  deletedItemIds?: Iterable<string>;
+  plannerItemIds?: Iterable<string>;
+}): {
+  obsoleteOutputIds: string[];
+  obsoleteOutputIdSet: Set<string>;
+  itemsWithOnlyObsoleteOutputs: string[];
+  affectedItemIds: string[];
+} {
+  const { outputs, channelId, plannerOutput } = params;
+  const resetSet = new Set<string>(params.resetItemIds || []);
+  const deletedSet = new Set<string>(params.deletedItemIds || []);
+  const plannerItemSet = new Set<string>(params.plannerItemIds || []);
+
+  const plannerVersion =
+    typeof plannerOutput?.version === 'number' && plannerOutput.version >= 1
+      ? plannerOutput.version
+      : undefined;
+  const plannerCreatedMsRaw = plannerOutput?.createdAt
+    ? Date.parse(plannerOutput.createdAt)
+    : Number.NaN;
+  const plannerCreatedMs = Number.isFinite(plannerCreatedMsRaw) ? plannerCreatedMsRaw : null;
+
+  const obsoleteOutputIdSet = new Set<string>();
+  const obsoleteCountByItem = new Map<string, number>();
+  const survivingCountByItem = new Map<string, number>();
+  const affectedItemSet = new Set<string>([...resetSet, ...deletedSet]);
+
+  for (const out of outputs || []) {
+    if (!out || !out.id || out.channelId !== channelId) continue;
+    const itemId = out.itemId;
+    if (!itemId) continue;
+
+    const isItemDeleted = deletedSet.has(itemId);
+    const isItemReset = resetSet.has(itemId);
+    const isPlannerItem =
+      isItemDeleted ||
+      isItemReset ||
+      plannerItemSet.has(itemId) ||
+      itemId.startsWith(`item_${channelId}_d`);
+
+    if (!isPlannerItem) continue;
+
+    let isObsolete = isItemDeleted || isItemReset;
+    if (!isObsolete) {
+      const outputPlannerVer =
+        typeof out.basedOn?.planner === 'number' ? out.basedOn.planner : undefined;
+      const outputCreatedMsRaw = out.createdAt ? Date.parse(out.createdAt) : Number.NaN;
+      const outputCreatedMs = Number.isFinite(outputCreatedMsRaw) ? outputCreatedMsRaw : null;
+
+      if (out.status === 'stale') {
+        isObsolete = true;
+      } else if (
+        plannerVersion !== undefined &&
+        outputPlannerVer !== undefined &&
+        outputPlannerVer !== plannerVersion
+      ) {
+        isObsolete = true;
+      } else if (
+        plannerCreatedMs !== null &&
+        outputCreatedMs !== null &&
+        outputCreatedMs < plannerCreatedMs
+      ) {
+        isObsolete = true;
+      }
+    }
+
+    if (isObsolete) {
+      obsoleteOutputIdSet.add(out.id);
+      affectedItemSet.add(itemId);
+      obsoleteCountByItem.set(itemId, (obsoleteCountByItem.get(itemId) || 0) + 1);
+    } else {
+      survivingCountByItem.set(itemId, (survivingCountByItem.get(itemId) || 0) + 1);
+    }
+  }
+
+  const itemsWithOnlyObsoleteOutputs: string[] = [];
+  for (const [itemId, obsoleteCount] of obsoleteCountByItem.entries()) {
+    if (obsoleteCount > 0 && (survivingCountByItem.get(itemId) || 0) === 0) {
+      itemsWithOnlyObsoleteOutputs.push(itemId);
+    }
+  }
+
+  return {
+    obsoleteOutputIds: Array.from(obsoleteOutputIdSet),
+    obsoleteOutputIdSet,
+    itemsWithOnlyObsoleteOutputs,
+    affectedItemIds: Array.from(affectedItemSet)
   };
 }
 
@@ -2678,6 +3030,16 @@ const PROCESSING_FIELD_LABELS_VI: Record<string, string> = {
   pre_publish_checks: 'Checklist kiểm tra trước khi đăng'
 };
 
+export function computeElapsedSecondsFromStart(
+  startedAtMs: number | undefined | null,
+  nowMs: number = Date.now()
+): number {
+  if (typeof startedAtMs !== 'number' || !Number.isFinite(startedAtMs) || startedAtMs <= 0) {
+    return 0;
+  }
+  return Math.max(0, Math.floor((nowMs - startedAtMs) / 1000));
+}
+
 export function computeAgentProcessingProgress(
   agentId: AgentId,
   elapsedSeconds: number
@@ -2730,8 +3092,10 @@ export function computeAgentProcessingProgress(
       label: cfg.search ? '2. Tra cứu Search & Gọi AI' : '2. Gửi yêu cầu tới Gemini',
       detail:
         cfg.model === 'MODEL_PRO'
-          ? `Mô hình Gemini Pro (Nhiệt độ ${cfg.temperature})`
-          : `Mô hình Gemini Flash (Nhiệt độ ${cfg.temperature})`
+          ? `Mô hình tầng PRO (Thinking: ${cfg.thinkingLevel.toUpperCase()})`
+          : cfg.model === 'MODEL_LITE'
+            ? `Mô hình tầng LITE (Thinking: ${cfg.thinkingLevel.toUpperCase()})`
+            : `Mô hình tầng FLASH (Thinking: ${cfg.thinkingLevel.toUpperCase()})`
     },
     {
       id: 'synthesize',
@@ -5872,12 +6236,12 @@ export function computeDrawerTransitionClasses(params: {
     : 'max-w-full sm:max-w-[94vw] md:max-w-[720px] lg:max-w-[760px] xl:max-w-[920px] 2xl:max-w-[1060px]';
 
   const backdropClassName = [
-    'fixed inset-0 bg-slate-900/35 backdrop-blur-[1px] transition-opacity duration-200 ease-out',
+    'fixed inset-0 bg-slate-900/35 dark:bg-black/65 backdrop-blur-[1px] transition-opacity duration-200 ease-out',
     isEntered ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
   ].join(' ');
 
   const panelClassName = [
-    '@container relative w-screen flex flex-col h-full bg-white border-l border-slate-200 shadow-2xl will-change-transform transition-all duration-200 ease-out min-w-0',
+    '@container relative w-screen flex flex-col h-full bg-white dark:bg-[#161B22] border-l border-slate-200 dark:border-[#2A3240] shadow-2xl will-change-transform transition-all duration-200 ease-out min-w-0',
     widthClass,
     isEntered ? 'translate-x-0 opacity-100' : 'translate-x-full opacity-0 pointer-events-none'
   ].join(' ');
@@ -7277,6 +7641,12 @@ export function resolveProductionDrawerStepAccess(params: {
 
 export type DrawerStepSubViewMode = 'compact_both' | 'studio_only' | 'output_only';
 
+export function resolveDefaultDrawerStepSubViewMode(
+  hasMediaStudio: boolean
+): DrawerStepSubViewMode {
+  return hasMediaStudio ? 'studio_only' : 'compact_both';
+}
+
 export type MediaStudioSubTabId =
   | 'compact_all'
   | 'slots_prompts'
@@ -7300,6 +7670,7 @@ export function classifyOutputFieldGridSpan(
   // Các trường kịch bản chính hoặc bảng phân cảnh luôn ưu tiên rộng 2 cột để dễ đọc
   const forceWideKeys = new Set([
     'script',
+    'dialogue_lines',
     'shot_list',
     'scene_images',
     'scene_clips',
@@ -7355,6 +7726,8 @@ export interface MediaStudioSubTabVisibility {
   showCleanFrameSection?: boolean;
   showPhonicSection?: boolean;
   showCanvasOrTimelineSection: boolean;
+  showPhonicSubTab: boolean;
+  showCanvasOrTimelineSubTab: boolean;
   defaultCollapseDriveFolderCards: boolean;
   defaultCollapsePromptSlotsLimit: number;
 }
@@ -7362,13 +7735,27 @@ export interface MediaStudioSubTabVisibility {
 /**
  * Xác định các phân vùng hiển thị và ngưỡng thu gọn thông minh trong MediaStudioWorkspace
  * để người dùng chuyển tab nhanh mà không phải cuộn trang quá dài.
+ * Khi nội dung không phải Video (`allowVideoRender === false`), ẩn hoàn toàn các phân vùng
+ * liên quan tới âm thanh / video (Phonic Studio, Multi-Track Timeline Previewer, Bàn dựng Video),
+ * nhưng vẫn giữ nguyên Canvas Tiếng Việt ở bước 6a (`image_gen`).
  */
 export function resolveMediaStudioSubTabVisibility(params: {
   subTab: MediaStudioSubTabId;
   activeAgentId: AgentId;
+  allowVideoRender?: boolean;
 }): MediaStudioSubTabVisibility {
-  const { subTab, activeAgentId } = params;
-  const hasPromptPack = activeAgentId === 'image_gen' || activeAgentId === 'video_gen';
+  const { activeAgentId } = params;
+  const allowVideoRender = params.allowVideoRender !== false;
+  const hasPromptPack = activeAgentId === 'image_gen' || (allowVideoRender && activeAgentId === 'video_gen');
+  const showPhonicSubTab = allowVideoRender;
+  const showCanvasOrTimelineSubTab = activeAgentId === 'image_gen' || allowVideoRender;
+
+  // Chuẩn hóa subTab nếu trạng thái cũ đang trỏ vào tab chỉ dành cho video/audio
+  const subTab: MediaStudioSubTabId =
+    (!showPhonicSubTab && params.subTab === 'phonic_studio') ||
+    (!showCanvasOrTimelineSubTab && params.subTab === 'studio_canvas_timeline')
+      ? 'compact_all'
+      : params.subTab;
 
   if (subTab === 'cleanframe_studio') {
     return {
@@ -7380,6 +7767,8 @@ export function resolveMediaStudioSubTabVisibility(params: {
       showCleanFrameSection: true,
       showPhonicSection: false,
       showCanvasOrTimelineSection: false,
+      showPhonicSubTab,
+      showCanvasOrTimelineSubTab,
       defaultCollapseDriveFolderCards: true,
       defaultCollapsePromptSlotsLimit: 99
     };
@@ -7395,6 +7784,8 @@ export function resolveMediaStudioSubTabVisibility(params: {
       showCleanFrameSection: false,
       showPhonicSection: true,
       showCanvasOrTimelineSection: false,
+      showPhonicSubTab,
+      showCanvasOrTimelineSubTab,
       defaultCollapseDriveFolderCards: true,
       defaultCollapsePromptSlotsLimit: 4
     };
@@ -7410,6 +7801,8 @@ export function resolveMediaStudioSubTabVisibility(params: {
       showCleanFrameSection: false,
       showPhonicSection: false,
       showCanvasOrTimelineSection: false,
+      showPhonicSubTab,
+      showCanvasOrTimelineSubTab,
       defaultCollapseDriveFolderCards: true,
       defaultCollapsePromptSlotsLimit: 99
     };
@@ -7424,7 +7817,9 @@ export function resolveMediaStudioSubTabVisibility(params: {
       showPromptPackSection: false,
       showCleanFrameSection: false,
       showPhonicSection: false,
-      showCanvasOrTimelineSection: true,
+      showCanvasOrTimelineSection: showCanvasOrTimelineSubTab,
+      showPhonicSubTab,
+      showCanvasOrTimelineSubTab,
       defaultCollapseDriveFolderCards: true,
       defaultCollapsePromptSlotsLimit: 4
     };
@@ -7440,12 +7835,14 @@ export function resolveMediaStudioSubTabVisibility(params: {
       showCleanFrameSection: false,
       showPhonicSection: false,
       showCanvasOrTimelineSection: false,
+      showPhonicSubTab,
+      showCanvasOrTimelineSubTab,
       defaultCollapseDriveFolderCards: false,
       defaultCollapsePromptSlotsLimit: 4
     };
   }
 
-  // Mặc định: 'compact_all' — giữ đầy đủ các phần tử trong DOM nhưng ở chế độ thu gọn thông minh
+  // Mặc định: 'compact_all' — giữ đầy đủ các phần tử phù hợp định dạng trong chế độ thu gọn thông minh
   return {
     subTab: 'compact_all',
     showModeAndToolsSection: true,
@@ -7454,7 +7851,9 @@ export function resolveMediaStudioSubTabVisibility(params: {
     showPromptPackSection: hasPromptPack,
     showCleanFrameSection: false,
     showPhonicSection: false,
-    showCanvasOrTimelineSection: true,
+    showCanvasOrTimelineSection: showCanvasOrTimelineSubTab,
+    showPhonicSubTab,
+    showCanvasOrTimelineSubTab,
     defaultCollapseDriveFolderCards: false,
     defaultCollapsePromptSlotsLimit: 4
   };
@@ -7607,24 +8006,24 @@ export function resolveDrawerViewportLayoutClasses(params?: {
 }): DrawerViewportLayoutClasses {
   const isExpanded = Boolean(params?.isExpanded);
   const stepTabsCls =
-    'flex items-center gap-1 p-1 bg-slate-100 rounded-lg overflow-x-auto xl:flex-wrap [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden';
+    'flex items-center gap-1 p-1 bg-slate-100 dark:bg-[#1F2631] rounded-lg overflow-x-auto xl:flex-wrap [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden';
   const previewGridCls = isExpanded
     ? 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2'
     : 'grid grid-cols-1 sm:grid-cols-2 @3xl:grid-cols-3 xl:grid-cols-3 gap-2';
   return {
     outerSlotClassName: 'fixed inset-y-0 right-0 flex max-w-full pl-0 sm:pl-4 md:pl-8',
     headerClassName:
-      'shrink-0 px-2.5 sm:px-4 py-1.5 sm:py-2 bg-white border-b border-slate-200 space-y-1 sm:space-y-1.5 min-w-0',
+      'shrink-0 px-2.5 sm:px-4 py-1.5 sm:py-2 bg-white dark:bg-[#161B22] border-b border-slate-200 dark:border-[#2A3240] space-y-1 sm:space-y-1.5 min-w-0',
     stepTabsContainerClassName: stepTabsCls,
     stepTabsClassName: stepTabsCls,
     stepTabButtonClassName:
-      'xl:flex-1 shrink-0 inline-flex items-center justify-center gap-1 px-2 sm:px-2.5 py-1 min-h-[36px] sm:min-h-[30px] text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap disabled:opacity-55 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500',
+      'xl:flex-1 shrink-0 inline-flex items-center justify-center gap-1 px-2 sm:px-2.5 py-1 min-h-[36px] sm:min-h-[30px] text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap disabled:opacity-55 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/35',
     stepCardClassName:
-      'bg-white border border-slate-200 rounded-xl p-2.5 sm:p-3 space-y-2 shadow-2xs min-w-0',
+      'bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl p-2.5 sm:p-3 space-y-2 shadow-2xs min-w-0',
     bodyClassName:
-      'flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-2.5 sm:p-3.5 space-y-2.5 sm:space-y-3 bg-slate-50/40',
+      'flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-2.5 sm:p-3.5 space-y-2.5 sm:space-y-3 bg-slate-50/40 dark:bg-[#0E1117]',
     footerClassName:
-      'shrink-0 px-2.5 sm:px-4 pt-1.5 sm:pt-2 pb-[max(0.375rem,env(safe-area-inset-bottom))] bg-white border-t border-slate-200 flex flex-wrap items-center justify-between gap-1.5 sm:gap-2 min-w-0',
+      'shrink-0 px-2.5 sm:px-4 pt-1.5 sm:pt-2 pb-[max(0.375rem,env(safe-area-inset-bottom))] bg-white dark:bg-[#161B22] border-t border-slate-200 dark:border-[#2A3240] flex flex-wrap items-center justify-between gap-1.5 sm:gap-2 min-w-0',
     driveFoldersGridClassName: isExpanded
       ? 'grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2'
       : 'grid grid-cols-1 sm:grid-cols-2 @5xl:grid-cols-4 2xl:grid-cols-4 gap-2',
@@ -7634,3 +8033,188 @@ export function resolveDrawerViewportLayoutClasses(params?: {
   };
 }
 
+export type NavSectionGroupId = 'production' | 'channel_data' | 'system';
+
+export interface GroupedNavigationSection<T extends { id: string; label: string }> {
+  id: NavSectionGroupId;
+  label: string;
+  items: T[];
+}
+
+const NAV_GROUP_DEFINITIONS: ReadonlyArray<{
+  id: NavSectionGroupId;
+  label: string;
+  tabIds: readonly string[];
+}> = [
+  {
+    id: 'production',
+    label: 'Sản xuất',
+    tabIds: ['overview', 'pipeline', 'calendar', 'winning']
+  },
+  {
+    id: 'channel_data',
+    label: 'Kênh & Dữ liệu',
+    tabIds: ['channel_profile', 'analytics', 'convert']
+  },
+  {
+    id: 'system',
+    label: 'Hệ thống',
+    tabIds: ['platforms', 'agent_settings', 'status', 'backup']
+  }
+];
+
+/**
+ * Nhóm 11 mục điều hướng thành 3 cụm rõ ràng trên thanh bên (Sản xuất, Kênh & Dữ liệu, Hệ thống)
+ * giúp giao diện gọn gàng mà không bỏ sót bất kỳ mục nào.
+ */
+export function groupNavigationTabsBySection<T extends { id: string; label: string }>(
+  tabs: readonly T[]
+): GroupedNavigationSection<T>[] {
+  const byId = new Map<string, T>();
+  for (const tab of tabs) {
+    byId.set(tab.id, tab);
+  }
+  const assigned = new Set<string>();
+  const sections: GroupedNavigationSection<T>[] = [];
+
+  for (const def of NAV_GROUP_DEFINITIONS) {
+    const items: T[] = [];
+    for (const id of def.tabIds) {
+      const found = byId.get(id);
+      if (found) {
+        items.push(found);
+        assigned.add(id);
+      }
+    }
+    if (items.length > 0) {
+      sections.push({
+        id: def.id,
+        label: def.label,
+        items
+      });
+    }
+  }
+
+  const extras = tabs.filter((t) => !assigned.has(t.id));
+  if (extras.length > 0) {
+    const sys = sections.find((s) => s.id === 'system');
+    if (sys) {
+      sys.items.push(...extras);
+    } else {
+      sections.push({ id: 'system', label: 'Hệ thống', items: extras });
+    }
+  }
+
+  return sections;
+}
+
+/**
+ * Xác định trạng thái mặc định mở/đóng cho khối "Cài đặt nâng cao & Google Drive" trong Media Studio:
+ * - Tự mở khi người dùng chuyển thẳng sang tab Google Drive, có tệp lỗi đồng bộ, hoặc phiên Google sắp/đã hết hạn.
+ * - Mặc định thu gọn ở chế độ xem tổng quan để giữ vùng làm việc sạch thoáng.
+ */
+export function resolveMediaAdvancedPanelDefaultOpen(params: {
+  activeSubTab: MediaStudioSubTabId;
+  failedSyncCount: number;
+  isSessionExpiringOrExpired: boolean;
+}): boolean {
+  if (params.activeSubTab === 'drive_storage') return true;
+  if (params.failedSyncCount > 0) return true;
+  if (params.isSessionExpiringOrExpired) return true;
+  return false;
+}
+
+export type ResponsiveViewportTier = 'mobile' | 'compact_laptop' | 'desktop_wide';
+
+export interface ResponsiveViewportProfile {
+  tier: ResponsiveViewportTier;
+  drawerMode: 'fullscreen' | 'compact_split' | 'wide_split';
+  defaultSecondaryBlocksCollapsed: boolean;
+  defaultStepRailWidth: 'horizontal' | 'slim' | 'standard';
+  promptGridColumns: 1 | 2;
+}
+
+/**
+ * Phân tầng cấu hình hiển thị nhất quán cho 3 nhóm màn hình:
+ * - mobile (< 768px): Ngăn sản xuất toàn màn hình, thanh bước ngang, thu gọn mặc định khối phụ, lưới Prompt 1 cột.
+ * - compact_laptop (768–1279px hoặc chiều cao <= 780px): Ngăn sản xuất 2 cột gọn, cột bước trái mảnh có thể thu gọn, lưới Prompt 1 cột tránh bóp chữ.
+ * - desktop_wide (>= 1280px & chiều cao > 780px): Bố cục rộng đầy đủ 2 cột.
+ */
+export function resolveResponsiveViewportProfile(
+  viewportWidth: number,
+  viewportHeight = 900
+): ResponsiveViewportProfile {
+  if (viewportWidth < 768) {
+    return {
+      tier: 'mobile',
+      drawerMode: 'fullscreen',
+      defaultSecondaryBlocksCollapsed: true,
+      defaultStepRailWidth: 'horizontal',
+      promptGridColumns: 1
+    };
+  }
+
+  const isCompactLaptop = viewportWidth < 1280 || viewportHeight <= 780;
+  if (isCompactLaptop) {
+    return {
+      tier: 'compact_laptop',
+      drawerMode: 'compact_split',
+      defaultSecondaryBlocksCollapsed: viewportHeight <= 780 || viewportWidth < 1120,
+      defaultStepRailWidth: viewportWidth < 1024 ? 'horizontal' : 'slim',
+      promptGridColumns: viewportWidth < 1280 ? 1 : 2
+    };
+  }
+
+  return {
+    tier: 'desktop_wide',
+    drawerMode: 'wide_split',
+    defaultSecondaryBlocksCollapsed: false,
+    defaultStepRailWidth: 'standard',
+    promptGridColumns: 2
+  };
+}
+
+/**
+ * Quy tắc thu gọn thông minh cho khối phụ (Google Drive Banner, Hướng dẫn dùng Output,
+ * Bộ lọc Lịch nâng cao, Cài đặt nâng cao Media):
+ * - Mặc định ĐÓNG trên màn hình nhỏ (mobile / compact_laptop) để nhường diện tích cho nội dung chính.
+ * - Tự động MỞ nếu có cảnh báo khẩn cấp (lỗi đồng bộ, hết phiên) hoặc đang có bộ lọc hoạt động.
+ */
+export function resolveSecondaryDisclosureDefaultOpen(params: {
+  viewportTier: ResponsiveViewportTier;
+  hasUrgentAlert?: boolean;
+  activeFilterCount?: number;
+}): boolean {
+  if (params.hasUrgentAlert) return true;
+  if ((params.activeFilterCount || 0) > 0) return true;
+  return params.viewportTier === 'desktop_wide';
+}
+
+/**
+ * Khôi phục ID kênh đang chọn một cách nhất quán sau khi tải lại trang (F5) hoặc đồng bộ workspace:
+ * 1. Ưu tiên kênh đang được chọn trong phiên hiện tại (currentSelectedId) nếu vẫn tồn tại.
+ * 2. Nếu không, khôi phục kênh đã lưu gần nhất (savedSelectedId) nếu tồn tại trong danh sách kênh.
+ * 3. Nếu kênh đã lưu không còn (đã xóa), ưu tiên kênh đang hoạt động (status === 'active') đầu tiên,
+ *    sau đó mới tới kênh đầu tiên bất kỳ.
+ */
+export function resolvePersistedChannelId(params: {
+  channels: Array<{ id: string; status?: string }>;
+  currentSelectedId?: string | null;
+  savedSelectedId?: string | null;
+}): string {
+  const { channels, currentSelectedId, savedSelectedId } = params;
+  if (!Array.isArray(channels) || channels.length === 0) return '';
+
+  const current = typeof currentSelectedId === 'string' ? currentSelectedId.trim() : '';
+  if (current && channels.some((c) => c.id === current)) {
+    return current;
+  }
+
+  const saved = typeof savedSelectedId === 'string' ? savedSelectedId.trim() : '';
+  if (saved && channels.some((c) => c.id === saved)) {
+    return saved;
+  }
+
+  const firstActive = channels.find((c) => c.status === 'active');
+  return firstActive?.id || channels[0]?.id || '';
+}

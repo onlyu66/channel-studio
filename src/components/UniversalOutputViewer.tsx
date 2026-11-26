@@ -11,7 +11,13 @@ import {
   Layers,
   Search
 } from 'lucide-react';
-import { AgentResultPayload } from '../types/domain';
+import { AgentResultPayload, ContentGenreId, ScriptMode } from '../types/domain';
+import {
+  CONTENT_GENRE_PRESETS,
+  getScriptPartLabelsForGenre,
+  normalizeContentGenreId,
+  SCRIPT_MODE_LABELS_VI
+} from '../config/contentGenres.config';
 import {
   classifyOutputFieldGridSpan,
   OutputLayerFilterMode
@@ -79,6 +85,15 @@ const FIELD_LABELS_VI: Record<string, string> = {
   day: 'Ngày',
   idea_id: 'Mã ý tưởng',
   topic: 'Chủ đề triển khai',
+  content_genre: 'Thể loại video áp dụng',
+  script_mode: 'Chế độ trình bày kịch bản',
+  dialogue_lines: 'Kịch bản phân vai & Thoại theo cảnh',
+  scene_no: 'Cảnh',
+  speaker_code: 'Mã nhân vật',
+  speaker_name: 'Nhân vật nói',
+  emotion_tone: 'Sắc thái / Cảm xúc',
+  stage_direction: 'Hành động / Góc máy',
+  line_vi: 'Lời thoại tiếng Việt',
   key_message: 'Thông điệp cốt lõi duy nhất',
   story_beats: 'Các nhịp triển khai kịch bản',
   evidence: 'Dẫn chứng & Ví dụ thực tế',
@@ -250,11 +265,43 @@ const FIELD_LABELS_VI: Record<string, string> = {
   policy_warnings: 'Cảnh báo tuân thủ giới hạn nền tảng (Tự động kiểm tra)'
 };
 
-function formatKeyLabel(key: string): string {
+function formatKeyLabel(
+  key: string,
+  genreId?: ContentGenreId,
+  parentKey?: string
+): string {
+  if (genreId && genreId !== 'auto_from_profile') {
+    const partLabels = getScriptPartLabelsForGenre(genreId);
+    if (
+      parentKey === 'script' &&
+      (key === 'hook' || key === 'problem' || key === 'main' || key === 'climax' || key === 'cta')
+    ) {
+      return partLabels[key];
+    }
+    if (key === 'evidence') {
+      return partLabels.evidence;
+    }
+  }
   if (FIELD_LABELS_VI[key]) return FIELD_LABELS_VI[key];
   return key
     .replace(/_/g, ' ')
     .replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+function formatReadablePrimitiveValue(fieldKey: string, value: string | number | boolean): string {
+  if (fieldKey === 'content_genre' && typeof value === 'string') {
+    const normalized = normalizeContentGenreId(value);
+    if (normalized) {
+      return `${CONTENT_GENRE_PRESETS[normalized].labelVi} (${normalized})`;
+    }
+  }
+  if (fieldKey === 'script_mode' && typeof value === 'string') {
+    const label = SCRIPT_MODE_LABELS_VI[value as ScriptMode];
+    if (label) {
+      return `${label} (${value})`;
+    }
+  }
+  return String(value);
 }
 
 function isEmptyValue(val: unknown): boolean {
@@ -289,9 +336,9 @@ function CopyBlockButton({
       data-testid={fieldKey ? `copy-field-btn-${fieldKey}` : undefined}
       onClick={handleCopy}
       aria-label={`Sao chép ${label}`}
-      className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded transition-all whitespace-nowrap shrink-0"
+      className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 bg-slate-100 dark:bg-[#1F2631] hover:bg-slate-200 dark:hover:bg-[#2E384A] rounded transition-all whitespace-nowrap shrink-0"
     >
-      {copied ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+      {copied ? <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
       <span>{copied ? 'Đã chép' : 'Sao chép'}</span>
     </button>
   );
@@ -332,7 +379,7 @@ function RenderStructuredCellValue({
           target="_blank"
           rel="noopener noreferrer"
           title={check.normalizedUrl}
-          className="inline-flex items-center gap-1 text-blue-700 hover:text-blue-900 hover:underline font-medium break-all"
+          className="inline-flex items-center gap-1 text-blue-700 dark:text-blue-300 hover:text-blue-900 dark:hover:text-blue-200 hover:underline font-medium break-all"
         >
           <ExternalLink className="w-3 h-3 shrink-0" />
           <span>{shortPath}</span>
@@ -346,13 +393,13 @@ function RenderStructuredCellValue({
         const searchUrl = buildGoogleSearchLookupUrl(entityName, platformName);
         return (
           <div className="flex flex-col gap-0.5">
-            <span className="text-[11px] text-slate-400">Chưa có link trực tiếp</span>
+            <span className="text-[11px] text-slate-400 dark:text-slate-500">Chưa có link trực tiếp</span>
             <a
               href={searchUrl}
               target="_blank"
               rel="noopener noreferrer"
               title={`Tìm "${entityName}" trên Google`}
-              className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-700 hover:text-indigo-900 hover:underline whitespace-nowrap"
+              className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-700 dark:text-indigo-300 hover:text-indigo-900 dark:hover:text-indigo-200 hover:underline whitespace-nowrap"
             >
               <Search className="w-3 h-3 shrink-0" />
               <span>Tìm trên Google</span>
@@ -360,7 +407,7 @@ function RenderStructuredCellValue({
           </div>
         );
       }
-      return <span className="text-xs text-slate-400">Chưa có link xác thực</span>;
+      return <span className="text-xs text-slate-400 dark:text-slate-500">Chưa có link xác thực</span>;
     }
   }
 
@@ -370,30 +417,37 @@ function RenderStructuredCellValue({
 function RenderValue({
   fieldKey,
   value,
-  platformName
+  platformName,
+  genreId,
+  parentKey
 }: {
   fieldKey: string;
   value: unknown;
   platformName?: string;
+  genreId?: ContentGenreId;
+  parentKey?: string;
 }) {
   const [isExpanded, setIsExpanded] = useState(false);
 
   if (isEmptyValue(value)) return null;
 
+  const displayLabel = formatKeyLabel(fieldKey, genreId, parentKey);
+
   // Chuỗi hoặc số hoặc boolean
   if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    const displayValue = formatReadablePrimitiveValue(fieldKey, value);
     return (
       <div
         id={`output-field-${fieldKey}`}
         data-output-field={fieldKey}
         data-output-card={fieldKey}
-        className="p-2.5 sm:p-3.5 bg-white border border-slate-200 rounded-lg transition-all duration-300 scroll-mt-24 min-w-0"
+        className="p-2.5 sm:p-3.5 bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-lg transition-all duration-300 scroll-mt-24 min-w-0"
       >
         <div className="flex items-center justify-between gap-2 mb-1.5 min-w-0">
-          <h5 className="text-xs font-semibold text-slate-600 min-w-0 [overflow-wrap:anywhere]">{formatKeyLabel(fieldKey)}</h5>
-          <CopyBlockButton value={value} label={formatKeyLabel(fieldKey)} fieldKey={fieldKey} />
+          <h5 className="text-xs font-semibold text-slate-600 dark:text-slate-400 min-w-0 [overflow-wrap:anywhere]">{displayLabel}</h5>
+          <CopyBlockButton value={displayValue} label={displayLabel} fieldKey={fieldKey} />
         </div>
-        <p className="text-xs sm:text-sm text-slate-900 whitespace-pre-wrap leading-relaxed min-w-0 [overflow-wrap:anywhere]">{String(value)}</p>
+        <p className="text-xs sm:text-sm text-slate-900 dark:text-slate-100 whitespace-pre-wrap leading-relaxed min-w-0 [overflow-wrap:anywhere]">{displayValue}</p>
       </div>
     );
   }
@@ -401,6 +455,141 @@ function RenderValue({
   // Mảng (tự động thu gọn ở 5 phần tử đầu nếu danh sách dài > 5 mục để tránh phải cuộn trang dài)
   if (Array.isArray(value)) {
     const first = value[0];
+
+    // Trình hiển thị Kịch bản phân vai & Thoại theo cảnh chuyên biệt (dialogue_lines)
+    if (
+      fieldKey === 'dialogue_lines' &&
+      first &&
+      typeof first === 'object' &&
+      !Array.isArray(first)
+    ) {
+      const DIALOGUE_COLLAPSE_THRESHOLD = 10;
+      const canCollapseDialogue = value.length > DIALOGUE_COLLAPSE_THRESHOLD;
+      const visibleLines =
+        canCollapseDialogue && !isExpanded ? value.slice(0, DIALOGUE_COLLAPSE_THRESHOLD) : value;
+      const screenplayCopyText = value
+        .map((row) => {
+          const r = row as Record<string, unknown>;
+          const sc = String(r.scene_no || '').trim();
+          const code = String(r.speaker_code || '').trim();
+          const name = String(r.speaker_name || '').trim();
+          const emo = String(r.emotion_tone || '').trim();
+          const dir = String(r.stage_direction || '').trim();
+          const line = String(r.line_vi || '').trim();
+          const header = [sc, code && name ? `${code} (${name})` : code || name]
+            .filter(Boolean)
+            .join(' · ');
+          const cues = [emo, dir].filter(Boolean).join(' — ');
+          return `${header}${cues ? ` [${cues}]` : ''}: ${line}`;
+        })
+        .join('\n');
+
+      return (
+        <div
+          id={`output-field-${fieldKey}`}
+          data-output-field={fieldKey}
+          data-output-card={fieldKey}
+          data-testid="screenplay-dialogue-viewer"
+          className="p-2.5 sm:p-3.5 bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-lg transition-all duration-300 scroll-mt-24 min-w-0"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5 min-w-0">
+            <h5 className="text-xs font-semibold text-slate-700 dark:text-slate-300 min-w-0 [overflow-wrap:anywhere]">
+              {displayLabel}{' '}
+              <span className="font-mono font-normal text-slate-500 dark:text-[#8B98AB] tabular-nums">
+                ({value.length} lượt thoại)
+              </span>
+            </h5>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {canCollapseDialogue && (
+                <button
+                  type="button"
+                  data-testid={`toggle-expand-${fieldKey}`}
+                  onClick={() => setIsExpanded((prev) => !prev)}
+                  className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-500/15 hover:bg-blue-100 dark:hover:bg-blue-500/25 rounded transition-colors"
+                >
+                  {isExpanded ? (
+                    <>
+                      <ChevronUp className="w-3.5 h-3.5" />
+                      <span>Thu gọn</span>
+                    </>
+                  ) : (
+                    <>
+                      <ChevronDown className="w-3.5 h-3.5" />
+                      <span>Xem cả {value.length} lượt thoại</span>
+                    </>
+                  )}
+                </button>
+              )}
+              <CopyBlockButton value={screenplayCopyText} label={displayLabel} fieldKey={fieldKey} />
+            </div>
+          </div>
+
+          <div className="border border-slate-200 dark:border-[#2A3240] rounded-lg divide-y divide-slate-100 dark:divide-[#212836] bg-slate-50/40 dark:bg-[#11151B]/50">
+            {visibleLines.map((row, idx) => {
+              const r = row as Record<string, unknown>;
+              const sceneNo = String(r.scene_no || `SC${String(idx + 1).padStart(2, '0')}`).trim();
+              const speakerCode = String(r.speaker_code || '').trim();
+              const speakerName = String(r.speaker_name || 'Nhân vật').trim();
+              const emotionTone = String(r.emotion_tone || '').trim();
+              const stageDirection = String(r.stage_direction || '').trim();
+              const lineVi = String(r.line_vi || '').trim();
+
+              return (
+                <div
+                  key={`${sceneNo}-${speakerCode}-${idx}`}
+                  data-testid={`dialogue-line-row-${idx}`}
+                  className="px-3 py-2.5 space-y-1 bg-white dark:bg-[#161B22] hover:bg-slate-50/70 dark:hover:bg-[#1C222D]/60 transition-colors"
+                >
+                  <div className="flex flex-wrap items-baseline justify-between gap-x-2.5 gap-y-0.5 text-xs">
+                    <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
+                      <span className="font-mono text-[11px] font-semibold text-slate-500 dark:text-[#8B98AB] tabular-nums shrink-0">
+                        {sceneNo}
+                      </span>
+                      {speakerCode && (
+                        <>
+                          <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">·</span>
+                          <span className="font-mono text-[11px] font-semibold text-blue-700 dark:text-blue-300 shrink-0">
+                            {speakerCode}
+                          </span>
+                        </>
+                      )}
+                      <span className="font-semibold text-slate-900 dark:text-slate-100">
+                        {speakerName}
+                      </span>
+                    </div>
+                    {emotionTone && (
+                      <span className="text-[11px] text-slate-500 dark:text-[#8B98AB] italic">
+                        {emotionTone}
+                      </span>
+                    )}
+                  </div>
+                  {stageDirection && (
+                    <p className="text-[11px] text-slate-500 dark:text-[#8B98AB] leading-relaxed">
+                      Hành động / Góc máy: {stageDirection}
+                    </p>
+                  )}
+                  <p className="text-xs sm:text-sm text-slate-900 dark:text-slate-100 leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]">
+                    “{lineVi}”
+                  </p>
+                </div>
+              );
+            })}
+          </div>
+
+          {canCollapseDialogue && !isExpanded && (
+            <button
+              type="button"
+              onClick={() => setIsExpanded(true)}
+              className="mt-2 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:underline inline-flex items-center gap-1"
+            >
+              <ChevronDown className="w-3.5 h-3.5" />
+              <span>Hiện thêm {value.length - DIALOGUE_COLLAPSE_THRESHOLD} lượt thoại còn lại...</span>
+            </button>
+          )}
+        </div>
+      );
+    }
+
     const COLLAPSE_THRESHOLD = 5;
     const canCollapse = value.length > COLLAPSE_THRESHOLD;
     const visibleItems = canCollapse && !isExpanded ? value.slice(0, COLLAPSE_THRESHOLD) : value;
@@ -412,11 +601,11 @@ function RenderValue({
           id={`output-field-${fieldKey}`}
           data-output-field={fieldKey}
           data-output-card={fieldKey}
-          className="p-2.5 sm:p-3.5 bg-white border border-slate-200 rounded-lg transition-all duration-300 scroll-mt-24 min-w-0"
+          className="p-2.5 sm:p-3.5 bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-lg transition-all duration-300 scroll-mt-24 min-w-0"
         >
           <div className="flex items-center justify-between gap-2 mb-2">
-            <h5 className="text-xs font-semibold text-slate-600">
-              {formatKeyLabel(fieldKey)} ({value.length})
+            <h5 className="text-xs font-semibold text-slate-600 dark:text-slate-400">
+              {displayLabel} ({value.length})
             </h5>
             <div className="flex items-center gap-1.5">
               {canCollapse && (
@@ -424,7 +613,7 @@ function RenderValue({
                   type="button"
                   data-testid={`toggle-expand-${fieldKey}`}
                   onClick={() => setIsExpanded((prev) => !prev)}
-                  className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 rounded transition-colors"
+                  className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-500/15 hover:bg-blue-100 dark:hover:bg-blue-500/25 rounded transition-colors"
                 >
                   {isExpanded ? (
                     <>
@@ -441,12 +630,12 @@ function RenderValue({
               )}
               <CopyBlockButton
                 value={value.join('\n- ')}
-                label={formatKeyLabel(fieldKey)}
+                label={displayLabel}
                 fieldKey={fieldKey}
               />
             </div>
           </div>
-          <ul className="space-y-1.5 list-disc list-inside text-sm text-slate-800">
+          <ul className="space-y-1.5 list-disc list-inside text-sm text-slate-800 dark:text-slate-200">
             {visibleItems.map((item, idx) => (
               <li key={idx} className="leading-relaxed">
                 {String(item)}
@@ -457,7 +646,7 @@ function RenderValue({
             <button
               type="button"
               onClick={() => setIsExpanded(true)}
-              className="mt-2 text-xs font-semibold text-blue-700 hover:underline inline-flex items-center gap-1"
+              className="mt-2 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:underline inline-flex items-center gap-1"
             >
               <ChevronDown className="w-3.5 h-3.5" />
               <span>Hiện thêm {value.length - COLLAPSE_THRESHOLD} mục còn lại...</span>
@@ -489,10 +678,10 @@ function RenderValue({
             id={`output-field-${fieldKey}`}
             data-output-field={fieldKey}
             data-output-card={fieldKey}
-            className="p-2.5 sm:p-3.5 bg-white border border-slate-200 rounded-lg overflow-hidden transition-all duration-300 scroll-mt-24 min-w-0"
+            className="p-2.5 sm:p-3.5 bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-lg overflow-hidden transition-all duration-300 scroll-mt-24 min-w-0"
           >
             <div className="flex flex-wrap items-center justify-between gap-2 mb-2 min-w-0">
-              <h5 className="text-xs font-semibold text-slate-600 min-w-0 [overflow-wrap:anywhere]">
+              <h5 className="text-xs font-semibold text-slate-600 dark:text-slate-400 min-w-0 [overflow-wrap:anywhere]">
                 {formatKeyLabel(fieldKey)} ({value.length})
               </h5>
               <div className="flex items-center gap-1.5 shrink-0">
@@ -501,7 +690,7 @@ function RenderValue({
                     type="button"
                     data-testid={`toggle-expand-${fieldKey}`}
                     onClick={() => setIsExpanded((prev) => !prev)}
-                    className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 rounded transition-colors"
+                    className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-500/15 hover:bg-blue-100 dark:hover:bg-blue-500/25 rounded transition-colors"
                   >
                     {isExpanded ? (
                       <>
@@ -520,15 +709,15 @@ function RenderValue({
               </div>
             </div>
             {sampleKeys.length >= 3 && (
-              <div className="md:hidden mb-1.5 flex items-center justify-between text-[11px] text-slate-500">
+              <div className="md:hidden mb-1.5 flex items-center justify-between text-[11px] text-slate-500 dark:text-[#8B98AB]">
                 <span>↔ Vuốt ngang để xem đầy đủ các cột dữ liệu</span>
-                <span className="font-mono text-slate-400">{sampleKeys.length + 1} cột</span>
+                <span className="font-mono text-slate-400 dark:text-slate-500">{sampleKeys.length + 1} cột</span>
               </div>
             )}
-            <div className="overflow-x-auto border border-slate-200 rounded-xl">
+            <div className="overflow-x-auto border border-slate-200 dark:border-[#2A3240] rounded-xl">
               <table className={`w-full ${tableMinWidthClass} text-left border-collapse text-xs sm:text-sm`}>
                 <thead>
-                  <tr className="bg-slate-50/80 border-b border-slate-200 text-xs text-slate-600">
+                  <tr className="bg-slate-50/80 dark:bg-[#1C222D]/80 border-b border-slate-200 dark:border-[#2A3240] text-xs text-slate-600 dark:text-slate-400">
                     <th className="py-2 px-2.5 sm:px-3 font-semibold w-9 whitespace-nowrap sticky-col-th">#</th>
                     {sampleKeys.map((k) => (
                       <th key={k} data-output-field={k} className="py-2 px-2.5 sm:px-3 font-semibold whitespace-nowrap">
@@ -537,14 +726,14 @@ function RenderValue({
                     ))}
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100">
+                <tbody className="divide-y divide-slate-100 dark:divide-[#212836]">
                   {visibleItems.map((row, idx) => {
                     const r = row as Record<string, unknown>;
                     return (
-                      <tr key={idx} className="hover:bg-slate-50/80 align-top transition-colors">
-                        <td className="py-2 px-2.5 sm:px-3 text-xs text-slate-400 tabular-nums whitespace-nowrap sticky-col-td">{idx + 1}</td>
+                      <tr key={idx} className="hover:bg-slate-50/80 dark:hover:bg-[#1F2631]/80 align-top transition-colors">
+                        <td className="py-2 px-2.5 sm:px-3 text-xs text-slate-400 dark:text-slate-500 tabular-nums whitespace-nowrap sticky-col-td">{idx + 1}</td>
                         {sampleKeys.map((k) => (
-                          <td key={k} className="py-2 px-2.5 sm:px-3 text-slate-800 leading-relaxed min-w-[105px] sm:min-w-[130px] [overflow-wrap:anywhere]">
+                          <td key={k} className="py-2 px-2.5 sm:px-3 text-slate-800 dark:text-slate-200 leading-relaxed min-w-[105px] sm:min-w-[130px] [overflow-wrap:anywhere]">
                             <RenderStructuredCellValue
                               cellKey={k}
                               value={r[k]}
@@ -560,14 +749,14 @@ function RenderValue({
               </table>
             </div>
             {canCollapse && (
-              <div className="mt-2.5 pt-2 border-t border-slate-100 flex items-center justify-between text-xs">
-                <span className="text-slate-500 tabular-nums">
+              <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-[#212836] flex items-center justify-between text-xs">
+                <span className="text-slate-500 dark:text-[#8B98AB] tabular-nums">
                   Đang hiển thị {visibleItems.length}/{value.length} dòng
                 </span>
                 <button
                   type="button"
                   onClick={() => setIsExpanded((prev) => !prev)}
-                  className="min-h-[44px] sm:min-h-0 font-semibold text-blue-700 hover:underline inline-flex items-center gap-1"
+                  className="min-h-[44px] sm:min-h-0 font-semibold text-blue-700 dark:text-blue-300 hover:underline inline-flex items-center gap-1"
                 >
                   {isExpanded ? (
                     <>
@@ -592,10 +781,10 @@ function RenderValue({
           id={`output-field-${fieldKey}`}
           data-output-field={fieldKey}
           data-output-card={fieldKey}
-          className="p-2.5 sm:p-3.5 bg-white border border-slate-200 rounded-lg space-y-2 transition-all duration-300 scroll-mt-24 min-w-0"
+          className="p-2.5 sm:p-3.5 bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-lg space-y-2 transition-all duration-300 scroll-mt-24 min-w-0"
         >
           <div className="flex items-center justify-between gap-2 min-w-0">
-            <h5 className="text-xs font-semibold text-slate-600 min-w-0 [overflow-wrap:anywhere]">
+            <h5 className="text-xs font-semibold text-slate-600 dark:text-slate-400 min-w-0 [overflow-wrap:anywhere]">
               {formatKeyLabel(fieldKey)} ({value.length})
             </h5>
             <div className="flex items-center gap-1.5 shrink-0">
@@ -604,7 +793,7 @@ function RenderValue({
                   type="button"
                   data-testid={`toggle-expand-${fieldKey}`}
                   onClick={() => setIsExpanded((prev) => !prev)}
-                  className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 rounded transition-colors"
+                  className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-500/15 hover:bg-blue-100 dark:hover:bg-blue-500/25 rounded transition-colors"
                 >
                   {isExpanded ? (
                     <>
@@ -624,12 +813,12 @@ function RenderValue({
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
             {visibleItems.map((item, idx) => (
-              <div key={idx} className="p-2.5 sm:p-3 bg-slate-50 border border-slate-200/80 rounded-md space-y-1 min-w-0">
+              <div key={idx} className="p-2.5 sm:p-3 bg-slate-50 dark:bg-[#1C222D] border border-slate-200/80 dark:border-[#2A3240]/80 rounded-md space-y-1 min-w-0">
                 {Object.entries(item as Record<string, unknown>).map(([k, v]) =>
                   isEmptyValue(v) ? null : (
                     <div key={k} data-output-field={k} className="text-xs min-w-0 [overflow-wrap:anywhere]">
-                      <span className="font-semibold text-slate-600">{formatKeyLabel(k)}: </span>
-                      <span className="text-slate-900">
+                      <span className="font-semibold text-slate-600 dark:text-slate-400">{formatKeyLabel(k)}: </span>
+                      <span className="text-slate-900 dark:text-slate-100">
                         <RenderStructuredCellValue
                           cellKey={k}
                           value={v}
@@ -647,7 +836,7 @@ function RenderValue({
             <button
               type="button"
               onClick={() => setIsExpanded(true)}
-              className="text-xs font-semibold text-blue-700 hover:underline inline-flex items-center gap-1"
+              className="text-xs font-semibold text-blue-700 dark:text-blue-300 hover:underline inline-flex items-center gap-1"
             >
               <ChevronDown className="w-3.5 h-3.5" />
               <span>Hiện thêm {value.length - COLLAPSE_THRESHOLD} thẻ còn lại...</span>
@@ -668,16 +857,22 @@ function RenderValue({
         id={`output-field-${fieldKey}`}
         data-output-field={fieldKey}
         data-output-card={fieldKey}
-        className="p-2.5 sm:p-3 bg-white border border-slate-200 rounded-lg space-y-2 transition-all duration-300 scroll-mt-24 min-w-0"
+        className="p-2.5 sm:p-3 bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-lg space-y-2 transition-all duration-300 scroll-mt-24 min-w-0"
       >
         <div className="flex items-center justify-between gap-2 min-w-0">
-          <h5 className="text-xs font-semibold text-slate-700 min-w-0 [overflow-wrap:anywhere]">{formatKeyLabel(fieldKey)}</h5>
-          <CopyBlockButton value={value} label={formatKeyLabel(fieldKey)} fieldKey={fieldKey} />
+          <h5 className="text-xs font-semibold text-slate-700 dark:text-slate-300 min-w-0 [overflow-wrap:anywhere]">{displayLabel}</h5>
+          <CopyBlockButton value={value} label={displayLabel} fieldKey={fieldKey} />
         </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pl-2 sm:pl-2.5 border-l border-slate-200 min-w-0">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pl-2 sm:pl-2.5 border-l border-slate-200 dark:border-[#2A3240] min-w-0">
           {entries.map(([subKey, subVal]) => (
             <div key={subKey} className={`${classifyOutputFieldGridSpan(subKey, subVal)} min-w-0`}>
-              <RenderValue fieldKey={subKey} value={subVal} platformName={platformName} />
+              <RenderValue
+                fieldKey={subKey}
+                value={subVal}
+                platformName={platformName}
+                genreId={genreId}
+                parentKey={fieldKey}
+              />
             </div>
           ))}
         </div>
@@ -690,10 +885,12 @@ function RenderValue({
 
 export function UniversalOutputViewer({
   result,
-  platformName
+  platformName,
+  effectiveGenreId
 }: {
   result?: AgentResultPayload | null;
   platformName: string;
+  effectiveGenreId?: ContentGenreId;
 }) {
   const [showSecondaryMeta, setShowSecondaryMeta] = useState(false);
   const [layerFilter, setLayerFilter] = useState<OutputLayerFilterMode>('all');
@@ -702,6 +899,14 @@ export function UniversalOutputViewer({
     result && result.core && typeof result.core === 'object' ? result.core : {};
   const safePlatform =
     result && result.platform && typeof result.platform === 'object' ? result.platform : {};
+  const resolvedGenreId =
+    normalizeContentGenreId(safeCore.content_genre) ||
+    normalizeContentGenreId(effectiveGenreId) ||
+    undefined;
+  const resolvedScriptMode =
+    typeof safeCore.script_mode === 'string' && safeCore.script_mode in SCRIPT_MODE_LABELS_VI
+      ? (safeCore.script_mode as ScriptMode)
+      : undefined;
   const safeAssumptions = Array.isArray(result?.assumptions) ? result!.assumptions : [];
   const safeVerifyNext = Array.isArray(result?.verify_next) ? result!.verify_next : [];
   const safeSources = Array.isArray(result?.sources) ? result!.sources : [];
@@ -721,10 +926,10 @@ export function UniversalOutputViewer({
       {hasBothLayers && (
         <div
           data-testid="output-layer-filter-tabs"
-          className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1.5 bg-slate-100/90 border border-slate-200 rounded-lg min-w-0"
+          className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1.5 bg-slate-100/90 dark:bg-[#1F2631]/90 border border-slate-200 dark:border-[#2A3240] rounded-lg min-w-0"
         >
-          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-600 shrink-0">
-            <Layers className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-600 dark:text-slate-400 shrink-0">
+            <Layers className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
             <span>Bố cục kết quả:</span>
           </div>
           <div className="flex items-center gap-1 overflow-x-auto max-w-full sm:flex-wrap [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
@@ -734,8 +939,8 @@ export function UniversalOutputViewer({
               onClick={() => setLayerFilter('all')}
               className={`shrink-0 whitespace-nowrap px-2 py-1 sm:py-0.5 rounded text-[11px] font-semibold transition-colors ${
                 layerFilter === 'all'
-                  ? 'bg-slate-900 text-white shadow-2xs'
-                  : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
+                  ? 'bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-500/35 shadow-2xs'
+                  : 'bg-white dark:bg-[#161B22] text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-[#2A3240] hover:bg-slate-50 dark:hover:bg-[#1F2631]'
               }`}
             >
               ⚡ Gọn 2 cột ({coreEntries.length + platformEntries.length} mục)
@@ -746,8 +951,8 @@ export function UniversalOutputViewer({
               onClick={() => setLayerFilter('core')}
               className={`shrink-0 whitespace-nowrap px-2 py-1 sm:py-0.5 rounded text-[11px] font-semibold transition-colors ${
                 layerFilter === 'core'
-                  ? 'bg-slate-900 text-white shadow-2xs'
-                  : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
+                  ? 'bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-500/35 shadow-2xs'
+                  : 'bg-white dark:bg-[#161B22] text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-[#2A3240] hover:bg-slate-50 dark:hover:bg-[#1F2631]'
               }`}
             >
               🎯 Lớp LÕI ({coreEntries.length})
@@ -759,7 +964,7 @@ export function UniversalOutputViewer({
               className={`shrink-0 whitespace-nowrap px-2 py-1 sm:py-0.5 rounded text-[11px] font-semibold transition-colors ${
                 layerFilter === 'platform'
                   ? 'bg-blue-700 text-white shadow-2xs'
-                  : 'bg-white text-blue-900 border border-blue-200 hover:bg-blue-50'
+                  : 'bg-white dark:bg-[#161B22] text-blue-900 dark:text-blue-200 border border-blue-200 dark:border-blue-500/35 hover:bg-blue-50 dark:hover:bg-blue-500/15'
               }`}
             >
               📱 NỀN TẢNG: {platformName} ({platformEntries.length})
@@ -775,18 +980,23 @@ export function UniversalOutputViewer({
           data-output-card="core_layer"
           className="space-y-2 transition-all duration-300 scroll-mt-24 rounded-lg"
         >
-          <div className="flex items-center justify-between border-b border-slate-200 pb-1.5">
-            <div className="flex items-center gap-2 text-xs font-semibold text-slate-800">
+          <div className="flex items-center justify-between border-b border-slate-200 dark:border-[#2A3240] pb-1.5">
+            <div className="flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-200">
               <span>LÕI (Dùng lại được giữa các nền tảng)</span>
               <span aria-hidden="true">·</span>
-              <span className="font-normal text-slate-500">{coreEntries.length} mục</span>
+              <span className="font-normal text-slate-500 dark:text-[#8B98AB]">{coreEntries.length} mục</span>
             </div>
             <CopyBlockButton value={safeCore} label="Lớp LÕI" fieldKey="core_layer" />
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
             {coreEntries.map(([key, val]) => (
               <div key={key} className={classifyOutputFieldGridSpan(key, val)}>
-                <RenderValue fieldKey={key} value={val} platformName={platformName} />
+                <RenderValue
+                  fieldKey={key}
+                  value={val}
+                  platformName={platformName}
+                  genreId={resolvedGenreId}
+                />
               </div>
             ))}
           </div>
@@ -800,11 +1010,27 @@ export function UniversalOutputViewer({
           data-output-card="platform_layer"
           className="space-y-2 transition-all duration-300 scroll-mt-24 rounded-lg"
         >
-          <div className="flex items-center justify-between border-b border-slate-200 pb-1.5">
-            <div className="flex items-center gap-2 text-xs font-semibold text-blue-900">
+          <div className="flex items-center justify-between border-b border-slate-200 dark:border-[#2A3240] pb-1.5">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs font-semibold text-blue-900 dark:text-blue-200">
               <span>NỀN TẢNG: {platformName}</span>
               <span aria-hidden="true">·</span>
-              <span className="font-normal text-slate-500">{platformEntries.length} mục</span>
+              <span className="font-normal text-slate-500 dark:text-[#8B98AB]">{platformEntries.length} mục</span>
+              {resolvedGenreId && resolvedGenreId !== 'auto_from_profile' && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-normal text-slate-600 dark:text-slate-400">
+                    Thể loại: {CONTENT_GENRE_PRESETS[resolvedGenreId].shortLabelVi}
+                  </span>
+                </>
+              )}
+              {resolvedScriptMode && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-normal text-slate-500 dark:text-[#8B98AB]">
+                    {SCRIPT_MODE_LABELS_VI[resolvedScriptMode]}
+                  </span>
+                </>
+              )}
             </div>
             <CopyBlockButton
               value={safePlatform}
@@ -815,7 +1041,12 @@ export function UniversalOutputViewer({
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
             {platformEntries.map(([key, val]) => (
               <div key={key} className={classifyOutputFieldGridSpan(key, val)}>
-                <RenderValue fieldKey={key} value={val} platformName={platformName} />
+                <RenderValue
+                  fieldKey={key}
+                  value={val}
+                  platformName={platformName}
+                  genreId={resolvedGenreId}
+                />
               </div>
             ))}
           </div>
@@ -826,33 +1057,33 @@ export function UniversalOutputViewer({
       {validSourcesCount > 0 && (
         <section
           data-testid="verified-grounding-sources-section"
-          className="p-3 bg-white border border-slate-200 rounded-lg space-y-2.5 min-w-0"
+          className="p-3 bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-lg space-y-2.5 min-w-0"
         >
           {verifiedSources.length > 0 && (
             <div className="space-y-1.5 min-w-0">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h5 className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800">
-                  <Globe className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                <h5 className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  <Globe className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                   <span>Nguồn thực tế từ Google Search ({verifiedSources.length})</span>
                 </h5>
-                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700">
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
                   <CheckCircle2 className="w-3 h-3 shrink-0" />
                   <span>Đã xác thực qua Grounding</span>
                 </span>
               </div>
-              <ul className="divide-y divide-slate-100 border-t border-slate-100">
+              <ul className="divide-y divide-slate-100 dark:divide-[#212836] border-t border-slate-100 dark:border-[#212836]">
                 {verifiedSources.map((src, idx) => (
                   <li key={`${src.url}-${idx}`} className="py-1.5 flex items-start justify-between gap-2 min-w-0">
                     <a
                       href={src.url}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="inline-flex items-start gap-1.5 text-xs text-blue-700 hover:text-blue-900 hover:underline min-w-0 [overflow-wrap:anywhere]"
+                      className="inline-flex items-start gap-1.5 text-xs text-blue-700 dark:text-blue-300 hover:text-blue-900 dark:hover:text-blue-200 hover:underline min-w-0 [overflow-wrap:anywhere]"
                     >
                       <ExternalLink className="w-3.5 h-3.5 mt-0.5 shrink-0" />
                       <span className="min-w-0 [overflow-wrap:anywhere]">{src.title}</span>
                     </a>
-                    <span className="text-[11px] font-mono text-slate-400 shrink-0 whitespace-nowrap">
+                    <span className="text-[11px] font-mono text-slate-400 dark:text-slate-500 shrink-0 whitespace-nowrap">
                       {src.domain}
                     </span>
                   </li>
@@ -864,31 +1095,31 @@ export function UniversalOutputViewer({
           {unverifiedCitedSources.length > 0 && (
             <div
               className={`space-y-1.5 min-w-0 ${
-                verifiedSources.length > 0 ? 'pt-2 border-t border-slate-100' : ''
+                verifiedSources.length > 0 ? 'pt-2 border-t border-slate-100 dark:border-[#212836]' : ''
               }`}
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h5 className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700">
-                  <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                <h5 className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  <AlertCircle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
                   <span>Liên kết tham khảo do AI trích dẫn ({unverifiedCitedSources.length})</span>
                 </h5>
-                <span className="text-[11px] text-amber-700">
+                <span className="text-[11px] text-amber-700 dark:text-amber-300">
                   Chưa qua đối soát Google Search — hãy kiểm tra trực tiếp
                 </span>
               </div>
-              <ul className="divide-y divide-slate-100 border-t border-slate-100">
+              <ul className="divide-y divide-slate-100 dark:divide-[#212836] border-t border-slate-100 dark:border-[#212836]">
                 {unverifiedCitedSources.map((src, idx) => (
                   <li key={`${src.url}-${idx}`} className="py-1.5 flex items-start justify-between gap-2 min-w-0">
                     <a
                       href={src.url}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="inline-flex items-start gap-1.5 text-xs text-blue-700 hover:text-blue-900 hover:underline min-w-0 [overflow-wrap:anywhere]"
+                      className="inline-flex items-start gap-1.5 text-xs text-blue-700 dark:text-blue-300 hover:text-blue-900 dark:hover:text-blue-200 hover:underline min-w-0 [overflow-wrap:anywhere]"
                     >
                       <ExternalLink className="w-3.5 h-3.5 mt-0.5 shrink-0" />
                       <span className="min-w-0 [overflow-wrap:anywhere]">{src.title}</span>
                     </a>
-                    <span className="text-[11px] font-mono text-slate-400 shrink-0 whitespace-nowrap">
+                    <span className="text-[11px] font-mono text-slate-400 dark:text-slate-500 shrink-0 whitespace-nowrap">
                       {src.domain}
                     </span>
                   </li>
@@ -901,19 +1132,19 @@ export function UniversalOutputViewer({
 
       {/* Mục phụ thu gọn mặc định (Giả định & Cách kiểm chứng tiếp theo) */}
       {hasSecondaryMeta && (
-        <div className="border border-slate-200 rounded-lg bg-slate-50/70 overflow-hidden">
+        <div className="border border-slate-200 dark:border-[#2A3240] rounded-lg bg-slate-50/70 dark:bg-[#1C222D]/70 overflow-hidden">
           <button
             type="button"
             data-testid="toggle-secondary-output-meta"
             onClick={() => setShowSecondaryMeta((prev) => !prev)}
-            className="w-full px-3 py-2 flex items-center justify-between gap-2 text-xs font-semibold text-slate-700 hover:bg-slate-100/80 transition-colors"
+            className="w-full px-3 py-2 flex items-center justify-between gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-100/80 dark:hover:bg-[#252E3D]/80 transition-colors"
           >
             <span>
               Mục phụ bổ trợ: Giả định ({safeAssumptions.length}) · Kiểm chứng tiếp theo (
               {safeVerifyNext.length})
               {droppedInvalidCount > 0 ? ` · Đã lọc ${droppedInvalidCount} nguồn không hợp lệ` : ''}
             </span>
-            <span className="inline-flex items-center gap-1 text-blue-700">
+            <span className="inline-flex items-center gap-1 text-blue-700 dark:text-blue-300">
               <span>{showSecondaryMeta ? 'Thu gọn' : 'Mở xem'}</span>
               {showSecondaryMeta ? (
                 <ChevronUp className="w-3.5 h-3.5" />
@@ -924,15 +1155,15 @@ export function UniversalOutputViewer({
           </button>
 
           {showSecondaryMeta && (
-            <div className="p-3 pt-2 border-t border-slate-200/80 space-y-2.5 bg-white">
+            <div className="p-3 pt-2 border-t border-slate-200/80 dark:border-[#2A3240]/80 space-y-2.5 bg-white dark:bg-[#161B22]">
               {(safeAssumptions.length > 0 || safeVerifyNext.length > 0) && (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
                   {safeAssumptions.length > 0 && (
-                    <div className="p-2.5 bg-amber-50/60 border border-amber-200/80 rounded-lg">
-                      <h5 className="text-xs font-semibold text-amber-900 mb-1">
+                    <div className="p-2.5 bg-amber-50/60 dark:bg-amber-500/15 border border-amber-200/80 dark:border-amber-500/35 rounded-lg">
+                      <h5 className="text-xs font-semibold text-amber-900 dark:text-amber-200 mb-1">
                         Giả định hiện tại (Cần lưu ý)
                       </h5>
-                      <ul className="list-disc list-inside space-y-1 text-xs text-amber-950">
+                      <ul className="list-disc list-inside space-y-1 text-xs text-amber-950 dark:text-amber-200">
                         {safeAssumptions.map((a, i) => (
                           <li key={i}>{a}</li>
                         ))}
@@ -940,11 +1171,11 @@ export function UniversalOutputViewer({
                     </div>
                   )}
                   {safeVerifyNext.length > 0 && (
-                    <div className="p-2.5 bg-slate-100/80 border border-slate-200 rounded-lg">
-                      <h5 className="text-xs font-semibold text-slate-800 mb-1">
+                    <div className="p-2.5 bg-slate-100/80 dark:bg-[#1F2631]/80 border border-slate-200 dark:border-[#2A3240] rounded-lg">
+                      <h5 className="text-xs font-semibold text-slate-800 dark:text-slate-200 mb-1">
                         Cách kiểm chứng tiếp theo
                       </h5>
-                      <ul className="list-disc list-inside space-y-1 text-xs text-slate-700">
+                      <ul className="list-disc list-inside space-y-1 text-xs text-slate-700 dark:text-slate-300">
                         {safeVerifyNext.map((v, i) => (
                           <li key={i}>{v}</li>
                         ))}
@@ -955,7 +1186,7 @@ export function UniversalOutputViewer({
               )}
 
               {droppedInvalidCount > 0 && validSourcesCount === 0 && (
-                <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600">
+                <div className="p-2.5 bg-slate-50 dark:bg-[#1C222D] border border-slate-200 dark:border-[#2A3240] rounded-lg text-xs text-slate-600 dark:text-slate-400">
                   Hệ thống đã tự động ẩn {droppedInvalidCount} mục nguồn cũ không có đường dẫn web
                   thực tế (hoặc URL giả định). Hãy chạy lại Agent có bật Google Search để lấy danh
                   sách liên kết xác thực mới nhất.

@@ -91,6 +91,65 @@ export interface MediaSlot {
   activeAssetId?: string | null;
 }
 
+export type CameraAngleId =
+  | 'establishing_wide'
+  | 'medium_two_shot'
+  | 'over_the_shoulder'
+  | 'closeup_reaction'
+  | 'reverse_shot'
+  | 'low_angle'
+  | 'high_angle'
+  | 'insert_detail';
+
+export interface ChannelCharacter {
+  id: string;
+  ownerId: string;
+  channelId: string;
+  code: string; // e.g. CHAR_01, CHAR_02
+  name: string;
+  roleVi: string;
+  visualDnaVi: string;
+  visualDnaEn: string;
+  defaultOutfitEn: string;
+  signaturePropsEn?: string;
+  negativeTraitsEn?: string;
+  referenceSheetLocalKey?: string | null;
+  referenceSheetDriveFileId?: string | null;
+  referenceSheetDriveUrl?: string | null;
+  referenceSheetMimeType?: string | null;
+  referenceSheetSource?: 'ai_turnaround' | 'uploaded' | null;
+  isLocked: boolean;
+  schemaVersion?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CastSheetProposal {
+  code: string;
+  name: string;
+  roleVi: string;
+  visualDnaVi: string;
+  visualDnaEn: string;
+  defaultOutfitEn: string;
+  signaturePropsEn?: string;
+  matchedCharacterId: string | null;
+  isNewProposal: boolean;
+}
+
+export interface ImageReferencePayload {
+  role: 'character_sheet' | 'scene_anchor' | 'style_ref';
+  label: string;
+  mimeType: string;
+  base64Data: string;
+}
+
+export interface VideoReferencePayload {
+  role: 'start_frame' | 'end_frame' | 'character_sheet';
+  label: string;
+  mimeType: string;
+  base64Data: string;
+}
+
 export interface ChannelBudgetConfig {
   id: 'current';
   ownerId: string;
@@ -225,11 +284,34 @@ export interface ScaleConditions {
   signals: string[];
 }
 
+export type ContentGenreId =
+  | 'short_film_drama'
+  | 'tips_howto'
+  | 'storytelling_doc'
+  | 'product_review'
+  | 'vlog_lifestyle'
+  | 'auto_from_profile';
+
+export type ScriptMode = 'dialogue_screenplay' | 'narrator_voiceover' | 'hybrid';
+
+export interface ScriptDialogueLine {
+  scene_no: number;
+  speaker_code: string;
+  speaker_name: string;
+  emotion_tone?: string;
+  stage_direction?: string;
+  line_vi: string;
+}
+
 export interface ChannelProfile {
   niche: string;
   audience: string;
   tone: string;
   contentLanguage: string;
+  /** Thể loại video/nội dung mặc định của kênh dùng để định hướng toàn bộ 12 Agent */
+  contentGenre?: ContentGenreId;
+  /** Quy tắc/ghi chú phong cách riêng bổ sung cho thể loại nội dung của kênh */
+  contentGenreNotes?: string;
   goals90d: string;
   monetization: string;
   resources: ChannelResources;
@@ -262,7 +344,21 @@ export interface AgentResultPayload {
   sources: GroundingSource[];
 }
 
-export type AgentThinkingTier = 'minimal' | 'low' | 'medium' | 'high';
+export type AgentModelTier = 'MODEL_PRO' | 'MODEL_FLASH' | 'MODEL_LITE';
+
+export type ImageModelTier = 'MODEL_IMAGE';
+
+export type TtsModelTier = 'MODEL_TTS';
+
+export type MusicModelTier = 'MODEL_MUSIC';
+
+export type DiscoveryModelTier =
+  | AgentModelTier
+  | ImageModelTier
+  | TtsModelTier
+  | MusicModelTier;
+
+export type AgentThinkingTier = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
 
 export type UsageCallResultStatus =
   | 'ok'
@@ -375,6 +471,8 @@ export interface CalendarItem {
   formatId: string;
   goal: string;
   pillar: string;
+  /** Ghi đè thể loại video riêng cho bài này (để trống = kế thừa mặc định từ Hồ sơ kênh) */
+  contentGenre?: ContentGenreId;
   origin: 'planner' | 'adapter' | 'manual';
   status: CalendarItemStatus;
   basedOn?: UpstreamVersionMap;
@@ -415,7 +513,7 @@ export interface AgentConfigOverride {
   id: AgentId;
   ownerId: string;
   systemInstruction: string;
-  model: 'MODEL_PRO' | 'MODEL_FLASH';
+  model: AgentModelTier;
   temperature: number;
   search: boolean;
   thinkingLevel?: AgentThinkingTier;
@@ -485,6 +583,19 @@ export interface DailyRunHistoryItem {
 export interface SystemStatusResponse {
   modelPro: string;
   modelFlash: string;
+  modelLite?: string;
+  modelImage?: string;
+  modelTts?: string;
+  modelMusic?: string;
+  envModels?: {
+    modelPro: string;
+    modelFlash: string;
+    modelLite: string;
+    modelImage?: string;
+    modelTts?: string;
+    modelMusic?: string;
+  };
+  runtimeModelOverridesActive?: boolean;
   userDailyRuns: number;
   dailyRunLimit: number;
   globalDailyRuns?: number;
@@ -519,6 +630,85 @@ export interface SystemStatusResponse {
   activeConcurrentCalls?: number;
   queuedCalls?: number;
   maxConcurrentCalls?: number;
+}
+
+export type DiscoveredModelCategory = 'text_agent' | 'media_or_specialized' | 'other';
+
+export interface DiscoveredGeminiModel {
+  id: string;
+  resourceName: string;
+  displayName: string;
+  description: string;
+  category: DiscoveredModelCategory;
+  isImageGenerationModel?: boolean;
+  isTtsModel?: boolean;
+  isMusicModel?: boolean;
+  supportsGenerateContent: boolean;
+  supportedActions: string[];
+  inputTokenLimit: number | null;
+  outputTokenLimit: number | null;
+  thinkingMode: 'level' | 'budget' | 'none';
+  supportedThinkingLevels: AgentThinkingTier[];
+  omitTemperature: boolean;
+  requiresPaidKey: boolean;
+  deprecated: boolean;
+  recommendedTierFit?: DiscoveryModelTier | null;
+}
+
+export interface TierModelRecommendation {
+  tier: DiscoveryModelTier;
+  recommendedModel: string | null;
+  currentModel: string;
+  currentAvailableOnKey: boolean;
+  matchesRecommendation: boolean;
+  reasonVi: string;
+  agentCount: number;
+  agentSummaryVi: string;
+  inputTokenLimit: number | null;
+  outputTokenLimit: number | null;
+  requiresPaidKey: boolean;
+  omitTemperature: boolean;
+  supportedThinkingLevels: AgentThinkingTier[];
+}
+
+export interface GeminiModelsDiscoveryResponse {
+  ok: boolean;
+  fetchedAt: string;
+  fromCache: boolean;
+  totalModels: number;
+  textAgentCount: number;
+  imageGenCount?: number;
+  ttsCount?: number;
+  musicCount?: number;
+  mediaCount: number;
+  currentConfig: {
+    modelPro: string;
+    modelFlash: string;
+    modelLite: string;
+    modelImage: string;
+    modelTts: string;
+    modelMusic: string;
+    envModels: {
+      modelPro: string;
+      modelFlash: string;
+      modelLite: string;
+      modelImage: string;
+      modelTts: string;
+      modelMusic: string;
+    };
+    runtimeOverrideActive: boolean;
+  };
+  recommendations: {
+    MODEL_PRO: TierModelRecommendation;
+    MODEL_FLASH: TierModelRecommendation;
+    MODEL_LITE: TierModelRecommendation;
+    MODEL_IMAGE: TierModelRecommendation;
+    MODEL_TTS: TierModelRecommendation;
+    MODEL_MUSIC: TierModelRecommendation;
+  };
+  suggestedEnvSnippet: string;
+  models: DiscoveredGeminiModel[];
+  error?: string;
 }
 
 

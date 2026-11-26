@@ -1,12 +1,23 @@
-import { AgentOutput } from '../types/domain';
+import { AgentOutput, CameraAngleId } from '../types/domain';
 
 export type SupportedAspectRatio = '1:1' | '3:4' | '4:3' | '9:16' | '16:9';
 export type CleanFrameImageSize = '1K' | '2K' | '4K';
 export type CleanFrameEngineProvider = 'free-horde' | 'gemini';
 
+export interface RawCastSheetEntry {
+  code?: string;
+  name?: string;
+  role_vi?: string;
+  visual_dna_vi?: string;
+  visual_dna_en?: string;
+  default_outfit_en?: string;
+  signature_props_en?: string;
+}
+
 export interface StoryboardCore {
   visual_style_guide?: string;
   character_consistency_notes?: string;
+  cast_sheet?: RawCastSheetEntry[];
   pacing_plan?: string;
   audio_direction?: string;
 }
@@ -16,10 +27,21 @@ export interface RawCoverImage {
   overlay_text_vi?: string;
   text_position?: string;
   composition_notes?: string;
+  characters_present?: string[];
 }
 
 export interface RawSceneImage {
   scene?: number | string;
+  shot_code?: string;
+  shotCode?: string;
+  is_scene_anchor?: boolean;
+  isSceneAnchor?: boolean;
+  camera_angle?: string;
+  cameraAngle?: string;
+  characters_present?: string[];
+  charactersPresent?: string[];
+  spatial_blocking?: string;
+  spatialBlocking?: string;
   base_prompt_en?: string;
   overlay_text_vi?: string;
   text_position?: string;
@@ -28,6 +50,10 @@ export interface RawSceneImage {
 
 export interface RawSceneClip {
   scene?: number | string;
+  shot_code?: string;
+  shotCode?: string;
+  characters_present?: string[];
+  charactersPresent?: string[];
   duration_sec?: number;
   camera_movement?: string;
   motion_prompt_en?: string;
@@ -67,6 +93,8 @@ export interface SyncedVideoPrompt {
   cameraMovement: string;
   motionPromptEn: string;
   cleanMotionPrompt: string;
+  shotCode?: string;
+  charactersPresent?: string[];
   excludedFields: Array<{
     key: ExcludedFieldKey;
     value: string;
@@ -78,6 +106,12 @@ export interface CleanSceneFrame {
   kind: 'cover' | 'scene';
   label: string;
   sceneNumber: number | null;
+  shotCode?: string;
+  cameraAngle?: CameraAngleId;
+  isSceneAnchor?: boolean;
+  charactersPresent?: string[];
+  spatialBlocking?: string;
+  anchorSlotKey?: string;
   aspectRatio: SupportedAspectRatio;
   basePromptEn: string;
   cleanPrompt: string;
@@ -95,6 +129,7 @@ export interface ParsedStoryboardResult {
   aspectRatio: SupportedAspectRatio;
   visualStyleGuide: string;
   characterConsistencyNotes: string;
+  castSheet?: RawCastSheetEntry[];
   scriptMetaSummary: string;
   frames: CleanSceneFrame[];
 }
@@ -226,16 +261,52 @@ function collectClipExcludedFields(
   return excluded;
 }
 
+function parseCameraAngleSafe(raw?: string): CameraAngleId | undefined {
+  if (!raw || !raw.trim()) return undefined;
+  const key = raw.trim().toLowerCase().replace(/[\s-]+/g, '_');
+  const valid: Record<string, CameraAngleId> = {
+    establishing_wide: 'establishing_wide',
+    medium_two_shot: 'medium_two_shot',
+    over_the_shoulder: 'over_the_shoulder',
+    closeup_reaction: 'closeup_reaction',
+    reverse_shot: 'reverse_shot',
+    low_angle: 'low_angle',
+    high_angle: 'high_angle',
+    insert_detail: 'insert_detail'
+  };
+  if (valid[key]) return valid[key];
+  if (key.includes('ots') || key.includes('shoulder')) return 'over_the_shoulder';
+  if (key.includes('close') || key.includes('reaction')) return 'closeup_reaction';
+  if (key.includes('reverse')) return 'reverse_shot';
+  if (key.includes('two') || key.includes('medium')) return 'medium_two_shot';
+  if (key.includes('low')) return 'low_angle';
+  if (key.includes('high')) return 'high_angle';
+  if (key.includes('insert') || key.includes('detail')) return 'insert_detail';
+  return 'establishing_wide';
+}
+
+function normalizeCharacterCodeList(raw?: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const list = raw
+    .map((item) => String(item || '').trim().toUpperCase())
+    .filter(Boolean);
+  return list.length > 0 ? Array.from(new Set(list)) : undefined;
+}
+
 export function buildSyncedVideoPrompt(clip: RawSceneClip): SyncedVideoPrompt {
   const durationSec =
     typeof clip.duration_sec === 'number' && Number.isFinite(clip.duration_sec)
       ? clip.duration_sec
       : null;
+  const rawShotCode = (clip.shot_code ?? clip.shotCode ?? '').trim().toUpperCase();
+  const chars = normalizeCharacterCodeList(clip.characters_present ?? clip.charactersPresent);
   return {
     durationSec,
     cameraMovement: clip.camera_movement?.trim() ?? '',
     motionPromptEn: clip.motion_prompt_en?.trim() ?? '',
     cleanMotionPrompt: buildClipMotionPrompt(clip),
+    ...(rawShotCode ? { shotCode: rawShotCode } : {}),
+    ...(chars ? { charactersPresent: chars } : {}),
     excludedFields: collectClipExcludedFields(clip)
   };
 }
@@ -291,6 +362,7 @@ export function parseStoryboardJson(
       kind: 'cover',
       label: 'Ảnh bìa (Cover)',
       sceneNumber: null,
+      charactersPresent: normalizeCharacterCodeList(cover.characters_present),
       aspectRatio,
       basePromptEn: basePrompt,
       cleanPrompt: buildCleanPrompt(data.core, basePrompt),
@@ -301,19 +373,68 @@ export function parseStoryboardJson(
   }
 
   if (Array.isArray(data.platform?.scene_images)) {
-    data.platform.scene_images.forEach((sceneItem, idx) => {
-      const basePrompt = sceneItem.base_prompt_en?.trim() ?? '';
-      if (!basePrompt) return;
-      const numericScene =
-        typeof sceneItem.scene === 'number'
-          ? sceneItem.scene
-          : Number.parseInt(String(sceneItem.scene ?? idx + 1), 10);
-      const sceneNum = Number.isFinite(numericScene) ? numericScene : idx + 1;
+    const sceneCountMap = new Map<number, number>();
+    const rawItems = data.platform.scene_images
+      .map((sceneItem, idx) => {
+        const basePrompt = sceneItem.base_prompt_en?.trim() ?? '';
+        if (!basePrompt) return null;
+        const numericScene =
+          typeof sceneItem.scene === 'number'
+            ? sceneItem.scene
+            : Number.parseInt(String(sceneItem.scene ?? idx + 1), 10);
+        const sceneNum = Number.isFinite(numericScene) ? numericScene : idx + 1;
+        sceneCountMap.set(sceneNum, (sceneCountMap.get(sceneNum) || 0) + 1);
+        return { sceneItem, basePrompt, sceneNum };
+      })
+      .filter(Boolean) as Array<{
+      sceneItem: RawSceneImage;
+      basePrompt: string;
+      sceneNum: number;
+    }>;
+
+    const seenInScene = new Map<number, number>();
+    rawItems.forEach(({ sceneItem, basePrompt, sceneNum }) => {
+      const occurrence = (seenInScene.get(sceneNum) || 0) + 1;
+      seenInScene.set(sceneNum, occurrence);
+      const totalInScene = sceneCountMap.get(sceneNum) || 1;
+
+      const explicitShotCode = (sceneItem.shot_code ?? sceneItem.shotCode ?? '').trim().toUpperCase();
+      const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+      const derivedShotCode =
+        explicitShotCode ||
+        (totalInScene > 1 ? `${sceneNum}${letters[Math.min(occurrence - 1, letters.length - 1)]}` : undefined);
+
+      const explicitAnchor = sceneItem.is_scene_anchor ?? sceneItem.isSceneAnchor;
+      const isSceneAnchor =
+        typeof explicitAnchor === 'boolean'
+          ? explicitAnchor
+          : occurrence === 1;
+
+      const isChildShot = !isSceneAnchor && (totalInScene > 1 || Boolean(explicitShotCode));
+      const frameId =
+        isChildShot && derivedShotCode
+          ? `scene-${sceneNum}-shot-${derivedShotCode.toLowerCase()}`
+          : occurrence > 1
+            ? `scene-${sceneNum}-shot-${occurrence}`
+            : `scene-${sceneNum}`;
+
+      const cameraAngle = parseCameraAngleSafe(sceneItem.camera_angle ?? sceneItem.cameraAngle);
+      const charactersPresent = normalizeCharacterCodeList(
+        sceneItem.characters_present ?? sceneItem.charactersPresent
+      );
+      const spatialBlocking = (sceneItem.spatial_blocking ?? sceneItem.spatialBlocking)?.trim() || undefined;
+
       frames.push({
-        id: `scene-${sceneNum}`,
+        id: frameId,
         kind: 'scene',
-        label: `Cảnh ${sceneNum}`,
+        label: derivedShotCode ? `Cảnh ${sceneNum} · Góc ${derivedShotCode}` : `Cảnh ${sceneNum}`,
         sceneNumber: sceneNum,
+        ...(derivedShotCode ? { shotCode: derivedShotCode } : {}),
+        ...(cameraAngle ? { cameraAngle } : {}),
+        isSceneAnchor,
+        ...(charactersPresent ? { charactersPresent } : {}),
+        ...(spatialBlocking ? { spatialBlocking } : {}),
+        ...(isChildShot ? { anchorSlotKey: `scene_${sceneNum}_image` } : {}),
         aspectRatio,
         basePromptEn: basePrompt,
         cleanPrompt: buildCleanPrompt(data.core, basePrompt),
@@ -330,6 +451,7 @@ export function parseStoryboardJson(
     data.platform.scene_clips.length > 0;
 
   if (isClipSchema && data.platform?.scene_clips) {
+    const seenClipScene = new Map<number, number>();
     data.platform.scene_clips.forEach((clipItem, idx) => {
       const motionPrompt = clipItem.motion_prompt_en?.trim() ?? '';
       if (!motionPrompt) return;
@@ -338,12 +460,18 @@ export function parseStoryboardJson(
           ? clipItem.scene
           : Number.parseInt(String(clipItem.scene ?? idx + 1), 10);
       const sceneNum = Number.isFinite(numericScene) ? numericScene : idx + 1;
+      const occ = (seenClipScene.get(sceneNum) || 0) + 1;
+      seenClipScene.set(sceneNum, occ);
       const synced = buildSyncedVideoPrompt(clipItem);
+      const shotCode = synced.shotCode;
       frames.push({
-        id: `clip-scene-${sceneNum}`,
+        id: shotCode ? `clip-scene-${sceneNum}-${shotCode.toLowerCase()}` : `clip-scene-${sceneNum}`,
         kind: 'scene',
-        label: `Cảnh ${sceneNum}`,
+        label: shotCode ? `Cảnh ${sceneNum} · Góc ${shotCode}` : `Cảnh ${sceneNum}`,
         sceneNumber: sceneNum,
+        ...(shotCode ? { shotCode } : {}),
+        isSceneAnchor: occ === 1,
+        ...(synced.charactersPresent ? { charactersPresent: synced.charactersPresent } : {}),
         aspectRatio,
         basePromptEn: motionPrompt,
         cleanPrompt: synced.cleanMotionPrompt,
@@ -383,6 +511,7 @@ export function parseStoryboardJson(
     aspectRatio,
     visualStyleGuide: data.core?.visual_style_guide?.trim() ?? '',
     characterConsistencyNotes: data.core?.character_consistency_notes?.trim() ?? '',
+    ...(Array.isArray(data.core?.cast_sheet) ? { castSheet: data.core.cast_sheet } : {}),
     scriptMetaSummary,
     frames
   };
@@ -393,7 +522,9 @@ export function syncImageAndVideoStoryboards(
   rawVideoJson: string
 ): SyncedStoryboardsResult {
   const imageStatus = parseStoryboardJson(rawImageJson);
-  const videoClipsMap = new Map<number, SyncedVideoPrompt>();
+  const videoClipsByScene = new Map<number, SyncedVideoPrompt>();
+  const videoClipsByShotCode = new Map<string, SyncedVideoPrompt>();
+  let totalClipCount = 0;
   let videoOk = false;
   let videoError: string | undefined;
   let videoMetaSummary = '';
@@ -412,13 +543,20 @@ export function syncImageAndVideoStoryboards(
               ? clip.scene
               : Number.parseInt(String(clip.scene ?? idx + 1), 10);
           const sceneNum = Number.isFinite(numericScene) ? numericScene : idx + 1;
-          videoClipsMap.set(sceneNum, buildSyncedVideoPrompt(clip));
+          const built = buildSyncedVideoPrompt(clip);
+          totalClipCount += 1;
+          if (built.shotCode) {
+            videoClipsByShotCode.set(built.shotCode.toUpperCase(), built);
+          }
+          if (!videoClipsByScene.has(sceneNum)) {
+            videoClipsByScene.set(sceneNum, built);
+          }
         });
-        if (videoClipsMap.size === 0) {
+        if (totalClipCount === 0) {
           videoError = 'Không tìm thấy trường "motion_prompt_en" hợp lệ trong scene_clips.';
         } else {
           videoOk = true;
-          const parts: string[] = [`${videoClipsMap.size} cảnh chuyển động`];
+          const parts: string[] = [`${totalClipCount} cảnh chuyển động`];
           if (parsedVideo.platform?.voiceover?.voice_preset) {
             const dur = parsedVideo.platform.voiceover.estimated_duration_sec
               ? ` (${parsedVideo.platform.voiceover.estimated_duration_sec}s)`
@@ -446,11 +584,21 @@ export function syncImageAndVideoStoryboards(
   if (imageStatus.ok) {
     aspectRatio = imageStatus.aspectRatio;
     frames = imageStatus.frames.map((frame) => {
-      if (frame.sceneNumber !== null && videoClipsMap.has(frame.sceneNumber)) {
+      const byShot = frame.shotCode
+        ? videoClipsByShotCode.get(frame.shotCode.toUpperCase())
+        : undefined;
+      const byScene =
+        !byShot && frame.sceneNumber !== null && frame.isSceneAnchor !== false
+          ? videoClipsByScene.get(frame.sceneNumber)
+          : !byShot && frame.sceneNumber !== null && !frame.shotCode
+            ? videoClipsByScene.get(frame.sceneNumber)
+            : undefined;
+      const matched = byShot || byScene;
+      if (matched) {
         matchedCount += 1;
         return {
           ...frame,
-          videoPrompt: videoClipsMap.get(frame.sceneNumber)!
+          videoPrompt: matched
         };
       }
       return frame;
@@ -469,7 +617,7 @@ export function syncImageAndVideoStoryboards(
     videoStatus: {
       ok: videoOk,
       error: videoError,
-      clipCount: videoClipsMap.size,
+      clipCount: totalClipCount,
       matchedCount,
       metaSummary: videoMetaSummary
     },
@@ -526,10 +674,16 @@ export function formatAllVideoPromptsForCopy(
 /**
  * Ánh xạ một khung hình CleanFrame về đúng `slotKey` tài sản trong Channel Studio
  * để ảnh tạo ra tự động nạp vào ô ảnh bìa / cảnh N và đồng bộ Google Drive.
+ * Giữ tương thích ngược: cảnh đơn hoặc góc Neo (1A) luôn dùng `scene_N_image`,
+ * các góc phụ (1B, 1C...) dùng `scene_N_shot_1b_image`.
  */
 export function mapCleanFrameToChannelSlotKey(frame: CleanSceneFrame): string {
   if (frame.kind === 'cover' || frame.sceneNumber === null) {
     return 'cover_image';
+  }
+  if (frame.shotCode && frame.isSceneAnchor === false) {
+    const cleanCode = frame.shotCode.toLowerCase().replace(/[^a-z0-9_]/g, '');
+    return `scene_${frame.sceneNumber}_shot_${cleanCode}_image`;
   }
   return `scene_${frame.sceneNumber}_image`;
 }
@@ -558,6 +712,9 @@ export function buildCleanFrameJsonFromChannelOutputs(
             ...(core.visual_style_guide ? { visual_style_guide: core.visual_style_guide } : {}),
             ...(core.character_consistency_notes
               ? { character_consistency_notes: core.character_consistency_notes }
+              : {}),
+            ...(Array.isArray(core.cast_sheet) && core.cast_sheet.length > 0
+              ? { cast_sheet: core.cast_sheet }
               : {})
           },
           platform: {

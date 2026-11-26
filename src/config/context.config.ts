@@ -25,7 +25,16 @@ export interface AgentContextProjectionRule {
 
 export const CONTEXT_PROJECTION_CONFIG: Record<AgentId, AgentContextProjectionRule> = {
   research: {
-    channelFields: ['niche', 'audience', 'competitors', 'contentLanguage', 'goals90d'],
+    channelFields: [
+      'niche',
+      'audience',
+      'tone',
+      'competitors',
+      'contentLanguage',
+      'contentGenre',
+      'contentGenreNotes',
+      'goals90d'
+    ],
     platformFields: ['name', 'formats', 'distribution'],
     upstreamProjections: {},
     maxWinningItems: 0,
@@ -49,7 +58,15 @@ export const CONTEXT_PROJECTION_CONFIG: Record<AgentId, AgentContextProjectionRu
     taskFieldsDescription: ['notes']
   },
   planner: {
-    channelFields: ['resources', 'goals90d', 'monetization'],
+    channelFields: [
+      'niche',
+      'tone',
+      'contentGenre',
+      'contentGenreNotes',
+      'resources',
+      'goals90d',
+      'monetization'
+    ],
     platformFields: ['formats'],
     upstreamProjections: {
       strategy: {
@@ -71,7 +88,16 @@ export const CONTEXT_PROJECTION_CONFIG: Record<AgentId, AgentContextProjectionRu
     taskFieldsDescription: ['notes']
   },
   script: {
-    channelFields: 'none',
+    // Vá lỗ hổng ngữ cảnh: Script Agent luôn nhận định hướng gốc của kênh kể cả khi chưa chạy Strategy
+    channelFields: [
+      'niche',
+      'audience',
+      'tone',
+      'contentLanguage',
+      'contentGenre',
+      'contentGenreNotes',
+      'resources'
+    ],
     platformFields: ['hookGuidelines', 'ctaMechanisms', 'restrictions'],
     upstreamProjections: {
       strategy: {
@@ -83,12 +109,12 @@ export const CONTEXT_PROJECTION_CONFIG: Record<AgentId, AgentContextProjectionRu
     taskFieldsDescription: ['calendar_item', 'idea', 'pillar_detail', 'format_detail', 'notes']
   },
   packaging: {
-    channelFields: 'none',
+    channelFields: ['niche', 'audience', 'tone', 'contentLanguage', 'contentGenre', 'contentGenreNotes'],
     // Giữ thêm `distribution` vì systemInstruction của packaging yêu cầu "phù hợp với cơ chế phân phối của nền tảng"
     platformFields: ['hookGuidelines', 'restrictions', 'ctaMechanisms', 'distribution'],
     upstreamProjections: {
       script: {
-        coreFields: ['key_message'],
+        coreFields: ['key_message', 'content_genre', 'script_mode'],
         platformFields: ['script', 'hooks']
       },
       strategy: {
@@ -100,12 +126,12 @@ export const CONTEXT_PROJECTION_CONFIG: Record<AgentId, AgentContextProjectionRu
     taskFieldsDescription: ['format_detail', 'notes']
   },
   production: {
-    channelFields: ['resources'],
+    channelFields: ['niche', 'tone', 'contentGenre', 'contentGenreNotes', 'resources'],
     platformFields: ['restrictions'],
     upstreamProjections: {
       script: {
-        coreFields: [],
-        platformFields: ['script', 'on_screen_captions']
+        coreFields: ['content_genre', 'script_mode'],
+        platformFields: ['script', 'dialogue_lines', 'on_screen_captions']
       },
       packaging: {
         coreFields: [],
@@ -116,7 +142,7 @@ export const CONTEXT_PROJECTION_CONFIG: Record<AgentId, AgentContextProjectionRu
     taskFieldsDescription: ['format_detail', 'notes']
   },
   image_gen: {
-    channelFields: ['niche', 'tone', 'contentLanguage'],
+    channelFields: ['niche', 'tone', 'contentLanguage', 'contentGenre', 'contentGenreNotes'],
     platformFields: ['formats', 'restrictions'],
     upstreamProjections: {
       strategy: {
@@ -124,8 +150,8 @@ export const CONTEXT_PROJECTION_CONFIG: Record<AgentId, AgentContextProjectionRu
         platformFields: []
       },
       script: {
-        coreFields: ['key_message', 'story_beats'],
-        platformFields: ['on_screen_captions', 'format_id']
+        coreFields: ['key_message', 'story_beats', 'content_genre', 'script_mode'],
+        platformFields: ['dialogue_lines', 'on_screen_captions', 'format_id']
       },
       packaging: {
         coreFields: [],
@@ -140,12 +166,12 @@ export const CONTEXT_PROJECTION_CONFIG: Record<AgentId, AgentContextProjectionRu
     taskFieldsDescription: ['calendar_item', 'format_detail', 'safe_zone_spec', 'notes']
   },
   video_gen: {
-    channelFields: ['tone', 'contentLanguage', 'resources'],
+    channelFields: ['tone', 'contentLanguage', 'contentGenre', 'contentGenreNotes', 'resources'],
     platformFields: ['formats', 'restrictions'],
     upstreamProjections: {
       script: {
-        coreFields: ['key_message'],
-        platformFields: ['script', 'on_screen_captions']
+        coreFields: ['key_message', 'content_genre', 'script_mode'],
+        platformFields: ['script', 'dialogue_lines', 'voiceover_clean', 'on_screen_captions']
       },
       production: {
         coreFields: [],
@@ -160,12 +186,12 @@ export const CONTEXT_PROJECTION_CONFIG: Record<AgentId, AgentContextProjectionRu
     taskFieldsDescription: ['calendar_item', 'format_detail', 'production_mode', 'notes']
   },
   video_edit: {
-    channelFields: ['tone', 'contentLanguage', 'resources'],
+    channelFields: ['tone', 'contentLanguage', 'contentGenre', 'contentGenreNotes', 'resources'],
     platformFields: ['formats', 'hookGuidelines', 'restrictions'],
     upstreamProjections: {
       script: {
-        coreFields: ['key_message'],
-        platformFields: ['script', 'on_screen_captions']
+        coreFields: ['key_message', 'content_genre', 'script_mode'],
+        platformFields: ['script', 'dialogue_lines', 'on_screen_captions']
       },
       production: {
         coreFields: [],
@@ -184,7 +210,7 @@ export const CONTEXT_PROJECTION_CONFIG: Record<AgentId, AgentContextProjectionRu
     taskFieldsDescription: ['calendar_item', 'format_detail', 'production_mode', 'notes']
   },
   qa: {
-    channelFields: 'none',
+    channelFields: ['niche', 'audience', 'tone', 'contentGenre', 'contentGenreNotes'],
     platformFields: ['restrictions', 'hookGuidelines'],
     upstreamProjections: {
       strategy: {
@@ -208,11 +234,11 @@ export const CONTEXT_PROJECTION_CONFIG: Record<AgentId, AgentContextProjectionRu
     taskFieldsDescription: ['review_package', 'pillar_detail', 'format_detail', 'notes']
   },
   post_publisher: {
-    channelFields: ['niche', 'tone', 'contentLanguage', 'monetization'],
+    channelFields: ['niche', 'tone', 'contentLanguage', 'contentGenre', 'contentGenreNotes', 'monetization'],
     platformFields: ['name', 'hookGuidelines', 'ctaMechanisms', 'restrictions', 'distribution'],
     upstreamProjections: {
       script: {
-        coreFields: ['key_message'],
+        coreFields: ['key_message', 'content_genre', 'script_mode'],
         platformFields: ['hooks', 'script']
       },
       packaging: {

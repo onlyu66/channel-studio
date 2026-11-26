@@ -267,7 +267,17 @@ export function getAgentResponseSchema(agentId: AgentId, mode: string = 'standar
                     id: { type: Type.STRING },
                     idea: { type: Type.STRING },
                     pillar: { type: Type.STRING },
-                    goal: { type: Type.STRING }
+                    goal: { type: Type.STRING, enum: ['tiếp cận', 'giữ chân', 'chuyển đổi'] },
+                    content_genre: {
+                      type: Type.STRING,
+                      enum: [
+                        'short_film_drama',
+                        'tips_howto',
+                        'storytelling_doc',
+                        'product_review',
+                        'vlog_lifestyle'
+                      ]
+                    }
                   },
                   required: ['id', 'idea', 'pillar', 'goal']
                 }
@@ -286,7 +296,17 @@ export function getAgentResponseSchema(agentId: AgentId, mode: string = 'standar
                     day: { type: Type.NUMBER },
                     idea_id: { type: Type.STRING },
                     topic: { type: Type.STRING },
-                    format_id: { type: Type.STRING }
+                    format_id: { type: Type.STRING },
+                    content_genre: {
+                      type: Type.STRING,
+                      enum: [
+                        'short_film_drama',
+                        'tips_howto',
+                        'storytelling_doc',
+                        'product_review',
+                        'vlog_lifestyle'
+                      ]
+                    }
                   },
                   required: ['day', 'idea_id', 'topic', 'format_id']
                 }
@@ -309,6 +329,21 @@ export function getAgentResponseSchema(agentId: AgentId, mode: string = 'standar
             type: Type.OBJECT,
             properties: {
               key_message: { type: Type.STRING },
+              content_genre: {
+                type: Type.STRING,
+                enum: [
+                  'short_film_drama',
+                  'tips_howto',
+                  'storytelling_doc',
+                  'product_review',
+                  'vlog_lifestyle',
+                  'auto_from_profile'
+                ]
+              },
+              script_mode: {
+                type: Type.STRING,
+                enum: ['dialogue_screenplay', 'narrator_voiceover', 'hybrid']
+              },
               story_beats: { type: Type.ARRAY, items: { type: Type.STRING } },
               evidence: { type: Type.ARRAY, items: { type: Type.STRING } }
             },
@@ -328,6 +363,21 @@ export function getAgentResponseSchema(agentId: AgentId, mode: string = 'standar
                   cta: { type: Type.STRING }
                 },
                 required: ['hook', 'problem', 'main', 'climax', 'cta']
+              },
+              dialogue_lines: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    scene_no: { type: Type.NUMBER },
+                    speaker_code: { type: Type.STRING },
+                    speaker_name: { type: Type.STRING },
+                    emotion_tone: { type: Type.STRING },
+                    stage_direction: { type: Type.STRING },
+                    line_vi: { type: Type.STRING }
+                  },
+                  required: ['scene_no', 'speaker_code', 'speaker_name', 'line_vi']
+                }
               },
               on_screen_captions: { type: Type.ARRAY, items: { type: Type.STRING } },
               voiceover_clean: { type: Type.STRING },
@@ -458,14 +508,26 @@ export function getAgentResponseSchema(agentId: AgentId, mode: string = 'standar
                 items: {
                   type: Type.OBJECT,
                   properties: {
-                    severity: { type: Type.STRING },
+                    severity: { type: Type.STRING, enum: ['high', 'medium', 'low'] },
                     text: { type: Type.STRING }
                   },
                   required: ['severity', 'text']
                 }
               },
               required_fixes: { type: Type.ARRAY, items: { type: Type.STRING } },
-              agent_to_redo: { type: Type.STRING }
+              agent_to_redo: {
+                type: Type.STRING,
+                enum: [
+                  '',
+                  'script',
+                  'packaging',
+                  'production',
+                  'image_gen',
+                  'video_gen',
+                  'video_edit',
+                  'strategy'
+                ]
+              }
             },
             required: ['scores', 'total', 'pass', 'issues', 'required_fixes', 'agent_to_redo']
           },
@@ -648,13 +710,13 @@ export function getAgentResponseSchema(agentId: AgentId, mode: string = 'standar
           platform: {
             type: Type.OBJECT,
             properties: {
-              aspect_ratio: { type: Type.STRING },
+              aspect_ratio: { type: Type.STRING, enum: ['9:16', '16:9', '1:1', '4:5'] },
               cover_image: {
                 type: Type.OBJECT,
                 properties: {
                   base_prompt_en: { type: Type.STRING },
                   overlay_text_vi: { type: Type.STRING },
-                  text_position: { type: Type.STRING },
+                  text_position: { type: Type.STRING, enum: ['top_safe', 'center', 'bottom_safe'] },
                   composition_notes: { type: Type.STRING }
                 },
                 required: [
@@ -672,7 +734,7 @@ export function getAgentResponseSchema(agentId: AgentId, mode: string = 'standar
                     scene: { type: Type.NUMBER },
                     base_prompt_en: { type: Type.STRING },
                     overlay_text_vi: { type: Type.STRING },
-                    text_position: { type: Type.STRING },
+                    text_position: { type: Type.STRING, enum: ['top_safe', 'center', 'bottom_safe'] },
                     visual_goal: { type: Type.STRING }
                   },
                   required: [
@@ -808,14 +870,29 @@ export function getAgentResponseSchema(agentId: AgentId, mode: string = 'standar
                     start_sec: { type: Type.NUMBER },
                     end_sec: { type: Type.NUMBER },
                     duration_sec: { type: Type.NUMBER },
-                    visual_source_preference: { type: Type.STRING },
-                    camera_effect: { type: Type.STRING },
+                    visual_source_preference: {
+                      type: Type.STRING,
+                      enum: ['video_first', 'image_ken_burns']
+                    },
+                    camera_effect: {
+                      type: Type.STRING,
+                      enum: ['none', 'zoom_in', 'zoom_out', 'pan_left', 'pan_right']
+                    },
                     zoom_intensity: { type: Type.NUMBER },
-                    transition_in: { type: Type.STRING },
+                    transition_in: {
+                      type: Type.STRING,
+                      enum: ['cut', 'crossfade', 'dip_to_black', 'whip_pan']
+                    },
                     transition_duration_sec: { type: Type.NUMBER },
                     overlay_caption_vi: { type: Type.STRING },
-                    caption_position: { type: Type.STRING },
-                    sfx_cue: { type: Type.STRING }
+                    caption_position: {
+                      type: Type.STRING,
+                      enum: ['top_safe', 'center', 'bottom_safe']
+                    },
+                    sfx_cue: {
+                      type: Type.STRING,
+                      enum: ['whoosh_soft', 'riser', 'pop', 'none']
+                    }
                   },
                   required: [
                     'scene',

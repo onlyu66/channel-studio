@@ -52,7 +52,19 @@
         "formatId": { "type": "string", "maxLength": 128 },
         "goal": { "type": "string", "maxLength": 120 },
         "pillar": { "type": "string", "maxLength": 200 },
-        "origin": { "type": "string", "enum": ["planner", "adapter"] },
+        "contentGenre": {
+          "type": "string",
+          "maxLength": 64,
+          "enum": [
+            "short_film_drama",
+            "tips_howto",
+            "storytelling_doc",
+            "product_review",
+            "vlog_lifestyle",
+            "auto_from_profile"
+          ]
+        },
+        "origin": { "type": "string", "enum": ["planner", "adapter", "manual"] },
         "status": { "type": "string", "enum": ["idea", "in_progress", "ready", "published"] },
         "publishedAt": { "type": "string", "maxLength": 64 },
         "publishedUrl": { "type": "string", "maxLength": 1000 },
@@ -292,12 +304,44 @@
         "updatedAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "ownerId", "monthId", "reservedUsd", "spentUsd"]
+    },
+    "ChannelCharacter": {
+      "title": "ChannelCharacter",
+      "description": "Reusable character identity (Character Bible) scoped per channel for multi-angle visual continuity.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channelId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "minLength": 2, "maxLength": 32 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "roleVi": { "type": "string", "maxLength": 240 },
+        "visualDnaVi": { "type": "string", "maxLength": 2500 },
+        "visualDnaEn": { "type": "string", "maxLength": 2500 },
+        "defaultOutfitEn": { "type": "string", "maxLength": 1200 },
+        "signaturePropsEn": { "type": "string", "maxLength": 800 },
+        "negativeTraitsEn": { "type": "string", "maxLength": 800 },
+        "referenceSheetLocalKey": { "type": "string", "maxLength": 256 },
+        "referenceSheetDriveFileId": { "type": "string", "maxLength": 256 },
+        "referenceSheetDriveUrl": { "type": "string", "maxLength": 1000 },
+        "referenceSheetMimeType": { "type": "string", "maxLength": 128 },
+        "referenceSheetSource": { "type": "string", "enum": ["ai_turnaround", "uploaded"] },
+        "isLocked": { "type": "boolean" },
+        "schemaVersion": { "type": "number" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "ownerId", "channelId", "code", "name", "visualDnaEn", "isLocked", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
     "/users/{uid}/channels/{channelId}": {
       "schema": { "$ref": "#/entities/Channel" },
       "description": "User channels."
+    },
+    "/users/{uid}/channels/{channelId}/characters/{characterId}": {
+      "schema": { "$ref": "#/entities/ChannelCharacter" },
+      "description": "Reusable per-channel Character Bible metadata (images stored in IndexedDB & Google Drive)."
     },
     "/users/{uid}/channels/{channelId}/state/{stateId}": {
       "schema": { "$ref": "#/entities/PipelineState" },

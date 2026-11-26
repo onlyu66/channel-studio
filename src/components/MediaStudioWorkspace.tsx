@@ -20,6 +20,7 @@ import {
   Play,
   RefreshCw,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Trash2,
@@ -40,6 +41,7 @@ import {
   CalendarItem,
   Channel,
   ChannelBudgetConfig,
+  ChannelCharacter,
   DriveMediaAsset,
   PlatformProfile
 } from '../types/domain';
@@ -53,6 +55,7 @@ import {
   resolveDownloadableCanvasAsset,
   resolveItemContentMediaKind,
   resolveLightboxNavigation,
+  resolveMediaAdvancedPanelDefaultOpen,
   resolveMediaStudioSubTabVisibility
 } from '../utils/contextBuilder';
 import {
@@ -103,6 +106,7 @@ import { DriveSyncAuditPanel } from './DriveSyncAuditPanel';
 import { DriveUploadProgressBar } from './DriveUploadProgressBar';
 import { MediaPreviewLightboxModal } from './MediaPreviewLightboxModal';
 import { PhonicStudioPanel } from './PhonicStudioPanel';
+import { VideoContinuityStudioSection } from './VideoContinuityStudioSection';
 import { VideoEditorStudioSection } from './VideoEditorStudioSection';
 import {
   auth,
@@ -121,6 +125,9 @@ export interface MediaStudioWorkspaceProps {
   activeOutput: AgentOutput | null;
   allItemOutputs: AgentOutput[];
   platformProfile?: PlatformProfile | null;
+  channelCharacters?: ChannelCharacter[];
+  onSaveCharacter?: (character: ChannelCharacter) => Promise<void>;
+  onDeleteCharacter?: (characterId: string) => Promise<void>;
 }
 
 export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
@@ -130,7 +137,10 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
   activeAgentId,
   activeOutput,
   allItemOutputs,
-  platformProfile
+  platformProfile,
+  channelCharacters = [],
+  onSaveCharacter,
+  onDeleteCharacter
 }) => {
   const [productionMode, setProductionMode] = useState<ProductionModeId>(DEFAULT_PRODUCTION_MODE);
   const [monthlyCapUsd, setMonthlyCapUsd] = useState<number>(15);
@@ -1706,10 +1716,12 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
 
   const previewableMediaAssets = useMemo(
     () =>
-      assets.filter(
-        (a) => a.kind === 'image' || a.kind === 'video' || a.kind === 'audio'
+      assets.filter((a) =>
+        allowVideoRender
+          ? a.kind === 'image' || a.kind === 'video' || a.kind === 'audio'
+          : a.kind === 'image'
       ),
-    [assets]
+    [assets, allowVideoRender]
   );
 
   const activeTimelineMediaAsset = useMemo(() => {
@@ -1725,6 +1737,15 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
     activeAgentId === 'video_edit' ? 'studio_canvas_timeline' : 'compact_all'
   );
   const [showDriveDetails, setShowDriveDetails] = useState<boolean>(false);
+  const [isAdvancedSettingsOpen, setIsAdvancedSettingsOpen] = useState<boolean>(() =>
+    resolveMediaAdvancedPanelDefaultOpen({
+      activeSubTab: activeAgentId === 'video_edit' ? 'studio_canvas_timeline' : 'compact_all',
+      failedSyncCount: driveSyncSummary.failedCount,
+      isSessionExpiringOrExpired: Boolean(
+        driveSessionStatus.expiringSoon || driveSessionStatus.expiredAfterConnect
+      )
+    })
+  );
 
   useEffect(() => {
     if (activeAgentId === 'video_edit') {
@@ -1734,143 +1755,235 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
     }
   }, [activeAgentId]);
 
+  useEffect(() => {
+    const shouldAutoOpen = resolveMediaAdvancedPanelDefaultOpen({
+      activeSubTab,
+      failedSyncCount: driveSyncSummary.failedCount,
+      isSessionExpiringOrExpired: Boolean(
+        driveSessionStatus.expiringSoon || driveSessionStatus.expiredAfterConnect
+      )
+    });
+    if (shouldAutoOpen) {
+      setIsAdvancedSettingsOpen(true);
+    } else if (activeSubTab !== 'drive_storage') {
+      setIsAdvancedSettingsOpen(false);
+    }
+  }, [
+    activeSubTab,
+    driveSyncSummary.failedCount,
+    driveSessionStatus.expiringSoon,
+    driveSessionStatus.expiredAfterConnect
+  ]);
+
+  const subTabStripRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const strip = subTabStripRef.current;
+    if (!strip) return;
+    if (typeof window !== 'undefined' && window.innerWidth >= 1024) return;
+    const activeBtn = strip.querySelector<HTMLElement>('[data-subtab-active="true"]');
+    if (activeBtn && typeof activeBtn.scrollIntoView === 'function') {
+      activeBtn.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+    }
+  }, [activeSubTab]);
+
+  useEffect(() => {
+    if (!allowVideoRender) {
+      if (
+        activeSubTab === 'phonic_studio' ||
+        (activeSubTab === 'studio_canvas_timeline' && activeAgentId !== 'image_gen')
+      ) {
+        setActiveSubTab('compact_all');
+      }
+    }
+  }, [allowVideoRender, activeSubTab, activeAgentId]);
+
   const subTabVis = useMemo(
     () =>
       resolveMediaStudioSubTabVisibility({
         subTab: activeSubTab,
-        activeAgentId
+        activeAgentId,
+        allowVideoRender
       }),
-    [activeSubTab, activeAgentId]
+    [activeSubTab, activeAgentId, allowVideoRender]
   );
+
+  const showAdvancedSettingsBody =
+    activeSubTab === 'drive_storage' || isAdvancedSettingsOpen;
 
   return (
     <div
       data-testid={`media-studio-workspace-${activeAgentId}`}
-      className="mt-3 border-t border-slate-200 pt-2.5 sm:pt-3 space-y-2.5 sm:space-y-3 min-w-0 @container"
+      className="mt-4 border-t border-slate-200/90 dark:border-[#2A3240]/90 pt-4 space-y-4 min-w-0 @container"
     >
-      {/* THANH CHUYỂN TAB CON TRONG XƯỞNG MEDIA (GIẢM CUỘN DỌC TRONG DRAWER) */}
+      {/* THANH PHÂN ĐOẠN MEDIA STUDIO CHUẨN LINEAR (1 TẦNG DUY NHẤT, CHẠM THOẢI MÁI 42PX TRÊN MOBILE) */}
       <div
+        ref={subTabStripRef}
         data-testid="media-studio-subtabs"
-        className="flex flex-wrap items-center justify-between gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-lg bg-slate-100 border border-slate-200/90 min-w-0"
+        className="flex items-center gap-1 p-1 rounded-lg bg-slate-100/90 dark:bg-[#1F2631]/90 border border-slate-200/80 dark:border-[#2A3240]/80 overflow-x-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden min-w-0"
       >
-        <div className="flex items-center gap-1.5 overflow-x-auto xl:flex-wrap w-full xl:w-auto pb-0.5 xl:pb-0 [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
+        <button
+          type="button"
+          data-subtab-active={activeSubTab === 'compact_all' ? 'true' : 'false'}
+          data-testid="media-studio-subtab-compact_all"
+          onClick={() => setActiveSubTab('compact_all')}
+          className={`inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[42px] sm:min-h-[34px] rounded-md text-xs whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/30 ${
+            activeSubTab === 'compact_all'
+              ? 'bg-white dark:bg-[#262F3F] text-slate-900 dark:text-slate-100 font-semibold shadow-2xs ring-1 ring-slate-200/90 dark:ring-[#394457]'
+              : 'text-slate-600 dark:text-slate-400 font-medium hover:text-slate-900 dark:hover:text-slate-100'
+          }`}
+        >
+          <Layers
+            className={`w-3.5 h-3.5 shrink-0 ${
+              activeSubTab === 'compact_all' ? 'text-blue-600 dark:text-blue-400' : 'text-slate-400 dark:text-slate-500'
+            }`}
+          />
+          <span>Tổng quan</span>
+        </button>
+
+        {(activeAgentId === 'image_gen' || activeAgentId === 'video_gen') && (
           <button
             type="button"
-            data-testid="media-studio-subtab-compact_all"
-            onClick={() => setActiveSubTab('compact_all')}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 min-h-[38px] sm:min-h-[30px] rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
-              activeSubTab === 'compact_all'
-                ? 'bg-slate-900 text-white shadow-2xs'
-                : 'bg-white text-slate-700 border border-slate-200/80 hover:bg-slate-50'
+            data-subtab-active={activeSubTab === 'slots_prompts' ? 'true' : 'false'}
+            data-testid="media-studio-subtab-slots_prompts"
+            onClick={() => setActiveSubTab('slots_prompts')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[42px] sm:min-h-[34px] rounded-md text-xs whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/30 ${
+              activeSubTab === 'slots_prompts'
+                ? 'bg-white dark:bg-[#262F3F] text-slate-900 dark:text-slate-100 font-semibold shadow-2xs ring-1 ring-slate-200/90 dark:ring-[#394457]'
+                : 'text-slate-600 dark:text-slate-400 font-medium hover:text-slate-900 dark:hover:text-slate-100'
             }`}
           >
-            <Layers className="w-3.5 h-3.5 shrink-0" />
-            <span>⚡ Bàn dựng gọn (Tất cả)</span>
-          </button>
-
-          {(activeAgentId === 'image_gen' || activeAgentId === 'video_gen') && (
-            <button
-              type="button"
-              data-testid="media-studio-subtab-slots_prompts"
-              onClick={() => setActiveSubTab('slots_prompts')}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 min-h-[38px] sm:min-h-[30px] rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
-                activeSubTab === 'slots_prompts'
-                  ? 'bg-indigo-600 text-white shadow-2xs'
-                  : 'bg-white text-slate-700 border border-slate-200/80 hover:bg-slate-50'
+            <Sparkles
+              className={`w-3.5 h-3.5 shrink-0 ${
+                activeSubTab === 'slots_prompts' ? 'text-blue-600 dark:text-blue-400' : 'text-slate-400 dark:text-slate-500'
               }`}
-            >
-              <Sparkles className="w-3.5 h-3.5 shrink-0" />
-              <span>1. Prompt & Ô Tài sản ({assets.length})</span>
-            </button>
-          )}
+            />
+            <span className="sm:hidden tabular-nums">Prompt ({assets.length})</span>
+            <span className="hidden sm:inline tabular-nums">Prompt & Tài sản ({assets.length})</span>
+          </button>
+        )}
 
+        {subTabVis.showCanvasOrTimelineSubTab && (
           <button
             type="button"
+            data-subtab-active={activeSubTab === 'studio_canvas_timeline' ? 'true' : 'false'}
             data-testid="media-studio-subtab-studio_canvas_timeline"
             onClick={() => setActiveSubTab('studio_canvas_timeline')}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 min-h-[38px] sm:min-h-[30px] rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[42px] sm:min-h-[34px] rounded-md text-xs whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/30 ${
               activeSubTab === 'studio_canvas_timeline'
-                ? 'bg-indigo-600 text-white shadow-2xs'
-                : 'bg-white text-slate-700 border border-slate-200/80 hover:bg-slate-50'
+                ? 'bg-white dark:bg-[#262F3F] text-slate-900 dark:text-slate-100 font-semibold shadow-2xs ring-1 ring-slate-200/90 dark:ring-[#394457]'
+                : 'text-slate-600 dark:text-slate-400 font-medium hover:text-slate-900 dark:hover:text-slate-100'
             }`}
           >
             {activeAgentId === 'image_gen' ? (
               <>
-                <Type className="w-3.5 h-3.5 shrink-0" />
-                <span>2. Canvas Chữ Tiếng Việt</span>
+                <Type
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    activeSubTab === 'studio_canvas_timeline' ? 'text-blue-600 dark:text-blue-400' : 'text-slate-400 dark:text-slate-500'
+                  }`}
+                />
+                <span>Canvas Tiếng Việt</span>
               </>
             ) : activeAgentId === 'video_edit' ? (
               <>
-                <Film className="w-3.5 h-3.5 shrink-0" />
-                <span>2. Bàn dựng NLE & Kết xuất Video</span>
+                <Film
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    activeSubTab === 'studio_canvas_timeline' ? 'text-blue-600 dark:text-blue-400' : 'text-slate-400 dark:text-slate-500'
+                  }`}
+                />
+                <span>Bàn dựng Video</span>
               </>
             ) : (
               <>
-                <Film className="w-3.5 h-3.5 shrink-0" />
-                <span>2. Timeline & Xuất .SRT</span>
+                <Film
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    activeSubTab === 'studio_canvas_timeline' ? 'text-blue-600 dark:text-blue-400' : 'text-slate-400 dark:text-slate-500'
+                  }`}
+                />
+                <span>Timeline & .SRT</span>
               </>
             )}
           </button>
+        )}
 
-          <button
-            type="button"
-            data-testid="media-studio-subtab-cleanframe_studio"
-            onClick={() => setActiveSubTab('cleanframe_studio')}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 min-h-[38px] sm:min-h-[30px] rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
-              activeSubTab === 'cleanframe_studio'
-                ? 'bg-indigo-600 text-white shadow-2xs'
-                : 'bg-white text-slate-700 border border-slate-200/80 hover:bg-slate-50'
+        <button
+          type="button"
+          data-subtab-active={activeSubTab === 'cleanframe_studio' ? 'true' : 'false'}
+          data-testid="media-studio-subtab-cleanframe_studio"
+          onClick={() => setActiveSubTab('cleanframe_studio')}
+          className={`inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[42px] sm:min-h-[34px] rounded-md text-xs whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/30 ${
+            activeSubTab === 'cleanframe_studio'
+              ? 'bg-white dark:bg-[#262F3F] text-slate-900 dark:text-slate-100 font-semibold shadow-2xs ring-1 ring-slate-200/90 dark:ring-[#394457]'
+              : 'text-slate-600 dark:text-slate-400 font-medium hover:text-slate-900 dark:hover:text-slate-100'
+          }`}
+        >
+          <ImageIcon
+            className={`w-3.5 h-3.5 shrink-0 ${
+              activeSubTab === 'cleanframe_studio' ? 'text-blue-600 dark:text-blue-400' : 'text-slate-400 dark:text-slate-500'
             }`}
-          >
-            <ImageIcon className="w-3.5 h-3.5 shrink-0" />
-            <span>CleanFrame (Ảnh/Motion)</span>
-          </button>
+          />
+          <span>CleanFrame</span>
+        </button>
 
+        {subTabVis.showPhonicSubTab && (
           <button
             type="button"
+            data-subtab-active={activeSubTab === 'phonic_studio' ? 'true' : 'false'}
             data-testid="media-studio-subtab-phonic_studio"
             onClick={() => setActiveSubTab('phonic_studio')}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 min-h-[38px] sm:min-h-[30px] rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[42px] sm:min-h-[34px] rounded-md text-xs whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/30 ${
               activeSubTab === 'phonic_studio'
-                ? 'bg-emerald-600 text-white shadow-2xs'
-                : 'bg-white text-slate-700 border border-slate-200/80 hover:bg-slate-50'
+                ? 'bg-white dark:bg-[#262F3F] text-slate-900 dark:text-slate-100 font-semibold shadow-2xs ring-1 ring-slate-200/90 dark:ring-[#394457]'
+                : 'text-slate-600 dark:text-slate-400 font-medium hover:text-slate-900 dark:hover:text-slate-100'
             }`}
           >
-            <Volume2 className="w-3.5 h-3.5 shrink-0" />
-            <span>Phonic Studio (TTS/BGM)</span>
+            <Volume2
+              className={`w-3.5 h-3.5 shrink-0 ${
+                activeSubTab === 'phonic_studio' ? 'text-blue-600 dark:text-blue-400' : 'text-slate-400 dark:text-slate-500'
+              }`}
+            />
+            <span>Phonic Studio</span>
           </button>
+        )}
 
-          <button
-            type="button"
-            data-testid="media-studio-subtab-drive_storage"
-            onClick={() => setActiveSubTab('drive_storage')}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 min-h-[38px] sm:min-h-[30px] rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
-              activeSubTab === 'drive_storage'
-                ? 'bg-indigo-600 text-white shadow-2xs'
-                : 'bg-white text-slate-700 border border-slate-200/80 hover:bg-slate-50'
+        <button
+          type="button"
+          data-subtab-active={activeSubTab === 'drive_storage' ? 'true' : 'false'}
+          data-testid="media-studio-subtab-drive_storage"
+          onClick={() => setActiveSubTab('drive_storage')}
+          className={`inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[42px] sm:min-h-[34px] rounded-md text-xs whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/30 ${
+            activeSubTab === 'drive_storage'
+              ? 'bg-white dark:bg-[#262F3F] text-slate-900 dark:text-slate-100 font-semibold shadow-2xs ring-1 ring-slate-200/90 dark:ring-[#394457]'
+              : 'text-slate-600 dark:text-slate-400 font-medium hover:text-slate-900 dark:hover:text-slate-100'
+          }`}
+        >
+          <FolderOpen
+            className={`w-3.5 h-3.5 shrink-0 ${
+              activeSubTab === 'drive_storage' ? 'text-blue-600 dark:text-blue-400' : 'text-slate-400 dark:text-slate-500'
             }`}
-          >
-            <FolderOpen className="w-3.5 h-3.5 shrink-0" />
-            <span className="tabular-nums">
-              3. Google Drive & Chế độ SX ({driveSyncSummary.syncedCount}/{driveSyncSummary.totalCount} ·{' '}
-              {driveSyncSummary.formattedTotalSizeVi})
-            </span>
-          </button>
-        </div>
-
-        <span className="text-[10px] font-mono text-slate-500 hidden 2xl:inline">
-          Mẹo: Chọn từng tab con để tập trung thao tác không cần cuộn
-        </span>
+          />
+          <span className="sm:hidden tabular-nums">
+            Drive ({driveSyncSummary.syncedCount}/{driveSyncSummary.totalCount})
+          </span>
+          <span className="hidden sm:inline tabular-nums">
+            Google Drive ({driveSyncSummary.syncedCount}/{driveSyncSummary.totalCount})
+          </span>
+        </button>
       </div>
 
       {/* STUDIO TÍCH HỢP 1: CLEANFRAME STUDIO (TẠO ẢNH & MOTION PROMPT SẠCH KHÔNG CHỮ) */}
       {subTabVis.showCleanFrameSection && (
         <CleanFrameStudioPanel
+          ownerId={uid}
           channel={channel}
           item={item}
           imageOutput={imageOutput}
-          videoOutput={videoOutput}
+          videoOutput={allowVideoRender ? videoOutput : null}
           assets={assets}
+          channelCharacters={channelCharacters}
+          onSaveCharacter={onSaveCharacter}
+          onDeleteCharacter={onDeleteCharacter}
+          allowVideoRender={allowVideoRender}
           allowGeminiImageApi={modeRules.paths.image === 'api'}
           resolveAssetPreviewUrl={resolveAssetPreviewUrl}
           onRegisterAssetWithBlob={registerLocalAssetWithBlob}
@@ -1884,8 +1997,27 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
         />
       )}
 
-      {/* STUDIO TÍCH HỢP 2: PHONIC STUDIO (TẠO GIỌNG ĐỌC TTS EDGE NEURAL / GEMINI & NHẠC NỀN BGM) */}
-      {subTabVis.showPhonicSection && (
+      {/* STUDIO TÍCH HỢP 1B: VIDEO CONTINUITY STUDIO (OMNI FLASH <= 6 ẢNH THAM CHIẾU & GOOGLE FLOW PACK) */}
+      {allowVideoRender &&
+        activeAgentId === 'video_gen' &&
+        (subTabVis.showPromptPackSection || activeSubTab === 'compact_all') && (
+          <VideoContinuityStudioSection
+            channel={channel}
+            item={item}
+            imageOutput={imageOutput}
+            videoOutput={videoOutput}
+            assets={assets}
+            channelCharacters={channelCharacters}
+            allowVideoApi={modeRules.paths.video === 'api'}
+            resolveAssetPreviewUrl={resolveAssetPreviewUrl}
+            onRegisterAssetWithBlob={registerLocalAssetWithBlob}
+            onLedgerSpendUpdate={setSpentThisMonthUsd}
+            onStatusBanner={setStatusBanner}
+          />
+        )}
+
+      {/* STUDIO TÍCH HỢP 2: PHONIC STUDIO (CHỈ HIỆN VỚI NỘI DUNG VIDEO — TẠO GIỌNG ĐỌC TTS & NHẠC NỀN BGM) */}
+      {allowVideoRender && subTabVis.showPhonicSection && (
         <PhonicStudioPanel
           channel={channel}
           item={item}
@@ -1901,46 +2033,93 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
         />
       )}
 
-      {/* 1. BỘ CHỌN 5 CHẾ ĐỘ SẢN XUẤT & CHI PHÍ (MẶC ĐỊNH: TẬN DỤNG 100% GÓI GOOGLE AI PRO - $0 MEDIA API) */}
-      {subTabVis.showModeAndToolsSection && (
-      <div className="rounded-xl border border-indigo-200 bg-indigo-50/60 p-2.5 space-y-2">
+      {/* THANH THU GỌN CÀI ĐẶT NÂNG CAO & GOOGLE DRIVE (GIỮ KHÔNG GIAN LÀM VIỆC SẠCH THOÁNG) */}
+      {(subTabVis.showModeAndToolsSection || subTabVis.showDriveHierarchySection) &&
+        activeSubTab !== 'drive_storage' && (
+          <div className="rounded-lg border border-slate-200/90 dark:border-[#2A3240]/90 bg-slate-50/70 dark:bg-[#1C222D]/70 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <button
+              type="button"
+              data-testid="media-advanced-settings-toggle"
+              aria-expanded={isAdvancedSettingsOpen}
+              onClick={() => setIsAdvancedSettingsOpen((prev) => !prev)}
+              className="flex items-center gap-2 text-left min-w-0 flex-1 group"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 group-hover:text-blue-600 shrink-0 transition-colors" />
+              <span className="font-medium text-slate-800 dark:text-slate-200 group-hover:text-slate-900 whitespace-nowrap">
+                Cài đặt nâng cao & Google Drive
+              </span>
+              <span className="hidden sm:inline text-slate-300" aria-hidden="true">
+                ·
+              </span>
+              <span className="hidden sm:inline text-[11px] text-slate-500 dark:text-[#8B98AB] truncate tabular-nums">
+                {modeRules.nameVi} · ${spentThisMonthUsd.toFixed(3)}/${monthlyCapUsd.toFixed(2)} · Drive{' '}
+                {driveSyncSummary.syncedCount}/{driveSyncSummary.totalCount}
+              </span>
+            </button>
+
+            <div className="flex items-center gap-2 shrink-0">
+              {driveSyncSummary.totalCount > 0 &&
+                driveSyncSummary.pendingCount + driveSyncSummary.failedCount > 0 && (
+                  <button
+                    type="button"
+                    disabled={isSyncingAllToDrive}
+                    onClick={() => void handleSyncAllItemAssetsToDrive()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 transition-colors whitespace-nowrap"
+                  >
+                    <FolderSync className="w-3 h-3 shrink-0" />
+                    <span>
+                      Đồng bộ ({driveSyncSummary.pendingCount + driveSyncSummary.failedCount})
+                    </span>
+                  </button>
+                )}
+              <button
+                type="button"
+                onClick={() => setIsAdvancedSettingsOpen((prev) => !prev)}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-white dark:hover:bg-[#1F2631] border border-transparent hover:border-slate-200 transition-colors whitespace-nowrap"
+              >
+                <span>{isAdvancedSettingsOpen ? 'Thu gọn' : 'Mở rộng'}</span>
+                {isAdvancedSettingsOpen ? (
+                  <ChevronUp className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                )}
+              </button>
+            </div>
+          </div>
+        )}
+
+      {/* 1. BỘ CHỌN 5 CHẾ ĐỘ SẢN XUẤT & CHI PHÍ (CHỈ HIỆN KHI MỞ CÀI ĐẶT NÂNG CAO HOẶC TAB GOOGLE DRIVE) */}
+      {subTabVis.showModeAndToolsSection && showAdvancedSettingsBody && (
+      <div className="rounded-xl border border-slate-200 dark:border-[#2A3240] bg-slate-50/50 dark:bg-[#1C222D]/50 p-3.5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5">
-            <Sparkles className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-            <h4 className="text-[11px] font-bold uppercase tracking-wider text-indigo-950">
-              Chế độ Sản xuất & Tận dụng Gói Google AI Pro ($0 Media API)
+          <div className="flex items-center gap-2">
+            <SlidersHorizontal className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+            <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+              Chế độ sản xuất & Ngân sách Media
             </h4>
           </div>
-          <div className="flex flex-wrap items-center gap-1.5 text-xs">
-            <span className="px-2 py-0.5 rounded bg-white border border-indigo-200 text-[11px] font-semibold text-indigo-900">
-              Chi tháng này: ${spentThisMonthUsd.toFixed(3)} / ${monthlyCapUsd.toFixed(2)}
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="font-mono tabular-nums text-[11px] font-medium text-slate-600 dark:text-slate-400">
+              Chi tháng này: <strong className="text-slate-900 dark:text-slate-100">${spentThisMonthUsd.toFixed(3)}</strong> / ${monthlyCapUsd.toFixed(2)}
             </span>
             {driveSessionStatus.phase !== 'disconnected' && (
               <span
                 data-testid="media-studio-drive-session-badge"
-                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-semibold ${
+                className={`inline-flex items-center gap-1.5 text-[11px] font-medium ${
                   driveSessionStatus.phase === 'expiring_soon'
-                    ? 'bg-amber-100 text-amber-900 border-amber-300 animate-pulse'
+                    ? 'text-amber-700 dark:text-amber-300'
                     : driveSessionStatus.phase === 'expired'
-                      ? 'bg-rose-100 text-rose-900 border-rose-300'
-                      : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                      ? 'text-rose-700 dark:text-rose-300'
+                      : 'text-emerald-700 dark:text-emerald-300'
                 }`}
               >
-                <span
-                  className={`w-1.5 h-1.5 rounded-full ${
-                    driveSessionStatus.phase === 'expiring_soon'
-                      ? 'bg-amber-600'
-                      : driveSessionStatus.phase === 'expired'
-                        ? 'bg-rose-600'
-                        : 'bg-emerald-600'
-                  }`}
-                />
+                <span aria-hidden="true" className="text-slate-300">·</span>
                 <span>
                   {driveSessionStatus.phase === 'expiring_soon'
-                    ? `Sắp hết hạn (${driveSessionStatus.formattedRemainingVi})`
+                    ? `Phiên sắp hết hạn (${driveSessionStatus.formattedRemainingVi})`
                     : driveSessionStatus.phase === 'expired'
                       ? 'Phiên đã hết hạn'
-                      : driveSessionStatus.formattedRemainingVi}
+                      : `Drive ${driveSessionStatus.formattedRemainingVi}`}
                 </span>
               </span>
             )}
@@ -1950,20 +2129,20 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                 data-testid="media-studio-refresh-drive-btn"
                 disabled={isRefreshingDriveSession}
                 onClick={() => void handleRefreshGoogleDriveSession()}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-semibold bg-amber-600 hover:bg-amber-700 text-white transition-colors disabled:opacity-60"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold bg-amber-600 hover:bg-amber-700 text-white transition-colors disabled:opacity-60"
               >
                 <RefreshCw className={`w-3 h-3 ${isRefreshingDriveSession ? 'animate-spin' : ''}`} />
-                <span>{isRefreshingDriveSession ? 'Đang gia hạn...' : 'Làm mới phiên ngay'}</span>
+                <span>{isRefreshingDriveSession ? 'Đang gia hạn...' : 'Làm mới phiên'}</span>
               </button>
             )}
             <button
               type="button"
               data-testid="connect-google-drive-btn"
               onClick={() => void handleConnectGoogleDrive()}
-              className={`w-full sm:w-auto justify-center inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[44px] sm:min-h-[30px] rounded-lg text-[11px] font-semibold transition-colors whitespace-normal sm:whitespace-nowrap leading-snug ${
+              className={`w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[34px] rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
                 driveConnected
-                  ? 'bg-emerald-600 text-white'
-                  : 'bg-slate-900 text-white hover:bg-slate-800'
+                  ? 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-500/35 hover:bg-emerald-100 dark:hover:bg-emerald-500/25'
+                  : 'bg-blue-600 text-white hover:bg-blue-700'
               }`}
             >
               <CloudUpload className="w-3.5 h-3.5 shrink-0" />
@@ -1989,7 +2168,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
               data-testid="production-mode-select"
               value={productionMode}
               onChange={(e) => void handleModeChange(e.target.value as ProductionModeId)}
-              className="w-full min-h-[42px] sm:min-h-[36px] min-w-0 max-w-full px-2.5 py-1.5 text-xs font-semibold bg-white border border-indigo-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500 truncate"
+              className="w-full min-h-[42px] sm:min-h-[36px] min-w-0 max-w-full px-2.5 py-1.5 text-xs font-semibold bg-white dark:bg-[#161B22] border border-indigo-300 dark:border-indigo-500/45 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500 truncate"
             >
               {Object.values(PRODUCTION_MODES_CONFIG).map((m) => (
                 <option key={m.id} value={m.id}>
@@ -2000,12 +2179,12 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
             </select>
           </div>
 
-          <div className="md:col-span-6 text-[11px] text-slate-700 bg-white/90 rounded-lg px-2.5 py-1.5 border border-indigo-100 flex flex-wrap items-center justify-between gap-1.5 min-w-0" title={modeRules.taglineVi}>
-            <div className="font-semibold text-slate-900 flex items-center gap-1 shrink-0">
-              <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+          <div className="md:col-span-6 text-[11px] text-slate-700 dark:text-slate-300 bg-white/90 dark:bg-[#161B22]/90 rounded-lg px-2.5 py-1.5 border border-indigo-100 dark:border-indigo-500/35 flex flex-wrap items-center justify-between gap-1.5 min-w-0" title={modeRules.taglineVi}>
+            <div className="font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1 shrink-0">
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
               <span>Đường đi:</span>
             </div>
-            <span className="px-1.5 py-0.5 rounded bg-slate-100 text-[10px] font-mono min-w-0 max-w-full [overflow-wrap:anywhere] whitespace-normal sm:truncate">
+            <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-[#1F2631] text-[10px] font-mono min-w-0 max-w-full [overflow-wrap:anywhere] whitespace-normal sm:truncate">
               {allowVideoRender ? (
                 <>
                   Ảnh: {modeRules.paths.image === 'manual' ? 'AI Pro' : 'API'} · TTS:{' '}
@@ -2016,51 +2195,42 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
               ) : (
                 <>
                   Ảnh: {modeRules.paths.image === 'manual' ? 'Google AI Pro' : 'API'} · Nội dung{' '}
-                  {mediaKind.category === 'text' ? 'Văn bản' : 'Ảnh tĩnh'} (Đã ẩn Render Video)
+                  {mediaKind.category === 'text' ? 'Văn bản' : 'Ảnh tĩnh'}
                 </>
               )}
             </span>
           </div>
         </div>
 
-        {/* Nút mở nhanh bộ công cụ trong gói Google AI Pro (gọn 1 dòng 4 cột) */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
-          {MANUAL_TOOL_LINKS.map((tool) => {
-            const isVideoToolDisabled = !allowVideoRender && tool.id === 'google_flow';
-            if (isVideoToolDisabled) {
-              return (
-                <button
+        {/* Nút mở nhanh bộ công cụ trong gói Google AI Pro (ẩn Google Flow với nội dung ảnh/văn bản) */}
+        {(() => {
+          const visibleTools = allowVideoRender
+            ? MANUAL_TOOL_LINKS
+            : MANUAL_TOOL_LINKS.filter((t) => t.id !== 'google_flow');
+          return (
+            <div
+              className={`grid gap-1.5 ${
+                visibleTools.length <= 3 ? 'grid-cols-1 sm:grid-cols-3' : 'grid-cols-2 sm:grid-cols-4'
+              }`}
+            >
+              {visibleTools.map((tool) => (
+                <a
                   key={tool.id}
-                  type="button"
-                  disabled
-                  data-testid="disabled-video-tool-google-flow"
-                  title="Không hỗ trợ video: Kết quả Agent hiện tại thuộc định dạng văn bản hoặc ảnh"
-                  className="flex items-center justify-between gap-1 px-2 py-1 rounded-lg bg-slate-100 border border-slate-200 text-left opacity-60 cursor-not-allowed"
+                  href={tool.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title={tool.badgeVi}
+                  className="group flex items-center justify-between gap-1 px-2 py-1 rounded-lg bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] hover:border-indigo-400 transition-colors"
                 >
-                  <span className="text-[11px] font-bold text-slate-500 truncate">{tool.name}</span>
-                  <span className="px-1 py-0.2 rounded text-[9px] font-semibold bg-amber-100 text-amber-800 border border-amber-300 shrink-0">
-                    Không hỗ trợ video
+                  <span className="text-[11px] font-bold text-slate-900 dark:text-slate-100 group-hover:text-indigo-600 truncate">
+                    {tool.name}
                   </span>
-                </button>
-              );
-            }
-            return (
-              <a
-                key={tool.id}
-                href={tool.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                title={tool.badgeVi}
-                className="group flex items-center justify-between gap-1 px-2 py-1 rounded-lg bg-white border border-slate-200 hover:border-indigo-400 transition-colors"
-              >
-                <span className="text-[11px] font-bold text-slate-900 group-hover:text-indigo-600 truncate">
-                  {tool.name}
-                </span>
-                <ExternalLink className="w-3 h-3 text-slate-400 group-hover:text-indigo-600 shrink-0" />
-              </a>
-            );
-          })}
-        </div>
+                  <ExternalLink className="w-3 h-3 text-slate-400 dark:text-slate-500 group-hover:text-indigo-600 shrink-0" />
+                </a>
+              ))}
+            </div>
+          );
+        })()}
       </div>
       )}
 
@@ -2068,10 +2238,10 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
         <div
           className={`p-2 rounded-lg border text-xs flex items-center justify-between gap-2 ${
             statusBanner.type === 'error'
-              ? 'bg-rose-50 border-rose-200 text-rose-800'
+              ? 'bg-rose-50 dark:bg-rose-500/15 border-rose-200 dark:border-rose-500/35 text-rose-800 dark:text-rose-300'
               : statusBanner.type === 'success'
-                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                : 'bg-sky-50 border-sky-200 text-sky-900'
+                ? 'bg-emerald-50 dark:bg-emerald-500/15 border-emerald-200 dark:border-emerald-500/35 text-emerald-900 dark:text-emerald-200'
+                : 'bg-sky-50 dark:bg-sky-500/15 border-sky-200 dark:border-sky-500/35 text-sky-900 dark:text-sky-200'
           }`}
         >
           <span>{statusBanner.text}</span>
@@ -2085,50 +2255,52 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
         </div>
       )}
 
-      {/* 1A. BẢNG ĐỒNG BỘ & CÂY THƯ MỤC 4 TẦNG GOOGLE DRIVE (DỰ ÁN KÊNH -> NGÀY -> LOẠI FILE -> TỆP CHUẨN HÓA) */}
-      {subTabVis.showDriveHierarchySection && (
+      {/* 1A. BẢNG ĐỒNG BỘ & CÂY THƯ MỤC 4 TẦNG GOOGLE DRIVE (CHỈ HIỆN KHI MỞ CÀI ĐẶT NÂNG CAO HOẶC TAB GOOGLE DRIVE) */}
+      {subTabVis.showDriveHierarchySection && showAdvancedSettingsBody && (
       <div
         data-testid="drive-sync-hierarchy-panel"
-        className="rounded-xl border border-slate-200 bg-white p-2.5 space-y-2 shadow-2xs"
+        className="rounded-xl border border-slate-200 dark:border-[#2A3240] bg-white dark:bg-[#161B22] p-3.5 space-y-2.5"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <FolderOpen className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-            <h5 className="text-[11px] font-bold uppercase tracking-wider text-slate-900">
-              Cấu trúc & Đồng bộ Google Drive (4 Tầng)
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+            <FolderOpen className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+            <h5 className="font-semibold text-slate-900 dark:text-slate-100">
+              Google Drive (4 tầng)
             </h5>
+            <span aria-hidden="true" className="text-slate-300">·</span>
             <span
               data-testid="drive-sync-overall-badge"
-              className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border ${
+              className={`font-medium ${
                 driveSyncSummary.totalCount === 0
-                  ? 'bg-slate-100 text-slate-700 border-slate-200'
+                  ? 'text-slate-500 dark:text-[#8B98AB]'
                   : driveSyncSummary.allSynced
-                    ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
+                    ? 'text-emerald-700 dark:text-emerald-300'
                     : driveSyncSummary.failedCount > 0
-                      ? 'bg-rose-100 text-rose-900 border-rose-300'
-                      : 'bg-amber-100 text-amber-900 border-amber-300'
+                      ? 'text-rose-700 dark:text-rose-300'
+                      : 'text-amber-700 dark:text-amber-300'
               }`}
             >
               {driveSyncSummary.totalCount === 0
-                ? 'Chưa có tệp trong ngày này'
+                ? 'Chưa có tệp'
                 : driveSyncSummary.allSynced
-                  ? `Đã đồng bộ 100% lên Drive (${driveSyncSummary.syncedCount}/${driveSyncSummary.totalCount})`
-                  : `Đã lưu Drive ${driveSyncSummary.syncedCount}/${driveSyncSummary.totalCount} · Chờ đồng bộ ${driveSyncSummary.pendingCount + driveSyncSummary.failedCount}`}
+                  ? `Đã đồng bộ (${driveSyncSummary.syncedCount}/${driveSyncSummary.totalCount})`
+                  : `Đã lưu ${driveSyncSummary.syncedCount}/${driveSyncSummary.totalCount} · Chờ ${driveSyncSummary.pendingCount + driveSyncSummary.failedCount}`}
             </span>
+            <span aria-hidden="true" className="text-slate-300 hidden sm:inline">·</span>
             <span
               data-testid="drive-sync-status-prefix-badge"
               title={driveSyncSummary.statusLabelVi}
-              className="px-2 py-0.5 rounded-md text-[10px] font-mono font-semibold border bg-indigo-50 text-indigo-900 border-indigo-200"
+              className="hidden sm:inline font-mono text-[11px] text-slate-600 dark:text-slate-400"
             >
-              🏷️ {driveSyncSummary.statusShortLabelVi}
+              {driveSyncSummary.statusShortLabelVi}
             </span>
+            <span aria-hidden="true" className="text-slate-300 hidden md:inline">·</span>
             <span
               data-testid="drive-sync-storage-quota-badge"
-              title={`Tổng dung lượng ngày này: ${driveSyncSummary.formattedTotalSizeVi} / Hạn mức dự án ${driveSyncSummary.formattedStorageQuotaVi} (Còn trống ${driveSyncSummary.formattedRemainingStorageQuotaVi})`}
-              className="px-2 py-0.5 rounded-md text-[10px] font-mono font-bold border bg-slate-100 text-slate-800 border-slate-300"
+              title={`Tổng dung lượng ngày này: ${driveSyncSummary.formattedTotalSizeVi} / Hạn mức dự án ${driveSyncSummary.formattedStorageQuotaVi}`}
+              className="hidden md:inline font-mono tabular-nums text-[11px] text-slate-500 dark:text-[#8B98AB]"
             >
-              💾 Dung lượng: {driveSyncSummary.formattedTotalSizeVi} / {driveSyncSummary.formattedStorageQuotaVi} (
-              {driveSyncSummary.formattedQuotaUsagePercentVi}) · Drive {driveSyncSummary.cloudDriveProQuotaVi}
+              {driveSyncSummary.formattedTotalSizeVi} / {driveSyncSummary.formattedStorageQuotaVi} ({driveSyncSummary.formattedQuotaUsagePercentVi})
             </span>
           </div>
 
@@ -2137,7 +2309,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
               type="button"
               data-testid="toggle-drive-details-btn"
               onClick={() => setShowDriveDetails((prev) => !prev)}
-              className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[30px] rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 text-[11px] font-semibold transition-colors"
+              className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[30px] rounded-lg bg-slate-100 dark:bg-[#1F2631] hover:bg-slate-200 dark:hover:bg-[#2E384A] text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-[#2A3240] text-[11px] font-semibold transition-colors"
             >
               <span>{showDriveDetails ? 'Thu gọn đường dẫn' : 'Chi tiết đường dẫn'}</span>
               {showDriveDetails ? (
@@ -2152,11 +2324,11 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                 target="_blank"
                 rel="noopener noreferrer"
                 data-testid="open-drive-channel-folder-link"
-                className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[30px] rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 text-[11px] font-semibold transition-colors"
+                className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[30px] rounded-lg bg-slate-100 dark:bg-[#1F2631] hover:bg-slate-200 dark:hover:bg-[#2E384A] text-slate-800 dark:text-slate-200 border border-slate-300 dark:border-[#394457] text-[11px] font-semibold transition-colors"
               >
-                <FolderOpen className="w-3 h-3 text-indigo-600 shrink-0" />
+                <FolderOpen className="w-3 h-3 text-indigo-600 dark:text-indigo-400 shrink-0" />
                 <span>Folder Kênh</span>
-                <ExternalLink className="w-2.5 h-2.5 text-slate-400 shrink-0" />
+                <ExternalLink className="w-2.5 h-2.5 text-slate-400 dark:text-slate-500 shrink-0" />
               </a>
             )}
             {driveSyncSummary.dayFolderWebViewLink && (
@@ -2165,9 +2337,9 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                 target="_blank"
                 rel="noopener noreferrer"
                 data-testid="open-drive-day-folder-link"
-                className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[30px] rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-900 border border-indigo-200 text-[11px] font-semibold transition-colors"
+                className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[30px] rounded-lg bg-indigo-50 dark:bg-indigo-500/15 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 text-indigo-900 dark:text-indigo-200 border border-indigo-200 dark:border-indigo-500/35 text-[11px] font-semibold transition-colors"
               >
-                <FolderOpen className="w-3 h-3 text-indigo-600 shrink-0" />
+                <FolderOpen className="w-3 h-3 text-indigo-600 dark:text-indigo-400 shrink-0" />
                 <span>Folder Ngày ({driveSyncSummary.dateFolderName})</span>
                 <ExternalLink className="w-2.5 h-2.5 text-indigo-500 shrink-0" />
               </a>
@@ -2179,9 +2351,9 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                 disabled={isVerifyingDriveRemote || isSyncingAllToDrive}
                 onClick={() => void handleVerifyItemDriveFiles()}
                 title="Kiểm tra xem các tệp & thư mục của ngày này còn tồn tại trên Google Drive hay đã bị xóa"
-                className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[30px] rounded-lg bg-slate-100 hover:bg-slate-200 disabled:opacity-60 text-slate-700 border border-slate-200 text-[11px] font-semibold transition-colors"
+                className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[30px] rounded-lg bg-slate-100 dark:bg-[#1F2631] hover:bg-slate-200 dark:hover:bg-[#2E384A] disabled:opacity-60 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-[#2A3240] text-[11px] font-semibold transition-colors"
               >
-                <RefreshCw className={`w-3 h-3 text-indigo-600 shrink-0 ${isVerifyingDriveRemote ? 'animate-spin' : ''}`} />
+                <RefreshCw className={`w-3 h-3 text-indigo-600 dark:text-indigo-400 shrink-0 ${isVerifyingDriveRemote ? 'animate-spin' : ''}`} />
                 <span>{isVerifyingDriveRemote ? 'Đang kiểm tra...' : 'Kiểm tra Drive'}</span>
               </button>
             )}
@@ -2200,14 +2372,14 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
               title="Mở bảng chẩn đoán đối soát 3 tầng (Google Drive, Firestore, IndexedDB) cho từng tệp của ngày lịch này"
               className={`justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[30px] rounded-lg border text-[11px] font-semibold transition-colors ${
                 showItemAuditPanel
-                  ? 'bg-slate-900 text-white border-slate-900'
-                  : 'bg-white hover:bg-slate-100 text-slate-800 border-slate-300'
+                  ? 'bg-blue-600 text-white border-blue-600 shadow-2xs'
+                  : 'bg-white dark:bg-[#161B22] hover:bg-slate-100 dark:hover:bg-[#252E3D] text-slate-800 dark:text-slate-200 border-slate-300 dark:border-[#394457]'
               }`}
             >
               {isAuditingItemDrive ? (
                 <Loader2 className="w-3 h-3 animate-spin shrink-0" />
               ) : (
-                <ShieldCheck className={`w-3 h-3 shrink-0 ${showItemAuditPanel ? 'text-white' : 'text-indigo-600'}`} />
+                <ShieldCheck className={`w-3 h-3 shrink-0 ${showItemAuditPanel ? 'text-white' : 'text-indigo-600 dark:text-indigo-400'}`} />
               )}
               <span>{showItemAuditPanel ? 'Ẩn đối soát' : 'Chẩn đoán & Đối soát'}</span>
             </button>
@@ -2216,7 +2388,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
               data-testid="sync-all-drive-btn"
               disabled={isSyncingAllToDrive || driveSyncSummary.totalCount === 0}
               onClick={() => void handleSyncAllItemAssetsToDrive()}
-              className="col-span-2 sm:col-span-1 w-full sm:w-auto justify-center inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[38px] sm:min-h-[30px] rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white text-[11px] font-semibold transition-colors whitespace-normal sm:whitespace-nowrap leading-snug"
+              className="col-span-2 sm:col-span-1 w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[34px] rounded-lg bg-blue-600 hover:bg-blue-700 disabled:bg-slate-200 dark:disabled:bg-[#232B39] disabled:text-slate-500 dark:disabled:text-slate-500 disabled:cursor-not-allowed text-white text-xs font-semibold transition-colors whitespace-nowrap"
             >
               {isSyncingAllToDrive ? (
                 <Loader2 className="w-3 h-3 animate-spin shrink-0" />
@@ -2267,11 +2439,11 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
         {/* Sơ đồ Đường dẫn Chuẩn hóa: Tên_Dự_Án_Kênh / YYYY-MM-DD / Loại_Tệp (1 dòng gọn, không lồng pill) */}
         <div
           data-testid="drive-hierarchy-breadcrumb"
-          className="rounded-lg bg-slate-50/80 border border-slate-200 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+          className="rounded-lg bg-slate-50/80 dark:bg-[#1C222D]/80 border border-slate-200 dark:border-[#2A3240] px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
         >
-          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[11px] text-slate-600 min-w-0 tabular-nums">
-            <FolderOpen className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-            <span className="text-slate-500">
+          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[11px] text-slate-600 dark:text-slate-400 min-w-0 tabular-nums">
+            <FolderOpen className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 shrink-0" />
+            <span className="text-slate-500 dark:text-[#8B98AB]">
               {driveSyncSummary.rootFolderName}
             </span>
             <span aria-hidden="true" className="text-slate-300">
@@ -2279,7 +2451,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
             </span>
             <span
               data-testid="drive-hierarchy-channel-folder"
-              className="font-semibold text-slate-900"
+              className="font-semibold text-slate-900 dark:text-slate-100"
               title={`Dung lượng kênh: ${driveSyncSummary.formattedTotalSizeVi} / ${driveSyncSummary.formattedStorageQuotaVi}`}
             >
               {driveSyncSummary.channelFolderName}
@@ -2289,7 +2461,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
             </span>
             <span
               data-testid="drive-hierarchy-day-folder"
-              className="font-semibold text-indigo-700"
+              className="font-semibold text-indigo-700 dark:text-indigo-300"
             >
               {driveSyncSummary.dateFolderName}
             </span>
@@ -2298,13 +2470,13 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                 <span aria-hidden="true" className="text-slate-300">
                   /
                 </span>
-                <span className="text-slate-700 font-medium">
+                <span className="text-slate-700 dark:text-slate-300 font-medium">
                   {driveSyncSummary.statusPrefix}_Loại_Tệp
                 </span>
                 <span aria-hidden="true" className="text-slate-300">
                   /
                 </span>
-                <span className="text-slate-500">
+                <span className="text-slate-500 dark:text-[#8B98AB]">
                   Ngay{String(item.day).padStart(2, '0')}_...
                 </span>
               </>
@@ -2312,44 +2484,57 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-[10px] font-semibold">
-            <span className="text-slate-700">
+            <span className="text-slate-700 dark:text-slate-300">
               Tổng: <strong>{driveSyncSummary.totalCount}</strong> ({driveSyncSummary.formattedTotalSizeVi})
             </span>
-            <span className="text-emerald-700">
+            <span className="text-emerald-700 dark:text-emerald-300">
               Đã lưu: <strong>{driveSyncSummary.syncedCount}</strong> ({driveSyncSummary.formattedSyncedSizeVi})
             </span>
-            <span className="text-amber-700">
+            <span className="text-amber-700 dark:text-amber-300">
               Chờ tải: <strong>{driveSyncSummary.pendingCount}</strong> ({driveSyncSummary.formattedPendingSizeVi})
             </span>
             {driveSyncSummary.uploadingCount > 0 && (
-              <span className="text-indigo-700">
+              <span className="text-indigo-700 dark:text-indigo-300">
                 Đang tải: <strong>{driveSyncSummary.uploadingCount}</strong>
               </span>
             )}
             {driveSyncSummary.failedCount > 0 && (
-              <span className="text-rose-700">
+              <span className="text-rose-700 dark:text-rose-300">
                 Lỗi: <strong>{driveSyncSummary.failedCount}</strong>
               </span>
             )}
           </div>
         </div>
 
-        {/* Lưới 4 Thư mục Loại tệp (Tầng 3 & Tầng 4) — bố cục 2x2 trong Drawer chuẩn và 4 cột ngang khi mở rộng / màn hình lớn */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 @5xl:grid-cols-4 2xl:grid-cols-4 gap-2">
-          {driveSyncSummary.folders.map((folderGroup) => (
+        {/* Lưới Thư mục Loại tệp (Tầng 3 & Tầng 4) — ẩn các thư mục Video/Âm thanh/Phụ đề trống với nội dung Ảnh */}
+        {(() => {
+          const visibleDriveFolders = allowVideoRender
+            ? driveSyncSummary.folders
+            : driveSyncSummary.folders.filter(
+                (fg) => fg.meta.key === '01_Hinh_Anh' || fg.totalCount > 0
+              );
+          return (
+        <div
+          className={`grid gap-2 ${
+            visibleDriveFolders.length <= 1
+              ? 'grid-cols-1'
+              : 'grid-cols-1 sm:grid-cols-2 @5xl:grid-cols-4 2xl:grid-cols-4'
+          }`}
+        >
+          {visibleDriveFolders.map((folderGroup) => (
             <div
               key={folderGroup.meta.key}
               data-testid={`drive-type-folder-card-${folderGroup.meta.key}`}
               className={`rounded-lg border p-2 flex flex-col justify-between space-y-1.5 ${
                 folderGroup.totalCount > 0
-                  ? 'border-indigo-200 bg-indigo-50/25'
-                  : 'border-slate-200 bg-slate-50/60'
+                  ? 'border-indigo-200 dark:border-indigo-500/35 bg-indigo-50/25 dark:bg-indigo-500/15'
+                  : 'border-slate-200 dark:border-[#2A3240] bg-slate-50/60 dark:bg-[#1C222D]/60'
               }`}
             >
               <div className="space-y-1">
                 <div className="flex items-center justify-between gap-1.5">
-                  <span className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-900 min-w-0">
-                    <FolderOpen className="w-3 h-3 text-indigo-600 shrink-0" />
+                  <span className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-900 dark:text-slate-100 min-w-0">
+                    <FolderOpen className="w-3 h-3 text-indigo-600 dark:text-indigo-400 shrink-0" />
                     <span className="truncate" title={folderGroup.meta.labelVi}>
                       {folderGroup.meta.shortLabelVi}
                     </span>
@@ -2357,10 +2542,10 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                   <span
                     className={`px-1.5 py-0.2 rounded text-[9px] font-semibold shrink-0 border ${
                       folderGroup.totalCount === 0
-                        ? 'bg-slate-100 text-slate-600 border-slate-200'
+                        ? 'bg-slate-100 dark:bg-[#1F2631] text-slate-600 dark:text-slate-400 border-slate-200 dark:border-[#2A3240]'
                         : folderGroup.syncedCount === folderGroup.totalCount
-                          ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
-                          : 'bg-amber-100 text-amber-900 border-amber-300'
+                          ? 'bg-emerald-100 dark:bg-emerald-500/20 text-emerald-900 dark:text-emerald-200 border-emerald-300 dark:border-emerald-500/45'
+                          : 'bg-amber-100 dark:bg-amber-500/20 text-amber-900 dark:text-amber-200 border-amber-300 dark:border-amber-500/45'
                     }`}
                   >
                     {folderGroup.syncedCount}/{folderGroup.totalCount} Drive
@@ -2370,13 +2555,13 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                   <code
                     data-testid={`drive-type-folder-prefixed-${folderGroup.meta.key}`}
                     title={`statusPrefix=${folderGroup.statusPrefix}`}
-                    className="px-1 py-0.2 rounded bg-indigo-50 border border-indigo-200 font-mono text-[9px] font-bold text-indigo-900 truncate max-w-full"
+                    className="px-1 py-0.2 rounded bg-indigo-50 dark:bg-indigo-500/15 border border-indigo-200 dark:border-indigo-500/35 font-mono text-[9px] font-bold text-indigo-900 dark:text-indigo-200 truncate max-w-full"
                   >
                     📁 {folderGroup.prefixedTypeFolderName}
                   </code>
                   <span
                     data-testid={`drive-type-folder-storage-${folderGroup.meta.key}`}
-                    className="px-1 py-0.2 rounded bg-white border border-slate-200 font-mono text-[9px] font-bold text-indigo-950"
+                    className="px-1 py-0.2 rounded bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] font-mono text-[9px] font-bold text-indigo-950 dark:text-indigo-200"
                     title={`Dung lượng thư mục ${folderGroup.prefixedTypeFolderName}: ${folderGroup.formattedTotalSizeVi} / Hạn mức ${folderGroup.formattedFolderQuotaVi} (${folderGroup.formattedQuotaUsagePercentVi})`}
                   >
                     💾 {folderGroup.formattedTotalSizeVi} / {folderGroup.formattedFolderQuotaVi} (
@@ -2386,7 +2571,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
 
                 {/* Thanh hạn mức lưu trữ của từng thư mục con */}
                 <div className="space-y-0.5">
-                  <div className="w-full h-1 rounded-full bg-slate-200/80 overflow-hidden">
+                  <div className="w-full h-1 rounded-full bg-slate-200/80 dark:bg-[#2A3240]/80 overflow-hidden">
                     <div
                       className={`h-full rounded-full transition-all duration-300 ${
                         folderGroup.totalSizeBytes === 0
@@ -2406,7 +2591,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                       }}
                     />
                   </div>
-                  <div className="flex items-center justify-between gap-1 text-[9px] font-mono text-slate-500">
+                  <div className="flex items-center justify-between gap-1 text-[9px] font-mono text-slate-500 dark:text-[#8B98AB]">
                     <span>
                       Drive: {folderGroup.formattedSyncedSizeVi} · Chờ: {folderGroup.formattedPendingSizeVi}
                     </span>
@@ -2419,7 +2604,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                 </div>
 
                 {showDriveDetails && (
-                  <p className="text-[10px] text-slate-500 leading-snug">
+                  <p className="text-[10px] text-slate-500 dark:text-[#8B98AB] leading-snug">
                     {folderGroup.meta.descriptionVi}
                   </p>
                 )}
@@ -2433,11 +2618,11 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                         <div
                           key={asset.id}
                           data-testid={`drive-folder-file-row-${asset.slotKey}`}
-                          className="rounded border border-slate-200 bg-white p-1 text-[10px] space-y-0.5 min-w-0"
+                          className="rounded border border-slate-200 dark:border-[#2A3240] bg-white dark:bg-[#161B22] p-1 text-[10px] space-y-0.5 min-w-0"
                         >
                           <div className="flex flex-wrap items-center justify-between gap-1 min-w-0">
                             <span
-                              className="font-mono font-semibold text-slate-900 min-w-0 max-w-full [overflow-wrap:anywhere] leading-tight"
+                              className="font-mono font-semibold text-slate-900 dark:text-slate-100 min-w-0 max-w-full [overflow-wrap:anywhere] leading-tight"
                               title={asset.driveFileName || asset.fileName}
                             >
                               📄 {asset.driveFileName || asset.fileName}
@@ -2446,12 +2631,12 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                               data-testid={`drive-file-status-${asset.slotKey}`}
                               className={`px-1 py-0.2 rounded text-[9px] font-semibold shrink-0 border ${
                                 asset.driveSyncStatus === 'synced'
-                                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                  ? 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-500/35'
                                   : isUploadingThis
-                                    ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                                    ? 'bg-indigo-50 dark:bg-indigo-500/15 text-indigo-800 dark:text-indigo-300 border-indigo-200 dark:border-indigo-500/35'
                                     : asset.driveSyncStatus === 'failed'
-                                      ? 'bg-rose-50 text-rose-800 border-rose-200'
-                                      : 'bg-amber-50 text-amber-800 border-amber-200'
+                                      ? 'bg-rose-50 dark:bg-rose-500/15 text-rose-800 dark:text-rose-300 border-rose-200 dark:border-rose-500/35'
+                                      : 'bg-amber-50 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-500/35'
                               }`}
                             >
                               {asset.driveSyncStatus === 'synced'
@@ -2464,7 +2649,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                             </span>
                           </div>
 
-                          <div className="flex items-center justify-between gap-1 text-[9px] text-slate-500">
+                          <div className="flex items-center justify-between gap-1 text-[9px] text-slate-500 dark:text-[#8B98AB]">
                             <span className="truncate" title={`Ô: ${asset.slotKey} · Gốc: ${asset.fileName}`}>
                               {asset.slotKey} ({(asset.sizeBytes / 1024).toFixed(1)} KB)
                             </span>
@@ -2475,7 +2660,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                                   data-testid={`drive-preview-file-btn-${asset.slotKey}`}
                                   aria-label={`Xem trước ${asset.fileName}`}
                                   onClick={() => void handleOpenMediaPreviewLightbox(asset)}
-                                  className="text-sky-700 font-semibold hover:underline shrink-0"
+                                  className="text-sky-700 dark:text-sky-300 font-semibold hover:underline shrink-0"
                                 >
                                   Xem trước
                                 </button>
@@ -2486,7 +2671,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                                   target="_blank"
                                   rel="noopener noreferrer"
                                   data-testid={`drive-open-file-link-${asset.slotKey}`}
-                                  className="inline-flex items-center gap-0.5 text-indigo-600 font-semibold hover:underline shrink-0"
+                                  className="inline-flex items-center gap-0.5 text-indigo-600 dark:text-indigo-400 font-semibold hover:underline shrink-0"
                                 >
                                   <span>Mở file</span>
                                   <ExternalLink className="w-2.5 h-2.5" />
@@ -2497,7 +2682,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                                   disabled={isUploadingThis}
                                   data-testid={`drive-sync-single-btn-${asset.slotKey}`}
                                   onClick={() => void handleSyncSingleAssetToDrive(asset)}
-                                  className="text-indigo-700 font-semibold hover:underline disabled:opacity-50 shrink-0"
+                                  className="text-indigo-700 dark:text-indigo-300 font-semibold hover:underline disabled:opacity-50 shrink-0"
                                 >
                                   {asset.driveSyncStatus === 'failed' ? 'Thử lại' : 'Lưu lên Drive'}
                                 </button>
@@ -2506,7 +2691,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                           </div>
 
                           {asset.driveError && (
-                            <div className="text-[9px] text-rose-700 flex items-center gap-1">
+                            <div className="text-[9px] text-rose-700 dark:text-rose-300 flex items-center gap-1">
                               <AlertCircle className="w-2.5 h-2.5 shrink-0" />
                               <span className="truncate" title={asset.driveError}>
                                 {asset.driveError}
@@ -2519,7 +2704,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                   </div>
                 ) : (
                   showDriveDetails && (
-                    <div className="rounded border border-dashed border-slate-200 bg-white/70 p-1 text-center text-[9px] text-slate-400">
+                    <div className="rounded border border-dashed border-slate-200 dark:border-[#2A3240] bg-white/70 dark:bg-[#161B22]/70 p-1 text-center text-[9px] text-slate-400 dark:text-slate-500">
                       Trống ({folderGroup.meta.shortLabelVi})
                     </div>
                   )
@@ -2527,12 +2712,12 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
               </div>
 
               {folderGroup.folderWebViewLink && (
-                <div className="pt-1 border-t border-slate-200/80 flex justify-end">
+                <div className="pt-1 border-t border-slate-200/80 dark:border-[#2A3240]/80 flex justify-end">
                   <a
                     href={folderGroup.folderWebViewLink}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 text-[9px] font-semibold text-indigo-700 hover:underline"
+                    className="inline-flex items-center gap-1 text-[9px] font-semibold text-indigo-700 dark:text-indigo-300 hover:underline"
                   >
                     <span>Mở thư mục {folderGroup.meta.shortLabelVi}</span>
                     <ExternalLink className="w-2.5 h-2.5" />
@@ -2542,6 +2727,8 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
             </div>
           ))}
         </div>
+          );
+        })()}
       </div>
       )}
 
@@ -2549,23 +2736,23 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
       {subTabVis.showUnifiedPreviewSection && previewableMediaAssets.length > 0 && (
         <div
           data-testid={`unified-media-preview-strip-${activeAgentId}`}
-          className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-2.5 space-y-2"
+          className="rounded-xl border border-emerald-200 dark:border-emerald-500/35 bg-emerald-50/40 dark:bg-emerald-500/15 p-2.5 space-y-2"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-1.5">
-              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-              <h5 className="text-[11px] font-bold uppercase tracking-wider text-emerald-950">
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              <h5 className="text-[11px] font-bold uppercase tracking-wider text-emerald-950 dark:text-emerald-200">
                 Preview Tài sản Media đã nhập ({previewableMediaAssets.length} tệp)
               </h5>
               <span
                 data-testid="media-persistence-badge"
-                className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-emerald-100 text-emerald-900 border border-emerald-300"
+                className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-emerald-100 dark:bg-emerald-500/20 text-emerald-900 dark:text-emerald-200 border border-emerald-300 dark:border-emerald-500/45"
               >
                 Đã lưu bền vững (IndexedDB)
               </span>
             </div>
-            <span className="text-[10px] text-emerald-800 font-medium hidden sm:inline">
-              Đồng bộ tức thì giữa 6a · 6b · 7b
+            <span className="text-[10px] text-emerald-800 dark:text-emerald-300 font-medium hidden sm:inline">
+              {allowVideoRender ? 'Đồng bộ tức thì giữa 6a · 6b · 7b' : 'Đồng bộ tức thì giữa 6a · 7b'}
             </span>
           </div>
 
@@ -2589,16 +2776,16 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                 <div
                   key={asset.id}
                   data-testid={`unified-preview-card-${asset.slotKey}`}
-                  className="rounded-lg border border-slate-200 bg-white p-2 space-y-1.5 shadow-2xs"
+                  className="rounded-lg border border-slate-200 dark:border-[#2A3240] bg-white dark:bg-[#262F3F] p-2 space-y-1.5 shadow-2xs"
                 >
                   <div className="flex items-center justify-between gap-1 text-xs">
-                    <span className="inline-flex items-center gap-1 font-bold text-slate-900 truncate">
+                    <span className="inline-flex items-center gap-1 font-bold text-slate-900 dark:text-slate-100 truncate">
                       {asset.kind === 'image' ? (
-                        <ImageIcon className="w-3.5 h-3.5 text-purple-600 shrink-0" />
+                        <ImageIcon className="w-3.5 h-3.5 text-purple-600 dark:text-purple-400 shrink-0" />
                       ) : asset.kind === 'video' ? (
-                        <Film className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                        <Film className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
                       ) : (
-                        <Volume2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                        <Volume2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                       )}
                       <span className="truncate">{asset.slotKey}</span>
                     </span>
@@ -2607,12 +2794,12 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                         data-testid={`unified-preview-drive-badge-${asset.slotKey}`}
                         className={`px-1.5 py-0.2 rounded text-[9px] font-semibold border ${
                           asset.driveSyncStatus === 'synced'
-                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                            ? 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-500/35'
                             : isUploadingCard
-                              ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                              ? 'bg-indigo-50 dark:bg-indigo-500/15 text-indigo-800 dark:text-indigo-300 border-indigo-200 dark:border-indigo-500/35'
                               : asset.driveSyncStatus === 'failed'
-                                ? 'bg-rose-50 text-rose-800 border-rose-200'
-                                : 'bg-amber-50 text-amber-800 border-amber-200'
+                                ? 'bg-rose-50 dark:bg-rose-500/15 text-rose-800 dark:text-rose-300 border-rose-200 dark:border-rose-500/35'
+                                : 'bg-amber-50 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-500/35'
                         }`}
                       >
                         {asset.driveSyncStatus === 'synced'
@@ -2623,7 +2810,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                               ? 'Lỗi Drive'
                               : 'Chờ lưu Drive'}
                       </span>
-                      <span className="px-1.5 py-0.2 rounded text-[9px] font-semibold bg-slate-100 text-slate-700 border border-slate-200">
+                      <span className="px-1.5 py-0.2 rounded text-[9px] font-semibold bg-slate-100 dark:bg-[#1F2631] text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-[#2A3240]">
                         {asset.kind === 'image'
                           ? 'Ảnh'
                           : asset.kind === 'video'
@@ -2636,7 +2823,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                         aria-label={`Xóa tệp ${asset.fileName} khỏi ô ${asset.slotKey}`}
                         title="Xóa tệp media khỏi ô này"
                         onClick={() => void handleRemoveMediaAsset(asset)}
-                        className="p-0.5 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors"
+                        className="p-0.5 rounded text-slate-400 dark:text-slate-500 hover:text-rose-600 dark:hover:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-500/15 transition-colors"
                       >
                         <Trash2 className="w-3 h-3" />
                       </button>
@@ -2703,16 +2890,16 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                       </div>
                     )
                   ) : (
-                    <div className="text-[10px] text-slate-500 italic py-1">
+                    <div className="text-[10px] text-slate-500 dark:text-[#8B98AB] italic py-1">
                       Đang khôi phục luồng phát...
                     </div>
                   )}
 
-                  <div className="text-[9px] font-mono text-slate-500 bg-slate-50 px-1.5 py-0.5 rounded border border-slate-100 min-w-0 max-w-full [overflow-wrap:anywhere]" title={hierarchyPreview.relativePath}>
+                  <div className="text-[9px] font-mono text-slate-500 dark:text-[#8B98AB] bg-slate-50 dark:bg-[#1C222D] px-1.5 py-0.5 rounded border border-slate-100 dark:border-[#212836] min-w-0 max-w-full [overflow-wrap:anywhere]" title={hierarchyPreview.relativePath}>
                     📁 {targetFolderKey} / {targetDriveFileName}
                   </div>
 
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-600 pt-1 border-t border-slate-100 min-w-0">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-600 dark:text-slate-400 pt-1 border-t border-slate-100 dark:border-[#212836] min-w-0">
                     <span className="min-w-0 max-w-full [overflow-wrap:anywhere]" title={asset.fileName}>
                       {asset.fileName} ({(asset.sizeBytes / 1024).toFixed(1)} KB)
                     </span>
@@ -2722,7 +2909,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                           href={asset.driveWebViewLink}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="text-emerald-700 font-semibold hover:underline"
+                          className="text-emerald-700 dark:text-emerald-300 font-semibold hover:underline"
                         >
                           Mở trên Drive
                         </a>
@@ -2731,7 +2918,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                           type="button"
                           disabled={isUploadingCard}
                           onClick={() => void handleSyncSingleAssetToDrive(asset)}
-                          className="text-indigo-700 font-semibold hover:underline disabled:opacity-50"
+                          className="text-indigo-700 dark:text-indigo-300 font-semibold hover:underline disabled:opacity-50"
                         >
                           {asset.driveSyncStatus === 'failed' ? 'Thử lại Drive' : 'Lưu lên Drive'}
                         </button>
@@ -2742,7 +2929,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                           data-testid={`download-media-asset-${asset.slotKey}`}
                           aria-label={`Tải tệp ${asset.fileName} về máy`}
                           onClick={() => void handleDownloadMediaAsset(asset)}
-                          className="inline-flex items-center gap-0.5 text-emerald-700 font-semibold hover:underline shrink-0"
+                          className="inline-flex items-center gap-0.5 text-emerald-700 dark:text-emerald-300 font-semibold hover:underline shrink-0"
                         >
                           <Download className="w-2.5 h-2.5" />
                           <span>Tải về</span>
@@ -2752,7 +2939,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                         <button
                           type="button"
                           onClick={() => setSelectedSlotKey(asset.slotKey)}
-                          className="text-slate-700 font-semibold hover:underline shrink-0"
+                          className="text-slate-700 dark:text-slate-300 font-semibold hover:underline shrink-0"
                         >
                           Mở trên Canvas
                         </button>
@@ -2772,34 +2959,37 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
           id="output-field-media_prompt_pack"
           data-output-field="media_prompt_pack"
           data-output-card="media_prompt_pack"
-          className="rounded-xl border border-slate-200 bg-white p-2.5 space-y-2 transition-all duration-300"
+          className="rounded-xl border border-slate-200 dark:border-[#2A3240] bg-white dark:bg-[#161B22] p-2.5 space-y-2 transition-all duration-300"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h5 className="text-[11px] font-bold uppercase tracking-wider text-slate-900 flex items-center gap-1.5">
-                <Layers className="w-3.5 h-3.5 text-indigo-600" />
+              <h5 className="text-[11px] font-bold uppercase tracking-wider text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                <Layers className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
                 Prompt Pack 1-Click & Nhập File từ Gói Google AI Pro
               </h5>
-              <p className="text-[10px] text-slate-500">
-                Tự động gắn hậu tố <code className="text-indigo-700">no text, no typography</code>. Sao chép sang Gemini Web / Flow / Whisk rồi chọn tệp vào đúng cảnh.
+              <p className="text-[10px] text-slate-500 dark:text-[#8B98AB]">
+                Tự động gắn hậu tố <code className="text-indigo-700 dark:text-indigo-300">no text, no typography</code>.{' '}
+                {allowVideoRender
+                  ? 'Sao chép sang Gemini Web / Flow / Whisk rồi chọn tệp vào đúng cảnh.'
+                  : 'Sao chép sang Gemini Web / Whisk rồi chọn tệp ảnh vào đúng vị trí.'}
               </p>
             </div>
             <button
               type="button"
               disabled={isSyncingAllToDrive || driveSyncSummary.totalCount === 0}
               onClick={() => void handleSyncAllItemAssetsToDrive()}
-              className="w-full sm:w-auto justify-center inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[38px] sm:min-h-[30px] rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 disabled:text-slate-500 text-white text-[11px] font-semibold"
+              className="w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[40px] sm:min-h-[32px] rounded-lg bg-blue-600 hover:bg-blue-700 disabled:bg-slate-200 dark:disabled:bg-[#232B39] disabled:text-slate-500 dark:disabled:text-slate-500 text-white text-xs font-semibold transition-colors"
             >
               {isSyncingAllToDrive ? (
-                <Loader2 className="w-3 h-3 animate-spin" />
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
               ) : (
-                <FolderSync className="w-3 h-3" />
+                <FolderSync className="w-3.5 h-3.5" />
               )}
-              Đồng bộ tất cả lên Google Drive
+              <span>Đồng bộ tất cả lên Google Drive</span>
             </button>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-2.5">
             {promptPack.items
               .filter((it) =>
                 activeAgentId === 'image_gen' || !allowVideoRender
@@ -2823,38 +3013,38 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                     data-output-card={packItem.slotKey}
                     className={`rounded-lg border p-2 space-y-1.5 transition-colors ${
                       selectedSlotKey === packItem.slotKey
-                        ? 'border-indigo-500 bg-indigo-50/20'
-                        : 'border-slate-200 bg-slate-50/60'
+                        ? 'border-indigo-500 bg-indigo-50/20 dark:bg-indigo-500/15'
+                        : 'border-slate-200 dark:border-[#2A3240] bg-slate-50/60 dark:bg-[#1C222D]/60'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5 min-w-0">
                         {packItem.kind === 'image' ? (
-                          <ImageIcon className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                          <ImageIcon className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
                         ) : (
-                          <Film className="w-3.5 h-3.5 text-violet-600 shrink-0" />
+                          <Film className="w-3.5 h-3.5 text-violet-600 dark:text-violet-400 shrink-0" />
                         )}
-                        <span className="text-xs font-bold text-slate-900 truncate">
+                        <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
                           {packItem.labelVi}
                         </span>
                       </div>
-                      <span className="text-[10px] font-mono text-slate-500 shrink-0">
+                      <span className="text-[10px] font-mono text-slate-500 dark:text-[#8B98AB] shrink-0">
                         {packItem.aspectRatio}
                       </span>
                     </div>
 
                     <p
-                      className="text-[10px] text-slate-700 font-mono bg-white px-2 py-1 rounded border border-slate-200 line-clamp-1"
+                      className="text-[11px] text-slate-700 dark:text-slate-300 font-mono bg-slate-50/70 dark:bg-[#1C222D]/70 px-2.5 py-1.5 rounded-md border border-slate-200/80 dark:border-[#2A3240]/80 truncate"
                       title={promptToCopy}
                     >
                       {promptToCopy}
                     </p>
 
                     {packItem.overlayTextVi && (
-                      <div className="text-[10px] text-slate-600 flex items-center gap-1 truncate">
-                        <Type className="w-3 h-3 text-slate-400 shrink-0" />
+                      <div className="text-[10px] text-slate-600 dark:text-slate-400 flex items-center gap-1 truncate">
+                        <Type className="w-3 h-3 text-slate-400 dark:text-slate-500 shrink-0" />
                         <span>Chữ phủ:</span>
-                        <strong className="text-slate-900 truncate">{packItem.overlayTextVi}</strong>
+                        <strong className="text-slate-900 dark:text-slate-100 truncate">{packItem.overlayTextVi}</strong>
                       </div>
                     )}
 
@@ -2864,14 +3054,14 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                         data-copy-btn="true"
                         data-testid={`copy-prompt-${packItem.slotKey}`}
                         onClick={() => void handleCopyPrompt(packItem.slotKey, promptToCopy)}
-                        className="justify-center inline-flex items-center gap-1 px-2 py-1 min-h-[38px] sm:min-h-[28px] rounded bg-white border border-slate-300 hover:bg-slate-100 text-[10px] font-semibold text-slate-800 transition-all"
+                        className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[40px] sm:min-h-[30px] rounded-md bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] hover:bg-slate-100 dark:hover:bg-[#252E3D] text-[11px] font-semibold text-slate-800 dark:text-slate-200 transition-all"
                       >
-                        <Copy className="w-2.5 h-2.5 shrink-0" />
+                        <Copy className="w-3 h-3 shrink-0" />
                         <span>{copiedKey === packItem.slotKey ? 'Đã chép!' : 'Chép Prompt'}</span>
                       </button>
 
-                      <label className="justify-center inline-flex items-center gap-1 px-2 py-1 min-h-[38px] sm:min-h-[28px] rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-semibold cursor-pointer">
-                        <Upload className="w-2.5 h-2.5 shrink-0" />
+                      <label className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[40px] sm:min-h-[30px] rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold cursor-pointer">
+                        <Upload className="w-3 h-3 shrink-0" />
                         <span>Nhập file từ AI Pro</span>
                         <input
                           type="file"
@@ -2894,7 +3084,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                         <button
                           type="button"
                           onClick={() => setSelectedSlotKey(packItem.slotKey)}
-                          className="justify-center inline-flex items-center gap-1 px-2 py-1 min-h-[38px] sm:min-h-[28px] rounded bg-slate-900 hover:bg-slate-800 text-white text-[10px] font-semibold"
+                          className="justify-center inline-flex items-center gap-1 px-2 py-1 min-h-[38px] sm:min-h-[28px] rounded bg-blue-50 dark:bg-blue-500/15 hover:bg-blue-100 dark:hover:bg-blue-500/25 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-500/35 text-[10px] font-semibold transition-colors"
                         >
                           <Type className="w-2.5 h-2.5 shrink-0" />
                           <span>Chèn chữ TV</span>
@@ -2919,7 +3109,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                     </div>
 
                     {matchedAsset && (
-                      <div className="pt-1.5 border-t border-slate-200 space-y-1.5">
+                      <div className="pt-1.5 border-t border-slate-200 dark:border-[#2A3240] space-y-1.5">
                         {/* Preview trực quan ngay tại ô vừa nhập (Ảnh / Video / Âm thanh) */}
                         {slotPreviewUrl && (
                           <div className="relative rounded-md overflow-hidden bg-slate-900 flex items-center justify-center p-1">
@@ -2983,7 +3173,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                         )}
 
                         <div className="flex items-center justify-between gap-2 text-[10px]">
-                          <span className="inline-flex items-center gap-1 text-emerald-700 font-semibold truncate">
+                          <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300 font-semibold truncate">
                             <CheckCircle2 className="w-3 h-3 shrink-0" />
                             {matchedAsset.fileName} (
                             {(matchedAsset.sizeBytes / 1024).toFixed(1)} KB)
@@ -2995,7 +3185,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                                 href={matchedAsset.driveWebViewLink}
                                 target="_blank"
                                 rel="noopener noreferrer"
-                                className="text-indigo-600 font-semibold underline"
+                                className="text-indigo-600 dark:text-indigo-400 font-semibold underline"
                               >
                                 Mở trên Drive
                               </a>
@@ -3003,7 +3193,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                               <button
                                 type="button"
                                 onClick={() => void handleSyncSingleAssetToDrive(matchedAsset)}
-                                className="text-indigo-700 font-semibold underline"
+                                className="text-indigo-700 dark:text-indigo-300 font-semibold underline"
                               >
                                 Lưu lên Drive
                               </button>
@@ -3012,7 +3202,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                               <button
                                 type="button"
                                 onClick={() => void handlePreviewFromDrive(matchedAsset)}
-                                className="text-slate-600 underline"
+                                className="text-slate-600 dark:text-slate-400 underline"
                               >
                                 Tải luồng phát
                               </button>
@@ -3034,13 +3224,13 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
           id="output-field-media_canvas_overlay"
           data-output-field="media_canvas_overlay"
           data-output-card="media_canvas_overlay"
-          className="rounded-xl border border-slate-200 bg-white p-3 grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-start transition-all duration-300"
+          className="rounded-xl border border-slate-200 dark:border-[#2A3240] bg-white dark:bg-[#161B22] p-3 grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-start transition-all duration-300"
         >
           <div className="lg:col-span-5 flex flex-col items-center bg-slate-900 rounded-xl p-2.5 space-y-1.5">
             <canvas
               ref={canvasRef}
               data-testid="vietnamese-overlay-canvas"
-              className="max-w-full max-h-64 w-auto h-auto rounded-lg shadow-lg border border-slate-700"
+              className="max-w-full max-h-[38vh] sm:max-h-[48vh] w-auto h-auto rounded-lg shadow-lg border border-slate-700"
             />
             <span className="text-[10px] text-slate-300">
               {SAFE_ZONES[promptPack.aspectRatio]?.labelVi}
@@ -3061,24 +3251,24 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
           </div>
 
           <div className="lg:col-span-7 space-y-2.5">
-            <h5 className="text-xs font-bold uppercase tracking-wider text-slate-900 flex items-center gap-1.5">
-              <Type className="w-4 h-4 text-indigo-600" />
+            <h5 className="text-xs font-bold uppercase tracking-wider text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+              <Type className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
               Trình kết xuất Chữ Tiếng Việt Chuẩn Dấu (Be Vietnam Pro Canvas)
             </h5>
-            <p className="text-[11px] text-slate-600">
+            <p className="text-[11px] text-slate-600 dark:text-slate-400">
               Tách lớp chữ ra khỏi prompt ảnh và kết xuất trực tiếp bằng phông{' '}
               <strong>Be Vietnam Pro</strong> ngay trên trình duyệt.
             </p>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               <div className="min-w-0">
-                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Đang chỉnh ô ảnh:
                 </label>
                 <select
                   value={selectedSlotKey}
                   onChange={(e) => setSelectedSlotKey(e.target.value)}
-                  className="w-full min-h-[42px] sm:min-h-[36px] min-w-0 max-w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500 truncate"
+                  className="w-full min-h-[42px] sm:min-h-[36px] min-w-0 max-w-full px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-[#1C222D] border border-slate-300 dark:border-[#394457] rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500 truncate"
                 >
                   {promptPack.items
                     .filter((i) => i.kind === 'image')
@@ -3091,7 +3281,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
               </div>
 
               <div className="min-w-0">
-                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Chế độ khớp khung hình (Fit Mode):
                 </label>
                 <select
@@ -3099,7 +3289,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                   onChange={(e) =>
                     setFitMode(e.target.value as 'blurred_pad' | 'center_crop')
                   }
-                  className="w-full min-h-[42px] sm:min-h-[36px] min-w-0 max-w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500 truncate"
+                  className="w-full min-h-[42px] sm:min-h-[36px] min-w-0 max-w-full px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-[#1C222D] border border-slate-300 dark:border-[#394457] rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500 truncate"
                 >
                   <option value="blurred_pad">
                     Nền mờ 3-Pass Box Blur (Giữ trọn ảnh gốc · tương thích Safari iOS)
@@ -3110,7 +3300,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
             </div>
 
             <div>
-              <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+              <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                 Nội dung chữ tiếng Việt trên ảnh:
               </label>
               <textarea
@@ -3118,7 +3308,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                 value={overlayTextVi}
                 onChange={(e) => setOverlayTextVi(e.target.value)}
                 placeholder="Nhập tiêu đề / hook tiếng Việt có dấu..."
-                className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                className="w-full px-2.5 py-1.5 text-xs border border-slate-300 dark:border-[#394457] rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
               />
             </div>
 
@@ -3131,14 +3321,14 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                       e.target.value as 'top_safe' | 'center' | 'bottom_safe'
                     )
                   }
-                  className="w-full sm:w-auto min-h-[42px] sm:min-h-[36px] min-w-0 max-w-full px-2.5 py-1 text-xs bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500 truncate"
+                  className="w-full sm:w-auto min-h-[42px] sm:min-h-[36px] min-w-0 max-w-full px-2.5 py-1 text-xs bg-slate-50 dark:bg-[#1C222D] border border-slate-300 dark:border-[#394457] rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500 truncate"
                 >
                   <option value="top_safe">Vùng an toàn trên (Top Safe)</option>
                   <option value="center">Chính giữa khung hình</option>
                   <option value="bottom_safe">Vùng an toàn dưới (né caption TikTok)</option>
                 </select>
 
-                <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer min-w-0">
+                <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer min-w-0">
                   <input
                     type="checkbox"
                     data-testid="safe-zone-guide-checkbox"
@@ -3189,8 +3379,8 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
         </div>
       )}
 
-      {/* 3b. BÀN DỰNG & KẾT XUẤT VIDEO HOÀN CHỈNH (6c. VIDEO EDITOR NLE STUDIO) */}
-      {subTabVis.showCanvasOrTimelineSection && activeAgentId === 'video_edit' && (
+      {/* 3b. BÀN DỰNG & KẾT XUẤT VIDEO HOÀN CHỈNH (CHỈ HIỆN VỚI NỘI DUNG VIDEO — 6c. VIDEO EDITOR NLE STUDIO) */}
+      {allowVideoRender && subTabVis.showCanvasOrTimelineSection && activeAgentId === 'video_edit' && (
         <VideoEditorStudioSection
           channel={channel}
           item={item}
@@ -3210,32 +3400,33 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
         />
       )}
 
-      {/* 4. BỘ DỰNG TIMELINE ĐA KÊNH + VOICEOVER MASTER CLOCK + XUẤT .SRT & ASSEMBLY_MANIFEST.JSON */}
-      {subTabVis.showCanvasOrTimelineSection &&
+      {/* 4. BỘ DỰNG TIMELINE ĐA KÊNH + VOICEOVER MASTER CLOCK + XUẤT .SRT & ASSEMBLY_MANIFEST.JSON (CHỈ HIỆN VỚI NỘI DUNG VIDEO) */}
+      {allowVideoRender &&
+        subTabVis.showCanvasOrTimelineSection &&
         (activeAgentId === 'video_gen' || activeAgentId === 'post_publisher') && (
         <div
           id="output-field-media_timeline_previewer"
           data-output-field="media_timeline_previewer"
           data-output-card="media_timeline_previewer"
-          className="rounded-xl border border-slate-200 bg-white p-3 space-y-2.5 transition-all duration-300"
+          className="rounded-xl border border-slate-200 dark:border-[#2A3240] bg-white dark:bg-[#161B22] p-3 space-y-2.5 transition-all duration-300"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <div className="flex flex-wrap items-center gap-2">
-                <h5 className="text-xs font-bold uppercase tracking-wider text-slate-900 flex items-center gap-1.5">
-                  <Volume2 className="w-4 h-4 text-indigo-600" />
+                <h5 className="text-xs font-bold uppercase tracking-wider text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                  <Volume2 className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
                   Multi-Track Timeline Previewer (Voiceover-as-Master-Clock · Auto-Ducking -14dB)
                 </h5>
                 {!allowVideoRender && (
                   <span
                     data-testid="media-studio-no-video-badge"
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-300"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-amber-50 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-500/45"
                   >
                     Không hỗ trợ video
                   </span>
                 )}
               </div>
-              <p className="text-[11px] text-slate-600">
+              <p className="text-[11px] text-slate-600 dark:text-slate-400">
                 {allowVideoRender ? (
                   <>
                     Tổng thời lượng chuẩn: <strong>{srtAndTimings.totalDurationSec}s</strong> (
@@ -3268,7 +3459,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                 </button>
               )}
 
-              <label className="flex-1 sm:flex-initial justify-center inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[44px] sm:min-h-[34px] rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold cursor-pointer border border-slate-300">
+              <label className="flex-1 sm:flex-initial justify-center inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[44px] sm:min-h-[34px] rounded-lg bg-slate-100 dark:bg-[#1F2631] hover:bg-slate-200 dark:hover:bg-[#2E384A] text-slate-800 dark:text-slate-200 text-xs font-semibold cursor-pointer border border-slate-300 dark:border-[#394457]">
                 <Upload className="w-3.5 h-3.5 shrink-0" />
                 <span>Nhập Voiceover (.wav/.mp3)</span>
                 <input
@@ -3294,7 +3485,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                 />
               </label>
 
-              <label className="flex-1 sm:flex-initial justify-center inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[44px] sm:min-h-[34px] rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold cursor-pointer border border-slate-300">
+              <label className="flex-1 sm:flex-initial justify-center inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[44px] sm:min-h-[34px] rounded-lg bg-slate-100 dark:bg-[#1F2631] hover:bg-slate-200 dark:hover:bg-[#2E384A] text-slate-800 dark:text-slate-200 text-xs font-semibold cursor-pointer border border-slate-300 dark:border-[#394457]">
                 <Music className="w-3.5 h-3.5 shrink-0" />
                 <span>Nhập Nhạc nền</span>
                 <input
@@ -3328,14 +3519,14 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
               {voiceAsset && (
                 <div
                   data-testid="preview-audio-card-master_voiceover"
-                  className="p-2.5 rounded-lg border border-emerald-200 bg-emerald-50/40 space-y-1.5"
+                  className="p-2.5 rounded-lg border border-emerald-200 dark:border-emerald-500/35 bg-emerald-50/40 dark:bg-emerald-500/15 space-y-1.5"
                 >
                   <div className="flex items-center justify-between gap-2 text-xs">
-                    <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-950 truncate">
-                      <Volume2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-950 dark:text-emerald-200 truncate">
+                      <Volume2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                       <span className="truncate">Giọng đọc: {voiceAsset.fileName}</span>
                     </span>
-                    <span className="text-[11px] font-mono text-emerald-800 shrink-0">
+                    <span className="text-[11px] font-mono text-emerald-800 dark:text-emerald-300 shrink-0">
                       {voiceAsset.durationSec ? `${voiceAsset.durationSec}s · ` : ''}
                       {(voiceAsset.sizeBytes / 1024).toFixed(1)} KB
                     </span>
@@ -3356,14 +3547,14 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
               {musicAsset && (
                 <div
                   data-testid="preview-audio-card-background_music"
-                  className="p-2.5 rounded-lg border border-indigo-200 bg-indigo-50/40 space-y-1.5"
+                  className="p-2.5 rounded-lg border border-indigo-200 dark:border-indigo-500/35 bg-indigo-50/40 dark:bg-indigo-500/15 space-y-1.5"
                 >
                   <div className="flex items-center justify-between gap-2 text-xs">
-                    <span className="inline-flex items-center gap-1.5 font-semibold text-indigo-950 truncate">
-                      <Music className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-indigo-950 dark:text-indigo-200 truncate">
+                      <Music className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
                       <span className="truncate">Nhạc nền: {musicAsset.fileName}</span>
                     </span>
-                    <span className="text-[11px] font-mono text-indigo-800 shrink-0">
+                    <span className="text-[11px] font-mono text-indigo-800 dark:text-indigo-300 shrink-0">
                       {(musicAsset.sizeBytes / 1024).toFixed(1)} KB
                     </span>
                   </div>
@@ -3458,7 +3649,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                     className="max-h-48 w-auto rounded object-contain"
                   />
                 )}
-                <div className="flex flex-wrap items-center justify-center gap-2 text-[11px] text-slate-400">
+                <div className="flex flex-wrap items-center justify-center gap-2 text-[11px] text-slate-400 dark:text-slate-500">
                   <span data-testid="timeline-stage-asset-meta">
                     Cảnh {activeTimelineSegment?.scene} · Đang hiển thị tài sản:{' '}
                     <strong className="text-slate-200">{activeTimelineMediaAsset.fileName}</strong> (
@@ -3582,7 +3773,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
               disabled={!allowVideoRender}
               data-testid="download-srt-manifest-btn"
               onClick={() => void handleDownloadSrtAndManifest(false)}
-              className="w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[44px] sm:min-h-[36px] rounded-lg bg-slate-100 hover:bg-slate-200 disabled:opacity-50 disabled:cursor-not-allowed border border-slate-300 text-slate-900 text-xs font-semibold transition-all whitespace-normal sm:whitespace-nowrap text-left sm:text-center leading-snug"
+              className="w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[44px] sm:min-h-[36px] rounded-lg bg-slate-100 dark:bg-[#1F2631] hover:bg-slate-200 dark:hover:bg-[#2E384A] disabled:opacity-50 disabled:cursor-not-allowed border border-slate-300 dark:border-[#394457] text-slate-900 dark:text-slate-100 text-xs font-semibold transition-all whitespace-normal sm:whitespace-nowrap text-left sm:text-center leading-snug"
             >
               <Download className="w-3.5 h-3.5 shrink-0" />
               <span>Tải .SRT (UTF-8) + assembly_manifest.json</span>

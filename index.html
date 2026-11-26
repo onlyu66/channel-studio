@@ -5,10 +5,28 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Channel Studio</title>
     <meta name="description" content="Hệ thống 12 agent AI giúp xây dựng, vận hành, tạo hình ảnh, video-âm thanh, xuất bản bài đăng và chuyển đổi đa kênh nội dung tích hợp Google AI Pro & Google Drive." />
+    <meta name="color-scheme" content="light dark" />
     <meta property="og:title" content="Channel Studio" />
     <meta property="og:description" content="Hệ thống 12 agent AI giúp xây dựng, vận hành, tạo hình ảnh, video-âm thanh, xuất bản bài đăng và chuyển đổi đa kênh nội dung tích hợp Google AI Pro & Google Drive." />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
+    <script>
+      (function () {
+        try {
+          var pref = localStorage.getItem('channel_studio_theme');
+          if (pref !== 'light' && pref !== 'dark' && pref !== 'system') pref = 'system';
+          var sysDark =
+            typeof window.matchMedia === 'function' &&
+            window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var resolved = pref === 'dark' || (pref === 'system' && sysDark) ? 'dark' : 'light';
+          var root = document.documentElement;
+          root.classList.toggle('dark', resolved === 'dark');
+          root.dataset.theme = resolved;
+          root.dataset.themePreference = pref;
+          root.style.colorScheme = resolved;
+        } catch (e) {}
+      })();
+    </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:ital,wght@0,400;0,600;0,700;0,800;1,400&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />

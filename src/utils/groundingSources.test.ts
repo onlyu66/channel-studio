@@ -262,7 +262,7 @@ test('G7 — Server /api/agent/run giữ nguyên Google Search khi retry 503/JSO
       if (params.agentId === 'research') {
         researchCalls += 1;
         searchFlagsSeen.push(params.search);
-        // Lần 1 gặp 503 tạm thời -> lần 2 phải GIỮ NGUYÊN search: true trên model dự phòng!
+        // Lần 1 gặp 503 tạm thời -> lần 2 phải GIỮ NGUYÊN search: true trên đúng model đã cấu hình!
         if (researchCalls === 1) {
           const err = new Error('503 UNAVAILABLE high demand') as Error & { status?: number };
           err.status = 503;

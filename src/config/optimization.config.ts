@@ -124,12 +124,13 @@ export const OPTIMIZATION_CONSTANTS = {
   MAX_RETRY_DELAY_MS: 20 * 1000,
   /** Hệ số nhân maxOutputTokens khi thử lại do bị cắt MAX_TOKENS (Mục 4) */
   TRUNCATED_TOKEN_MULTIPLIER: 1.5,
-  /** Sàn và trần cho MAX_OUTPUT_TOKENS của các agent theo modelKey (Mục 4) */
+  /** Sàn và trần cho MAX_OUTPUT_TOKENS của các agent theo modelKey (Gemini 4 gộp thinking + output) */
   MIN_OUTPUT_TOKENS_FLOOR: 1024,
   MAX_OUTPUT_TOKENS_CEILING: {
-    MODEL_FLASH: 8192,
-    MODEL_PRIMARY: 8192,
-    MODEL_PRO: 8192
+    MODEL_LITE: 8192,
+    MODEL_FLASH: 12288,
+    MODEL_PRIMARY: 12288,
+    MODEL_PRO: 16384
   },
   /** Hạn mức lượt chạy mặc định mỗi ngày (Mục 12) */
   DEFAULT_DAILY_RUN_LIMIT: 40,
@@ -139,7 +140,7 @@ export const OPTIMIZATION_CONSTANTS = {
   /** Ngưỡng cảnh báo % hạn mức token/ngày (Mục 1) */
   DAILY_TOKEN_WARN_RATIO: 0.8,
   /** Phiên bản cấu trúc system instruction phục vụ tính khóa băm dùng lại kết quả (Mục 5) */
-  SYSTEM_INSTRUCTION_VERSION: 'v2-opt'
+  SYSTEM_INSTRUCTION_VERSION: 'v4-genre-aware'
 } as const;
 
 let currentOptimizationFlags: OptimizationFlags = { ...DEFAULT_OPTIMIZATION_FLAGS };

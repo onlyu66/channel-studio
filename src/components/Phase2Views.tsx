@@ -24,6 +24,8 @@ import {
   Lock,
   Maximize2,
   Minimize2,
+  PanelLeftClose,
+  PanelLeftOpen,
   Play,
   Plus,
   RefreshCw,
@@ -47,11 +49,20 @@ import {
 } from 'recharts';
 import { DEFAULT_AGENTS_CONFIG } from '../config/agents.config';
 import {
+  CONTENT_GENRE_PRESETS,
+  EXPLICIT_CONTENT_GENRE_IDS,
+  resolveEffectiveContentGenre
+} from '../config/contentGenres.config';
+import { useTheme } from './ThemeProvider';
+import { getRechartsThemeTokens } from '../utils/theme';
+import {
   AgentId,
   AgentOutput,
   CalendarItem,
   CalendarItemStatus,
   Channel,
+  ChannelCharacter,
+  ContentGenreId,
   MetricEntry,
   PlatformProfile,
   WinningItem
@@ -86,6 +97,7 @@ import {
   reconcileCalendarItemsWithPlannerOutput,
   reorderCalendarItemsByDragDrop,
   resolveCalendarItemOriginMeta,
+  resolveDefaultDrawerStepSubViewMode,
   resolveDrawerViewportLayoutClasses,
   resolveItemContentMediaKind,
   resolveProductionDrawerStepAccess,
@@ -144,11 +156,15 @@ function getAgentStatusMeta(status?: AgentOutput['status'], isRunning?: boolean)
 }
 
 export interface CalendarAndProductionViewProps {
+  ownerId?: string;
   channel?: Channel;
   platformProfile?: PlatformProfile;
   items: CalendarItem[];
   outputs: AgentOutput[];
   winning: WinningItem[];
+  channelCharacters?: ChannelCharacter[];
+  onSaveCharacter?: (character: ChannelCharacter) => Promise<void>;
+  onDeleteCharacter?: (characterId: string) => Promise<void>;
   runningAgents: Record<string, boolean>;
   agentErrors: Record<string, { message: string; retryable: boolean } | null>;
   onSaveCalendarItem: (item: CalendarItem) => Promise<void>;
@@ -169,11 +185,15 @@ export interface CalendarAndProductionViewProps {
 }
 
 export function CalendarAndProductionView({
+  ownerId,
   channel,
   platformProfile,
   items,
   outputs,
   winning,
+  channelCharacters = [],
+  onSaveCharacter,
+  onDeleteCharacter,
   runningAgents,
   agentErrors,
   onSaveCalendarItem,
@@ -231,6 +251,7 @@ export function CalendarAndProductionView({
   const [newPillar, setNewPillar] = useState('Giáo dục & Giải pháp thực tế');
   const [newGoal, setNewGoal] = useState<'tiếp cận' | 'giữ chân' | 'chuyển đổi'>('tiếp cận');
   const [newFormatId, setNewFormatId] = useState('');
+  const [newContentGenre, setNewContentGenre] = useState<ContentGenreId | ''>('');
 
   // State cho Xưởng sản xuất từng mục lịch (Phase B)
   const [selectedVersionMap, setSelectedVersionMap] = useState<Record<string, number>>({});
@@ -292,8 +313,33 @@ export function CalendarAndProductionView({
     () => Boolean(initialDrawerPrefs?.isDrawerOpen && initialDrawerPrefs?.selectedItemId)
   );
   const [isDrawerExpanded, setIsDrawerExpanded] = useState<boolean>(false);
+  const [isMobileCalendarFiltersOpen, setIsMobileCalendarFiltersOpen] = useState<boolean>(false);
+  const [isDrawerMobileMetaOpen, setIsDrawerMobileMetaOpen] = useState<boolean>(false);
+  const [isDrawerStepRailCollapsed, setIsDrawerStepRailCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('channel_studio_drawer_rail_collapsed') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const drawerStepNavRef = useRef<HTMLElement | null>(null);
   const drawerCloseTimerRef = useRef<number | null>(null);
   const drawerOpenRafRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setIsDrawerMobileMetaOpen(false);
+  }, [selectedItemId]);
+
+  useEffect(() => {
+    if (!isDrawerOpen) return;
+    if (typeof window !== 'undefined' && window.innerWidth >= 1024) return;
+    const navEl = drawerStepNavRef.current;
+    if (!navEl) return;
+    const activeBtn = navEl.querySelector<HTMLElement>('[data-step-active="true"]');
+    if (activeBtn && typeof activeBtn.scrollIntoView === 'function') {
+      activeBtn.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+    }
+  }, [isDrawerOpen, activeProductionStep, selectedItemId]);
 
   useEffect(() => {
     try {
@@ -405,8 +451,8 @@ export function CalendarAndProductionView({
 
   if (!channel || !platformProfile) {
     return (
-      <div className="bg-white border border-slate-200 rounded-xl p-8 text-center">
-        <p className="text-sm text-slate-600">
+      <div className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl p-8 text-center">
+        <p className="text-sm text-slate-600 dark:text-slate-400">
           Vui lòng chọn hoặc tạo một kênh trước khi quản lý Lịch nội dung.
         </p>
       </div>
@@ -417,10 +463,11 @@ export function CalendarAndProductionView({
   const channelLevelOutputs = channelOutputs.filter((o) => (o.itemId ?? null) === null);
   const plannerLatest = getLatestOutputForAgent(channelLevelOutputs, 'planner', null);
   const plannerApproved = getLatestApprovedOutputForAgent(channelLevelOutputs, 'planner', null);
-  const activePlanner = plannerApproved || plannerLatest;
   const strategyApproved = getLatestApprovedOutputForAgent(channelLevelOutputs, 'strategy', null);
 
   const rawChannelItems = items.filter((i) => i.channelId === channel.id);
+  const activePlanner =
+    plannerApproved || (rawChannelItems.length === 0 ? plannerLatest : undefined);
   const reconciledAllItems = reconcileCalendarItemsWithPlannerOutput({
     existingItems: rawChannelItems,
     plannerOutput: activePlanner,
@@ -573,6 +620,14 @@ export function CalendarAndProductionView({
   });
   const activeItemOriginMeta = activeItem ? resolveCalendarItemOriginMeta(activeItem) : null;
   const activeItemConflict = activeItem ? conflictMap.get(activeItem.id) || null : null;
+  const channelDefaultGenre = useMemo(
+    () => resolveEffectiveContentGenre({ channel }),
+    [channel]
+  );
+  const activeItemEffectiveGenre = useMemo(
+    () => resolveEffectiveContentGenre({ channel, calendarItem: activeItem }),
+    [channel, activeItem]
+  );
   const activeItemOutputsForMedia = activeItem
     ? itemOutputsByIdMap.get(activeItem.id) || EMPTY_AGENT_OUTPUTS
     : EMPTY_AGENT_OUTPUTS;
@@ -636,6 +691,7 @@ export function CalendarAndProductionView({
       formatId,
       goal: newGoal,
       pillar: newPillar.trim() || 'Trụ cột chính',
+      ...(newContentGenre ? { contentGenre: newContentGenre } : {}),
       origin: 'manual',
       status: 'idea',
       publishedAt: null,
@@ -651,6 +707,7 @@ export function CalendarAndProductionView({
     await onSaveCalendarItem(created);
     openProductionDrawerForItem(created.id);
     setNewTopic('');
+    setNewContentGenre('');
     setNewDay(channelItems.length + 2);
     setShowAddForm(false);
   };
@@ -888,6 +945,22 @@ export function CalendarAndProductionView({
     });
   };
 
+  const handleItemGenreChange = async (item: CalendarItem, nextGenre: ContentGenreId | '') => {
+    const nowIso = new Date().toISOString();
+    const { contentGenre: _removed, ...restItem } = item;
+    const updated: CalendarItem = nextGenre
+      ? {
+          ...restItem,
+          contentGenre: nextGenre,
+          updatedAt: nowIso
+        }
+      : {
+          ...restItem,
+          updatedAt: nowIso
+        };
+    await onSaveCalendarItem(updated);
+  };
+
   const handleQuickSaveToWinning = async (item: CalendarItem) => {
     const itemOutputs = channelOutputs.filter((o) => o.itemId === item.id);
     const scriptOut = getLatestOutputForAgent(itemOutputs, 'script', item.id);
@@ -971,29 +1044,37 @@ export function CalendarAndProductionView({
 
   return (
     <div className="space-y-3" data-testid="calendar-production-view">
-      {/* Header Lịch nội dung gọn trên 1 thanh */}
-      <section className="bg-white border border-slate-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <div className="flex flex-wrap items-center gap-2">
-            <h2 className="text-base font-semibold text-slate-900">
-              Lịch Nội dung 30 Ngày & Xưởng Sản xuất: {channel.name}
+      {/* Header Lịch nội dung tối giản chuẩn Linear */}
+      <section className="flex flex-wrap items-center justify-between gap-3 pb-1">
+        <div className="min-w-0 space-y-0.5">
+          <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+            <h2 className="font-display text-lg font-bold text-slate-900 dark:text-slate-100 tracking-tight">
+              Lịch nội dung 30 ngày
             </h2>
-            {activePlanner && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium bg-emerald-50 text-emerald-800 border border-emerald-200 rounded-md">
-                <CheckCircle2 className="w-3 h-3 text-emerald-600" />
-                <span>
-                  Khớp Planner v{activePlanner.version} (
-                  {activePlanner.status === 'approved' ? 'Đã duyệt' : 'Mới nhất'})
-                </span>
-              </span>
-            )}
+            <span className="text-xs text-slate-500 dark:text-[#8B98AB] truncate">{channel.name}</span>
           </div>
-          <p className="text-[11px] text-slate-500 mt-0.5">
-            Bảng lịch toàn chiều rộng (100% Width) dễ nhìn & kéo-thả · Bấm vào dòng mục lịch hoặc nút <strong>Sản xuất</strong> để mở Ngăn kéo Xưởng sản xuất bên phải.
-          </p>
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-[#8B98AB]">
+            <span className="tabular-nums">{channelItems.length} mục lịch</span>
+            {activePlanner && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300 font-medium">
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    Khớp Planner v{activePlanner.version} (
+                    {activePlanner.status === 'approved' ? 'Đã duyệt' : 'Mới nhất'})
+                  </span>
+                </span>
+              </>
+            )}
+            <span aria-hidden="true" className="hidden sm:inline">·</span>
+            <span className="hidden sm:inline">
+              Bấm vào dòng bài để mở Studio 8 bước
+            </span>
+          </div>
         </div>
 
-        <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-1.5 w-full sm:w-auto">
+        <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 w-full sm:w-auto">
           {onRebuildPipelineState && (
             <button
               type="button"
@@ -1020,10 +1101,12 @@ export function CalendarAndProductionView({
                   setRebuildingCalendarState(false);
                 }
               }}
-              className="w-full sm:w-auto justify-center inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[44px] sm:min-h-[34px] text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 border border-slate-300 rounded-lg transition-colors whitespace-normal sm:whitespace-nowrap text-left sm:text-center leading-snug shrink-0"
+              className="w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[40px] sm:min-h-[34px] text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-[#161B22] hover:bg-slate-50 dark:hover:bg-[#1F2631] disabled:opacity-50 border border-slate-200 dark:border-[#2A3240] hover:border-slate-300 dark:hover:border-[#475569] rounded-lg transition-colors whitespace-nowrap shrink-0"
             >
-              <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${rebuildingCalendarState ? 'animate-spin' : ''}`} />
-              <span>{rebuildingCalendarState ? 'Đang đồng bộ...' : 'Đồng bộ lại trạng thái'}</span>
+              <RefreshCw
+                className={`w-3.5 h-3.5 text-slate-500 dark:text-[#8B98AB] shrink-0 ${rebuildingCalendarState ? 'animate-spin' : ''}`}
+              />
+              <span>{rebuildingCalendarState ? 'Đang đồng bộ...' : 'Đồng bộ lại'}</span>
             </button>
           )}
           <button
@@ -1031,10 +1114,10 @@ export function CalendarAndProductionView({
             data-testid="export-calendar-csv-btn"
             disabled={filteredItems.length === 0}
             onClick={handleExportCalendarCsv}
-            className="w-full sm:w-auto justify-center inline-flex items-center gap-1 px-3 py-1.5 min-h-[44px] sm:min-h-[34px] text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 border border-emerald-200 rounded-lg transition-colors whitespace-normal sm:whitespace-nowrap text-left sm:text-center leading-snug shrink-0"
+            className="w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[40px] sm:min-h-[34px] text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-[#161B22] hover:bg-slate-50 dark:hover:bg-[#1F2631] disabled:opacity-50 border border-slate-200 dark:border-[#2A3240] hover:border-slate-300 dark:hover:border-[#475569] rounded-lg transition-colors whitespace-nowrap shrink-0"
           >
-            <Download className="w-3.5 h-3.5 shrink-0" />
-            <span>Xuất CSV ({filteredItems.length} mục)</span>
+            <Download className="w-3.5 h-3.5 text-slate-500 dark:text-[#8B98AB] shrink-0" />
+            <span className="tabular-nums">Xuất CSV ({filteredItems.length})</span>
           </button>
           {plannerLatest && (
             <button
@@ -1043,20 +1126,30 @@ export function CalendarAndProductionView({
               onClick={async () => {
                 setSyncingFromPlanner(true);
                 try {
+                  setDeletedDaysMap((prev) => {
+                    const prefix = `${channel.id}:`;
+                    const next: Record<string, boolean> = {};
+                    for (const [k, v] of Object.entries(prev)) {
+                      if (!k.startsWith(prefix)) next[k] = v;
+                    }
+                    return next;
+                  });
                   await onSyncPlannerToCalendar(plannerLatest);
-                  setWinSavedBanner(`Đã đồng bộ 30 mục lịch từ Kế hoạch 30 ngày (v${plannerLatest.version})!`);
-                  setTimeout(() => setWinSavedBanner(null), 3000);
+                  setWinSavedBanner(
+                    `Đã đồng bộ Lịch nội dung theo Kế hoạch Planner v${plannerLatest.version} (đã dọn dữ liệu ngày cũ & đặt lại trạng thái)!`
+                  );
+                  setTimeout(() => setWinSavedBanner(null), 3500);
                 } finally {
                   setSyncingFromPlanner(false);
                 }
               }}
-              className="col-span-2 sm:col-span-1 w-full sm:w-auto justify-center inline-flex items-center gap-1 px-3 py-1.5 min-h-[44px] sm:min-h-[34px] text-xs font-semibold text-blue-800 bg-blue-50 hover:bg-blue-100 disabled:opacity-60 border border-blue-200 rounded-lg transition-colors whitespace-normal sm:whitespace-nowrap text-left sm:text-center leading-snug shrink-0"
+              className="col-span-2 sm:col-span-1 w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[40px] sm:min-h-[34px] text-xs font-medium text-blue-700 dark:text-blue-300 bg-blue-50/80 dark:bg-blue-500/15 hover:bg-blue-100/80 dark:hover:bg-blue-500/25 disabled:opacity-60 border border-blue-200 dark:border-blue-500/35 rounded-lg transition-colors whitespace-nowrap shrink-0"
             >
               <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${syncingFromPlanner ? 'animate-spin' : ''}`} />
               <span>
                 {syncingFromPlanner
-                  ? 'Đang đồng bộ 30 mục...'
-                  : `Đồng bộ 30 mục từ Planner (v${plannerLatest.version})`}
+                  ? 'Đang đồng bộ...'
+                  : `Đồng bộ Planner v${plannerLatest.version}`}
               </span>
             </button>
           )}
@@ -1067,10 +1160,10 @@ export function CalendarAndProductionView({
               setNewFormatId(platformProfile.formats[0]?.id || 'standard');
               setShowAddForm((prev) => !prev);
             }}
-            className="col-span-2 sm:col-span-1 w-full sm:w-auto justify-center inline-flex items-center gap-1 px-3 py-1.5 min-h-[44px] sm:min-h-[34px] text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-normal sm:whitespace-nowrap text-left sm:text-center leading-snug shrink-0"
+            className="col-span-2 sm:col-span-1 w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3.5 py-1.5 min-h-[40px] sm:min-h-[34px] text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/40"
           >
             <Plus className="w-3.5 h-3.5 shrink-0" />
-            <span>Thêm mục lịch mới</span>
+            <span>Thêm mục lịch</span>
           </button>
         </div>
       </section>
@@ -1084,12 +1177,21 @@ export function CalendarAndProductionView({
         selectedStatus={activeItem?.status}
       />
 
-      {plannerLatest && plannerApproved && plannerLatest.version > plannerApproved.version && (
-        <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex flex-wrap items-center justify-between gap-3">
+      {plannerLatest &&
+        (!plannerApproved || plannerLatest.version > plannerApproved.version) && (
+        <div className="p-3.5 bg-amber-50 dark:bg-amber-500/15 border border-amber-200 dark:border-amber-500/35 rounded-xl text-xs text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <AlertCircle className="w-4 h-4 text-amber-700 shrink-0" />
+            <AlertCircle className="w-4 h-4 text-amber-700 dark:text-amber-300 shrink-0" />
             <span>
-              Lịch nội dung đang hiển thị theo <strong>Planner v{plannerApproved.version} (Đã duyệt)</strong>, trong khi bạn vừa chạy bản <strong>Planner v{plannerLatest.version} (Chờ duyệt)</strong> mới hơn trong Pipeline.
+              {plannerApproved ? (
+                <>
+                  Lịch nội dung đang hiển thị theo <strong>Planner v{plannerApproved.version} (Đã duyệt)</strong>, trong khi bạn vừa chạy bản <strong>Planner v{plannerLatest.version} (Chờ duyệt)</strong> mới hơn trong Pipeline.
+                </>
+              ) : (
+                <>
+                  Bạn có bản <strong>Planner v{plannerLatest.version} (Chờ duyệt)</strong> mới trong Pipeline chưa được đồng bộ sang Lịch nội dung. Bấm đồng bộ để thay thế hoàn toàn các ngày kế hoạch cũ và đặt lại trạng thái.
+                </>
+              )}
             </span>
           </div>
           <button
@@ -1098,11 +1200,19 @@ export function CalendarAndProductionView({
             onClick={async () => {
               setSyncingFromPlanner(true);
               try {
+                setDeletedDaysMap((prev) => {
+                  const prefix = `${channel.id}:`;
+                  const next: Record<string, boolean> = {};
+                  for (const [k, v] of Object.entries(prev)) {
+                    if (!k.startsWith(prefix)) next[k] = v;
+                  }
+                  return next;
+                });
                 await onSyncPlannerToCalendar(plannerLatest);
                 setWinSavedBanner(
-                  `Đã duyệt & đồng bộ 30 mục lịch từ Kế hoạch 30 ngày (v${plannerLatest.version})!`
+                  `Đã duyệt & đồng bộ Lịch nội dung theo Kế hoạch Planner v${plannerLatest.version}!`
                 );
-                setTimeout(() => setWinSavedBanner(null), 3000);
+                setTimeout(() => setWinSavedBanner(null), 3500);
               } finally {
                 setSyncingFromPlanner(false);
               }
@@ -1118,7 +1228,7 @@ export function CalendarAndProductionView({
       {winSavedBanner && (
         <div
           data-testid="calendar-dnd-feedback-banner"
-          className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-900 flex items-center justify-between"
+          className="p-3 bg-emerald-50 dark:bg-emerald-500/15 border border-emerald-200 dark:border-emerald-500/35 rounded-lg text-xs text-emerald-900 dark:text-emerald-200 flex items-center justify-between"
         >
           <span>{winSavedBanner}</span>
           {winSavedBanner.includes('Thư viện thắng') && (
@@ -1137,21 +1247,21 @@ export function CalendarAndProductionView({
       {showAddForm && (
         <form
           onSubmit={handleAddManualItem}
-          className="bg-white border border-slate-200 rounded-xl p-5 space-y-4"
+          className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl p-5 space-y-4"
         >
           <div className="flex items-center justify-between">
-            <h3 className="text-sm font-semibold text-slate-900">Thêm Mục Lịch Nội dung Mới</h3>
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Thêm Mục Lịch Nội dung Mới</h3>
             <button
               type="button"
               onClick={() => setShowAddForm(false)}
-              className="text-xs text-slate-500 hover:text-slate-900"
+              className="text-xs text-slate-500 dark:text-[#8B98AB] hover:text-slate-900 dark:hover:text-slate-100"
             >
               Đóng
             </button>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
             <div className="md:col-span-2">
-              <label htmlFor="cal-day-input" className="block text-xs font-medium text-slate-700 mb-1">
+              <label htmlFor="cal-day-input" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                 Ngày thứ
               </label>
               <input
@@ -1161,12 +1271,12 @@ export function CalendarAndProductionView({
                 max={365}
                 value={newDay}
                 onChange={(e) => setNewDay(Number(e.target.value) || 1)}
-                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg tabular-nums"
+                className="w-full px-3 py-2 text-xs bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg tabular-nums"
               />
             </div>
             <div className="md:col-span-4">
               <div className="flex items-center justify-between gap-2 mb-1">
-                <label htmlFor="cal-topic-input" className="block text-xs font-medium text-slate-700">
+                <label htmlFor="cal-topic-input" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                   Chủ đề / Ý tưởng triển khai *
                 </label>
                 {!channelItems.some((i) => i.day === Number(newDay)) && (
@@ -1175,7 +1285,7 @@ export function CalendarAndProductionView({
                     data-testid="suggest-day-ideas-form-btn"
                     disabled={suggestingDay !== null}
                     onClick={() => void handleRequestDaySuggestions(Number(newDay) || 1)}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-50 border border-indigo-200 rounded transition-colors"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-500/15 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 disabled:opacity-50 border border-indigo-200 dark:border-indigo-500/35 rounded transition-colors"
                   >
                     <Sparkles className="w-3 h-3" />
                     <span>
@@ -1191,11 +1301,11 @@ export function CalendarAndProductionView({
                 placeholder="Nhập chủ đề cụ thể cho mục lịch..."
                 value={newTopic}
                 onChange={(e) => setNewTopic(e.target.value)}
-                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+                className="w-full px-3 py-2 text-xs bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg"
               />
             </div>
             <div className="md:col-span-2">
-              <label htmlFor="cal-pillar-input" className="block text-xs font-medium text-slate-700 mb-1">
+              <label htmlFor="cal-pillar-input" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                 Trụ cột (Pillar)
               </label>
               <input
@@ -1203,11 +1313,11 @@ export function CalendarAndProductionView({
                 type="text"
                 value={newPillar}
                 onChange={(e) => setNewPillar(e.target.value)}
-                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+                className="w-full px-3 py-2 text-xs bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg"
               />
             </div>
             <div className="md:col-span-2 min-w-0">
-              <label htmlFor="cal-goal-select" className="block text-xs font-medium text-slate-700 mb-1">
+              <label htmlFor="cal-goal-select" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                 Mục tiêu
               </label>
               <select
@@ -1216,7 +1326,7 @@ export function CalendarAndProductionView({
                 onChange={(e) =>
                   setNewGoal(e.target.value as 'tiếp cận' | 'giữ chân' | 'chuyển đổi')
                 }
-                className="w-full min-h-[42px] sm:min-h-[36px] min-w-0 max-w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900 truncate"
+                className="w-full min-h-[42px] sm:min-h-[36px] min-w-0 max-w-full px-3 py-1.5 text-xs bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900 truncate"
               >
                 <option value="tiếp cận">Tiếp cận</option>
                 <option value="giữ chân">Giữ chân</option>
@@ -1224,18 +1334,39 @@ export function CalendarAndProductionView({
               </select>
             </div>
             <div className="md:col-span-2 min-w-0">
-              <label htmlFor="cal-format-select" className="block text-xs font-medium text-slate-700 mb-1">
+              <label htmlFor="cal-format-select" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                 Định dạng nền tảng
               </label>
               <select
                 id="cal-format-select"
                 value={newFormatId || platformProfile.formats[0]?.id || ''}
                 onChange={(e) => setNewFormatId(e.target.value)}
-                className="w-full min-h-[42px] sm:min-h-[36px] min-w-0 max-w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900 truncate"
+                className="w-full min-h-[42px] sm:min-h-[36px] min-w-0 max-w-full px-3 py-1.5 text-xs bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900 truncate"
               >
                 {platformProfile.formats.map((f) => (
                   <option key={f.id} value={f.id}>
                     {f.name} ({f.id})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="md:col-span-6 min-w-0">
+              <label htmlFor="cal-genre-select" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Thể loại video (Ghi đè riêng cho bài này nếu khác mặc định kênh)
+              </label>
+              <select
+                id="cal-genre-select"
+                data-testid="cal-genre-select"
+                value={newContentGenre}
+                onChange={(e) => setNewContentGenre(e.target.value as ContentGenreId | '')}
+                className="w-full min-h-[42px] sm:min-h-[36px] min-w-0 max-w-full px-3 py-1.5 text-xs bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900 truncate"
+              >
+                <option value="">
+                  Theo mặc định kênh ({channelDefaultGenre.preset.shortLabelVi})
+                </option>
+                {EXPLICIT_CONTENT_GENRE_IDS.map((gid) => (
+                  <option key={gid} value={gid}>
+                    {CONTENT_GENRE_PRESETS[gid].labelVi}
                   </option>
                 ))}
               </select>
@@ -1245,13 +1376,13 @@ export function CalendarAndProductionView({
             <button
               type="button"
               onClick={() => setShowAddForm(false)}
-              className="px-3 py-1.5 text-xs font-medium text-slate-600 bg-slate-100 rounded-lg"
+              className="px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-400 bg-slate-100 dark:bg-[#1F2631] rounded-lg"
             >
               Hủy
             </button>
             <button
               type="submit"
-              className="px-4 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg"
+              className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-2xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/35"
             >
               Lưu mục lịch
             </button>
@@ -1262,11 +1393,11 @@ export function CalendarAndProductionView({
       {/* Bảng Lịch Nội dung Toàn chiều rộng (100% Full-Width) — Không chia 2 cột song song */}
       <section
         data-testid="calendar-fullwidth-workspace"
-        className="w-full bg-white border border-slate-200 rounded-xl p-4 space-y-3"
+        className="w-full bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl p-3 sm:p-4 space-y-2.5 sm:space-y-3"
       >
-        {/* Hàng 1: Tab Trạng thái + Ô tìm kiếm */}
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
+        {/* Hàng 1: Tab Trạng thái + Ô tìm kiếm + Nút thu gọn bộ lọc phụ trên điện thoại */}
+        <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center justify-between gap-2">
+          <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-[#1F2631] rounded-lg overflow-x-auto flex-nowrap sm:flex-wrap [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
             {(
               [
                 { id: 'all', label: `Tất cả (${channelItems.length})` },
@@ -1301,10 +1432,10 @@ export function CalendarAndProductionView({
                   setStatusFilter(tab.id);
                   setCurrentPage(1);
                 }}
-                className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                className={`px-2.5 py-1.5 sm:py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
                   statusFilter === tab.id
-                    ? 'bg-white text-slate-900 shadow-sm'
-                    : 'text-slate-600 hover:text-slate-900'
+                    ? 'bg-white dark:bg-[#262F3F] text-slate-900 dark:text-slate-100 shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
                 }`}
               >
                 {tab.label}
@@ -1312,24 +1443,71 @@ export function CalendarAndProductionView({
             ))}
           </div>
 
-          <input
-            type="search"
-            aria-label="Tìm kiếm mục lịch"
-            placeholder="Tìm theo chủ đề, trụ cột, mục tiêu, nguồn..."
-            value={searchQuery}
-            onChange={(e) => {
-              setSearchQuery(e.target.value);
-              setCurrentPage(1);
-            }}
-            onKeyDown={(e) => handleCalendarSearchKeyDown(e)}
-            className="px-2.5 py-1 text-xs bg-white border border-slate-300 rounded-lg w-full sm:w-52"
-          />
+          <div className="flex items-center gap-1.5 w-full sm:w-auto">
+            <input
+              type="search"
+              aria-label="Tìm kiếm mục lịch"
+              placeholder="Tìm theo chủ đề, trụ cột, mục tiêu..."
+              value={searchQuery}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setCurrentPage(1);
+              }}
+              onKeyDown={(e) => handleCalendarSearchKeyDown(e)}
+              className="flex-1 sm:flex-initial px-2.5 py-1.5 sm:py-1 min-h-[38px] sm:min-h-[32px] text-xs bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg sm:w-52 min-w-0"
+            />
+            {(() => {
+              const activeSecondaryFilterCount =
+                (weekFilter !== 'all' ? 1 : 0) +
+                (originFilter !== 'all' ? 1 : 0) +
+                (showOnlyConflicts ? 1 : 0) +
+                (showEmptyDayRows ? 1 : 0) +
+                (showDndDayGrid ? 1 : 0);
+              return (
+                <button
+                  type="button"
+                  data-testid="mobile-calendar-filters-toggle"
+                  aria-expanded={isMobileCalendarFiltersOpen}
+                  onClick={() => setIsMobileCalendarFiltersOpen((prev) => !prev)}
+                  className={`md:hidden inline-flex items-center gap-1 px-2.5 min-h-[38px] rounded-lg border text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+                    isMobileCalendarFiltersOpen || activeSecondaryFilterCount > 0
+                      ? 'bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-500/35'
+                      : 'bg-white dark:bg-[#161B22] text-slate-700 dark:text-slate-300 border-slate-300 dark:border-[#394457] hover:bg-slate-50 dark:hover:bg-[#1F2631]'
+                  }`}
+                >
+                  <Filter className="w-3.5 h-3.5 shrink-0" />
+                  <span>Bộ lọc</span>
+                  {activeSecondaryFilterCount > 0 && (
+                    <span className="font-mono tabular-nums text-[10px] px-1.5 py-0.5 rounded bg-blue-600 text-white">
+                      {activeSecondaryFilterCount}
+                    </span>
+                  )}
+                  {isMobileCalendarFiltersOpen ? (
+                    <ChevronUp className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                </button>
+              );
+            })()}
+          </div>
         </div>
 
+        {/* Nhóm bộ lọc phụ & thanh gợi ý ngày trống: Thu gọn mặc định trên < md để bảng lịch hiện ngay */}
+        <div
+          className={`${
+            isMobileCalendarFiltersOpen ||
+            draggedItemId !== null ||
+            showEmptyDayPopover ||
+            activeSuggestionDay !== null
+              ? 'block'
+              : 'hidden'
+          } md:block space-y-2.5`}
+        >
         {/* Hàng 2 gọn trên 1 dòng: Bộ lọc Tuần + Nút mở Popover Nguồn + Nút mở Popover Ngày trống + Lưới 30 ngày */}
-        <div className="flex flex-wrap items-center justify-between gap-1.5 pt-2 border-t border-slate-100">
+        <div className="flex flex-wrap items-center justify-between gap-1.5 pt-2 border-t border-slate-100 dark:border-[#212836]">
           <div className="flex flex-wrap items-center gap-1 text-xs" data-testid="calendar-week-filter-group">
-            <span className="text-slate-500 font-medium mr-0.5">Tuần:</span>
+            <span className="text-slate-500 dark:text-[#8B98AB] font-medium mr-0.5">Tuần:</span>
             {(
               [
                 { id: 'all', label: 'Cả tháng' },
@@ -1349,8 +1527,8 @@ export function CalendarAndProductionView({
                 }}
                 className={`px-2 py-0.5 rounded border text-[11px] font-medium transition-colors ${
                   weekFilter === w.id
-                    ? 'bg-slate-900 text-white border-slate-900'
-                    : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                    ? 'bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-500/35 font-semibold'
+                    : 'bg-slate-50 dark:bg-[#1C222D] text-slate-600 dark:text-slate-400 border-slate-200 dark:border-[#2A3240] hover:bg-slate-100 dark:hover:bg-[#252E3D]'
                 }`}
               >
                 {w.label}
@@ -1370,7 +1548,7 @@ export function CalendarAndProductionView({
                 className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-semibold transition-colors ${
                   showOnlyConflicts
                     ? 'bg-amber-600 text-white border-amber-600'
-                    : 'bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100'
+                    : 'bg-amber-50 dark:bg-amber-500/15 text-amber-900 dark:text-amber-200 border-amber-300 dark:border-amber-500/45 hover:bg-amber-100 dark:hover:bg-amber-500/25'
                 }`}
               >
                 <AlertTriangle className="w-3 h-3 shrink-0" />
@@ -1389,8 +1567,8 @@ export function CalendarAndProductionView({
               onClick={() => setShowSourceFilterPopover((prev) => !prev)}
               className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-medium transition-colors ${
                 showSourceFilterPopover || originFilter !== 'all'
-                  ? 'bg-slate-900 text-white border-slate-900'
-                  : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                  ? 'bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-500/35 font-semibold'
+                  : 'bg-white dark:bg-[#161B22] text-slate-700 dark:text-slate-300 border-slate-300 dark:border-[#394457] hover:bg-slate-50 dark:hover:bg-[#1F2631]'
               }`}
             >
               <Filter className="w-3 h-3 shrink-0" />
@@ -1417,7 +1595,7 @@ export function CalendarAndProductionView({
               className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-medium transition-colors ${
                 showEmptyDayRows
                   ? 'bg-indigo-600 text-white border-indigo-600'
-                  : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-50'
+                  : 'bg-white dark:bg-[#161B22] text-slate-600 dark:text-slate-400 border-slate-300 dark:border-[#394457] hover:bg-slate-50 dark:hover:bg-[#1F2631]'
               }`}
             >
               <span>
@@ -1434,7 +1612,7 @@ export function CalendarAndProductionView({
               className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-semibold transition-colors ${
                 showDndDayGrid || draggedItemId
                   ? 'bg-indigo-600 text-white border-indigo-600'
-                  : 'bg-slate-50 text-slate-700 border-slate-300 hover:bg-slate-100'
+                  : 'bg-slate-50 dark:bg-[#1C222D] text-slate-700 dark:text-slate-300 border-slate-300 dark:border-[#394457] hover:bg-slate-100 dark:hover:bg-[#252E3D]'
               }`}
             >
               <GripVertical className="w-3 h-3 shrink-0" />
@@ -1451,10 +1629,10 @@ export function CalendarAndProductionView({
         {showSourceFilterPopover && (
           <div
             data-testid="calendar-source-filter-popover"
-            className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs"
+            className="p-2.5 bg-slate-50 dark:bg-[#1C222D] border border-slate-200 dark:border-[#2A3240] rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs"
           >
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-slate-600 font-medium">Lọc theo nguồn gốc:</span>
+              <span className="text-slate-600 dark:text-slate-400 font-medium">Lọc theo nguồn gốc:</span>
               <button
                 type="button"
                 onClick={() => {
@@ -1463,8 +1641,8 @@ export function CalendarAndProductionView({
                 }}
                 className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-medium transition-colors ${
                   originFilter === 'all'
-                    ? 'bg-slate-900 text-white border-slate-900'
-                    : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                    ? 'bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-500/35 font-semibold'
+                    : 'bg-white dark:bg-[#161B22] text-slate-600 dark:text-slate-400 border-slate-200 dark:border-[#2A3240] hover:bg-slate-100 dark:hover:bg-[#252E3D]'
                 }`}
               >
                 <span>Tất cả nguồn ({channelItems.length})</span>
@@ -1478,7 +1656,7 @@ export function CalendarAndProductionView({
                 className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-medium transition-colors ${
                   originFilter === 'planner'
                     ? 'bg-blue-700 text-white border-blue-700'
-                    : 'bg-blue-50/70 text-blue-800 border-blue-200 hover:bg-blue-100/70'
+                    : 'bg-blue-50/70 dark:bg-blue-500/15 text-blue-800 dark:text-blue-300 border-blue-200 dark:border-blue-500/35 hover:bg-blue-100/70 dark:hover:bg-blue-500/25'
                 }`}
               >
                 <Sparkles className="w-3 h-3" />
@@ -1493,7 +1671,7 @@ export function CalendarAndProductionView({
                 className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-medium transition-colors ${
                   originFilter === 'manual'
                     ? 'bg-amber-700 text-white border-amber-700'
-                    : 'bg-amber-50/70 text-amber-800 border-amber-200 hover:bg-amber-100/70'
+                    : 'bg-amber-50/70 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-500/35 hover:bg-amber-100/70 dark:hover:bg-amber-500/25'
                 }`}
               >
                 <Plus className="w-3 h-3" />
@@ -1509,7 +1687,7 @@ export function CalendarAndProductionView({
                   className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-medium transition-colors ${
                     originFilter === 'adapter'
                       ? 'bg-purple-700 text-white border-purple-700'
-                      : 'bg-purple-50/70 text-purple-800 border-purple-200 hover:bg-purple-100/70'
+                      : 'bg-purple-50/70 dark:bg-purple-500/15 text-purple-800 dark:text-purple-300 border-purple-200 dark:border-purple-500/35 hover:bg-purple-100/70 dark:hover:bg-purple-500/25'
                   }`}
                 >
                   <Repeat className="w-3 h-3" />
@@ -1520,7 +1698,7 @@ export function CalendarAndProductionView({
             <button
               type="button"
               onClick={() => setShowSourceFilterPopover(false)}
-              className="text-[11px] font-medium text-slate-500 hover:text-slate-900"
+              className="text-[11px] font-medium text-slate-500 dark:text-[#8B98AB] hover:text-slate-900 dark:hover:text-slate-100"
             >
               Đóng
             </button>
@@ -1531,17 +1709,17 @@ export function CalendarAndProductionView({
         {(showDndDayGrid || draggedItemId !== null) && (
           <div
             data-testid="calendar-dnd-day-grid"
-            className="p-3 bg-slate-50 border border-indigo-200 rounded-xl space-y-2"
+            className="p-3 bg-slate-50 dark:bg-[#1C222D] border border-indigo-200 dark:border-indigo-500/35 rounded-xl space-y-2"
           >
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="flex items-center gap-1.5 font-semibold text-slate-900">
-                <GripVertical className="w-4 h-4 text-indigo-600" />
+              <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
+                <GripVertical className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
                 <span>
                   Lưới Kéo & Thả 30 Ngày — Kéo một mục lịch và thả vào ngày bất kỳ (1–30) để đổi ngày xuất bản hoặc hoán đổi vị trí
                 </span>
               </div>
               {draggedItemId && (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold bg-indigo-100 text-indigo-900 rounded">
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold bg-indigo-100 dark:bg-indigo-500/20 text-indigo-900 dark:text-indigo-200 rounded">
                   Đang kéo mục lịch — Hãy thả vào ô Ngày đích bên dưới hoặc một hàng trong bảng
                 </span>
               )}
@@ -1578,29 +1756,29 @@ export function CalendarAndProductionView({
                     }}
                     className={`p-2 rounded-lg border text-left transition-all select-none ${
                       isDraggingThis
-                        ? 'opacity-45 border-dashed border-indigo-400 bg-indigo-50/40'
+                        ? 'opacity-45 border-dashed border-indigo-400 bg-indigo-50/40 dark:bg-indigo-500/15'
                         : isDropTarget
-                          ? 'ring-2 ring-indigo-600 border-indigo-600 bg-indigo-100/80 shadow-xs'
+                          ? 'ring-2 ring-indigo-600 border-indigo-600 bg-indigo-100/80 dark:bg-indigo-500/20 shadow-xs'
                           : slotItem
-                            ? 'bg-white border-slate-200 hover:border-indigo-300 cursor-grab active:cursor-grabbing'
-                            : 'bg-slate-100/70 border-dashed border-slate-300 hover:border-indigo-300 cursor-pointer'
+                            ? 'bg-white dark:bg-[#161B22] border-slate-200 dark:border-[#2A3240] hover:border-indigo-300 dark:hover:border-indigo-400/50 cursor-grab active:cursor-grabbing'
+                            : 'bg-slate-100/70 dark:bg-[#1F2631]/70 border-dashed border-slate-300 dark:border-[#394457] hover:border-indigo-300 dark:hover:border-indigo-400/50 cursor-pointer'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-1">
-                      <span className="font-mono text-[11px] font-bold text-slate-900 tabular-nums">
+                      <span className="font-mono text-[11px] font-bold text-slate-900 dark:text-slate-100 tabular-nums">
                         Ngày {dayNum}
                       </span>
                       {slotItem ? (
-                        <GripVertical className="w-3 h-3 text-slate-400 shrink-0" />
+                        <GripVertical className="w-3 h-3 text-slate-400 dark:text-slate-500 shrink-0" />
                       ) : (
-                        <span className="text-[10px] text-slate-400">Trống</span>
+                        <span className="text-[10px] text-slate-400 dark:text-slate-500">Trống</span>
                       )}
                     </div>
                     <div className="mt-1 text-[11px] leading-tight line-clamp-2 min-h-[26px]">
                       {slotItem ? (
-                        <span className="font-medium text-slate-800">{slotItem.topic}</span>
+                        <span className="font-medium text-slate-800 dark:text-slate-200">{slotItem.topic}</span>
                       ) : (
-                        <span className="text-slate-400 italic">Thả vào đây</span>
+                        <span className="text-slate-400 dark:text-slate-500 italic">Thả vào đây</span>
                       )}
                     </div>
                   </div>
@@ -1613,7 +1791,7 @@ export function CalendarAndProductionView({
         {/* Thanh 1 dòng & Popover Gợi ý ý tưởng cho Ngày chưa có mục lịch */}
         <div
           data-testid="empty-day-suggestion-section"
-          className="px-3 py-1.5 bg-indigo-50/50 border border-indigo-200/80 rounded-lg space-y-2"
+          className="px-3 py-1.5 bg-indigo-50/50 dark:bg-indigo-500/15 border border-indigo-200/80 dark:border-indigo-500/35 rounded-lg space-y-2"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-1.5 text-xs">
@@ -1621,9 +1799,9 @@ export function CalendarAndProductionView({
                 type="button"
                 data-testid="toggle-empty-day-popover-btn"
                 onClick={() => setShowEmptyDayPopover((prev) => !prev)}
-                className="inline-flex items-center gap-1 font-semibold text-indigo-950 hover:text-indigo-700"
+                className="inline-flex items-center gap-1 font-semibold text-indigo-950 dark:text-indigo-200 hover:text-indigo-700 dark:hover:text-indigo-200"
               >
-                <Sparkles className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                <Sparkles className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
                 <span>
                   {emptyDaysIn30.length > 0
                     ? `${emptyDaysIn30.length} ngày trống:`
@@ -1639,7 +1817,7 @@ export function CalendarAndProductionView({
                   setSelectedEmptyDay(nextD);
                   setActiveSuggestionDay(nextD);
                 }}
-                className="min-h-[36px] sm:min-h-[30px] px-2.5 py-1 text-xs font-semibold text-indigo-950 bg-white border border-indigo-300 rounded-md tabular-nums focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                className="min-h-[36px] sm:min-h-[30px] px-2.5 py-1 text-xs font-semibold text-indigo-950 dark:text-indigo-200 bg-white dark:bg-[#161B22] border border-indigo-300 dark:border-indigo-500/45 rounded-md tabular-nums focus:outline-none focus:ring-2 focus:ring-indigo-500"
               >
                 {candidateEmptyDays.map((d) => (
                   <option key={d} value={d}>
@@ -1679,7 +1857,7 @@ export function CalendarAndProductionView({
                   setNewFormatId(platformProfile.formats[0]?.id || 'standard');
                   setShowAddForm(true);
                 }}
-                className="flex-1 sm:flex-initial justify-center inline-flex items-center gap-1 px-2 py-1 min-h-[44px] sm:min-h-[32px] text-[11px] font-medium text-indigo-900 bg-white hover:bg-indigo-100/70 border border-indigo-200 rounded-md transition-colors whitespace-normal sm:whitespace-nowrap text-left sm:text-center leading-snug shrink-0"
+                className="flex-1 sm:flex-initial justify-center inline-flex items-center gap-1 px-2 py-1 min-h-[44px] sm:min-h-[32px] text-[11px] font-medium text-indigo-900 dark:text-indigo-200 bg-white dark:bg-[#161B22] hover:bg-indigo-100/70 dark:hover:bg-indigo-500/25 border border-indigo-200 dark:border-indigo-500/35 rounded-md transition-colors whitespace-normal sm:whitespace-nowrap text-left sm:text-center leading-snug shrink-0"
               >
                 <Plus className="w-3 h-3 shrink-0" />
                 <span>Tự nhập Ngày {effectiveEmptyDay}</span>
@@ -1690,14 +1868,14 @@ export function CalendarAndProductionView({
           {showEmptyDayPopover && emptyDaysIn30.length > 0 && (
             <div
               data-testid="empty-day-quick-popover"
-              className="p-2.5 bg-white border border-indigo-200 rounded-lg space-y-1.5 text-xs"
+              className="p-2.5 bg-white dark:bg-[#161B22] border border-indigo-200 dark:border-indigo-500/35 rounded-lg space-y-1.5 text-xs"
             >
-              <div className="flex items-center justify-between text-[11px] text-slate-600">
+              <div className="flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-400">
                 <span>Chọn nhanh ngày trống trong chu kỳ 30 ngày để gợi ý hoặc thêm mục lịch:</span>
                 <button
                   type="button"
                   onClick={() => setShowEmptyDayPopover(false)}
-                  className="text-slate-400 hover:text-slate-700"
+                  className="text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200"
                 >
                   Đóng
                 </button>
@@ -1714,7 +1892,7 @@ export function CalendarAndProductionView({
                     className={`px-2 py-0.5 rounded border font-mono text-[11px] tabular-nums transition-colors ${
                       effectiveEmptyDay === d
                         ? 'bg-indigo-600 text-white border-indigo-600 font-semibold'
-                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-indigo-50'
+                        : 'bg-slate-50 dark:bg-[#1C222D] text-slate-700 dark:text-slate-300 border-slate-200 dark:border-[#2A3240] hover:bg-indigo-50 dark:hover:bg-indigo-500/15'
                     }`}
                   >
                     Ngày {d}
@@ -1727,16 +1905,16 @@ export function CalendarAndProductionView({
           {daySuggestionError && (
             <div
               data-testid="day-idea-suggestion-error"
-              className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-900 flex flex-wrap items-center justify-between gap-2"
+              className="p-3 bg-red-50 dark:bg-red-500/15 border border-red-200 dark:border-red-500/35 rounded-lg text-xs text-red-900 dark:text-red-200 flex flex-wrap items-center justify-between gap-2"
             >
               <div className="flex items-center gap-2">
-                <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+                <AlertCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0" />
                 <span>{daySuggestionError.message}</span>
               </div>
               <button
                 type="button"
                 onClick={() => void handleRequestDaySuggestions(daySuggestionError.day)}
-                className="px-2.5 py-1 text-xs font-semibold text-red-800 bg-white border border-red-300 hover:bg-red-100 rounded"
+                className="px-2.5 py-1 text-xs font-semibold text-red-800 dark:text-red-300 bg-white dark:bg-[#161B22] border border-red-300 dark:border-red-500/45 hover:bg-red-100 dark:hover:bg-red-500/25 rounded"
               >
                 Thử lại
               </button>
@@ -1751,15 +1929,15 @@ export function CalendarAndProductionView({
             return (
               <div
                 data-testid="day-idea-suggestions-panel"
-                className="bg-white border border-indigo-200 rounded-lg p-3.5 space-y-3"
+                className="bg-white dark:bg-[#161B22] border border-indigo-200 dark:border-indigo-500/35 rounded-lg p-3.5 space-y-3"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold bg-indigo-100 text-indigo-900 rounded">
-                      <Sparkles className="w-3 h-3 text-indigo-700" />
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold bg-indigo-100 dark:bg-indigo-500/20 text-indigo-900 dark:text-indigo-200 rounded">
+                      <Sparkles className="w-3 h-3 text-indigo-700 dark:text-indigo-300" />
                       <span>Planner Agent đề xuất</span>
                     </span>
-                    <h4 className="text-xs font-semibold text-slate-900">
+                    <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
                       3 Tiêu đề Nội dung Tiềm năng cho Ngày {targetPanelDay}
                     </h4>
                   </div>
@@ -1768,7 +1946,7 @@ export function CalendarAndProductionView({
                       type="button"
                       disabled={suggestingDay !== null}
                       onClick={() => void handleRequestDaySuggestions(targetPanelDay)}
-                      className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-50 rounded"
+                      className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-500/15 rounded"
                     >
                       <RefreshCw
                         className={`w-3 h-3 ${
@@ -1780,7 +1958,7 @@ export function CalendarAndProductionView({
                     <button
                       type="button"
                       onClick={() => setActiveSuggestionDay(null)}
-                      className="text-[11px] text-slate-400 hover:text-slate-700"
+                      className="text-[11px] text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200"
                     >
                       Đóng
                     </button>
@@ -1796,33 +1974,33 @@ export function CalendarAndProductionView({
                       <div
                         key={sug.id || idx}
                         data-testid={`day-idea-suggestion-card-${idx}`}
-                        className="border border-slate-200 hover:border-indigo-300 rounded-lg p-3 flex flex-col justify-between gap-2.5 bg-slate-50/60 transition-colors"
+                        className="border border-slate-200 dark:border-[#2A3240] hover:border-indigo-300 dark:hover:border-indigo-400/50 rounded-lg p-3 flex flex-col justify-between gap-2.5 bg-slate-50/60 dark:bg-[#1C222D]/60 transition-colors"
                       >
                         <div className="space-y-1.5">
                           <div className="flex items-center justify-between gap-1.5">
-                            <span className="text-[10px] font-mono font-semibold uppercase tracking-wider px-1.5 py-0.5 bg-indigo-50 text-indigo-800 border border-indigo-200 rounded">
+                            <span className="text-[10px] font-mono font-semibold uppercase tracking-wider px-1.5 py-0.5 bg-indigo-50 dark:bg-indigo-500/15 text-indigo-800 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-500/35 rounded">
                               Phương án #{idx + 1}
                             </span>
-                            <span className="text-[11px] font-medium text-slate-500">
+                            <span className="text-[11px] font-medium text-slate-500 dark:text-[#8B98AB]">
                               {fmtName}
                             </span>
                           </div>
-                          <p className="text-xs font-semibold text-slate-900 leading-snug">
+                          <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 leading-snug">
                             {sug.title}
                           </p>
                           {sug.coreIdea && sug.coreIdea !== sug.title && (
-                            <p className="text-[11px] text-slate-600 line-clamp-2">
+                            <p className="text-[11px] text-slate-600 dark:text-slate-400 line-clamp-2">
                               Ý tưởng cốt lõi: {sug.coreIdea}
                             </p>
                           )}
-                          <div className="text-[11px] text-slate-500 pt-0.5">
-                            <span className="font-medium text-slate-700">{sug.pillar}</span>
+                          <div className="text-[11px] text-slate-500 dark:text-[#8B98AB] pt-0.5">
+                            <span className="font-medium text-slate-700 dark:text-slate-300">{sug.pillar}</span>
                             <span aria-hidden="true"> · </span>
                             <span>Mục tiêu: {sug.goal}</span>
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-1.5 pt-2 border-t border-slate-200/80">
+                        <div className="flex items-center gap-1.5 pt-2 border-t border-slate-200/80 dark:border-[#2A3240]/80">
                           <button
                             type="button"
                             data-testid={`apply-day-suggestion-btn-${idx}`}
@@ -1842,7 +2020,7 @@ export function CalendarAndProductionView({
                               setNewFormatId(sug.formatId);
                               setShowAddForm(true);
                             }}
-                            className="px-2 py-1.5 text-[11px] font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded"
+                            className="px-2 py-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] hover:bg-slate-100 dark:hover:bg-[#252E3D] rounded"
                           >
                             Sửa trước
                           </button>
@@ -1855,15 +2033,16 @@ export function CalendarAndProductionView({
             );
           })()}
         </div>
+        </div>
 
         {filteredItems.length === 0 ? (
-          <div className="p-8 text-center bg-slate-50 border border-slate-200 rounded-lg space-y-3">
+          <div className="p-8 text-center bg-slate-50 dark:bg-[#1C222D] border border-slate-200 dark:border-[#2A3240] rounded-lg space-y-3">
             {channelItems.length > 0 ? (
               <>
-                <p className="text-sm font-medium text-slate-800">
+                <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
                   Không có mục lịch nào khớp với bộ lọc hoặc từ khóa tìm kiếm hiện tại.
                 </p>
-                <p className="text-xs text-slate-500">
+                <p className="text-xs text-slate-500 dark:text-[#8B98AB]">
                   Kênh này hiện có <strong>{channelItems.length}</strong> mục lịch. Hãy xóa bộ lọc để hiển thị lại toàn bộ danh sách.
                 </p>
                 <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
@@ -1876,7 +2055,7 @@ export function CalendarAndProductionView({
                       setShowOnlyConflicts(false);
                       setSearchQuery('');
                     }}
-                    className="px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg"
+                    className="px-3.5 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-2xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/35"
                   >
                     Xóa bộ lọc để xem tất cả ({channelItems.length} mục)
                   </button>
@@ -1884,10 +2063,10 @@ export function CalendarAndProductionView({
               </>
             ) : (
               <>
-                <p className="text-sm font-medium text-slate-800">
+                <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
                   Chưa có mục lịch nào trong danh sách Lịch nội dung của kênh này.
                 </p>
-                <p className="text-xs text-slate-500">
+                <p className="text-xs text-slate-500 dark:text-[#8B98AB]">
                   {plannerLatest
                     ? `Kênh đã có Kế hoạch 30 ngày (v${plannerLatest.version}). Bạn có thể bấm đồng bộ ngay 30 mục lịch từ kết quả Planner, gọi Planner gợi ý 3 tiêu đề cho Ngày 1, hoặc tạo mục lịch thủ công.`
                     : 'Bạn có thể bấm "Gợi ý ý tưởng" để gọi Planner Agent đề xuất 3 tiêu đề tiềm năng cho Ngày 1, chạy toàn bộ 30 ngày trong tab Pipeline, hoặc tạo mục lịch thủ công.'}
@@ -1897,7 +2076,7 @@ export function CalendarAndProductionView({
                     type="button"
                     disabled={suggestingDay !== null}
                     onClick={() => void handleRequestDaySuggestions(1)}
-                    className="w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[44px] sm:min-h-[36px] text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 rounded-lg whitespace-normal sm:whitespace-nowrap leading-snug"
+                    className="w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[44px] sm:min-h-[36px] text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-60 rounded-lg whitespace-normal sm:whitespace-nowrap leading-snug"
                   >
                     <Sparkles className="w-3.5 h-3.5 shrink-0" />
                     <span>
@@ -1938,14 +2117,14 @@ export function CalendarAndProductionView({
                   <button
                     type="button"
                     onClick={() => onNavigateTab('pipeline')}
-                    className="w-full sm:w-auto justify-center px-3.5 py-2 min-h-[44px] sm:min-h-[36px] text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg whitespace-normal sm:whitespace-nowrap leading-snug"
+                    className="w-full sm:w-auto justify-center px-3.5 py-2 min-h-[44px] sm:min-h-[36px] text-xs font-semibold text-slate-800 dark:text-slate-200 bg-white dark:bg-[#262F3F] hover:bg-slate-50 dark:hover:bg-[#1F2631] border border-slate-300 dark:border-[#394457] rounded-lg shadow-2xs transition-colors whitespace-normal sm:whitespace-nowrap leading-snug focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/35"
                   >
                     Mở Pipeline chạy Planner Agent
                   </button>
                   <button
                     type="button"
                     onClick={() => setShowAddForm(true)}
-                    className="w-full sm:w-auto justify-center px-3.5 py-2 min-h-[44px] sm:min-h-[36px] text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg whitespace-normal sm:whitespace-nowrap leading-snug"
+                    className="w-full sm:w-auto justify-center px-3.5 py-2 min-h-[44px] sm:min-h-[36px] text-xs font-semibold text-slate-800 dark:text-slate-200 bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] hover:bg-slate-100 dark:hover:bg-[#252E3D] rounded-lg whitespace-normal sm:whitespace-nowrap leading-snug"
                   >
                     + Tạo mục lịch thủ công
                   </button>
@@ -1956,10 +2135,10 @@ export function CalendarAndProductionView({
         ) : (
           <div
             data-testid="calendar-table-scroll-container"
-            className="border border-slate-200 rounded-xl bg-white overflow-hidden"
+            className="border border-slate-200 dark:border-[#2A3240] rounded-xl bg-white dark:bg-[#161B22] overflow-hidden"
           >
             {/* Danh sách Thẻ lịch 30 ngày trên Mobile (< 768px) */}
-            <div data-testid="calendar-mobile-cards" className="md:hidden divide-y divide-slate-200">
+            <div data-testid="calendar-mobile-cards" className="md:hidden divide-y divide-slate-200 dark:divide-[#2A3240]">
               {paginatedItems.map((item) => {
                 const isSelected = isDrawerOpen && isDrawerEntered && activeItem?.id === item.id;
                 const itemOuts = channelOutputs.filter((o) => o.itemId === item.id);
@@ -1980,19 +2159,19 @@ export function CalendarAndProductionView({
                     onClick={() => openProductionDrawerForItem(item.id)}
                     className={`p-3.5 space-y-2.5 text-xs cursor-pointer transition-colors ${
                       isSelected
-                        ? 'bg-blue-50/70'
+                        ? 'bg-blue-50/70 dark:bg-blue-500/15'
                         : conflictWarning
-                          ? 'bg-amber-50/35'
-                          : 'bg-white hover:bg-slate-50'
+                          ? 'bg-amber-50/35 dark:bg-amber-500/15'
+                          : 'bg-white dark:bg-[#161B22] hover:bg-slate-50 dark:hover:bg-[#1F2631]'
                     }`}
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="font-mono font-bold text-slate-900 px-2 py-0.5 bg-slate-100 rounded tabular-nums">
+                        <span className="font-mono font-bold text-slate-900 dark:text-slate-100 px-2 py-0.5 bg-slate-100 dark:bg-[#1F2631] rounded tabular-nums">
                           Ngày {item.day}
                         </span>
                         {dayMeta?.ideaId && (
-                          <span className="text-[10px] font-mono text-slate-500">
+                          <span className="text-[10px] font-mono text-slate-500 dark:text-[#8B98AB]">
                             {dayMeta.ideaId}
                           </span>
                         )}
@@ -2010,26 +2189,26 @@ export function CalendarAndProductionView({
                           <span>{originMeta.label}</span>
                         </span>
                       </div>
-                      <span className="inline-flex items-center px-2 py-0.5 rounded bg-slate-100 text-slate-800 font-mono text-[11px] font-semibold tabular-nums">
+                      <span className="inline-flex items-center px-2 py-0.5 rounded bg-slate-100 dark:bg-[#1F2631] text-slate-800 dark:text-slate-200 font-mono text-[11px] font-semibold tabular-nums">
                         {approvedCount}/{ITEM_PIPELINE_AGENTS.length} bước
                       </span>
                     </div>
 
-                    <div className="font-semibold text-sm text-slate-900 leading-snug [overflow-wrap:anywhere]">
+                    <div className="font-semibold text-sm text-slate-900 dark:text-slate-100 leading-snug [overflow-wrap:anywhere]">
                       {item.topic}
                     </div>
 
                     {conflictWarning && (
                       <div
                         title={conflictWarning.tooltipText}
-                        className="p-2 rounded-lg bg-amber-100/70 border border-amber-300 text-[11px] text-amber-900 space-y-0.5"
+                        className="p-2 rounded-lg bg-amber-100/70 dark:bg-amber-500/20 border border-amber-300 dark:border-amber-500/45 text-[11px] text-amber-900 dark:text-amber-200 space-y-0.5"
                       >
                         <div className="font-semibold flex items-center gap-1">
-                          <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                          <AlertTriangle className="w-3.5 h-3.5 text-amber-700 dark:text-amber-300 shrink-0" />
                           <span>{conflictWarning.summaryLabel}</span>
                         </div>
                         {conflictWarning.reasons.length > 0 && (
-                          <div className="text-amber-800 [overflow-wrap:anywhere]">
+                          <div className="text-amber-800 dark:text-amber-300 [overflow-wrap:anywhere]">
                             {conflictWarning.reasons[0].message}
                           </div>
                         )}
@@ -2037,23 +2216,35 @@ export function CalendarAndProductionView({
                     )}
 
                     {dayMeta?.coreIdea && dayMeta.coreIdea !== item.topic && (
-                      <div className="text-[11px] text-slate-500 [overflow-wrap:anywhere]">
+                      <div className="text-[11px] text-slate-500 dark:text-[#8B98AB] [overflow-wrap:anywhere]">
                         Ý tưởng gốc ({dayMeta.ideaId}): {dayMeta.coreIdea}
                       </div>
                     )}
 
-                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
-                      <span className="font-medium text-slate-700">{item.pillar}</span>
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 dark:text-[#8B98AB]">
+                      <span className="font-medium text-slate-700 dark:text-slate-300">{item.pillar}</span>
                       <span aria-hidden="true">·</span>
                       <span>Mục tiêu: {item.goal}</span>
                       <span aria-hidden="true">·</span>
-                      <span className="px-1.5 py-0.5 bg-slate-100 text-slate-700 rounded text-[10px] font-medium">
+                      <span className="px-1.5 py-0.5 bg-slate-100 dark:bg-[#1F2631] text-slate-700 dark:text-slate-300 rounded text-[10px] font-medium">
                         {fmtName}
                       </span>
+                      {(() => {
+                        const rowGenre = resolveEffectiveContentGenre({ channel, calendarItem: item });
+                        if (!rowGenre.isItemOverride) return null;
+                        return (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-medium text-amber-700 dark:text-amber-300">
+                              Thể loại riêng: {rowGenre.preset.shortLabelVi}
+                            </span>
+                          </>
+                        );
+                      })()}
                     </div>
 
                     <div
-                      className="pt-1.5 space-y-2 border-t border-slate-100"
+                      className="pt-1.5 space-y-2 border-t border-slate-100 dark:border-[#212836]"
                       onClick={(e) => e.stopPropagation()}
                     >
                       <select
@@ -2062,7 +2253,7 @@ export function CalendarAndProductionView({
                         onChange={(e) =>
                           void handleStatusChange(item, e.target.value as CalendarItemStatus)
                         }
-                        className="w-full min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                        className="w-full min-h-[44px] px-3 py-2 text-xs font-medium bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-slate-900"
                       >
                         <option value="idea">{CALENDAR_STATUS_LABELS.idea}</option>
                         <option value="in_progress">{CALENDAR_STATUS_LABELS.in_progress}</option>
@@ -2074,7 +2265,7 @@ export function CalendarAndProductionView({
                         <button
                           type="button"
                           onClick={() => openProductionDrawerForItem(item.id)}
-                          className="flex-1 min-h-[44px] px-3 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors"
+                          className="flex-1 min-h-[44px] px-3 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-2xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/35"
                         >
                           Mở xưởng sản xuất
                         </button>
@@ -2082,7 +2273,7 @@ export function CalendarAndProductionView({
                           type="button"
                           onClick={() => void handleQuickSaveToWinning(item)}
                           title="Lưu mục này vào Thư viện thắng"
-                          className="min-h-[44px] px-3 py-2 text-xs font-medium text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg whitespace-nowrap shrink-0"
+                          className="min-h-[44px] px-3 py-2 text-xs font-medium text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-500/15 hover:bg-emerald-100 dark:hover:bg-emerald-500/25 border border-emerald-200 dark:border-emerald-500/35 rounded-lg whitespace-nowrap shrink-0"
                         >
                           + Thắng
                         </button>
@@ -2097,7 +2288,7 @@ export function CalendarAndProductionView({
                             setSelectedEmptyDay(item.day);
                             void onDeleteCalendarItem(item.id);
                           }}
-                          className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center text-slate-500 hover:text-red-600 bg-slate-100 hover:bg-red-50 rounded-lg shrink-0"
+                          className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center text-slate-500 dark:text-[#8B98AB] hover:text-red-600 dark:hover:text-red-300 bg-slate-100 dark:bg-[#1F2631] hover:bg-red-50 dark:hover:bg-red-500/15 rounded-lg shrink-0"
                         >
                           <Trash2 className="w-4 h-4" />
                         </button>
@@ -2115,13 +2306,13 @@ export function CalendarAndProductionView({
                 candidateEmptyDays.slice(0, 5).map((emptyDay) => (
                   <div
                     key={`empty_day_card_${emptyDay}`}
-                    className="p-3.5 bg-indigo-50/30 space-y-2.5 text-xs"
+                    className="p-3.5 bg-indigo-50/30 dark:bg-indigo-500/15 space-y-2.5 text-xs"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono font-semibold text-indigo-950 tabular-nums">
+                      <span className="font-mono font-semibold text-indigo-950 dark:text-indigo-200 tabular-nums">
                         Ngày {emptyDay}
                       </span>
-                      <span className="px-2 py-0.5 text-[11px] font-medium bg-slate-100 text-slate-700 border border-slate-300 rounded-md">
+                      <span className="px-2 py-0.5 text-[11px] font-medium bg-slate-100 dark:bg-[#1F2631] text-slate-700 dark:text-slate-300 border border-slate-300 dark:border-[#394457] rounded-md">
                         Chưa có mục lịch
                       </span>
                     </div>
@@ -2133,7 +2324,7 @@ export function CalendarAndProductionView({
                           setSelectedEmptyDay(emptyDay);
                           void handleRequestDaySuggestions(emptyDay);
                         }}
-                        className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-indigo-800 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-50 border border-indigo-200 rounded-lg"
+                        className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-indigo-800 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-500/15 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 disabled:opacity-50 border border-indigo-200 dark:border-indigo-500/35 rounded-lg"
                       >
                         <Sparkles className="w-3.5 h-3.5 shrink-0" />
                         <span>Gợi ý ý tưởng</span>
@@ -2145,7 +2336,7 @@ export function CalendarAndProductionView({
                           setNewFormatId(platformProfile.formats[0]?.id || 'standard');
                           setShowAddForm(true);
                         }}
-                        className="min-h-[44px] inline-flex items-center justify-center px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg"
+                        className="min-h-[44px] inline-flex items-center justify-center px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] hover:bg-slate-100 dark:hover:bg-[#252E3D] rounded-lg"
                       >
                         + Tạo thủ công
                       </button>
@@ -2157,8 +2348,8 @@ export function CalendarAndProductionView({
             {/* Bảng lịch 30 ngày trên Tablet & Desktop (>= 768px) */}
             <div className="hidden md:block overflow-x-auto">
               <table className="w-full min-w-[740px] text-left border-collapse text-xs">
-                <thead className="bg-slate-50">
-                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                <thead className="bg-slate-50 dark:bg-[#1C222D]">
+                  <tr className="bg-slate-50 dark:bg-[#1C222D] border-b border-slate-200 dark:border-[#2A3240] text-slate-600 dark:text-slate-400">
                     <th className="py-2.5 px-3 font-semibold w-24 whitespace-nowrap sticky-col-th">Ngày</th>
                     <th className="py-2.5 px-3 font-semibold min-w-[280px] sm:min-w-[340px]">Chủ đề &amp; Phân loại</th>
                     <th className="py-2.5 px-2.5 font-semibold w-24 whitespace-nowrap">Tiến độ</th>
@@ -2166,7 +2357,7 @@ export function CalendarAndProductionView({
                     <th className="py-2.5 px-3 font-semibold text-right w-40 whitespace-nowrap">Thao tác</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100">
+                <tbody className="divide-y divide-slate-100 dark:divide-[#212836]">
                   {paginatedItems.map((item) => {
                     const isSelected = isDrawerOpen && isDrawerEntered && activeItem?.id === item.id;
                     const itemOuts = channelOutputs.filter((o) => o.itemId === item.id);
@@ -2203,22 +2394,22 @@ export function CalendarAndProductionView({
                         onClick={() => openProductionDrawerForItem(item.id)}
                         className={`cursor-pointer transition-all ${
                           isBeingDragged
-                            ? 'opacity-45 bg-indigo-50/40'
+                            ? 'opacity-45 bg-indigo-50/40 dark:bg-indigo-500/15'
                             : isDragOverRow
-                              ? 'ring-2 ring-inset ring-indigo-600 bg-indigo-50/90'
+                              ? 'ring-2 ring-inset ring-indigo-600 bg-indigo-50/90 dark:bg-indigo-500/15'
                               : isSelected
-                                ? 'bg-blue-50/80 ring-1 ring-inset ring-blue-200'
+                                ? 'bg-blue-50/80 dark:bg-blue-500/15 ring-1 ring-inset ring-blue-200'
                                 : conflictWarning
-                                  ? 'bg-amber-50/35 hover:bg-amber-50/60'
-                                  : 'hover:bg-slate-50'
+                                  ? 'bg-amber-50/35 dark:bg-amber-500/15 hover:bg-amber-50/60 dark:hover:bg-amber-500/15'
+                                  : 'hover:bg-slate-50 dark:hover:bg-[#1F2631]'
                         }`}
                       >
-                        <td className="py-2.5 px-3 font-mono font-semibold text-slate-900 tabular-nums whitespace-nowrap sticky-col-td">
+                        <td className="py-2.5 px-3 font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums whitespace-nowrap sticky-col-td">
                           <div className="inline-flex items-center gap-1.5">
                             <span
                               title="Kéo thả hàng này để đổi thứ tự hoặc chuyển ngày xuất bản"
                               aria-label={`Kéo thả Ngày ${item.day}`}
-                              className="text-slate-400 hover:text-indigo-600 cursor-grab active:cursor-grabbing"
+                              className="text-slate-400 dark:text-slate-500 hover:text-indigo-600 dark:hover:text-indigo-300 cursor-grab active:cursor-grabbing"
                             >
                               <GripVertical className="w-3.5 h-3.5 shrink-0" />
                             </span>
@@ -2227,24 +2418,24 @@ export function CalendarAndProductionView({
                               <span
                                 title={conflictWarning.tooltipText}
                                 aria-label={conflictWarning.tooltipText}
-                                className="text-amber-600"
+                                className="text-amber-600 dark:text-amber-400"
                               >
                                 <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
                               </span>
                             )}
                           </div>
                           {isDragOverRow && (
-                            <div className="text-[10px] font-sans font-semibold text-indigo-700 mt-0.5">
+                            <div className="text-[10px] font-sans font-semibold text-indigo-700 dark:text-indigo-300 mt-0.5">
                               Thả để đổi sang Ngày {item.day}
                             </div>
                           )}
                           {dayMeta?.ideaId && (
-                            <div className="text-[10px] font-mono text-slate-500 font-normal mt-0.5">
+                            <div className="text-[10px] font-mono text-slate-500 dark:text-[#8B98AB] font-normal mt-0.5">
                               {dayMeta.ideaId}
                             </div>
                           )}
                         </td>
-                        <td className="py-2.5 px-3 font-medium text-slate-900 min-w-[280px] sm:min-w-[340px]">
+                        <td className="py-2.5 px-3 font-medium text-slate-900 dark:text-slate-100 min-w-[280px] sm:min-w-[340px]">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <span>{item.topic}</span>
                             <span
@@ -2265,9 +2456,9 @@ export function CalendarAndProductionView({
                               <span
                                 data-testid={`calendar-conflict-warning-${item.id}`}
                                 title={conflictWarning.tooltipText}
-                                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold bg-amber-100 text-amber-900 border border-amber-300 rounded-md whitespace-nowrap shrink-0"
+                                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold bg-amber-100 dark:bg-amber-500/20 text-amber-900 dark:text-amber-200 border border-amber-300 dark:border-amber-500/45 rounded-md whitespace-nowrap shrink-0"
                               >
-                                <AlertTriangle className="w-3 h-3 text-amber-700 shrink-0" />
+                                <AlertTriangle className="w-3 h-3 text-amber-700 dark:text-amber-300 shrink-0" />
                                 <span>{conflictWarning.summaryLabel}</span>
                               </span>
                             )}
@@ -2275,21 +2466,21 @@ export function CalendarAndProductionView({
                           {conflictWarning && conflictWarning.reasons.length > 0 && (
                             <div
                               title={conflictWarning.tooltipText}
-                              className="mt-0.5 flex items-center gap-1 text-[11px] font-normal text-amber-800"
+                              className="mt-0.5 flex items-center gap-1 text-[11px] font-normal text-amber-800 dark:text-amber-300"
                             >
-                              <AlertTriangle className="w-3 h-3 text-amber-600 shrink-0" />
+                              <AlertTriangle className="w-3 h-3 text-amber-600 dark:text-amber-400 shrink-0" />
                               <span className="truncate max-w-[360px]">
                                 {conflictWarning.reasons[0].message}
                               </span>
                               {conflictWarning.reasons.length > 1 && (
-                                <span className="text-[10px] font-semibold text-amber-900 bg-amber-100 px-1.5 py-0.5 rounded shrink-0">
+                                <span className="text-[10px] font-semibold text-amber-900 dark:text-amber-200 bg-amber-100 dark:bg-amber-500/20 px-1.5 py-0.5 rounded shrink-0">
                                   +{conflictWarning.reasons.length - 1} khác
                                 </span>
                               )}
                             </div>
                           )}
                           {dayMeta?.coreIdea && dayMeta.coreIdea !== item.topic && (
-                            <div className="text-[11px] font-normal text-slate-500 mt-0.5">
+                            <div className="text-[11px] font-normal text-slate-500 dark:text-[#8B98AB] mt-0.5">
                               Ý tưởng gốc ({dayMeta.ideaId}): {dayMeta.coreIdea}
                             </div>
                           )}
@@ -2299,24 +2490,39 @@ export function CalendarAndProductionView({
                               target="_blank"
                               rel="noopener noreferrer"
                               onClick={(e) => e.stopPropagation()}
-                              className="inline-flex items-center gap-1 text-[11px] text-blue-700 hover:underline mt-0.5"
+                              className="inline-flex items-center gap-1 text-[11px] text-blue-700 dark:text-blue-300 hover:underline mt-0.5"
                             >
                               <ExternalLink className="w-3 h-3" />
                               <span>{item.publishedUrl}</span>
                             </a>
                           )}
-                          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] font-normal text-slate-500">
-                            <span className="font-medium text-slate-700">{item.pillar}</span>
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] font-normal text-slate-500 dark:text-[#8B98AB]">
+                            <span className="font-medium text-slate-700 dark:text-slate-300">{item.pillar}</span>
                             <span aria-hidden="true">·</span>
                             <span>Mục tiêu: {item.goal}</span>
                             <span aria-hidden="true">·</span>
-                            <span className="px-1.5 py-0.5 bg-slate-100 text-slate-700 rounded text-[10px] font-medium">
+                            <span className="px-1.5 py-0.5 bg-slate-100 dark:bg-[#1F2631] text-slate-700 dark:text-slate-300 rounded text-[10px] font-medium">
                               {fmtName}
                             </span>
+                            {(() => {
+                              const rowGenre = resolveEffectiveContentGenre({ channel, calendarItem: item });
+                              if (!rowGenre.isItemOverride) return null;
+                              return (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span
+                                    data-testid={`calendar-row-genre-override-${item.id}`}
+                                    className="font-medium text-amber-700 dark:text-amber-300"
+                                  >
+                                    Thể loại riêng: {rowGenre.preset.shortLabelVi}
+                                  </span>
+                                </>
+                              );
+                            })()}
                           </div>
                         </td>
-                        <td className="py-2.5 px-2.5 whitespace-nowrap tabular-nums text-slate-700">
-                          <span className="inline-flex items-center px-2 py-0.5 rounded bg-slate-100 text-slate-800 font-mono text-[11px] font-semibold">
+                        <td className="py-2.5 px-2.5 whitespace-nowrap tabular-nums text-slate-700 dark:text-slate-300">
+                          <span className="inline-flex items-center px-2 py-0.5 rounded bg-slate-100 dark:bg-[#1F2631] text-slate-800 dark:text-slate-200 font-mono text-[11px] font-semibold">
                             {approvedCount}/{ITEM_PIPELINE_AGENTS.length} bước
                           </span>
                         </td>
@@ -2327,7 +2533,7 @@ export function CalendarAndProductionView({
                             onChange={(e) =>
                               void handleStatusChange(item, e.target.value as CalendarItemStatus)
                             }
-                            className="min-h-[32px] px-2.5 py-1 text-xs font-medium bg-white border border-slate-300 rounded-lg text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                            className="min-h-[32px] px-2.5 py-1 text-xs font-medium bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-slate-900"
                           >
                             <option value="idea">{CALENDAR_STATUS_LABELS.idea}</option>
                             <option value="in_progress">{CALENDAR_STATUS_LABELS.in_progress}</option>
@@ -2344,7 +2550,7 @@ export function CalendarAndProductionView({
                               type="button"
                               data-testid={`open-production-drawer-btn-${item.id}`}
                               onClick={() => openProductionDrawerForItem(item.id)}
-                              className="px-2.5 py-1 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded"
+                              className="px-2.5 py-1 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md shadow-2xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/35"
                             >
                               Sản xuất
                             </button>
@@ -2352,7 +2558,7 @@ export function CalendarAndProductionView({
                               type="button"
                               onClick={() => void handleQuickSaveToWinning(item)}
                               title="Lưu mục này vào Thư viện thắng"
-                              className="px-2 py-1 text-xs font-medium text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded"
+                              className="px-2 py-1 text-xs font-medium text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-500/15 hover:bg-emerald-100 dark:hover:bg-emerald-500/25 border border-emerald-200 dark:border-emerald-500/35 rounded"
                             >
                               + Thắng
                             </button>
@@ -2367,7 +2573,7 @@ export function CalendarAndProductionView({
                                 setSelectedEmptyDay(item.day);
                                 void onDeleteCalendarItem(item.id);
                               }}
-                              className="p-1 text-slate-400 hover:text-red-600 rounded"
+                              className="p-1 text-slate-400 dark:text-slate-500 hover:text-red-600 dark:hover:text-red-300 rounded"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
@@ -2398,27 +2604,27 @@ export function CalendarAndProductionView({
                           onDrop={(e) => void handleDropOnDaySlot(e, emptyDay)}
                           className={`transition-all ${
                             isDropOverEmptyRow
-                              ? 'ring-2 ring-inset ring-indigo-600 bg-indigo-100/80'
-                              : 'bg-indigo-50/30 hover:bg-indigo-50/60'
+                              ? 'ring-2 ring-inset ring-indigo-600 bg-indigo-100/80 dark:bg-indigo-500/20'
+                              : 'bg-indigo-50/30 dark:bg-indigo-500/15 hover:bg-indigo-50/60 dark:hover:bg-indigo-500/15'
                           }`}
                         >
-                          <td className="py-2 px-2.5 font-mono font-semibold text-indigo-950 tabular-nums whitespace-nowrap sticky-col-td">
+                          <td className="py-2 px-2.5 font-mono font-semibold text-indigo-950 dark:text-indigo-200 tabular-nums whitespace-nowrap sticky-col-td">
                             Ngày {emptyDay}
                           </td>
-                          <td className="py-2 px-2.5 text-slate-600" colSpan={3}>
+                          <td className="py-2 px-2.5 text-slate-600 dark:text-slate-400" colSpan={3}>
                             <div className="flex flex-wrap items-center gap-2">
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium bg-slate-100 text-slate-700 border border-slate-300 rounded-md">
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium bg-slate-100 dark:bg-[#1F2631] text-slate-700 dark:text-slate-300 border border-slate-300 dark:border-[#394457] rounded-md">
                                 Chưa có mục lịch
                               </span>
-                              <span className="text-xs text-slate-500">
+                              <span className="text-xs text-slate-500 dark:text-[#8B98AB]">
                                 {isDropOverEmptyRow ? (
-                                  <strong className="text-indigo-800">
+                                  <strong className="text-indigo-800 dark:text-indigo-300">
                                     Thả vào đây để chuyển mục lịch đang kéo sang Ngày {emptyDay}
                                   </strong>
                                 ) : (
                                   <>
                                     Ngày {emptyDay} chưa có mục lịch. Kéo-thả mục lịch vào đây hoặc bấm{' '}
-                                    <strong className="text-indigo-800">Gợi ý ý tưởng</strong>.
+                                    <strong className="text-indigo-800 dark:text-indigo-300">Gợi ý ý tưởng</strong>.
                                   </>
                                 )}
                               </span>
@@ -2434,7 +2640,7 @@ export function CalendarAndProductionView({
                                   setSelectedEmptyDay(emptyDay);
                                   void handleRequestDaySuggestions(emptyDay);
                                 }}
-                                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold text-indigo-800 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-50 border border-indigo-200 rounded transition-colors"
+                                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold text-indigo-800 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-500/15 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 disabled:opacity-50 border border-indigo-200 dark:border-indigo-500/35 rounded transition-colors"
                               >
                                 {suggestingDay === emptyDay ? (
                                   <>
@@ -2454,7 +2660,7 @@ export function CalendarAndProductionView({
                                   setNewFormatId(platformProfile.formats[0]?.id || 'standard');
                                   setShowAddForm(true);
                                 }}
-                                className="px-2 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded"
+                                className="px-2 py-1 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] hover:bg-slate-100 dark:hover:bg-[#252E3D] rounded"
                               >
                                 + Tạo thủ công
                               </button>
@@ -2470,10 +2676,10 @@ export function CalendarAndProductionView({
             {/* Thanh Phân trang Bảng Lịch (7 / 10 / 30 dòng) giúp loại bỏ hoàn toàn scrollbar con */}
             <div
               data-testid="calendar-pagination-bar"
-              className="px-3 py-2 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs"
+              className="px-3 py-2 bg-slate-50 dark:bg-[#1C222D] border-t border-slate-200 dark:border-[#2A3240] flex flex-wrap items-center justify-between gap-2 text-xs"
             >
               <div className="flex items-center gap-1.5">
-                <span className="text-slate-500">Hiển thị:</span>
+                <span className="text-slate-500 dark:text-[#8B98AB]">Hiển thị:</span>
                 {([7, 10, 30] as const).map((sz) => (
                   <button
                     key={sz}
@@ -2485,14 +2691,14 @@ export function CalendarAndProductionView({
                     }}
                     className={`px-2 py-0.5 rounded border text-[11px] font-medium tabular-nums transition-colors ${
                       pageSize === sz
-                        ? 'bg-slate-900 text-white border-slate-900'
-                        : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-100'
+                        ? 'bg-blue-600 text-white border-blue-600 shadow-2xs'
+                        : 'bg-white dark:bg-[#161B22] text-slate-600 dark:text-slate-400 border-slate-300 dark:border-[#394457] hover:bg-slate-100 dark:hover:bg-[#252E3D]'
                     }`}
                   >
                     {sz === 30 ? 'Tất cả (30)' : `${sz} dòng`}
                   </button>
                 ))}
-                <span className="text-slate-400 ml-1 tabular-nums">
+                <span className="text-slate-400 dark:text-slate-500 ml-1 tabular-nums">
                   · Tổng {filteredItems.length} mục
                 </span>
               </div>
@@ -2504,14 +2710,14 @@ export function CalendarAndProductionView({
                     data-testid="calendar-prev-page-btn"
                     disabled={safeCurrentPage <= 1}
                     onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-                    className="inline-flex items-center gap-0.5 px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40 text-[11px] font-medium"
+                    className="inline-flex items-center gap-0.5 px-2 py-1 rounded border border-slate-300 dark:border-[#394457] bg-white dark:bg-[#161B22] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#252E3D] disabled:opacity-40 text-[11px] font-medium"
                   >
                     <ChevronLeft className="w-3.5 h-3.5" />
                     <span>Trước</span>
                   </button>
                   <span
                     data-testid="calendar-page-indicator"
-                    className="px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-800 tabular-nums"
+                    className="px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-800 dark:text-slate-200 tabular-nums"
                   >
                     Trang {safeCurrentPage}/{totalPages}
                   </span>
@@ -2520,7 +2726,7 @@ export function CalendarAndProductionView({
                     data-testid="calendar-next-page-btn"
                     disabled={safeCurrentPage >= totalPages}
                     onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
-                    className="inline-flex items-center gap-0.5 px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40 text-[11px] font-medium"
+                    className="inline-flex items-center gap-0.5 px-2 py-1 rounded border border-slate-300 dark:border-[#394457] bg-white dark:bg-[#161B22] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#252E3D] disabled:opacity-40 text-[11px] font-medium"
                   >
                     <span>Sau</span>
                     <ChevronRight className="w-3.5 h-3.5" />
@@ -2532,7 +2738,7 @@ export function CalendarAndProductionView({
         )}
       </section>
 
-      {/* Ngăn kéo Trượt Bên phải (Right Slide-Over Drawer): Xưởng Sản xuất 4 Bước */}
+      {/* Studio Sản xuất Rộng (Linear Wide Split Drawer): Cột 8 bước trái + Vùng làm việc rộng phải */}
       {isDrawerOpen && activeItem && (
         <div
           data-testid="production-drawer-root"
@@ -2554,57 +2760,32 @@ export function CalendarAndProductionView({
               aria-label={`Xưởng Sản xuất Ngày ${activeItem.day}: ${activeItem.topic}`}
               data-testid="item-production-workbench"
               data-drawer-state={drawerTransition.drawerState}
-              className={`${drawerTransition.panelClassName} h-dvh max-h-dvh`}
+              className={`${drawerTransition.panelClassName} h-dvh max-h-dvh !w-screen !max-w-none ${
+                isDrawerExpanded ? 'lg:!max-w-[98vw]' : 'lg:!max-w-[min(1220px,96vw)]'
+              }`}
             >
-              {/* HEADER CỐ ĐỊNH CỦA DRAWER (Pinned Header) */}
+              {/* HEADER GỌN CỦA STUDIO (Pinned Header — 1 dòng chính + thông tin mở rộng gọn trên mobile) */}
               <div
                 data-testid="production-drawer-header"
-                className={drawerLayoutClasses.headerClassName}
+                className="shrink-0 px-3 sm:px-5 py-2.5 sm:py-3 bg-white dark:bg-[#161B22] border-b border-slate-200/90 dark:border-[#2A3240]/90 space-y-1.5 min-w-0"
               >
-                {/* Hàng điều hướng & điều khiển kích thước / đóng Drawer */}
-                <div className="flex flex-wrap items-center justify-between gap-1 sm:gap-2 min-w-0">
-                  <div className="flex items-center gap-1 sm:gap-1.5 text-[11px] sm:text-xs text-blue-700 font-semibold min-w-0 overflow-x-auto sm:flex-wrap [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
-                    <Film className="w-3.5 h-3.5 shrink-0" />
-                    <span className="whitespace-nowrap">
-                      <span className="hidden sm:inline">Xưởng Sản xuất · </span>Ngày {activeItem.day}
+                {/* Dòng 1: Ngày + Tiêu đề bài + Cụm điều hướng bài & Đóng */}
+                <div className="flex items-center justify-between gap-2 sm:gap-3 min-w-0">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="font-mono tabular-nums text-[11px] sm:text-xs font-semibold text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-500/15 px-1.5 sm:px-2 py-0.5 rounded-md shrink-0">
+                      Ngày {activeItem.day}
                     </span>
-                    <span aria-hidden="true">·</span>
-                    <span className="whitespace-nowrap">{CALENDAR_STATUS_LABELS[activeItem.status]}</span>
-                    {activeItemOriginMeta && (
-                      <>
-                        <span aria-hidden="true" className="hidden sm:inline">·</span>
-                        <span
-                          title={activeItemOriginMeta.description}
-                          className={`hidden sm:inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium border rounded-md whitespace-nowrap ${activeItemOriginMeta.badgeClass}`}
-                        >
-                          {activeItemOriginMeta.kind === 'planner' ? (
-                            <Sparkles className="w-3 h-3 shrink-0" />
-                          ) : activeItemOriginMeta.kind === 'adapter' ? (
-                            <Repeat className="w-3 h-3 shrink-0" />
-                          ) : (
-                            <Plus className="w-3 h-3 shrink-0" />
-                          )}
-                          <span>{activeItemOriginMeta.label}</span>
-                        </span>
-                      </>
-                    )}
-                    {activeItemConflict && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span
-                          title={activeItemConflict.tooltipText}
-                          className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold bg-amber-100 text-amber-900 border border-amber-300 rounded-md whitespace-nowrap shrink-0"
-                        >
-                          <AlertTriangle className="w-3 h-3 text-amber-700 shrink-0" />
-                          <span>{activeItemConflict.summaryLabel}</span>
-                        </span>
-                      </>
-                    )}
+                    <h3
+                      title={activeItem.topic}
+                      className="font-display text-sm sm:text-[15px] font-bold text-slate-900 dark:text-slate-100 leading-snug min-w-0 truncate"
+                    >
+                      {activeItem.topic}
+                    </h3>
                   </div>
 
-                  {/* Cụm tiện ích: Chuyển nhanh Ngày trước / Ngày tiếp + Mở rộng Drawer + Đóng (Esc) */}
-                  <div className="flex items-center justify-end gap-1 sm:gap-1.5 shrink-0 ml-auto">
-                    <div className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5">
+                  {/* Cụm tiện ích: Chuyển nhanh Ngày trước / Ngày tiếp + Mở rộng + Đóng */}
+                  <div className="flex items-center justify-end gap-1 sm:gap-1.5 shrink-0">
+                    <div className="inline-flex items-center rounded-lg border border-slate-200 dark:border-[#2A3240] bg-slate-50/70 dark:bg-[#1C222D]/70 p-0.5">
                       <button
                         type="button"
                         data-testid="drawer-prev-item-btn"
@@ -2615,14 +2796,14 @@ export function CalendarAndProductionView({
                             ? `Chuyển sang Ngày ${prevDrawerItem.day}: ${prevDrawerItem.topic}`
                             : 'Đang ở mục lịch đầu tiên'
                         }
-                        className="inline-flex items-center gap-0.5 px-1.5 sm:px-2 py-0.5 min-h-[30px] sm:min-h-[28px] text-[11px] font-medium text-slate-700 hover:bg-white rounded-md disabled:opacity-40 transition-colors whitespace-nowrap"
+                        className="inline-flex items-center justify-center gap-0.5 px-1.5 sm:px-2 min-h-[32px] sm:min-h-[28px] text-[11px] font-medium text-slate-700 dark:text-slate-300 hover:bg-white dark:hover:bg-[#1F2631] rounded-md disabled:opacity-40 transition-colors whitespace-nowrap"
                       >
                         <ChevronLeft className="w-3.5 h-3.5 shrink-0" />
-                        <span className="hidden sm:inline">Ngày trước</span>
+                        <span className="hidden sm:inline">Trước</span>
                       </button>
                       <span
                         data-testid="drawer-item-position"
-                        className="px-1.5 sm:px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-600 tabular-nums border-x border-slate-200"
+                        className="px-1.5 sm:px-2 py-0.5 font-mono text-[11px] font-medium text-slate-500 dark:text-[#8B98AB] tabular-nums border-x border-slate-200/80 dark:border-[#2A3240]/80"
                       >
                         {activeDrawerIndex >= 0
                           ? `${activeDrawerIndex + 1}/${drawerNavigationList.length}`
@@ -2638,215 +2819,414 @@ export function CalendarAndProductionView({
                             ? `Chuyển sang Ngày ${nextDrawerItem.day}: ${nextDrawerItem.topic}`
                             : 'Đang ở mục lịch cuối cùng'
                         }
-                        className="inline-flex items-center gap-0.5 px-1.5 sm:px-2 py-0.5 min-h-[30px] sm:min-h-[28px] text-[11px] font-medium text-slate-700 hover:bg-white rounded-md disabled:opacity-40 transition-colors whitespace-nowrap"
+                        className="inline-flex items-center justify-center gap-0.5 px-1.5 sm:px-2 min-h-[32px] sm:min-h-[28px] text-[11px] font-medium text-slate-700 dark:text-slate-300 hover:bg-white dark:hover:bg-[#1F2631] rounded-md disabled:opacity-40 transition-colors whitespace-nowrap"
                       >
-                        <span className="hidden sm:inline">Ngày tiếp</span>
+                        <span className="hidden sm:inline">Tiếp</span>
                         <ChevronRight className="w-3.5 h-3.5 shrink-0" />
                       </button>
                     </div>
 
-                    <div className="inline-flex items-center gap-1 sm:gap-1.5">
-                      <button
-                        type="button"
-                        data-testid="drawer-expand-toggle-btn"
-                        onClick={() => setIsDrawerExpanded((prev) => !prev)}
-                        title={
-                          isDrawerExpanded
-                            ? 'Thu hẹp về kích thước ngăn kéo tiêu chuẩn'
-                            : 'Mở rộng ngăn kéo gần toàn màn hình để đọc kịch bản rộng hơn'
-                        }
-                        className="hidden md:inline-flex items-center gap-1 px-2.5 py-1 min-h-[30px] text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
-                      >
-                        {isDrawerExpanded ? (
-                          <>
-                            <Minimize2 className="w-3.5 h-3.5" />
-                            <span>Thu hẹp</span>
-                          </>
-                        ) : (
-                          <>
-                            <Maximize2 className="w-3.5 h-3.5" />
-                            <span>Mở rộng</span>
-                          </>
-                        )}
-                      </button>
+                    <button
+                      type="button"
+                      data-testid="drawer-expand-toggle-btn"
+                      onClick={() => setIsDrawerExpanded((prev) => !prev)}
+                      title={
+                        isDrawerExpanded
+                          ? 'Thu hẹp về kích thước tiêu chuẩn'
+                          : 'Mở rộng gần toàn màn hình'
+                      }
+                      className="hidden lg:inline-flex items-center gap-1 px-2.5 h-8 text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] hover:bg-slate-50 dark:hover:bg-[#1F2631] rounded-lg transition-colors whitespace-nowrap shrink-0"
+                    >
+                      {isDrawerExpanded ? (
+                        <>
+                          <Minimize2 className="w-3.5 h-3.5" />
+                          <span>Thu hẹp</span>
+                        </>
+                      ) : (
+                        <>
+                          <Maximize2 className="w-3.5 h-3.5" />
+                          <span>Mở rộng</span>
+                        </>
+                      )}
+                    </button>
 
-                      <button
-                        type="button"
-                        data-testid="close-production-drawer-btn"
-                        onClick={closeProductionDrawer}
-                        aria-label="Đóng (Esc)"
-                        className="inline-flex items-center gap-1 px-2 sm:px-2.5 py-0.5 min-h-[30px] text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
-                      >
-                        <X className="w-3.5 h-3.5 shrink-0" />
-                        <span>Đóng</span>
-                        <span className="hidden sm:inline">(Esc)</span>
-                      </button>
-                    </div>
+                    <button
+                      type="button"
+                      data-testid="close-production-drawer-btn"
+                      onClick={closeProductionDrawer}
+                      aria-label="Đóng (Esc)"
+                      className="inline-flex items-center justify-center gap-1 px-2 sm:px-2.5 min-h-[36px] sm:h-8 text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 bg-slate-100 dark:bg-[#1F2631] hover:bg-slate-200/80 dark:hover:bg-[#2E384A]/80 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/30"
+                    >
+                      <X className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
+                      <span className="hidden sm:inline">Đóng</span>
+                    </button>
                   </div>
                 </div>
 
-                {/* Thông tin Chủ đề, Trụ cột, Mục tiêu, Định dạng */}
-                {(() => {
-                  const itemOutputsForMedia = activeItemOutputsForMedia;
-                  const formatMediaReq = activeItemFormatMediaReq;
+                {/* Dòng 2 gọn trên mobile (chỉ hiện Trạng thái · Định dạng · Cảnh báo video + nút Chi tiết) */}
+                <div className="flex sm:hidden items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-[#8B98AB] min-w-0">
+                  <div className="flex items-center gap-1.5 min-w-0 truncate">
+                    <span className="font-medium text-slate-700 dark:text-slate-300 shrink-0">
+                      {CALENDAR_STATUS_LABELS[activeItem.status]}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className="truncate font-medium text-slate-700 dark:text-slate-300">{activeItem.formatId}</span>
+                    {!activeItemFormatMediaReq.needsVideoGen && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="inline-flex items-center gap-0.5 font-medium text-amber-700 dark:text-amber-300 shrink-0">
+                          <AlertCircle className="w-3 h-3 text-amber-600 dark:text-amber-400 shrink-0" />
+                          <span>Không video</span>
+                        </span>
+                      </>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="drawer-mobile-meta-toggle"
+                    aria-expanded={isDrawerMobileMetaOpen}
+                    onClick={() => setIsDrawerMobileMetaOpen((prev) => !prev)}
+                    className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded border border-slate-200 dark:border-[#2A3240] bg-slate-50 dark:bg-[#1C222D] text-[11px] font-semibold text-slate-700 dark:text-slate-300 shrink-0"
+                  >
+                    <span>{isDrawerMobileMetaOpen ? 'Ẩn' : 'Chi tiết'}</span>
+                    {isDrawerMobileMetaOpen ? (
+                      <ChevronUp className="w-3 h-3" />
+                    ) : (
+                      <ChevronDown className="w-3 h-3" />
+                    )}
+                  </button>
+                </div>
 
-                  return (
+                {/* Dòng 2 đầy đủ: Luôn hiện trên sm+, hoặc mở khi bấm Chi tiết trên mobile */}
+                <div
+                  className={`${
+                    isDrawerMobileMetaOpen ? 'flex' : 'hidden sm:flex'
+                  } flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-[#8B98AB] min-w-0`}
+                >
+                  <span className="font-medium text-slate-700 dark:text-slate-300">
+                    {CALENDAR_STATUS_LABELS[activeItem.status]}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="truncate max-w-[200px]">
+                    Trụ cột: <span className="text-slate-700 dark:text-slate-300 font-medium">{activeItem.pillar}</span>
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    Mục tiêu: <span className="text-slate-700 dark:text-slate-300 font-medium">{activeItem.goal}</span>
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    Định dạng: <span className="text-slate-700 dark:text-slate-300 font-medium">{activeItem.formatId}</span>
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <label className="inline-flex items-center gap-1.5 min-w-0">
+                    <span className="text-slate-500 dark:text-[#8B98AB] shrink-0">Thể loại:</span>
+                    <select
+                      data-testid="drawer-item-genre-select"
+                      aria-label="Thể loại video của bài này"
+                      title={activeItemEffectiveGenre.reasonVi}
+                      value={activeItem.contentGenre || ''}
+                      onChange={(e) =>
+                        void handleItemGenreChange(
+                          activeItem,
+                          e.target.value as ContentGenreId | ''
+                        )
+                      }
+                      className={`h-6 px-2 text-[11px] font-medium rounded-md border bg-white dark:bg-[#161B22] focus:outline-none focus:ring-2 focus:ring-blue-600/35 max-w-[230px] truncate transition-colors ${
+                        activeItemEffectiveGenre.isItemOverride
+                          ? 'border-amber-400 dark:border-amber-500/60 text-amber-800 dark:text-amber-300 bg-amber-50/40 dark:bg-amber-500/10'
+                          : 'border-slate-200 dark:border-[#2A3240] text-slate-700 dark:text-slate-200 hover:border-slate-300 dark:hover:border-[#394457]'
+                      }`}
+                    >
+                      <option value="">
+                        Theo kênh: {channelDefaultGenre.preset.shortLabelVi}
+                      </option>
+                      {EXPLICIT_CONTENT_GENRE_IDS.map((gid) => (
+                        <option key={gid} value={gid}>
+                          Riêng bài: {CONTENT_GENRE_PRESETS[gid].shortLabelVi}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  {activeItemOriginMeta && (
                     <>
-                      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 min-w-0">
-                        <h3
-                          title={activeItem.topic}
-                          className="text-xs sm:text-sm font-semibold text-slate-900 leading-snug min-w-0 [overflow-wrap:anywhere] line-clamp-1 sm:line-clamp-none"
-                        >
-                          {activeItem.topic}
-                        </h3>
-                        <div className="flex items-center gap-x-1.5 gap-y-0.5 text-[10px] sm:text-[11px] text-slate-500 overflow-x-auto sm:flex-wrap w-full sm:w-auto whitespace-nowrap sm:whitespace-normal [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
-                          <span>
-                            Trụ cột: <strong className="text-slate-800">{activeItem.pillar}</strong>
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span>
-                            Mục tiêu: <strong className="text-slate-800">{activeItem.goal}</strong>
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span>
-                            Định dạng: <strong className="text-slate-800">{activeItem.formatId}</strong>
-                          </span>
-                          <span
-                            data-testid="item-format-media-badge"
-                            className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium border shrink-0 ${
-                              formatMediaReq.category === 'video'
-                                ? 'bg-blue-50 text-blue-800 border-blue-200'
-                                : 'bg-slate-100 text-slate-700 border-slate-200'
-                            }`}
-                          >
-                            {formatMediaReq.badgeTextVi}
-                          </span>
-                          {!formatMediaReq.needsVideoGen && (
-                            <span
-                              data-testid="drawer-no-video-badge"
-                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-300 shrink-0"
-                            >
-                              <AlertCircle className="w-3 h-3 text-amber-600 shrink-0" />
-                              <span>Không hỗ trợ video</span>
-                            </span>
-                          )}
-                        </div>
-                      </div>
-
-                      {/* Thanh chuyển Tab ngang cho các Agent sản xuất (cuộn ngang mượt trên điện thoại/tablet, tự động giãn đều trên màn hình rộng) */}
-                      <div
-                        data-testid="production-studio-step-tabs"
-                        className={drawerLayoutClasses.stepTabsClassName}
+                      <span aria-hidden="true" className="hidden sm:inline">·</span>
+                      <span
+                        title={activeItemOriginMeta.description}
+                        className="hidden sm:inline text-slate-500 dark:text-[#8B98AB]"
                       >
-                        {ITEM_PIPELINE_AGENTS.map((agId, idx) => {
-                          const stepOuts = itemOutputsForMedia.filter((o) => o.agentId === agId);
-                          const isApproved = Boolean(
-                            getLatestApprovedOutputForAgent(stepOuts, agId, activeItem.id)
-                          );
-                          const hasAny = stepOuts.length > 0;
-                          const isVideoStepDisabled = drawerStepAccess.isStepDisabled(agId);
-                          const isTabActive =
-                            !isVideoStepDisabled && drawerStepAccess.effectiveStep === agId;
-                          const shortNames: Record<string, string> = {
-                            script: '4. Script',
-                            packaging: '5. Packaging',
-                            production: '6. Production',
-                            image_gen: '6a. Ảnh & Canvas',
-                            video_gen: '6b. Video & Audio',
-                            video_edit: '6c. Edit Video',
-                            qa: '7. QA',
-                            post_publisher: '7b. Bài đăng'
-                          };
-                          return (
-                            <button
-                              key={agId}
-                              type="button"
-                              disabled={isVideoStepDisabled}
-                              aria-disabled={isVideoStepDisabled}
-                              data-testid={`production-step-tab-${agId}`}
-                              title={
-                                isVideoStepDisabled
-                                  ? `Không hỗ trợ video: ${formatMediaReq.skipReasonForVideoVi}`
-                                  : undefined
-                              }
-                              onClick={() => {
-                                if (isVideoStepDisabled) return;
-                                setActiveProductionStep(agId as typeof activeProductionStep);
-                              }}
-                              className={`xl:flex-1 shrink-0 inline-flex items-center justify-center gap-1 px-2.5 py-1 min-h-[36px] sm:min-h-[30px] text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap disabled:opacity-55 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
-                                isTabActive
-                                  ? 'bg-slate-900 text-white shadow-2xs'
-                                  : 'bg-white/70 text-slate-700 hover:bg-white'
-                              }`}
-                            >
-                              {isVideoStepDisabled && (
-                                <Lock className="w-3 h-3 text-amber-700 shrink-0" />
-                              )}
-                              <span>{shortNames[agId] || `${idx + 4}. ${agId}`}</span>
-                              {isVideoStepDisabled && (
-                                <span className="px-1 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800">
-                                  Không hỗ trợ video
-                                </span>
-                              )}
-                              {!isVideoStepDisabled && isApproved ? (
-                                <CheckCircle2
-                                  className={`w-3 h-3 shrink-0 ${
-                                    isTabActive ? 'text-emerald-300' : 'text-emerald-600'
-                                  }`}
-                                />
-                              ) : !isVideoStepDisabled && hasAny ? (
-                                <span
-                                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                                    isTabActive ? 'bg-amber-300' : 'bg-amber-500'
-                                  }`}
-                                />
-                              ) : null}
-                            </button>
-                          );
-                        })}
-                        <button
-                          type="button"
-                          data-testid="production-step-tab-all"
-                          onClick={() => setActiveProductionStep('all')}
-                          className={`shrink-0 px-2.5 py-1 min-h-[36px] sm:min-h-[30px] text-[11px] font-medium rounded-md transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
-                            drawerStepAccess.effectiveStep === 'all'
-                              ? 'bg-slate-900 text-white shadow-2xs'
-                              : 'bg-white/60 text-slate-600 hover:bg-white'
-                          }`}
-                        >
-                          Cả {drawerStepAccess.allowedSteps.length} bước
-                        </button>
-                      </div>
+                        {activeItemOriginMeta.label}
+                      </span>
                     </>
-                  );
-                })()}
+                  )}
+                  <span aria-hidden="true">·</span>
+                  <span
+                    data-testid="item-format-media-badge"
+                    className={
+                      activeItemFormatMediaReq.category === 'video'
+                        ? 'font-medium text-blue-700 dark:text-blue-300'
+                        : 'text-slate-600 dark:text-slate-400'
+                    }
+                  >
+                    {activeItemFormatMediaReq.category === 'video'
+                      ? activeItemFormatMediaReq.badgeTextVi
+                      : activeItemFormatMediaReq.category === 'image'
+                        ? 'Định dạng Ảnh / Bài viết'
+                        : 'Định dạng Văn bản / Thảo luận'}
+                  </span>
+                  {activeItemConflict && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span
+                        title={activeItemConflict.tooltipText}
+                        className="inline-flex items-center gap-1 font-medium text-amber-700 dark:text-amber-300"
+                      >
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                        <span>{activeItemConflict.summaryLabel}</span>
+                      </span>
+                    </>
+                  )}
+                </div>
               </div>
 
-              {/* THÂN GIỮA CUỘN MƯỢT ĐỘC LẬP CỦA DRAWER (Scrollable Body) */}
-              <div
-                data-testid="production-drawer-body"
-                className={drawerLayoutClasses.bodyClassName}
-              >
-                {!strategyApproved && (
-                  <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950">
-                    <span>
-                      <strong>Cần duyệt Strategy Agent trước:</strong> Chuỗi sản xuất mục lịch yêu cầu bản <strong>2. Strategy Agent</strong> đã duyệt.
-                    </span>
+              {/* THÂN STUDIO 2 CỘT: CỘT 8 BƯỚC TRÁI (THU GỌN ĐƯỢC TRÊN LAPTOP / THANH NGANG 44PX TRÊN MOBILE) + VÙNG LÀM VIỆC RỘNG PHẢI */}
+              <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden bg-white dark:bg-[#161B22]">
+                <nav
+                  ref={drawerStepNavRef}
+                  aria-label="Chuỗi bước sản xuất"
+                  data-testid="production-studio-step-tabs"
+                  className={`shrink-0 flex flex-row lg:flex-col items-center lg:items-stretch gap-1.5 lg:gap-1 px-2.5 py-2 lg:py-3 bg-slate-50/80 dark:bg-[#1C222D]/80 border-b lg:border-b-0 lg:border-r border-slate-200/80 dark:border-[#2A3240]/80 overflow-x-auto lg:overflow-y-auto transition-[width] duration-150 [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden ${
+                    isDrawerStepRailCollapsed
+                      ? 'lg:w-14 lg:px-1.5'
+                      : 'lg:w-48 xl:w-56 lg:px-2.5'
+                  }`}
+                >
+                  <div
+                    className={`hidden lg:flex items-center pb-1.5 text-[11px] font-medium text-slate-400 dark:text-slate-500 ${
+                      isDrawerStepRailCollapsed ? 'justify-center' : 'justify-between px-1.5'
+                    }`}
+                  >
+                    {!isDrawerStepRailCollapsed && (
+                      <span className="truncate">
+                        Quy trình (
+                        <span className="font-mono tabular-nums">
+                          {
+                            drawerStepAccess.allowedSteps.filter((agId) =>
+                              Boolean(
+                                getLatestApprovedOutputForAgent(
+                                  activeItemOutputsForMedia.filter((o) => o.agentId === agId),
+                                  agId,
+                                  activeItem.id
+                                )
+                              )
+                            ).length
+                          }
+                          /{drawerStepAccess.allowedSteps.length}
+                        </span>
+                        )
+                      </span>
+                    )}
                     <button
                       type="button"
+                      data-testid="toggle-drawer-step-rail-btn"
+                      title={
+                        isDrawerStepRailCollapsed
+                          ? 'Mở rộng cột 8 bước sản xuất'
+                          : 'Thu gọn cột 8 bước để mở rộng vùng làm việc'
+                      }
+                      aria-label={
+                        isDrawerStepRailCollapsed
+                          ? 'Mở rộng cột 8 bước sản xuất'
+                          : 'Thu gọn cột 8 bước sản xuất'
+                      }
                       onClick={() => {
-                        closeProductionDrawer();
-                        onNavigateTab('pipeline');
+                        setIsDrawerStepRailCollapsed((prev) => {
+                          const next = !prev;
+                          try {
+                            window.localStorage.setItem(
+                              'channel_studio_drawer_rail_collapsed',
+                              String(next)
+                            );
+                          } catch {
+                            // ignore
+                          }
+                          return next;
+                        });
                       }}
-                      className="px-2.5 py-1 font-semibold text-white bg-slate-900 rounded-md whitespace-nowrap shrink-0"
+                      className="p-1 text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-[#2E384A]/70 rounded-md transition-colors shrink-0"
                     >
-                      Mở Pipeline →
+                      {isDrawerStepRailCollapsed ? (
+                        <PanelLeftOpen className="w-3.5 h-3.5" />
+                      ) : (
+                        <PanelLeftClose className="w-3.5 h-3.5" />
+                      )}
                     </button>
                   </div>
-                )}
 
-                <div className="space-y-3">
-                  {drawerStepAccess.visibleSteps.map((agentId) => {
+                  {drawerStepAccess.allowedSteps.map((agId, idx) => {
+                    const stepOuts = activeItemOutputsForMedia.filter((o) => o.agentId === agId);
+                    const isApproved = Boolean(
+                      getLatestApprovedOutputForAgent(stepOuts, agId, activeItem.id)
+                    );
+                    const hasAny = stepOuts.length > 0;
+                    const isVideoStepDisabled = drawerStepAccess.isStepDisabled(agId);
+                    const isTabActive =
+                      !isVideoStepDisabled && drawerStepAccess.effectiveStep === agId;
+                    const stepMetaMap: Record<string, { code: string; label: string }> = {
+                      script: { code: '4', label: 'Script' },
+                      packaging: { code: '5', label: 'Packaging' },
+                      production: { code: '6', label: 'Production' },
+                      image_gen: { code: '6a', label: 'Ảnh & Canvas' },
+                      video_gen: { code: '6b', label: 'Video & Audio' },
+                      video_edit: { code: '6c', label: 'Edit Video' },
+                      qa: { code: '7', label: 'QA' },
+                      post_publisher: { code: '7b', label: 'Bài đăng' }
+                    };
+                    const meta = stepMetaMap[agId] || { code: String(idx + 4), label: agId };
+
+                    return (
+                      <button
+                        key={agId}
+                        type="button"
+                        disabled={isVideoStepDisabled}
+                        aria-disabled={isVideoStepDisabled}
+                        data-step-active={isTabActive ? 'true' : 'false'}
+                        data-testid={`production-step-tab-${agId}`}
+                        title={
+                          isVideoStepDisabled
+                            ? `Không hỗ trợ video: ${activeItemFormatMediaReq.skipReasonForVideoVi}`
+                            : `${meta.code}. ${meta.label}`
+                        }
+                        onClick={() => {
+                          if (isVideoStepDisabled) return;
+                          setActiveProductionStep(agId as typeof activeProductionStep);
+                        }}
+                        className={`relative shrink-0 lg:w-full flex items-center ${
+                          isDrawerStepRailCollapsed
+                            ? 'lg:flex-col lg:justify-center lg:gap-0.5 lg:px-1 lg:py-1.5'
+                            : 'justify-between gap-2 px-2.5 py-2'
+                        } min-h-[42px] lg:min-h-[38px] text-xs rounded-lg transition-colors whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/30 ${
+                          isTabActive
+                            ? 'bg-white dark:bg-[#262F3F] text-blue-700 dark:text-blue-300 font-semibold shadow-2xs ring-1 ring-slate-200/90 dark:ring-[#394457]'
+                            : isVideoStepDisabled
+                              ? 'text-slate-400 dark:text-slate-500 bg-transparent'
+                              : 'text-slate-600 dark:text-slate-400 font-medium hover:text-slate-900 dark:hover:text-slate-100 hover:bg-white/70 dark:hover:bg-[#1F2631]/70'
+                        }`}
+                      >
+                        <span className="flex items-center gap-1.5 lg:gap-2 min-w-0">
+                          <span
+                            className={`font-mono tabular-nums text-[11px] w-5 text-center shrink-0 leading-none ${
+                              isTabActive
+                                ? 'text-blue-600 dark:text-blue-400 font-semibold'
+                                : 'text-slate-400 dark:text-slate-500'
+                            }`}
+                          >
+                            {meta.code}
+                          </span>
+                          <span
+                            className={`flex flex-col items-start min-w-0 leading-tight ${
+                              isDrawerStepRailCollapsed ? 'lg:hidden' : ''
+                            }`}
+                          >
+                            <span className="truncate">{meta.label}</span>
+                            {isVideoStepDisabled && (
+                              <span className="hidden lg:inline text-[10px] font-normal text-amber-700 dark:text-amber-300">
+                                Không hỗ trợ video
+                              </span>
+                            )}
+                          </span>
+                        </span>
+
+                        {(isVideoStepDisabled || isApproved || hasAny) && (
+                          <span className="shrink-0 flex items-center justify-center">
+                            {isVideoStepDisabled ? (
+                              <Lock
+                                className={`${
+                                  isDrawerStepRailCollapsed
+                                    ? 'w-3 h-3 lg:w-2.5 lg:h-2.5'
+                                    : 'w-3 h-3 lg:w-3.5 lg:h-3.5'
+                                } text-amber-600 dark:text-amber-400 shrink-0`}
+                              />
+                            ) : isApproved ? (
+                              <CheckCircle2
+                                className={`${
+                                  isDrawerStepRailCollapsed
+                                    ? 'w-3 h-3 lg:w-2.5 lg:h-2.5'
+                                    : 'w-3.5 h-3.5'
+                                } shrink-0 ${
+                                  isTabActive ? 'text-emerald-600 dark:text-emerald-400' : 'text-emerald-600/80 dark:text-emerald-400'
+                                }`}
+                              />
+                            ) : hasAny ? (
+                              <span
+                                title="Đã có bản nháp / chờ duyệt"
+                                className="w-1.5 h-1.5 lg:w-2 lg:h-2 rounded-full bg-amber-500 shrink-0"
+                              />
+                            ) : null}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+
+                  <div className="lg:mt-auto lg:pt-3 lg:border-t lg:border-slate-200/80 shrink-0">
+                    <button
+                      type="button"
+                      data-step-active={drawerStepAccess.effectiveStep === 'all' ? 'true' : 'false'}
+                      data-testid="production-step-tab-all"
+                      title={`Xem cả ${drawerStepAccess.allowedSteps.length} bước`}
+                      onClick={() => setActiveProductionStep('all')}
+                      className={`shrink-0 lg:w-full px-2.5 py-2 min-h-[42px] lg:min-h-[36px] text-xs font-medium rounded-lg transition-colors whitespace-nowrap text-center ${
+                        isDrawerStepRailCollapsed ? 'lg:px-1.5' : 'lg:text-left'
+                      } focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/30 ${
+                        drawerStepAccess.effectiveStep === 'all'
+                          ? 'bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300 font-semibold'
+                          : 'text-slate-500 dark:text-[#8B98AB] hover:text-slate-900 dark:hover:text-slate-100 hover:bg-white/70 dark:hover:bg-[#1F2631]/70'
+                      }`}
+                    >
+                      {isDrawerStepRailCollapsed ? (
+                        <>
+                          <span className="lg:hidden">Cả {drawerStepAccess.allowedSteps.length} bước</span>
+                          <span className="hidden lg:inline font-mono text-[11px]">All</span>
+                        </>
+                      ) : (
+                        <span>Cả {drawerStepAccess.allowedSteps.length} bước</span>
+                      )}
+                    </button>
+                  </div>
+                </nav>
+
+                {/* VÙNG LÀM VIỆC RỘNG CUỘN ĐỘC LẬP */}
+                <div
+                  data-testid="production-drawer-body"
+                  className="flex-1 min-w-0 min-h-0 overflow-y-auto overflow-x-hidden p-3 sm:p-5 xl:p-6 space-y-3.5 sm:space-y-4 bg-white dark:bg-[#161B22]"
+                >
+                  {!strategyApproved && (
+                    <div className="px-3.5 py-2.5 bg-amber-50/80 dark:bg-amber-500/15 border border-amber-200 dark:border-amber-500/35 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900 dark:text-amber-200">
+                      <span>
+                        <strong>Cần duyệt Strategy Agent trước:</strong> Chuỗi sản xuất bài yêu cầu bản <strong>2. Strategy Agent</strong> đã duyệt.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          closeProductionDrawer();
+                          onNavigateTab('pipeline');
+                        }}
+                        className="px-3 py-1 font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md whitespace-nowrap shrink-0"
+                      >
+                        Mở Pipeline →
+                      </button>
+                    </div>
+                  )}
+
+                  <div
+                    className={
+                      drawerStepAccess.effectiveStep === 'all'
+                        ? 'space-y-6 divide-y divide-slate-200/80 dark:divide-[#2A3240]'
+                        : 'space-y-4'
+                    }
+                  >
+                    {drawerStepAccess.visibleSteps.map((agentId) => {
                     const cfg = DEFAULT_AGENTS_CONFIG[agentId];
                     const stepKey = `${activeItem.id}:${agentId}`;
                     const versions = channelOutputs
@@ -2907,18 +3287,23 @@ export function CalendarAndProductionView({
                       agentId === 'video_edit' ||
                       agentId === 'post_publisher';
                     const stepViewMode: DrawerStepSubViewMode =
-                      stepViewModeMap[stepKey] || 'compact_both';
+                      stepViewModeMap[stepKey] ||
+                      resolveDefaultDrawerStepSubViewMode(hasMediaStudio);
 
                     return (
                       <article
                         key={stepKey}
                         data-testid={`item-step-card-${agentId}`}
-                        className={drawerLayoutClasses.stepCardClassName}
+                        className={
+                          drawerStepAccess.effectiveStep === 'all'
+                            ? 'pt-5 first:pt-0 space-y-3 min-w-0'
+                            : 'space-y-3 min-w-0'
+                        }
                       >
-                        <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-200/80 pb-2">
+                        <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-200/80 dark:border-[#2A3240]/80 pb-2">
                           <div className="space-y-0.5 min-w-0">
                             <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-                              <h4 className="text-xs sm:text-sm font-semibold text-slate-900">{cfg.name}</h4>
+                              <h4 className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-slate-100">{cfg.name}</h4>
                               <span aria-hidden="true" className="text-slate-300">·</span>
                               <span className={`text-xs ${statusMeta.colorClass}`}>
                                 {statusMeta.label}
@@ -2926,13 +3311,13 @@ export function CalendarAndProductionView({
                               {displayedOutput && (
                                 <>
                                   <span aria-hidden="true" className="text-slate-300">·</span>
-                                  <span className="text-[11px] sm:text-xs text-slate-500 tabular-nums">
+                                  <span className="text-[11px] sm:text-xs text-slate-500 dark:text-[#8B98AB] tabular-nums">
                                     v{displayedOutput.version} ({formatDateTimeVN(displayedOutput.createdAt)})
                                   </span>
                                 </>
                               )}
                             </div>
-                            <p className="text-[11px] sm:text-xs text-slate-500">{cfg.shortDescription}</p>
+                            <p className="text-[11px] sm:text-xs text-slate-500 dark:text-[#8B98AB]">{cfg.shortDescription}</p>
                           </div>
 
                           <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-1.5 sm:gap-2 w-full sm:w-auto">
@@ -2941,7 +3326,7 @@ export function CalendarAndProductionView({
                               onClick={() =>
                                 openItemContextPreview(activeItem, agentId, displayedOutput)
                               }
-                              className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[32px] text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg whitespace-normal sm:whitespace-nowrap shrink-0"
+                              className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[32px] text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] hover:bg-slate-100 dark:hover:bg-[#252E3D] rounded-lg whitespace-normal sm:whitespace-nowrap shrink-0"
                             >
                               <Eye className="w-3.5 h-3.5 shrink-0" />
                               <span>Xem ngữ cảnh</span>
@@ -2956,7 +3341,7 @@ export function CalendarAndProductionView({
                                     [stepKey]: !prev[stepKey]
                                   }))
                                 }
-                                className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[32px] text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg whitespace-normal sm:whitespace-nowrap shrink-0"
+                                className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[32px] text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] hover:bg-slate-100 dark:hover:bg-[#252E3D] rounded-lg whitespace-normal sm:whitespace-nowrap shrink-0"
                               >
                                 <RefreshCw className="w-3.5 h-3.5 shrink-0" />
                                 <span>Làm lại kèm ghi chú</span>
@@ -2973,7 +3358,7 @@ export function CalendarAndProductionView({
                                     forceSearch: true
                                   })
                                 }
-                                className="col-span-2 sm:col-span-1 w-full sm:w-auto justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[32px] text-xs font-semibold text-blue-800 bg-blue-50 hover:bg-blue-100 disabled:opacity-50 border border-blue-200 rounded-lg whitespace-normal sm:whitespace-nowrap shrink-0"
+                                className="col-span-2 sm:col-span-1 w-full sm:w-auto justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[32px] text-xs font-semibold text-blue-800 dark:text-blue-300 bg-blue-50 dark:bg-blue-500/15 hover:bg-blue-100 dark:hover:bg-blue-500/25 disabled:opacity-50 border border-blue-200 dark:border-blue-500/35 rounded-lg whitespace-normal sm:whitespace-nowrap shrink-0"
                               >
                                 <Sparkles className="w-3.5 h-3.5 shrink-0" />
                                 <span>Kiểm tra sâu (Search)</span>
@@ -2985,7 +3370,7 @@ export function CalendarAndProductionView({
                                 type="button"
                                 data-testid={`cancel-item-agent-${agentId}`}
                                 onClick={() => onCancelAgent(agentId, activeItem.id)}
-                                className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[32px] text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg whitespace-nowrap shrink-0"
+                                className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[32px] text-xs font-semibold text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-500/15 hover:bg-red-100 dark:hover:bg-red-500/25 border border-red-200 dark:border-red-500/35 rounded-lg whitespace-nowrap shrink-0"
                               >
                                 <X className="w-3.5 h-3.5 shrink-0" />
                                 <span>Hủy</span>
@@ -3009,9 +3394,9 @@ export function CalendarAndProductionView({
                                   {isVideoBlocked && (
                                     <span
                                       data-testid={`step-no-video-badge-${agentId}`}
-                                      className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-300 rounded-lg"
+                                      className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold bg-amber-50 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-500/45 rounded-lg"
                                     >
-                                      <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                                      <AlertCircle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
                                       <span>Không hỗ trợ video</span>
                                     </span>
                                   )}
@@ -3025,7 +3410,7 @@ export function CalendarAndProductionView({
                                         : undefined
                                     }
                                     onClick={() => void onRunItemAgent(activeItem, agentId, redoNotes)}
-                                    className="col-span-2 sm:col-span-1 w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[38px] sm:min-h-[34px] text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed rounded-lg whitespace-normal sm:whitespace-nowrap shrink-0"
+                                    className="col-span-2 sm:col-span-1 w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3.5 py-1.5 min-h-[38px] sm:min-h-[34px] text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:bg-slate-200 dark:disabled:bg-[#232B39] disabled:text-slate-500 dark:disabled:text-slate-500 disabled:cursor-not-allowed rounded-lg whitespace-nowrap shrink-0 transition-colors"
                                   >
                                     {!lockCheck.allowed || isVideoBlocked ? (
                                       <Lock className="w-3.5 h-3.5 shrink-0" />
@@ -3055,6 +3440,7 @@ export function CalendarAndProductionView({
                           hasOutput={Boolean(displayedOutput)}
                           isApproved={displayedOutput?.status === 'approved'}
                           compact
+                          allowVideoRender={activeItemFormatMediaReq.needsVideoGen}
                           onEnsureVisualView={() =>
                             setShowJsonMap((prev) =>
                               prev[stepKey] ? { ...prev, [stepKey]: false } : prev
@@ -3078,7 +3464,7 @@ export function CalendarAndProductionView({
                           return (
                             <div
                               data-testid={`optional-format-notice-${agentId}`}
-                              className="p-2.5 bg-amber-50/70 border border-amber-200/90 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950"
+                              className="p-2.5 bg-amber-50/70 dark:bg-amber-500/15 border border-amber-200/90 dark:border-amber-500/35 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950 dark:text-amber-200"
                             >
                               <span className="leading-relaxed">
                                 <strong>Không bắt buộc với định dạng này:</strong> {skipReason}
@@ -3087,7 +3473,7 @@ export function CalendarAndProductionView({
                                 type="button"
                                 data-testid={`skip-to-qa-from-${agentId}`}
                                 onClick={() => setActiveProductionStep('qa')}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-slate-900 bg-white hover:bg-slate-100 border border-amber-300 rounded-md whitespace-nowrap shrink-0"
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-slate-900 dark:text-slate-100 bg-white dark:bg-[#161B22] hover:bg-slate-100 dark:hover:bg-[#252E3D] border border-amber-300 dark:border-amber-500/45 rounded-md whitespace-nowrap shrink-0"
                               >
                                 <span>Bỏ qua → Sang 7. QA</span>
                                 <ArrowRight className="w-3.5 h-3.5" />
@@ -3099,7 +3485,7 @@ export function CalendarAndProductionView({
                         {agentId === 'qa' && lockCheck.allowed && qaDeepSearchHint.suggest && (
                           <div
                             data-testid="qa-deep-search-suggestion"
-                            className="p-2.5 bg-blue-50/80 border border-blue-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs text-blue-950"
+                            className="p-2.5 bg-blue-50/80 dark:bg-blue-500/15 border border-blue-200 dark:border-blue-500/35 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs text-blue-950 dark:text-blue-200"
                           >
                             <span>
                               <strong>Gợi ý Kiểm tra sâu (Search):</strong> {qaDeepSearchHint.reason}
@@ -3120,17 +3506,17 @@ export function CalendarAndProductionView({
                         )}
 
                         {!lockCheck.allowed && (
-                          <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg flex items-center gap-2 text-xs text-slate-600">
-                            <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          <div className="p-2.5 bg-slate-50 dark:bg-[#1C222D] border border-slate-200 dark:border-[#2A3240] rounded-lg flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
+                            <Lock className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 shrink-0" />
                             <span>{lockCheck.reason}</span>
                           </div>
                         )}
 
                         {(showRedo || versions.length === 0) && lockCheck.allowed && (
-                          <div className="p-2 bg-slate-50 border border-slate-200 rounded-lg space-y-1.5">
+                          <div className="p-2 bg-slate-50 dark:bg-[#1C222D] border border-slate-200 dark:border-[#2A3240] rounded-lg space-y-1.5">
                             <label
                               htmlFor={`item-notes-${stepKey}`}
-                              className="block text-[11px] font-medium text-slate-700"
+                              className="block text-[11px] font-medium text-slate-700 dark:text-slate-300"
                             >
                               Ghi chú hướng dẫn cho {cfg.name} (Mục Ngày {activeItem.day}):
                             </label>
@@ -3146,7 +3532,7 @@ export function CalendarAndProductionView({
                                     [stepKey]: e.target.value
                                   }))
                                 }
-                                className="flex-1 px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                                className="flex-1 px-3 py-1.5 text-xs bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg"
                               />
                               {versions.length > 0 && (
                                 <button
@@ -3163,10 +3549,10 @@ export function CalendarAndProductionView({
                         )}
 
                         {errObj && (
-                          <div className="p-3 bg-red-50 border border-red-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs text-red-900">
-                            <div className="flex items-center gap-2">
-                              <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
-                              <span>{errObj.message}</span>
+                          <div className="p-3 bg-red-50 dark:bg-red-500/15 border border-red-200 dark:border-red-500/35 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs text-red-900 dark:text-red-200">
+                            <div className="flex items-start gap-2 min-w-0 flex-1">
+                              <AlertCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+                              <span className="whitespace-pre-line break-words leading-relaxed">{errObj.message}</span>
                             </div>
                             <button
                               type="button"
@@ -3182,48 +3568,75 @@ export function CalendarAndProductionView({
                         {hasMediaStudio && displayedOutput && (
                           <div
                             data-testid={`drawer-step-view-tabs-${agentId}`}
-                            className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1.5 bg-slate-100/90 border border-slate-200 rounded-lg min-w-0"
+                            className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1.5 bg-slate-100/90 dark:bg-[#1F2631]/90 border border-slate-200 dark:border-[#2A3240] rounded-lg min-w-0"
                           >
-                            <span className="text-[11px] font-semibold text-slate-700">
-                              Chế độ hiển thị bước này:
-                            </span>
-                            <div className="flex items-center gap-1 overflow-x-auto sm:flex-wrap w-full sm:w-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
-                              {(
-                                [
-                                  { id: 'compact_both', label: '⚡ Gọn cả 2 (Mặc định)' },
-                                  { id: 'studio_only', label: '🎬 Chỉ Xưởng Media & Drive' },
-                                  { id: 'output_only', label: '📄 Chỉ Kết quả & Prompt' }
-                                ] as Array<{ id: DrawerStepSubViewMode; label: string }>
-                              ).map((tab) => (
-                                <button
-                                  key={tab.id}
-                                  type="button"
-                                  data-testid={`drawer-step-view-btn-${agentId}-${tab.id}`}
-                                  onClick={() =>
-                                    setStepViewModeMap((prev) => ({
-                                      ...prev,
-                                      [stepKey]: tab.id
-                                    }))
-                                  }
-                                  className={`px-2 py-0.5 min-h-[34px] sm:min-h-[26px] rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors ${
-                                    stepViewMode === tab.id
-                                      ? 'bg-slate-900 text-white shadow-2xs'
-                                      : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
-                                  }`}
-                                >
-                                  {tab.label}
-                                </button>
-                              ))}
+                            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                              <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                                Chế độ hiển thị bước này:
+                              </span>
+                              <div className="flex items-center gap-1 overflow-x-auto sm:flex-wrap w-full sm:w-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
+                                {(
+                                  [
+                                    { id: 'studio_only', label: '🎬 Chỉ Xưởng Media & Drive (Mặc định)' },
+                                    { id: 'compact_both', label: '⚡ Gọn cả 2' },
+                                    { id: 'output_only', label: '📄 Chỉ Kết quả & Prompt' }
+                                  ] as Array<{ id: DrawerStepSubViewMode; label: string }>
+                                ).map((tab) => (
+                                  <button
+                                    key={tab.id}
+                                    type="button"
+                                    data-testid={`drawer-step-view-btn-${agentId}-${tab.id}`}
+                                    onClick={() =>
+                                      setStepViewModeMap((prev) => ({
+                                        ...prev,
+                                        [stepKey]: tab.id
+                                      }))
+                                    }
+                                    className={`px-2 py-0.5 min-h-[34px] sm:min-h-[26px] rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors ${
+                                      stepViewMode === tab.id
+                                        ? 'bg-blue-600 text-white shadow-2xs'
+                                        : 'bg-white dark:bg-[#161B22] text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-[#2A3240] hover:bg-slate-50 dark:hover:bg-[#1F2631]'
+                                    }`}
+                                  >
+                                    {tab.label}
+                                  </button>
+                                ))}
+                              </div>
                             </div>
+                            {stepViewMode === 'studio_only' && (
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                {displayedOutput.status !== 'approved' ? (
+                                  <button
+                                    type="button"
+                                    data-testid={`studio-only-approve-btn-${agentId}`}
+                                    onClick={async () => {
+                                      await onApproveOutput(displayedOutput);
+                                      if (activeItem.status === 'idea') {
+                                        await handleStatusChange(activeItem, 'in_progress');
+                                      }
+                                    }}
+                                    className="inline-flex items-center gap-1 px-2.5 py-0.5 min-h-[30px] sm:min-h-[26px] text-[11px] font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-md whitespace-nowrap"
+                                  >
+                                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                                    <span>Duyệt bước này</span>
+                                  </button>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 min-h-[26px] text-[11px] font-semibold text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-500/15 border border-emerald-200 dark:border-emerald-500/35 rounded-md whitespace-nowrap">
+                                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                                    <span>Đã duyệt</span>
+                                  </span>
+                                )}
+                              </div>
+                            )}
                           </div>
                         )}
 
                         {displayedOutput && (!hasMediaStudio || stepViewMode !== 'studio_only') && (
                           <div className="space-y-2 min-w-0">
-                            <div className="flex flex-wrap items-center justify-between gap-2 p-2 bg-slate-50 border border-slate-200 rounded-lg min-w-0">
+                            <div className="flex flex-wrap items-center justify-between gap-2 p-2 bg-slate-50 dark:bg-[#1C222D] border border-slate-200 dark:border-[#2A3240] rounded-lg min-w-0">
                               <div className="flex flex-wrap items-center gap-1.5 text-xs min-w-0">
-                                <History className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                                <span className="font-medium text-slate-700">Phiên bản:</span>
+                                <History className="w-3.5 h-3.5 text-slate-500 dark:text-[#8B98AB] shrink-0" />
+                                <span className="font-medium text-slate-700 dark:text-slate-300">Phiên bản:</span>
                                 {versions.map((ver) => (
                                   <button
                                     key={ver.id}
@@ -3234,10 +3647,10 @@ export function CalendarAndProductionView({
                                         [stepKey]: ver.version
                                       }))
                                     }
-                                    className={`px-2 py-0.5 rounded text-xs font-medium tabular-nums ${
+                                    className={`px-2 py-0.5 rounded text-xs font-medium tabular-nums transition-colors ${
                                       displayedOutput.version === ver.version
-                                        ? 'bg-slate-900 text-white'
-                                        : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
+                                        ? 'bg-blue-600 text-white shadow-2xs'
+                                        : 'bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#252E3D]'
                                     }`}
                                   >
                                     v{ver.version}
@@ -3251,87 +3664,22 @@ export function CalendarAndProductionView({
                                     itemOutputs: activeItemOutputsForMedia,
                                     platformProfile
                                   });
-                                  if (outSupport.supportsVideo) return null;
-                                  // Nếu bản thân mục lịch VẪN là định dạng Video (tab 6b đang mở), chỉ ghi rõ loại đầu ra của bước hiện tại (Ảnh/Văn bản)
-                                  // thay vì hiện nhãn cảnh báo "Không hỗ trợ video" gây mâu thuẫn với tab 6b đang khả dụng.
-                                  if (activeItemFormatMediaReq.needsVideoGen) {
-                                    return (
-                                      <span
-                                        data-testid={`item-output-step-type-badge-${agentId}`}
-                                        title={`Đầu ra bước này là dạng ${outSupport.contentTypeLabelVi}. Mục lịch vẫn hỗ trợ Video tại bước 6b & 6c.`}
-                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium bg-slate-100 text-slate-700 border border-slate-200"
-                                      >
-                                        <span>Đầu ra bước này: {outSupport.contentTypeLabelVi}</span>
-                                      </span>
-                                    );
+                                  if (outSupport.supportsVideo || !activeItemFormatMediaReq.needsVideoGen) {
+                                    return null;
                                   }
                                   return (
                                     <span
-                                      data-testid={`item-output-no-video-badge-${agentId}`}
-                                      title={outSupport.disabledReasonVi}
-                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-300"
+                                      data-testid={`item-output-step-type-badge-${agentId}`}
+                                      title={`Đầu ra bước này là dạng ${outSupport.contentTypeLabelVi}. Mục lịch vẫn hỗ trợ Video tại bước 6b & 6c.`}
+                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium bg-slate-100 dark:bg-[#1F2631] text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-[#2A3240]"
                                     >
-                                      <AlertCircle className="w-3 h-3 text-amber-600 shrink-0" />
-                                      <span>{outSupport.warningBadgeVi}</span>
+                                      <span>Đầu ra bước này: {outSupport.contentTypeLabelVi}</span>
                                     </span>
                                   );
                                 })()}
                               </div>
 
                               <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-1.5 w-full sm:w-auto">
-                                {(() => {
-                                  const outSupport = inspectAgentOutputVideoSupport({
-                                    output: displayedOutput,
-                                    item: activeItem,
-                                    itemOutputs: activeItemOutputsForMedia,
-                                    platformProfile
-                                  });
-                                  const result = {
-                                    ...displayedOutput.result,
-                                    type: displayedOutput.result.type ?? outSupport.outputCategory
-                                  };
-                                  const isVideoDisabled =
-                                    !activeItemFormatMediaReq.needsVideoGen || result.type !== 'video';
-                                  const tooltipText = isVideoDisabled
-                                    ? 'Tính năng này chỉ khả dụng cho các nội dung định dạng video'
-                                    : 'Mở bước 6b. Render Video / Xuất Audio/Video';
-                                  return (
-                                    <>
-                                      <span className={isVideoDisabled ? 'hidden xl:inline-flex' : 'inline-flex'} title={tooltipText}>
-                                        <button
-                                          type="button"
-                                          disabled={isVideoDisabled}
-                                          data-testid={`item-output-render-video-btn-${agentId}`}
-                                          title={tooltipText}
-                                          onClick={() => {
-                                            if (isVideoDisabled) return;
-                                            setActiveProductionStep('video_gen');
-                                          }}
-                                          className="w-full justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[30px] text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed rounded"
-                                        >
-                                          <Film className="w-3.5 h-3.5 shrink-0" />
-                                          <span>Render Video</span>
-                                        </button>
-                                      </span>
-                                      <span className={isVideoDisabled ? 'hidden xl:inline-flex' : 'inline-flex'} title={tooltipText}>
-                                        <button
-                                          type="button"
-                                          disabled={isVideoDisabled}
-                                          data-testid={`item-output-export-audio-video-btn-${agentId}`}
-                                          title={tooltipText}
-                                          onClick={() => {
-                                            if (isVideoDisabled) return;
-                                            setActiveProductionStep('video_gen');
-                                          }}
-                                          className="w-full justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[30px] text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed rounded"
-                                        >
-                                          <Play className="w-3.5 h-3.5 shrink-0" />
-                                          <span>Xuất Audio/Video</span>
-                                        </button>
-                                      </span>
-                                    </>
-                                  );
-                                })()}
                                 <button
                                   type="button"
                                   onClick={() =>
@@ -3340,7 +3688,7 @@ export function CalendarAndProductionView({
                                       [stepKey]: !prev[stepKey]
                                     }))
                                   }
-                                  className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[30px] text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded"
+                                  className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[30px] text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] hover:bg-slate-100 dark:hover:bg-[#252E3D] rounded"
                                 >
                                   <Code className="w-3.5 h-3.5 shrink-0" />
                                   <span>{showRawJson ? 'Ẩn JSON' : 'Xem JSON'}</span>
@@ -3355,10 +3703,10 @@ export function CalendarAndProductionView({
                                     setCopiedId(displayedOutput.id);
                                     setTimeout(() => setCopiedId(null), 1500);
                                   }}
-                                  className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[30px] text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded"
+                                  className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[30px] text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] hover:bg-slate-100 dark:hover:bg-[#252E3D] rounded"
                                 >
                                   {copiedId === displayedOutput.id ? (
-                                    <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                    <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                                   ) : (
                                     <Copy className="w-3.5 h-3.5 shrink-0" />
                                   )}
@@ -3382,7 +3730,7 @@ export function CalendarAndProductionView({
                                     <span>Duyệt bước này</span>
                                   </button>
                                 ) : (
-                                  <span className="col-span-2 sm:col-span-1 justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[36px] sm:min-h-[30px] text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded">
+                                  <span className="col-span-2 sm:col-span-1 justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[36px] sm:min-h-[30px] text-xs font-semibold text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-500/15 border border-emerald-200 dark:border-emerald-500/35 rounded">
                                     <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                                     <span>Đã duyệt</span>
                                   </span>
@@ -3395,8 +3743,8 @@ export function CalendarAndProductionView({
                               <div
                                 className={`p-3 rounded-lg border flex flex-wrap items-center justify-between gap-3 text-xs ${
                                   qaPass
-                                    ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
-                                    : 'bg-amber-50 border-amber-200 text-amber-950'
+                                    ? 'bg-emerald-50 dark:bg-emerald-500/15 border-emerald-200 dark:border-emerald-500/35 text-emerald-950 dark:text-emerald-200'
+                                    : 'bg-amber-50 dark:bg-amber-500/15 border-amber-200 dark:border-amber-500/35 text-amber-950 dark:text-amber-200'
                                 }`}
                               >
                                 <div>
@@ -3450,13 +3798,14 @@ export function CalendarAndProductionView({
                             )}
 
                             {showRawJson ? (
-                              <pre className="p-3 bg-slate-900 text-slate-100 text-xs rounded-lg overflow-x-auto font-mono">
+                              <pre className="p-3 bg-slate-900 dark:bg-[#090C11] border border-slate-800 dark:border-[#2A3240] text-slate-100 text-xs rounded-lg overflow-x-auto font-mono">
                                 {JSON.stringify(displayedOutput.result, null, 2)}
                               </pre>
                             ) : (
                               <UniversalOutputViewer
                                 result={displayedOutput.result}
                                 platformName={platformProfile.name}
+                                effectiveGenreId={activeItemEffectiveGenre.genreId}
                               />
                             )}
                           </div>
@@ -3464,30 +3813,34 @@ export function CalendarAndProductionView({
 
                         {hasMediaStudio && stepViewMode !== 'output_only' && (
                           <MediaStudioWorkspace
-                            uid={channel.ownerId}
+                            uid={ownerId || channel.ownerId}
                             channel={channel}
                             item={activeItem}
                             activeAgentId={agentId}
                             activeOutput={displayedOutput || null}
                             allItemOutputs={activeItemOutputsForMedia}
                             platformProfile={platformProfile}
+                            channelCharacters={channelCharacters}
+                            onSaveCharacter={onSaveCharacter}
+                            onDeleteCharacter={onDeleteCharacter}
                           />
                         )}
                       </article>
                     );
                   })}
+                  </div>
                 </div>
               </div>
 
-              {/* FOOTER CỐ ĐỊNH CỦA DRAWER (Pinned Footer) — Chỉ giữ tác vụ Trạng thái & Lưu Thư viện thắng, lược bỏ các nút điều hướng/đóng bị trùng với Header */}
+              {/* FOOTER CỐ ĐỊNH CỦA STUDIO (Pinned Footer + Safe Area Mobile) */}
               <div
                 data-testid="production-drawer-footer"
-                className={drawerLayoutClasses.footerClassName}
+                className={`${drawerLayoutClasses.footerClassName} pb-[max(0.625rem,env(safe-area-inset-bottom))]`}
               >
                 <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1 sm:flex-initial">
                   <label
                     htmlFor="drawer-item-status-select"
-                    className="sr-only sm:not-sr-only text-[11px] sm:text-xs font-medium text-slate-600 shrink-0"
+                    className="sr-only sm:not-sr-only text-[11px] sm:text-xs font-medium text-slate-600 dark:text-slate-400 shrink-0"
                   >
                     Trạng thái Ngày {activeItem.day}:
                   </label>
@@ -3498,7 +3851,7 @@ export function CalendarAndProductionView({
                     onChange={(e) =>
                       void handleStatusChange(activeItem, e.target.value as CalendarItemStatus)
                     }
-                    className="px-2 sm:px-2.5 py-1 min-h-[34px] sm:min-h-[32px] text-xs font-semibold bg-slate-50 border border-slate-300 rounded-lg text-slate-900 min-w-0 max-w-full"
+                    className="px-2 sm:px-2.5 py-1 min-h-[34px] sm:min-h-[32px] text-xs font-semibold bg-slate-50 dark:bg-[#1C222D] border border-slate-300 dark:border-[#394457] rounded-lg text-slate-900 dark:text-slate-100 min-w-0 max-w-full"
                   >
                     <option value="idea">{CALENDAR_STATUS_LABELS.idea}</option>
                     <option value="in_progress">{CALENDAR_STATUS_LABELS.in_progress}</option>
@@ -3513,7 +3866,7 @@ export function CalendarAndProductionView({
                       placeholder="Dán URL bài đã đăng (https://...)"
                       value={activeItem.publishedUrl || ''}
                       onChange={(e) => void handlePublishedUrlChange(activeItem, e.target.value)}
-                      className="px-2.5 py-1 min-h-[34px] sm:min-h-[32px] text-xs bg-white border border-slate-300 rounded-lg w-full sm:w-52 min-w-0"
+                      className="px-2.5 py-1 min-h-[34px] sm:min-h-[32px] text-xs bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg w-full sm:w-52 min-w-0"
                     />
                   )}
                 </div>
@@ -3522,7 +3875,7 @@ export function CalendarAndProductionView({
                   type="button"
                   data-testid="drawer-save-winning-btn"
                   onClick={() => void handleQuickSaveToWinning(activeItem)}
-                  className="inline-flex items-center justify-center gap-1 px-2.5 py-1 min-h-[34px] sm:min-h-[32px] text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg whitespace-nowrap shrink-0"
+                  className="inline-flex items-center justify-center gap-1 px-2.5 py-1 min-h-[34px] sm:min-h-[32px] text-xs font-semibold text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-500/15 hover:bg-emerald-100 dark:hover:bg-emerald-500/25 border border-emerald-200 dark:border-emerald-500/35 rounded-lg whitespace-nowrap shrink-0"
                 >
                   <BookMarked className="w-3.5 h-3.5 shrink-0" />
                   <span>+ Thư viện thắng</span>
@@ -3540,19 +3893,19 @@ export function CalendarAndProductionView({
           aria-label={contextModalData.title}
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
         >
-          <div className="bg-white border border-slate-200 rounded-xl max-w-4xl w-full max-h-[85vh] flex flex-col shadow-xl">
-            <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-200">
-              <h3 className="text-sm font-semibold text-slate-900">{contextModalData.title}</h3>
+          <div className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl max-w-4xl w-full max-h-[85vh] flex flex-col shadow-xl">
+            <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-200 dark:border-[#2A3240]">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{contextModalData.title}</h3>
               <button
                 type="button"
                 onClick={() => setContextModalData(null)}
-                className="p-1.5 text-slate-500 hover:text-slate-900 rounded-lg"
+                className="p-1.5 text-slate-500 dark:text-[#8B98AB] hover:text-slate-900 dark:hover:text-slate-100 rounded-lg"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
             <div className="p-5 overflow-y-auto flex-1">
-              <pre className="p-4 bg-slate-900 text-slate-100 text-xs rounded-lg overflow-x-auto whitespace-pre-wrap font-mono">
+              <pre className="p-4 bg-slate-900 dark:bg-[#090C11] border border-slate-800 dark:border-[#2A3240] text-slate-100 text-xs rounded-lg overflow-x-auto whitespace-pre-wrap font-mono">
                 {contextModalData.contextXml}
               </pre>
             </div>
@@ -3601,8 +3954,8 @@ export function WinningLibraryView({
 
   if (!channel) {
     return (
-      <div className="bg-white border border-slate-200 rounded-xl p-8 text-center">
-        <p className="text-sm text-slate-600">Vui lòng chọn một kênh trước khi mở Thư viện thắng.</p>
+      <div className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl p-8 text-center">
+        <p className="text-sm text-slate-600 dark:text-slate-400">Vui lòng chọn một kênh trước khi mở Thư viện thắng.</p>
       </div>
     );
   }
@@ -3645,16 +3998,16 @@ export function WinningLibraryView({
 
   return (
     <div className="space-y-6" data-testid="winning-library-view">
-      <section className="bg-white border border-slate-200 rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
+      <section className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h2 className="text-lg font-semibold text-slate-900">
+          <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
             Thư viện Nội dung Thắng (Winning Library): {channel.name}
           </h2>
-          <p className="text-xs text-slate-500 mt-0.5">
+          <p className="text-xs text-slate-500 dark:text-[#8B98AB] mt-0.5">
             Lưu trữ các câu mở đầu (Hook), cấu trúc kịch bản và lý do thành công thực tế. Dữ liệu này được tự động đưa vào ngữ cảnh của Script Agent và Adapter Agent.
           </p>
         </div>
-        <span className="text-xs font-semibold text-slate-700 tabular-nums">
+        <span className="text-xs font-semibold text-slate-700 dark:text-slate-300 tabular-nums">
           Tổng số mẫu thắng: {channelWins.length}
         </span>
       </section>
@@ -3662,12 +4015,12 @@ export function WinningLibraryView({
       {/* Biểu mẫu lưu bài thắng mới */}
       <form
         onSubmit={handleCreateWin}
-        className="bg-white border border-slate-200 rounded-xl p-5 space-y-4"
+        className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl p-5 space-y-4"
       >
-        <h3 className="text-sm font-semibold text-slate-900">Thêm Nội dung Thắng Mới vào Thư viện</h3>
+        <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Thêm Nội dung Thắng Mới vào Thư viện</h3>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div>
-            <label htmlFor="win-hook-input" className="block text-xs font-medium text-slate-700 mb-1">
+            <label htmlFor="win-hook-input" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
               Câu mở đầu (Hook) đã chứng minh hiệu quả *
             </label>
             <input
@@ -3677,11 +4030,11 @@ export function WinningLibraryView({
               placeholder="Ví dụ: 3 sai lầm khiến 90% người mới mất 2 giờ mỗi ngày..."
               value={hook}
               onChange={(e) => setHook(e.target.value)}
-              className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+              className="w-full px-3 py-2 text-xs bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg"
             />
           </div>
           <div>
-            <label htmlFor="win-source-select" className="block text-xs font-medium text-slate-700 mb-1">
+            <label htmlFor="win-source-select" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
               Liên kết với Mục lịch gốc (Tùy chọn)
             </label>
             <AsyncAutocomplete
@@ -3704,7 +4057,7 @@ export function WinningLibraryView({
             />
           </div>
           <div>
-            <label htmlFor="win-summary-input" className="block text-xs font-medium text-slate-700 mb-1">
+            <label htmlFor="win-summary-input" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
               Tóm tắt cấu trúc kịch bản & thông điệp cốt lõi *
             </label>
             <textarea
@@ -3714,12 +4067,12 @@ export function WinningLibraryView({
               placeholder="Mô tả nhịp triển khai từ mở đầu, dẫn chứng đến CTA..."
               value={summary}
               onChange={(e) => setSummary(e.target.value)}
-              className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+              className="w-full px-3 py-2 text-xs bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg"
             />
           </div>
           <div className="space-y-3">
             <div>
-              <label htmlFor="win-why-input" className="block text-xs font-medium text-slate-700 mb-1">
+              <label htmlFor="win-why-input" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                 Vì sao nội dung này thắng (Why it worked)
               </label>
               <input
@@ -3728,11 +4081,11 @@ export function WinningLibraryView({
                 placeholder="Ví dụ: Ví dụ trực quan ngay 3 giây đầu, giải pháp làm theo được ngay..."
                 value={whyItWorked}
                 onChange={(e) => setWhyItWorked(e.target.value)}
-                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+                className="w-full px-3 py-2 text-xs bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg"
               />
             </div>
             <div>
-              <label htmlFor="win-metrics-input" className="block text-xs font-medium text-slate-700 mb-1">
+              <label htmlFor="win-metrics-input" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                 Ghi chú số liệu thực tế đạt được
               </label>
               <input
@@ -3741,7 +4094,7 @@ export function WinningLibraryView({
                 placeholder="Ví dụ: Tỷ lệ giữ chân 65%, 420 lượt lưu, 85 bình luận hỏi thêm..."
                 value={metricsNote}
                 onChange={(e) => setMetricsNote(e.target.value)}
-                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+                className="w-full px-3 py-2 text-xs bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg"
               />
             </div>
           </div>
@@ -3749,7 +4102,7 @@ export function WinningLibraryView({
         <div className="flex justify-end">
           <button
             type="submit"
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg"
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-2xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/35"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>Lưu vào Thư viện thắng</span>
@@ -3758,9 +4111,9 @@ export function WinningLibraryView({
       </form>
 
       {/* Danh sách các bài thắng */}
-      <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+      <section className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h3 className="text-sm font-semibold text-slate-900">
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
             Danh sách Mẫu Nội dung Thắng ({filteredWins.length})
           </h3>
           <input
@@ -3770,12 +4123,12 @@ export function WinningLibraryView({
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             onKeyDown={(e) => handleWinSearchKeyDown(e)}
-            className="px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg w-full sm:w-64"
+            className="px-3 py-1.5 text-xs bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg w-full sm:w-64"
           />
         </div>
 
         {filteredWins.length === 0 ? (
-          <p className="text-xs text-slate-500 py-4 text-center">
+          <p className="text-xs text-slate-500 dark:text-[#8B98AB] py-4 text-center">
             Chưa có nội dung thắng nào trong thư viện. Hãy lưu từ Lịch nội dung hoặc thêm bằng biểu mẫu phía trên.
           </p>
         ) : (
@@ -3783,31 +4136,31 @@ export function WinningLibraryView({
             {filteredWins.map((win) => (
               <article
                 key={win.id}
-                className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-2 flex flex-col justify-between"
+                className="p-4 bg-slate-50 dark:bg-[#1C222D] border border-slate-200 dark:border-[#2A3240] rounded-lg space-y-2 flex flex-col justify-between"
               >
                 <div className="space-y-2">
                   <div className="flex items-start justify-between gap-2">
-                    <h4 className="text-sm font-semibold text-slate-900">"{win.hook}"</h4>
+                    <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">"{win.hook}"</h4>
                     <button
                       type="button"
                       aria-label={`Xóa mẫu thắng ${win.hook}`}
                       onClick={() => void onDeleteWinningItem(win.id)}
-                      className="p-1 text-slate-400 hover:text-red-600 rounded shrink-0"
+                      className="p-1 text-slate-400 dark:text-slate-500 hover:text-red-600 dark:hover:text-red-300 rounded shrink-0"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
                   </div>
-                  <p className="text-xs text-slate-700 leading-relaxed">{win.summary}</p>
-                  <div className="text-xs text-slate-600 space-y-1 pt-1 border-t border-slate-200/80">
+                  <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">{win.summary}</p>
+                  <div className="text-xs text-slate-600 dark:text-slate-400 space-y-1 pt-1 border-t border-slate-200/80 dark:border-[#2A3240]/80">
                     <div>
-                      <strong className="text-slate-800">Lý do hiệu quả:</strong> {win.whyItWorked}
+                      <strong className="text-slate-800 dark:text-slate-200">Lý do hiệu quả:</strong> {win.whyItWorked}
                     </div>
                     <div>
-                      <strong className="text-slate-800">Số liệu ghi nhận:</strong> {win.metricsNote}
+                      <strong className="text-slate-800 dark:text-slate-200">Số liệu ghi nhận:</strong> {win.metricsNote}
                     </div>
                   </div>
                 </div>
-                <div className="text-[11px] text-slate-400 pt-2 tabular-nums">
+                <div className="text-[11px] text-slate-400 dark:text-slate-500 pt-2 tabular-nums">
                   Lưu ngày {formatDateVN(win.createdAt)}
                 </div>
               </article>
@@ -3852,6 +4205,8 @@ export function AnalyticsView({
   onApproveOutput,
   onSaveWinningItem
 }: AnalyticsViewProps) {
+  const { resolvedTheme } = useTheme();
+  const chartColors = getRechartsThemeTokens(resolvedTheme);
   const [dateStr, setDateStr] = useState(() => getTodayDateIdVN());
   const [periodStr, setPeriodStr] = useState('7 ngày gần nhất');
   const [metricValues, setMetricValues] = useState<Record<string, string>>({});
@@ -3864,8 +4219,8 @@ export function AnalyticsView({
 
   if (!channel || !platformProfile) {
     return (
-      <div className="bg-white border border-slate-200 rounded-xl p-8 text-center">
-        <p className="text-sm text-slate-600">Vui lòng chọn một kênh trước khi mở Analytics.</p>
+      <div className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl p-8 text-center">
+        <p className="text-sm text-slate-600 dark:text-slate-400">Vui lòng chọn một kênh trước khi mở Analytics.</p>
       </div>
     );
   }
@@ -3945,12 +4300,12 @@ export function AnalyticsView({
 
   return (
     <div className="space-y-6" data-testid="analytics-view">
-      <section className="bg-white border border-slate-200 rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
+      <section className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h2 className="text-lg font-semibold text-slate-900">
+          <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
             Chẩn đoán Số liệu & Đánh giá Mở rộng (Analytics): {channel.name}
           </h2>
-          <p className="text-xs text-slate-500 mt-0.5">
+          <p className="text-xs text-slate-500 dark:text-[#8B98AB] mt-0.5">
             Dán số liệu thực tế theo bộ chỉ số <code>keyMetrics</code> của <strong>{platformProfile.name}</strong> để 8. Analytics Agent chẩn đoán điểm nghẽn và đối chiếu điều kiện mở rộng (Scale Conditions).
           </p>
         </div>
@@ -3959,14 +4314,14 @@ export function AnalyticsView({
       {/* Biểu mẫu nhập số liệu theo keyMetrics của nền tảng */}
       <form
         onSubmit={handleSaveSnapshot}
-        className="bg-white border border-slate-200 rounded-xl p-5 space-y-4"
+        className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl p-5 space-y-4"
       >
-        <h3 className="text-sm font-semibold text-slate-900">
+        <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
           Ghi nhận Bản chụp Số liệu Kỳ mới ({platformProfile.name})
         </h3>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
           <div>
-            <label htmlFor="metric-date" className="block text-xs font-medium text-slate-700 mb-1">
+            <label htmlFor="metric-date" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
               Ngày ghi nhận
             </label>
             <input
@@ -3974,11 +4329,11 @@ export function AnalyticsView({
               type="date"
               value={dateStr}
               onChange={(e) => setDateStr(e.target.value)}
-              className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg tabular-nums"
+              className="w-full px-3 py-2 text-xs bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg tabular-nums"
             />
           </div>
           <div>
-            <label htmlFor="metric-period" className="block text-xs font-medium text-slate-700 mb-1">
+            <label htmlFor="metric-period" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
               Kỳ đo lường
             </label>
             <input
@@ -3987,14 +4342,14 @@ export function AnalyticsView({
               placeholder="Ví dụ: Tuần 1 tháng 11 / 7 ngày qua"
               value={periodStr}
               onChange={(e) => setPeriodStr(e.target.value)}
-              className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+              className="w-full px-3 py-2 text-xs bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg"
             />
           </div>
           {platformProfile.keyMetrics.map((km) => (
             <div key={km.id}>
               <label
                 htmlFor={`metric-field-${km.id}`}
-                className="block text-xs font-medium text-slate-700 mb-1"
+                className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
               >
                 {km.label} (<code>{km.id}</code>)
               </label>
@@ -4006,14 +4361,14 @@ export function AnalyticsView({
                 onChange={(e) =>
                   setMetricValues((prev) => ({ ...prev, [km.id]: e.target.value }))
                 }
-                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg tabular-nums"
+                className="w-full px-3 py-2 text-xs bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg tabular-nums"
               />
             </div>
           ))}
         </div>
 
         <div>
-          <label htmlFor="metric-notes" className="block text-xs font-medium text-slate-700 mb-1">
+          <label htmlFor="metric-notes" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
             Ghi chú bối cảnh kỳ này (Bài đăng nổi bật, thay đổi tần suất, phản hồi khán giả...)
           </label>
           <input
@@ -4022,14 +4377,14 @@ export function AnalyticsView({
             placeholder="Ví dụ: Đã đăng 5 bài ngắn, bài về công cụ tự động hóa có tỷ lệ giữ chân cao nhất..."
             value={metricNotes}
             onChange={(e) => setMetricNotes(e.target.value)}
-            className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+            className="w-full px-3 py-2 text-xs bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg"
           />
         </div>
 
         <div className="flex justify-end">
           <button
             type="submit"
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg"
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-2xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/35"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>Lưu bản chụp số liệu</span>
@@ -4040,70 +4395,70 @@ export function AnalyticsView({
       {/* Biểu đồ Recharts: Số lượng bài đăng theo từng trạng thái (Đã duyệt, Đang chờ, Nháp) */}
       <section
         data-testid="post-status-chart-section"
-        className="bg-white border border-slate-200 rounded-xl p-5 space-y-4"
+        className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl p-5 space-y-4"
       >
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <div className="flex items-center gap-2">
-              <BarChart3 className="w-4 h-4 text-emerald-700" />
-              <h3 className="text-sm font-semibold text-slate-900">
+              <BarChart3 className="w-4 h-4 text-emerald-700 dark:text-emerald-300" />
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                 Biểu đồ Số lượng Bài đăng theo Trạng thái (Đã duyệt · Đang chờ · Nháp)
               </h3>
             </div>
-            <p className="text-xs text-slate-500 mt-0.5">
+            <p className="text-xs text-slate-500 dark:text-[#8B98AB] mt-0.5">
               Trực quan hóa phân bổ tiến độ bài đăng của kênh <strong>{channel.name}</strong> theo 3 nhóm trạng thái: <strong>Đã duyệt</strong> (Sẵn sàng / Đã đăng), <strong>Đang chờ</strong> (Đang sản xuất / Chờ duyệt) và <strong>Nháp</strong> (Ý tưởng / Bản nháp).
             </p>
           </div>
           <span
             data-testid="post-status-total-badge"
-            className="px-2.5 py-1 text-xs font-medium bg-slate-100 text-slate-700 rounded-md tabular-nums"
+            className="px-2.5 py-1 text-xs font-medium bg-slate-100 dark:bg-[#1F2631] text-slate-700 dark:text-slate-300 rounded-md tabular-nums"
           >
             Tổng số: {postStatusSummary.totalCount} bài đăng
           </span>
         </div>
 
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-          <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
-            <div className="text-[11px] text-slate-500">Tổng số bài đăng</div>
+          <div className="p-3 bg-slate-50 dark:bg-[#1C222D] border border-slate-200 dark:border-[#2A3240] rounded-lg">
+            <div className="text-[11px] text-slate-500 dark:text-[#8B98AB]">Tổng số bài đăng</div>
             <div
               data-testid="post-status-count-total"
-              className="text-base font-bold text-slate-900 tabular-nums mt-0.5"
+              className="text-base font-bold text-slate-900 dark:text-slate-100 tabular-nums mt-0.5"
             >
               {postStatusSummary.totalCount}
             </div>
           </div>
-          <div className="p-3 bg-emerald-50/60 border border-emerald-200 rounded-lg">
-            <div className="text-[11px] text-emerald-800">Đã duyệt</div>
+          <div className="p-3 bg-emerald-50/60 dark:bg-emerald-500/15 border border-emerald-200 dark:border-emerald-500/35 rounded-lg">
+            <div className="text-[11px] text-emerald-800 dark:text-emerald-300">Đã duyệt</div>
             <div
               data-testid="post-status-count-approved"
-              className="text-base font-bold text-emerald-900 tabular-nums mt-0.5"
+              className="text-base font-bold text-emerald-900 dark:text-emerald-200 tabular-nums mt-0.5"
             >
               {postStatusSummary.approvedCount}{' '}
-              <span className="text-xs font-normal text-emerald-700">
+              <span className="text-xs font-normal text-emerald-700 dark:text-emerald-300">
                 ({postStatusSummary.buckets[0]?.pct ?? 0}%)
               </span>
             </div>
           </div>
-          <div className="p-3 bg-amber-50/60 border border-amber-200 rounded-lg">
-            <div className="text-[11px] text-amber-800">Đang chờ</div>
+          <div className="p-3 bg-amber-50/60 dark:bg-amber-500/15 border border-amber-200 dark:border-amber-500/35 rounded-lg">
+            <div className="text-[11px] text-amber-800 dark:text-amber-300">Đang chờ</div>
             <div
               data-testid="post-status-count-pending"
-              className="text-base font-bold text-amber-900 tabular-nums mt-0.5"
+              className="text-base font-bold text-amber-900 dark:text-amber-200 tabular-nums mt-0.5"
             >
               {postStatusSummary.pendingCount}{' '}
-              <span className="text-xs font-normal text-amber-700">
+              <span className="text-xs font-normal text-amber-700 dark:text-amber-300">
                 ({postStatusSummary.buckets[1]?.pct ?? 0}%)
               </span>
             </div>
           </div>
-          <div className="p-3 bg-slate-100/80 border border-slate-300 rounded-lg">
-            <div className="text-[11px] text-slate-700">Nháp</div>
+          <div className="p-3 bg-slate-100/80 dark:bg-[#1F2631]/80 border border-slate-300 dark:border-[#394457] rounded-lg">
+            <div className="text-[11px] text-slate-700 dark:text-slate-300">Nháp</div>
             <div
               data-testid="post-status-count-draft"
-              className="text-base font-bold text-slate-900 tabular-nums mt-0.5"
+              className="text-base font-bold text-slate-900 dark:text-slate-100 tabular-nums mt-0.5"
             >
               {postStatusSummary.draftCount}{' '}
-              <span className="text-xs font-normal text-slate-600">
+              <span className="text-xs font-normal text-slate-600 dark:text-slate-400">
                 ({postStatusSummary.buckets[2]?.pct ?? 0}%)
               </span>
             </div>
@@ -4116,16 +4471,16 @@ export function AnalyticsView({
               data={postStatusSummary.buckets}
               margin={{ top: 10, right: 16, left: 0, bottom: 5 }}
             >
-              <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+              <CartesianGrid strokeDasharray="3 3" stroke={chartColors.gridStroke} vertical={false} />
               <XAxis
                 dataKey="label"
-                tick={{ fontSize: 12, fill: '#334155', fontWeight: 600 }}
-                stroke="#cbd5e1"
+                tick={{ fontSize: 12, fill: chartColors.tickStrongFill, fontWeight: 600 }}
+                stroke={chartColors.axisStroke}
               />
               <YAxis
                 allowDecimals={false}
-                tick={{ fontSize: 11, fill: '#475569' }}
-                stroke="#cbd5e1"
+                tick={{ fontSize: 11, fill: chartColors.tickFill }}
+                stroke={chartColors.axisStroke}
               />
               <Tooltip
                 formatter={(value: unknown, _name: unknown, item: any) => {
@@ -4141,10 +4496,13 @@ export function AnalyticsView({
                 contentStyle={{
                   fontSize: '12px',
                   borderRadius: '8px',
-                  borderColor: '#cbd5e1'
+                  backgroundColor: chartColors.tooltipBg,
+                  borderColor: chartColors.tooltipBorder,
+                  color: chartColors.tooltipText
                 }}
+                labelStyle={{ color: chartColors.tooltipLabel }}
               />
-              <Legend wrapperStyle={{ fontSize: '12px' }} />
+              <Legend wrapperStyle={{ fontSize: '12px', color: chartColors.legendText }} />
               <Bar
                 dataKey="count"
                 name="Số lượng bài đăng"
@@ -4163,17 +4521,17 @@ export function AnalyticsView({
       {/* Biểu đồ Recharts: Mức độ hoàn thành mục tiêu nội dung trong 30 ngày qua */}
       <section
         data-testid="goal-fulfillment-chart-section"
-        className="bg-white border border-slate-200 rounded-xl p-5 space-y-4"
+        className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl p-5 space-y-4"
       >
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <div className="flex items-center gap-2">
-              <BarChart3 className="w-4 h-4 text-blue-700" />
-              <h3 className="text-sm font-semibold text-slate-900">
+              <BarChart3 className="w-4 h-4 text-blue-700 dark:text-blue-300" />
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                 Biểu đồ Hoàn thành Mục tiêu Nội dung 30 Ngày ({platformProfile.name})
               </h3>
             </div>
-            <p className="text-xs text-slate-500 mt-0.5">
+            <p className="text-xs text-slate-500 dark:text-[#8B98AB] mt-0.5">
               Tổng hợp mức độ hoàn thành 3 nhóm mục tiêu nội dung (<strong>Tiếp cận</strong>,{' '}
               <strong>Giữ chân</strong>, <strong>Chuyển đổi</strong>) từ các bản chụp{' '}
               <code>metricEntries</code> trong khung 30 ngày gần nhất (
@@ -4183,52 +4541,52 @@ export function AnalyticsView({
               ).
             </p>
           </div>
-          <span className="px-2.5 py-1 text-xs font-medium bg-slate-100 text-slate-700 rounded-md tabular-nums">
+          <span className="px-2.5 py-1 text-xs font-medium bg-slate-100 dark:bg-[#1F2631] text-slate-700 dark:text-slate-300 rounded-md tabular-nums">
             {goalFulfillmentSummary.entriesCountInWindow} kỳ trong 30 ngày
           </span>
         </div>
 
         {goalFulfillmentSummary.points.length === 0 ? (
-          <div className="p-6 text-center bg-slate-50 border border-slate-200 rounded-lg">
-            <p className="text-xs text-slate-600">
+          <div className="p-6 text-center bg-slate-50 dark:bg-[#1C222D] border border-slate-200 dark:border-[#2A3240] rounded-lg">
+            <p className="text-xs text-slate-600 dark:text-slate-400">
               Chưa có dữ liệu <code>metricEntries</code> trong 30 ngày gần nhất để vẽ biểu đồ hoàn thành mục tiêu. Hãy lưu ít nhất 1 bản chụp số liệu ở biểu mẫu phía trên.
             </p>
           </div>
         ) : (
           <>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
-                <div className="text-[11px] text-slate-500">Tổng hoàn thành TB</div>
+              <div className="p-3 bg-slate-50 dark:bg-[#1C222D] border border-slate-200 dark:border-[#2A3240] rounded-lg">
+                <div className="text-[11px] text-slate-500 dark:text-[#8B98AB]">Tổng hoàn thành TB</div>
                 <div
                   data-testid="goal-chart-avg-fulfillment"
-                  className="text-base font-bold text-slate-900 tabular-nums mt-0.5"
+                  className="text-base font-bold text-slate-900 dark:text-slate-100 tabular-nums mt-0.5"
                 >
                   {goalFulfillmentSummary.avgFulfillmentPct}%
                 </div>
               </div>
-              <div className="p-3 bg-blue-50/60 border border-blue-200 rounded-lg">
-                <div className="text-[11px] text-blue-800">Mục tiêu Tiếp cận TB</div>
+              <div className="p-3 bg-blue-50/60 dark:bg-blue-500/15 border border-blue-200 dark:border-blue-500/35 rounded-lg">
+                <div className="text-[11px] text-blue-800 dark:text-blue-300">Mục tiêu Tiếp cận TB</div>
                 <div
                   data-testid="goal-chart-avg-reach"
-                  className="text-base font-bold text-blue-900 tabular-nums mt-0.5"
+                  className="text-base font-bold text-blue-900 dark:text-blue-200 tabular-nums mt-0.5"
                 >
                   {goalFulfillmentSummary.avgReachPct}%
                 </div>
               </div>
-              <div className="p-3 bg-emerald-50/60 border border-emerald-200 rounded-lg">
-                <div className="text-[11px] text-emerald-800">Mục tiêu Giữ chân TB</div>
+              <div className="p-3 bg-emerald-50/60 dark:bg-emerald-500/15 border border-emerald-200 dark:border-emerald-500/35 rounded-lg">
+                <div className="text-[11px] text-emerald-800 dark:text-emerald-300">Mục tiêu Giữ chân TB</div>
                 <div
                   data-testid="goal-chart-avg-retention"
-                  className="text-base font-bold text-emerald-900 tabular-nums mt-0.5"
+                  className="text-base font-bold text-emerald-900 dark:text-emerald-200 tabular-nums mt-0.5"
                 >
                   {goalFulfillmentSummary.avgRetentionPct}%
                 </div>
               </div>
-              <div className="p-3 bg-amber-50/60 border border-amber-200 rounded-lg">
-                <div className="text-[11px] text-amber-800">Mục tiêu Chuyển đổi TB</div>
+              <div className="p-3 bg-amber-50/60 dark:bg-amber-500/15 border border-amber-200 dark:border-amber-500/35 rounded-lg">
+                <div className="text-[11px] text-amber-800 dark:text-amber-300">Mục tiêu Chuyển đổi TB</div>
                 <div
                   data-testid="goal-chart-avg-conversion"
-                  className="text-base font-bold text-amber-900 tabular-nums mt-0.5"
+                  className="text-base font-bold text-amber-900 dark:text-amber-200 tabular-nums mt-0.5"
                 >
                   {goalFulfillmentSummary.avgConversionPct}%
                 </div>
@@ -4241,17 +4599,17 @@ export function AnalyticsView({
                   data={goalFulfillmentSummary.points}
                   margin={{ top: 10, right: 16, left: 0, bottom: 5 }}
                 >
-                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                  <CartesianGrid strokeDasharray="3 3" stroke={chartColors.gridStroke} />
                   <XAxis
                     dataKey="label"
-                    tick={{ fontSize: 11, fill: '#475569' }}
-                    stroke="#cbd5e1"
+                    tick={{ fontSize: 11, fill: chartColors.tickFill }}
+                    stroke={chartColors.axisStroke}
                   />
                   <YAxis
                     domain={[0, 100]}
                     unit="%"
-                    tick={{ fontSize: 11, fill: '#475569' }}
-                    stroke="#cbd5e1"
+                    tick={{ fontSize: 11, fill: chartColors.tickFill }}
+                    stroke={chartColors.axisStroke}
                   />
                   <Tooltip
                     formatter={(value: unknown, name: unknown) => [
@@ -4266,10 +4624,13 @@ export function AnalyticsView({
                     contentStyle={{
                       fontSize: '12px',
                       borderRadius: '8px',
-                      borderColor: '#cbd5e1'
+                      backgroundColor: chartColors.tooltipBg,
+                      borderColor: chartColors.tooltipBorder,
+                      color: chartColors.tooltipText
                     }}
+                    labelStyle={{ color: chartColors.tooltipLabel }}
                   />
-                  <Legend wrapperStyle={{ fontSize: '12px' }} />
+                  <Legend wrapperStyle={{ fontSize: '12px', color: chartColors.legendText }} />
                   <Bar
                     dataKey="reachPct"
                     name="Tiếp cận (%)"
@@ -4295,9 +4656,9 @@ export function AnalyticsView({
                     type="monotone"
                     dataKey="fulfillmentPct"
                     name="Tổng hoàn thành (%)"
-                    stroke="#0f172a"
+                    stroke={chartColors.lineStroke}
                     strokeWidth={2.5}
-                    dot={{ r: 4, fill: '#0f172a' }}
+                    dot={{ r: 4, fill: chartColors.lineStroke }}
                   />
                 </ComposedChart>
               </ResponsiveContainer>
@@ -4307,24 +4668,24 @@ export function AnalyticsView({
       </section>
 
       {/* Bảng lịch sử số liệu */}
-      <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
-        <h3 className="text-sm font-semibold text-slate-900">
+      <section className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl p-5 space-y-3">
+        <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
           Lịch sử Số liệu Đã Dán ({channelMetrics.length} kỳ)
         </h3>
         {channelMetrics.length === 0 ? (
-          <p className="text-xs text-slate-500">
+          <p className="text-xs text-slate-500 dark:text-[#8B98AB]">
             Chưa có bản chụp số liệu nào. Hãy nhập số liệu kỳ đầu tiên ở biểu mẫu trên trước khi chạy Analytics Agent.
           </p>
         ) : (
           <div className="space-y-1.5">
-            <div className="md:hidden flex items-center justify-between text-[11px] text-slate-500">
+            <div className="md:hidden flex items-center justify-between text-[11px] text-slate-500 dark:text-[#8B98AB]">
               <span>↔ Vuốt ngang để xem chi tiết chỉ số &amp; ghi chú</span>
-              <span className="font-mono text-slate-400">Đã ghim cột Ngày</span>
+              <span className="font-mono text-slate-400 dark:text-slate-500">Đã ghim cột Ngày</span>
             </div>
-            <div className="overflow-x-auto border border-slate-200 rounded-xl">
+            <div className="overflow-x-auto border border-slate-200 dark:border-[#2A3240] rounded-xl">
               <table className="w-full min-w-[660px] text-left border-collapse text-xs">
                 <thead>
-                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                  <tr className="bg-slate-50 dark:bg-[#1C222D] border-b border-slate-200 dark:border-[#2A3240] text-slate-600 dark:text-slate-400">
                     <th className="py-2.5 px-3 font-semibold whitespace-nowrap sticky-col-th">Ngày</th>
                     <th className="py-2.5 px-3 font-semibold whitespace-nowrap">Kỳ đo</th>
                     <th className="py-2.5 px-3 font-semibold min-w-[220px]">Các chỉ số ({platformProfile.name})</th>
@@ -4332,29 +4693,29 @@ export function AnalyticsView({
                     <th className="py-2.5 px-3 font-semibold text-right whitespace-nowrap">Xóa</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100">
+                <tbody className="divide-y divide-slate-100 dark:divide-[#212836]">
                   {channelMetrics.map((m) => (
-                    <tr key={m.id} className="hover:bg-slate-50/70 transition-colors">
+                    <tr key={m.id} className="hover:bg-slate-50/70 dark:hover:bg-[#1F2631]/70 transition-colors">
                       <td className="py-2.5 px-3 font-mono tabular-nums whitespace-nowrap align-top sticky-col-td">{m.date}</td>
-                      <td className="py-2.5 px-3 font-medium text-slate-900 whitespace-nowrap align-top">
+                      <td className="py-2.5 px-3 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap align-top">
                         {m.period}
                       </td>
-                      <td className="py-2.5 px-3 text-slate-700 min-w-[220px] align-top">
+                      <td className="py-2.5 px-3 text-slate-700 dark:text-slate-300 min-w-[220px] align-top">
                         <div className="flex flex-wrap gap-x-3 gap-y-1">
                           {Object.entries(m.values).map(([k, v]) => (
                             <span key={k} className="tabular-nums whitespace-nowrap">
-                              <strong className="text-slate-900">{k}:</strong> {String(v)}
+                              <strong className="text-slate-900 dark:text-slate-100">{k}:</strong> {String(v)}
                             </span>
                           ))}
                         </div>
                       </td>
-                      <td className="py-2.5 px-3 text-slate-600 min-w-[160px] align-top">{m.notes || '—'}</td>
+                      <td className="py-2.5 px-3 text-slate-600 dark:text-slate-400 min-w-[160px] align-top">{m.notes || '—'}</td>
                       <td className="py-2.5 px-3 text-right whitespace-nowrap align-top">
                         <button
                           type="button"
                           aria-label={`Xóa bản chụp số liệu ${m.date}`}
                           onClick={() => void onDeleteMetricEntry(m.id)}
-                          className="min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 sm:p-1 inline-flex items-center justify-center text-slate-400 hover:text-red-600 rounded"
+                          className="min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 sm:p-1 inline-flex items-center justify-center text-slate-400 dark:text-slate-500 hover:text-red-600 dark:hover:text-red-300 rounded"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
@@ -4371,14 +4732,14 @@ export function AnalyticsView({
       {/* Khối chạy 8. Analytics Agent */}
       <section
         data-testid="analytics-agent-card"
-        className="bg-white border border-slate-200 rounded-xl p-5 space-y-4"
+        className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl p-5 space-y-4"
       >
-        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-4">
+        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 dark:border-[#212836] pb-4">
           <div>
-            <h3 className="text-base font-semibold text-slate-900">
+            <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
               {DEFAULT_AGENTS_CONFIG.analytics.name}
             </h3>
-            <p className="text-xs text-slate-500 mt-0.5">
+            <p className="text-xs text-slate-500 dark:text-[#8B98AB] mt-0.5">
               {DEFAULT_AGENTS_CONFIG.analytics.shortDescription}
             </p>
           </div>
@@ -4388,7 +4749,7 @@ export function AnalyticsView({
                 type="button"
                 data-testid="cancel-agent-analytics"
                 onClick={() => onCancelAgent('analytics', null)}
-                className="inline-flex items-center gap-1 px-3 py-2 text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1 px-3 py-2 text-xs font-semibold text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-500/15 hover:bg-red-100 dark:hover:bg-red-500/25 border border-red-200 dark:border-red-500/35 rounded-lg whitespace-nowrap shrink-0"
               >
                 <X className="w-3.5 h-3.5" />
                 <span>Hủy</span>
@@ -4398,7 +4759,7 @@ export function AnalyticsView({
               type="button"
               disabled={isRunning}
               onClick={() => void onRunAnalyticsAgent(agentNotes)}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg shadow-2xs transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/35"
             >
               {isRunning ? (
                 <RefreshCw className="w-3.5 h-3.5 animate-spin" />
@@ -4418,7 +4779,7 @@ export function AnalyticsView({
         />
 
         <div>
-          <label htmlFor="analytics-run-notes" className="block text-xs font-medium text-slate-700 mb-1">
+          <label htmlFor="analytics-run-notes" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
             Câu hỏi hoặc trọng tâm cần Analytics Agent phân tích thêm:
           </label>
           <input
@@ -4427,13 +4788,13 @@ export function AnalyticsView({
             placeholder="Ví dụ: Hãy đánh giá xem kênh đã đủ điều kiện tăng tần suất đăng lên 5 bài/tuần chưa..."
             value={agentNotes}
             onChange={(e) => setAgentNotes(e.target.value)}
-            className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+            className="w-full px-3 py-2 text-xs bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg"
           />
         </div>
 
         {errObj && (
-          <div className="p-3.5 bg-red-50 border border-red-200 rounded-lg flex items-center justify-between gap-3 text-xs text-red-900">
-            <span>{errObj.message}</span>
+          <div className="p-3.5 bg-red-50 dark:bg-red-500/15 border border-red-200 dark:border-red-500/35 rounded-lg flex flex-wrap items-start justify-between gap-3 text-xs text-red-900 dark:text-red-200">
+            <span className="whitespace-pre-line break-words leading-relaxed flex-1 min-w-0">{errObj.message}</span>
             <button
               type="button"
               onClick={() => void onRunAnalyticsAgent(agentNotes)}
@@ -4446,18 +4807,18 @@ export function AnalyticsView({
 
         {displayedOutput && (
           <div className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2 p-3 bg-slate-50 border border-slate-200 rounded-lg">
+            <div className="flex flex-wrap items-center justify-between gap-2 p-3 bg-slate-50 dark:bg-[#1C222D] border border-slate-200 dark:border-[#2A3240] rounded-lg">
               <div className="flex items-center gap-1.5 text-xs">
-                <span className="font-medium text-slate-700">Phiên bản:</span>
+                <span className="font-medium text-slate-700 dark:text-slate-300">Phiên bản:</span>
                 {analyticsVersions.map((ver) => (
                   <button
                     key={ver.id}
                     type="button"
                     onClick={() => setSelectedVer(ver.version)}
-                    className={`px-2.5 py-1 rounded text-xs font-medium tabular-nums ${
+                    className={`px-2.5 py-1 rounded text-xs font-medium tabular-nums transition-colors ${
                       displayedOutput.version === ver.version
-                        ? 'bg-slate-900 text-white'
-                        : 'bg-white border border-slate-300 text-slate-700'
+                        ? 'bg-blue-600 text-white shadow-2xs'
+                        : 'bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#1F2631]'
                     }`}
                   >
                     v{ver.version}
@@ -4468,7 +4829,7 @@ export function AnalyticsView({
                 <button
                   type="button"
                   onClick={() => setShowRawJson((prev) => !prev)}
-                  className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded"
+                  className="px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded"
                 >
                   {showRawJson ? 'Ẩn JSON' : 'Xem JSON'}
                 </button>
@@ -4485,7 +4846,7 @@ export function AnalyticsView({
             </div>
 
             {showRawJson ? (
-              <pre className="p-4 bg-slate-900 text-slate-100 text-xs rounded-lg overflow-x-auto max-h-96 font-mono">
+              <pre className="p-4 bg-slate-900 dark:bg-[#090C11] border border-slate-800 dark:border-[#2A3240] text-slate-100 text-xs rounded-lg overflow-x-auto max-h-96 font-mono">
                 {JSON.stringify(displayedOutput.result, null, 2)}
               </pre>
             ) : (
@@ -4568,8 +4929,8 @@ export function ConvertAdapterView({
 
   if (!channel || !platformProfile) {
     return (
-      <div className="bg-white border border-slate-200 rounded-xl p-8 text-center">
-        <p className="text-sm text-slate-600">Vui lòng chọn một kênh trước khi mở Chuyển đổi đa nền tảng.</p>
+      <div className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl p-8 text-center">
+        <p className="text-sm text-slate-600 dark:text-slate-400">Vui lòng chọn một kênh trước khi mở Chuyển đổi đa nền tảng.</p>
       </div>
     );
   }
@@ -4601,24 +4962,24 @@ export function ConvertAdapterView({
 
   return (
     <div className="space-y-6" data-testid="convert-adapter-view">
-      <section className="bg-white border border-slate-200 rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
+      <section className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h2 className="text-lg font-semibold text-slate-900">
+          <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
             Chuyển đổi Đa nền tảng (9. Adapter Agent): {channel.name}
           </h2>
-          <p className="text-xs text-slate-500 mt-0.5">
+          <p className="text-xs text-slate-500 dark:text-[#8B98AB] mt-0.5">
             Giữ nguyên tinh thần & thông điệp ở lớp <strong>LÕI (Core)</strong> nhưng viết lại hoàn toàn lớp <strong>NỀN TẢNG (Platform)</strong> theo quy tắc mở đầu, định dạng, phụ đề và CTA của nền tảng đích.
           </p>
         </div>
       </section>
 
       {actionBanner && (
-        <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-900">
+        <div className="p-3 bg-emerald-50 dark:bg-emerald-500/15 border border-emerald-200 dark:border-emerald-500/35 rounded-lg text-xs text-emerald-900 dark:text-emerald-200">
           {actionBanner}
         </div>
       )}
 
-      <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+      <section className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl p-5 space-y-4">
         <AgentOutputUsageGuide
           agentId="adapter"
           hasOutput={Boolean(displayedOutput)}
@@ -4627,14 +4988,14 @@ export function ConvertAdapterView({
         />
 
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+          <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-[#1F2631] rounded-lg">
             <button
               type="button"
               onClick={() => setAdapterMode('REPURPOSE')}
               className={`px-3.5 py-1.5 text-xs font-semibold rounded-md transition-colors ${
                 adapterMode === 'REPURPOSE'
-                  ? 'bg-white text-slate-900 shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
+                  ? 'bg-white dark:bg-[#262F3F] text-slate-900 dark:text-slate-100 shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
               }`}
             >
               Chế độ 1: REPURPOSE (Chuyển đổi 1 nội dung)
@@ -4644,8 +5005,8 @@ export function ConvertAdapterView({
               onClick={() => setAdapterMode('MIGRATE')}
               className={`px-3.5 py-1.5 text-xs font-semibold rounded-md transition-colors ${
                 adapterMode === 'MIGRATE'
-                  ? 'bg-white text-slate-900 shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
+                  ? 'bg-white dark:bg-[#262F3F] text-slate-900 dark:text-slate-100 shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
               }`}
             >
               Chế độ 2: MIGRATE (Mở rộng kênh sang nền tảng đích)
@@ -4655,8 +5016,8 @@ export function ConvertAdapterView({
 
         <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
           <div className="md:col-span-4">
-            <label htmlFor="adapter-target-platform" className="block text-xs font-medium text-slate-700 mb-1">
-              Nền tảng đích (<code className="text-blue-700">targetPlatformProfile</code>)
+            <label htmlFor="adapter-target-platform" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+              Nền tảng đích (<code className="text-blue-700 dark:text-blue-300">targetPlatformProfile</code>)
             </label>
             <AsyncAutocomplete
               id="adapter-target-platform"
@@ -4673,7 +5034,7 @@ export function ConvertAdapterView({
 
           {adapterMode === 'REPURPOSE' && (
             <div className="md:col-span-4">
-              <label htmlFor="adapter-source-item" className="block text-xs font-medium text-slate-700 mb-1">
+              <label htmlFor="adapter-source-item" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                 Chọn Mục lịch nguồn cần chuyển đổi
               </label>
               <AsyncAutocomplete
@@ -4692,7 +5053,7 @@ export function ConvertAdapterView({
           )}
 
           <div className={adapterMode === 'REPURPOSE' ? 'md:col-span-4' : 'md:col-span-8'}>
-            <label htmlFor="adapter-notes" className="block text-xs font-medium text-slate-700 mb-1">
+            <label htmlFor="adapter-notes" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
               Ghi chú / Nội dung gốc bổ sung cho Adapter Agent
             </label>
             <input
@@ -4705,15 +5066,15 @@ export function ConvertAdapterView({
               }
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
-              className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+              className="w-full px-3 py-2 text-xs bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg"
             />
           </div>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-          <div className="text-xs text-slate-500">
-            Nguồn: <strong className="text-slate-800">{platformProfile.name}</strong> → Đích:{' '}
-            <strong className="text-blue-700">{targetPlatform?.name}</strong>
+          <div className="text-xs text-slate-500 dark:text-[#8B98AB]">
+            Nguồn: <strong className="text-slate-800 dark:text-slate-200">{platformProfile.name}</strong> → Đích:{' '}
+            <strong className="text-blue-700 dark:text-blue-300">{targetPlatform?.name}</strong>
           </div>
           <div className="flex items-center gap-2">
             {isRunning && onCancelAgent && (
@@ -4726,7 +5087,7 @@ export function ConvertAdapterView({
                     adapterMode === 'REPURPOSE' ? sourceItemId || null : null
                   )
                 }
-                className="inline-flex items-center gap-1 px-3 py-2 text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1 px-3 py-2 text-xs font-semibold text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-500/15 hover:bg-red-100 dark:hover:bg-red-500/25 border border-red-200 dark:border-red-500/35 rounded-lg whitespace-nowrap shrink-0"
               >
                 <X className="w-3.5 h-3.5" />
                 <span>Hủy</span>
@@ -4744,7 +5105,7 @@ export function ConvertAdapterView({
                   notes
                 })
               }
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg shadow-2xs transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/35"
             >
               {isRunning ? (
                 <RefreshCw className="w-3.5 h-3.5 animate-spin" />
@@ -4761,8 +5122,8 @@ export function ConvertAdapterView({
         </div>
 
         {errObj && (
-          <div className="p-3.5 bg-red-50 border border-red-200 rounded-lg flex items-center justify-between gap-3 text-xs text-red-900">
-            <span>{errObj.message}</span>
+          <div className="p-3.5 bg-red-50 dark:bg-red-500/15 border border-red-200 dark:border-red-500/35 rounded-lg flex flex-wrap items-start justify-between gap-3 text-xs text-red-900 dark:text-red-200">
+            <span className="whitespace-pre-line break-words leading-relaxed flex-1 min-w-0">{errObj.message}</span>
             <button
               type="button"
               onClick={() =>
@@ -4783,19 +5144,19 @@ export function ConvertAdapterView({
       </section>
 
       {displayedOutput && targetPlatform && (
-        <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3 p-3 bg-slate-50 border border-slate-200 rounded-lg">
+        <section className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 p-3 bg-slate-50 dark:bg-[#1C222D] border border-slate-200 dark:border-[#2A3240] rounded-lg">
             <div className="flex items-center gap-1.5 text-xs">
-              <span className="font-medium text-slate-700">Lịch sử chuyển đổi:</span>
+              <span className="font-medium text-slate-700 dark:text-slate-300">Lịch sử chuyển đổi:</span>
               {adapterVersions.map((ver) => (
                 <button
                   key={ver.id}
                   type="button"
                   onClick={() => setSelectedVer(ver.version)}
-                  className={`px-2.5 py-1 rounded text-xs font-medium tabular-nums ${
+                  className={`px-2.5 py-1 rounded text-xs font-medium tabular-nums transition-colors ${
                     displayedOutput.version === ver.version
-                      ? 'bg-slate-900 text-white'
-                      : 'bg-white border border-slate-300 text-slate-700'
+                      ? 'bg-blue-600 text-white shadow-2xs'
+                      : 'bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#1F2631]'
                   }`}
                 >
                   v{ver.version}
@@ -4807,7 +5168,7 @@ export function ConvertAdapterView({
               <button
                 type="button"
                 onClick={() => setShowRawJson((prev) => !prev)}
-                className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg"
+                className="px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg"
               >
                 {showRawJson ? 'Ẩn JSON' : 'Xem JSON'}
               </button>
@@ -4833,7 +5194,7 @@ export function ConvertAdapterView({
                     `Đã khởi tạo kênh mới trên nền tảng ${targetPlatform.name} kế thừa tài sản LÕI!`
                   );
                 }}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg"
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-blue-800 dark:text-blue-300 bg-blue-50 dark:bg-blue-500/15 hover:bg-blue-100 dark:hover:bg-blue-500/25 border border-blue-200 dark:border-blue-500/35 rounded-lg"
               >
                 <Sparkles className="w-3.5 h-3.5" />
                 <span>Tạo kênh mới trên {targetPlatform.name} (Kế thừa Core)</span>
@@ -4842,7 +5203,7 @@ export function ConvertAdapterView({
           </div>
 
           {showRawJson ? (
-            <pre className="p-4 bg-slate-900 text-slate-100 text-xs rounded-lg overflow-x-auto max-h-96 font-mono">
+            <pre className="p-4 bg-slate-900 dark:bg-[#090C11] border border-slate-800 dark:border-[#2A3240] text-slate-100 text-xs rounded-lg overflow-x-auto max-h-96 font-mono">
               {JSON.stringify(displayedOutput.result, null, 2)}
             </pre>
           ) : (

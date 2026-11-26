@@ -12,6 +12,8 @@ import {
   BookMarked,
   Calendar,
   Check,
+  ChevronDown,
+  ChevronsUpDown,
   Clock,
   Cpu,
   Database,
@@ -30,9 +32,26 @@ import {
   Repeat,
   Search,
   ShieldX,
+  User as UserIcon,
   X
 } from 'lucide-react';
 import { getPresetPlatformProfiles } from './config/defaultPlatforms';
+import { ThemeSwitcherButton } from './components/ThemeProvider';
+import {
+  ActiveAgentRunsBanner,
+  ActiveRunBannerItem
+} from './components/ActiveAgentRunsBanner';
+import {
+  ServerAgentRunSnapshot,
+  buildAgentLockKey,
+  buildAgentStepKey,
+  clearPendingRunMeta,
+  getAgentTargetTab,
+  loadPendingRunMeta,
+  normalizeElapsedStartMs,
+  reconcileServerAgentRuns,
+  savePendingRunMeta
+} from './utils/activeAgentRuns';
 import {
   DEFAULT_AGENTS_CONFIG,
   SYSTEM_INSTRUCTION_VERSION,
@@ -43,7 +62,11 @@ import {
   getOptimizationFlags
 } from './config/optimization.config';
 import { getFirebaseOptimizationFlags } from './config/firebase.config';
-import { registerChannelCalendarItemsContext } from './services/driveUploadQueue';
+import {
+  clearItemsMediaAssetsForReplan,
+  registerChannelCalendarItemsContext
+} from './services/driveUploadQueue';
+import { readResponseJsonSafe } from './utils/safeHttpJson';
 import {
   FirestoreHealthState,
   User,
@@ -55,6 +78,7 @@ import {
   deleteFirestoreAgentConfig,
   deleteFirestoreCalendarItem,
   deleteFirestoreChannelCascade,
+  deleteFirestoreChannelCharacter,
   deleteFirestoreMetricEntry,
   deleteFirestorePlatformProfile,
   deleteFirestoreWinningItem,
@@ -65,6 +89,7 @@ import {
   getFirebaseAuthHeaders,
   getUnsavedOutputsBuffer,
   loadChannelPipelineStateSummary,
+  loadFirestoreChannelCharacters,
   loadFirestoreChannelSubcollections,
   loadFirestoreWorkspace,
   loadStepVersionHistoryPaginated,
@@ -76,6 +101,7 @@ import {
   saveFirestoreAgentConfig,
   saveFirestoreCalendarItem,
   saveFirestoreChannel,
+  saveFirestoreChannelCharacter,
   saveFirestoreMetricEntry,
   saveFirestoreOutput,
   saveFirestorePlatformProfile,
@@ -91,6 +117,10 @@ import {
   updateFirestoreChannelPartial
 } from './firebase';
 import {
+  loadLocalChannelCharactersCache,
+  saveLocalChannelCharactersCache
+} from './services/characterAssetStore';
+import {
   GoogleSessionStatusSnapshot,
   getGoogleSessionStatus,
   refreshGoogleDriveSession,
@@ -104,6 +134,7 @@ import {
   BackupPayload,
   CalendarItem,
   Channel,
+  ChannelCharacter,
   MetricEntry,
   PlatformProfile,
   SCHEMA_VERSION,
@@ -127,15 +158,20 @@ import {
   extractCalendarItemsFromPlannerOutput,
   extractSuggestedDayIdeasFromPlannerResult,
   filterChannelsBySearchQuery,
+  findObsoleteItemOutputsForPlannerSync,
   formatDateTimeVN,
   getChannelSearchMatchFields,
   getDependentAgentsToMarkStale,
+  groupNavigationTabsBySection,
   isChannelSearchDebouncePending,
   isChannelSearchShortcutEvent,
   reconcileCalendarItemsWithPlannerOutput,
   reconcileWorkspaceForAuthenticatedUser,
+  resolveCalendarItemOriginMeta,
   resolveMobileNavigationTabs,
+  resolvePersistedChannelId,
   resolveRecentChannels,
+  selectAutoBackfillPlannerOutput,
   updateRecentChannelIds
 } from './utils/contextBuilder';
 import { useDebouncedSearch } from './hooks/useDebounce';
@@ -236,6 +272,29 @@ function loadLocalWorkspace(): LocalWorkspaceData {
   };
 }
 
+function readSavedSelectedChannelId(): string {
+  try {
+    const raw = localStorage.getItem(LOCAL_STORAGE_UI_PREFS_KEY);
+    if (!raw) return '';
+    const prefs = JSON.parse(raw) as {
+      selectedChannelId?: unknown;
+      recentChannelIds?: unknown;
+    };
+    if (typeof prefs.selectedChannelId === 'string' && prefs.selectedChannelId.trim().length > 0) {
+      return prefs.selectedChannelId.trim();
+    }
+    if (Array.isArray(prefs.recentChannelIds)) {
+      const firstRecent = prefs.recentChannelIds.find(
+        (id): id is string => typeof id === 'string' && id.trim().length > 0
+      );
+      if (firstRecent) return firstRecent.trim();
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
 const NAV_TABS = [
   { id: 'overview', label: 'Tổng quan', icon: LayoutDashboard, phase: 1 },
   { id: 'channel_profile', label: 'Hồ sơ kênh', icon: FolderKanban, phase: 1 },
@@ -276,6 +335,7 @@ export default function App() {
     }
   });
   const [showMobileMoreSheet, setShowMobileMoreSheet] = useState<boolean>(false);
+  const [isLocalBannerDismissed, setIsLocalBannerDismissed] = useState<boolean>(false);
 
   const [platformProfiles, setPlatformProfiles] = useState<PlatformProfile[]>(() =>
     loadLocalWorkspace().platformProfiles
@@ -288,13 +348,44 @@ export default function App() {
   const [agentConfigs, setAgentConfigs] = useState<AgentConfigOverride[]>(
     () => loadLocalWorkspace().agentConfigs
   );
+  const [channelCharacters, setChannelCharacters] = useState<ChannelCharacter[]>([]);
 
   const [selectedChannelId, setSelectedChannelId] = useState<string>(() => {
+    const savedId = readSavedSelectedChannelId();
+    if (savedId) return savedId;
     const initial = loadLocalWorkspace().channels;
-    return initial[0]?.id || '';
+    return resolvePersistedChannelId({ channels: initial });
   });
 
+  const [pipelineActiveStepTab, setPipelineActiveStepTab] = useState<'all' | AgentId>('research');
   const [runningAgents, setRunningAgents] = useState<Record<string, boolean>>({});
+  const [runningAgentStartedAt, setRunningAgentStartedAt] = useState<Record<string, number>>({});
+  const [serverActiveRuns, setServerActiveRuns] = useState<ActiveRunBannerItem[]>([]);
+  const [recoveredRunNotice, setRecoveredRunNotice] = useState<string | null>(null);
+  const [detachedPollingActive, setDetachedPollingActive] = useState<boolean>(false);
+  const setAgentRunningState = useCallback(
+    (key: string, isRunning: boolean, startedAtMs?: number) => {
+      setRunningAgents((prev) => {
+        if (Boolean(prev[key]) === isRunning) return prev;
+        return { ...prev, [key]: isRunning };
+      });
+      setRunningAgentStartedAt((prev) => {
+        if (isRunning) {
+          if (typeof startedAtMs === 'number' && Number.isFinite(startedAtMs) && startedAtMs > 0) {
+            if (prev[key] === startedAtMs) return prev;
+            return { ...prev, [key]: startedAtMs };
+          }
+          if (prev[key]) return prev;
+          return { ...prev, [key]: Date.now() };
+        }
+        if (!(key in prev)) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    },
+    []
+  );
   const [agentErrors, setAgentErrors] = useState<
     Record<string, { message: string; retryable: boolean } | null>
   >({});
@@ -321,6 +412,14 @@ export default function App() {
   // Mục 5 & 6: Khóa đồng thời (in-flight lock), AbortController để hủy yêu cầu, và hộp thoại dùng lại kết quả
   const inFlightLocksRef = useRef<Set<string>>(new Set());
   const activeRunAbortRef = useRef<Map<string, AbortController>>(new Map());
+  const attachedServerLockKeysRef = useRef<Set<string>>(new Set());
+  const ackedServerRunIdsRef = useRef<Set<string>>(new Set());
+  const outputsLatestRef = useRef<AgentOutput[]>(outputs);
+  outputsLatestRef.current = outputs;
+  const channelsLatestRef = useRef<Channel[]>(channels);
+  channelsLatestRef.current = channels;
+  const itemsLatestRef = useRef<CalendarItem[]>(items);
+  itemsLatestRef.current = items;
   const loadedChannelSummaryRef = useRef<Set<string>>(new Set());
   const loadedChannelSubcollectionsRef = useRef<Set<string>>(new Set());
   const [reusePromptModal, setReusePromptModal] = useState<{
@@ -349,9 +448,12 @@ export default function App() {
   const [channelFilterPlatformId, setChannelFilterPlatformId] = useState<string>('all');
   const [channelFilterChannelType, setChannelFilterChannelType] = useState<string>('all');
   const [showChannelSearchDropdown, setShowChannelSearchDropdown] = useState(false);
+  const [showAccountMenu, setShowAccountMenu] = useState(false);
   const [isChannelSearchFiltering, setIsChannelSearchFiltering] = useState(false);
   const [hoveredDropdownChannelId, setHoveredDropdownChannelId] = useState<string | null>(null);
   const [activeChannelOptionIndex, setActiveChannelOptionIndex] = useState<number>(-1);
+  const channelSwitcherContainerRef = useRef<HTMLDivElement | null>(null);
+  const accountMenuContainerRef = useRef<HTMLDivElement | null>(null);
   const channelSearchInputRef = useRef<HTMLInputElement | null>(null);
   const channelSearchBlurTimeoutRef = useRef<number | null>(null);
   const channelSearchFilterTimerRef = useRef<number | null>(null);
@@ -418,25 +520,56 @@ export default function App() {
     });
   }, []);
 
-  // Phím tắt toàn cục (Ctrl+K hoặc Cmd+K) để tự động focus thanh tìm kiếm kênh trên Header
+  // Phím tắt toàn cục (Ctrl+K hoặc Cmd+K) để mở Bộ chọn kênh hợp nhất & đóng popover bằng click ngoài / Esc
   useEffect(() => {
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
-      if (!isChannelSearchShortcutEvent(e)) return;
-      e.preventDefault();
-      if (channelSearchBlurTimeoutRef.current !== null) {
-        window.clearTimeout(channelSearchBlurTimeoutRef.current);
-        channelSearchBlurTimeoutRef.current = null;
+      if (isChannelSearchShortcutEvent(e)) {
+        e.preventDefault();
+        setShowAccountMenu(false);
+        setShowChannelSearchDropdown(true);
+        return;
       }
-      setShowChannelSearchDropdown(true);
+      if (e.key === 'Escape') {
+        setShowChannelSearchDropdown(false);
+        setShowAccountMenu(false);
+      }
+    };
+    const handlePointerDownOutside = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (
+        channelSwitcherContainerRef.current &&
+        target &&
+        !channelSwitcherContainerRef.current.contains(target)
+      ) {
+        setShowChannelSearchDropdown(false);
+      }
+      if (
+        accountMenuContainerRef.current &&
+        target &&
+        !accountMenuContainerRef.current.contains(target)
+      ) {
+        setShowAccountMenu(false);
+      }
+    };
+    window.addEventListener('keydown', handleGlobalKeyDown);
+    document.addEventListener('mousedown', handlePointerDownOutside);
+    return () => {
+      window.removeEventListener('keydown', handleGlobalKeyDown);
+      document.removeEventListener('mousedown', handlePointerDownOutside);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!showChannelSearchDropdown) return;
+    const raf = window.requestAnimationFrame(() => {
       const inputEl = channelSearchInputRef.current;
       if (inputEl) {
         inputEl.focus();
         inputEl.select();
       }
-    };
-    window.addEventListener('keydown', handleGlobalKeyDown);
-    return () => window.removeEventListener('keydown', handleGlobalKeyDown);
-  }, []);
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [showChannelSearchDropdown]);
 
   // Cuộn lên đầu trang & đánh dấu màn hình hiện tại cho bộ đếm Firestore khi chuyển tab
   useEffect(() => {
@@ -452,17 +585,24 @@ export default function App() {
     setFirestoreActiveScreen(activeTab, tabLabels[activeTab] || `Mở màn hình ${activeTab}`);
   }, [activeTab]);
 
-  // Lưu tùy chọn giao diện (tab đang mở & 3 ID kênh truy cập gần đây nhất) vào localStorage
+  // Lưu tùy chọn giao diện (tab đang mở, kênh đang chọn & 3 ID kênh truy cập gần đây nhất) vào localStorage
   useEffect(() => {
     try {
+      const trimmedSelected = selectedChannelId.trim();
+      const persistedChannelId =
+        trimmedSelected || (!authReady ? readSavedSelectedChannelId() : '');
       localStorage.setItem(
         LOCAL_STORAGE_UI_PREFS_KEY,
-        JSON.stringify({ activeTab, recentChannelIds })
+        JSON.stringify({
+          activeTab,
+          recentChannelIds,
+          selectedChannelId: persistedChannelId
+        })
       );
     } catch {
       // ignore
     }
-  }, [activeTab, recentChannelIds]);
+  }, [activeTab, recentChannelIds, selectedChannelId, authReady]);
 
   // Lưu dữ liệu vào localStorage và đảm bảo khi đã xác thực thì ownerId luôn khớp với firebaseUser.uid
   useEffect(() => {
@@ -489,21 +629,18 @@ export default function App() {
   }, [firebaseUser, platformProfiles, channels, outputs, items, winning, metrics, agentConfigs]);
 
   const safeParseJson = useCallback(async (res: Response): Promise<Record<string, any>> => {
-    const text = await res.text();
-    if (!text) return {};
-    try {
-      return JSON.parse(text) as Record<string, any>;
-    } catch {
-      return {
-        error:
-          res.status === 403
-            ? 'Tài khoản chưa được cấp quyền'
-            : res.status === 401
-            ? 'Chưa đăng nhập hoặc phiên đăng nhập không hợp lệ.'
-            : `Máy chủ trả về phản hồi không phải JSON (HTTP ${res.status}).`,
-        code: res.status === 403 ? 'FORBIDDEN_EMAIL' : undefined
-      };
+    const parsed = await readResponseJsonSafe<Record<string, any>>(res, 'Máy chủ Agent API');
+    if (parsed.ok) {
+      return parsed.data && typeof parsed.data === 'object' ? parsed.data : {};
     }
+    return {
+      error:
+        res.status === 403
+          ? 'Tài khoản chưa được cấp quyền'
+          : parsed.error,
+      code: res.status === 403 ? 'FORBIDDEN_EMAIL' : undefined,
+      retryable: parsed.isTransient || res.status === 200
+    };
   }, []);
 
   // Mục 7: Dùng getIdToken(false) mặc định, chỉ làm mới token khi hết hạn
@@ -534,6 +671,12 @@ export default function App() {
       // ignore
     }
   }, [getAuthHeaders, safeParseJson]);
+
+  useEffect(() => {
+    if (activeTab === 'agent_settings' || activeTab === 'status') {
+      void fetchServerStatus();
+    }
+  }, [activeTab, fetchServerStatus]);
 
   // Theo dõi trạng thái phiên đăng nhập / kết nối Google theo thời gian thực để cảnh báo trước khi hết hạn
   useEffect(() => {
@@ -603,7 +746,8 @@ export default function App() {
           setFirestoreActiveOperation('1. Đăng nhập & Tải Workspace');
 
           // Tải dữ liệu từ Firestore của người dùng (users/{uid}/...) và dữ liệu local trước khi đăng nhập
-          const ws = await loadFirestoreWorkspace(targetUid);
+          const preferredChannelId = readSavedSelectedChannelId() || null;
+          const ws = await loadFirestoreWorkspace(targetUid, preferredChannelId);
           const localWs = loadLocalWorkspace();
           const presetProfiles = getPresetPlatformProfiles(targetUid);
           const fallbackChannels = createInitialChannels(
@@ -686,11 +830,13 @@ export default function App() {
           setWinning(reconciled.winning);
           setMetrics(reconciled.metrics);
           setAgentConfigs(reconciled.agentConfigs);
-          if (reconciled.channels[0]) {
-            setSelectedChannelId((prev) =>
-              reconciled.channels.some((c) => c.id === prev) ? prev : reconciled.channels[0].id
-            );
-          }
+          setSelectedChannelId((prev) =>
+            resolvePersistedChannelId({
+              channels: reconciled.channels,
+              currentSelectedId: prev,
+              savedSelectedId: preferredChannelId || readSavedSelectedChannelId()
+            })
+          );
 
           await fetchServerStatus();
         } catch (err) {
@@ -706,9 +852,13 @@ export default function App() {
         setWinning(localWs.winning);
         setMetrics(localWs.metrics);
         setAgentConfigs(localWs.agentConfigs);
-        if (localWs.channels[0]) {
-          setSelectedChannelId(localWs.channels[0].id);
-        }
+        setSelectedChannelId((prev) =>
+          resolvePersistedChannelId({
+            channels: localWs.channels,
+            currentSelectedId: prev,
+            savedSelectedId: readSavedSelectedChannelId()
+          })
+        );
         await fetchServerStatus();
       }
       setAuthReady(true);
@@ -817,9 +967,9 @@ export default function App() {
 
   // Cập nhật danh sách 3 ID kênh truy cập gần đây nhất (MRU) mỗi khi kênh đang chọn thay đổi
   useEffect(() => {
-    if (!activeChannel?.id || activeChannel.status !== 'active') return;
+    if (!authReady || !activeChannel?.id || activeChannel.status !== 'active') return;
     setRecentChannelIds((prev) => updateRecentChannelIds(prev, activeChannel.id, 3));
-  }, [activeChannel?.id, activeChannel?.status]);
+  }, [authReady, activeChannel?.id, activeChannel?.status]);
 
   // Đăng ký ngữ cảnh lịch sản xuất cho bộ đối soát 2 chiều Google Drive (giữ đúng ngày/chủ đề ở mọi tab kể cả sau F5)
   useEffect(() => {
@@ -854,8 +1004,26 @@ export default function App() {
             const other = prev.filter((o) => o.channelId !== summary.channelId);
             const mergedMap = new Map<string, AgentOutput>();
             for (const o of prev.filter((x) => x.channelId === summary.channelId)) mergedMap.set(o.id, o);
-            for (const o of extracted) mergedMap.set(o.id, o);
-            return [...other, ...Array.from(mergedMap.values())];
+            for (const o of extracted) {
+              if (o.status === 'approved' && (o.itemId ?? null) === null) {
+                for (const [id, existing] of mergedMap.entries()) {
+                  if (
+                    id !== o.id &&
+                    existing.agentId === o.agentId &&
+                    (existing.itemId ?? null) === null &&
+                    existing.status === 'approved'
+                  ) {
+                    mergedMap.set(id, { ...existing, status: 'draft' });
+                  }
+                }
+              }
+              mergedMap.set(o.id, o);
+            }
+            const refreshedChannelOutputs = applyReadTimeStalenessToOutputs(
+              Array.from(mergedMap.values()),
+              activeChannel.platformId
+            );
+            return [...other, ...refreshedChannelOutputs];
           });
         }
         const extractedItems = extractItemsFromPipelineStateSummary(summary, authUid);
@@ -869,13 +1037,22 @@ export default function App() {
             const mergedChannel = extractedItems.map((summaryItem) => {
               const prevItem = prevByChannel.get(summaryItem.id);
               if (!prevItem) return summaryItem;
+              const isResetToIdea = summaryItem.status === 'idea';
               return {
                 ...prevItem,
                 ...summaryItem,
                 goal: summaryItem.goal || prevItem.goal,
                 pillar: summaryItem.pillar || prevItem.pillar,
-                publishedAt: summaryItem.publishedAt ?? prevItem.publishedAt,
-                publishedUrl: summaryItem.publishedUrl ?? prevItem.publishedUrl,
+                publishedAt: isResetToIdea
+                  ? null
+                  : 'publishedAt' in summaryItem
+                    ? summaryItem.publishedAt
+                    : prevItem.publishedAt,
+                publishedUrl: isResetToIdea
+                  ? null
+                  : 'publishedUrl' in summaryItem
+                    ? summaryItem.publishedUrl
+                    : prevItem.publishedUrl,
                 createdAt: prevItem.createdAt || summaryItem.createdAt
               };
             });
@@ -1056,6 +1233,87 @@ export default function App() {
     return getAuthenticatedUid() || 'local';
   }, [getAuthenticatedUid]);
 
+  // Tải Thư viện Nhân vật (Channel Character Bible) theo Kênh đang chọn (Local cache tức thì + đồng bộ Firestore nếu đã đăng nhập)
+  useEffect(() => {
+    const channelId = activeChannel?.id;
+    if (!channelId) {
+      setChannelCharacters([]);
+      return;
+    }
+
+    let cancelled = false;
+    const localCached = loadLocalChannelCharactersCache<ChannelCharacter>(channelId);
+    setChannelCharacters(localCached);
+
+    const authUid = auth.currentUser?.uid || firebaseUser?.uid || null;
+    if (!authUid) return;
+
+    loadFirestoreChannelCharacters(authUid, channelId)
+      .then((remoteChars) => {
+        if (cancelled) return;
+        const mergedMap = new Map<string, ChannelCharacter>();
+        for (const c of localCached) mergedMap.set(c.id, c);
+        for (const c of remoteChars) mergedMap.set(c.id, c);
+        const merged = Array.from(mergedMap.values()).sort((a, b) =>
+          a.code.localeCompare(b.code)
+        );
+        setChannelCharacters(merged);
+        saveLocalChannelCharactersCache(channelId, merged);
+      })
+      .catch(() => {
+        // Giữ dữ liệu cache cục bộ khi chưa có kết nối Firestore
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeChannel?.id, firebaseUser?.uid]);
+
+  const handleSaveCharacter = useCallback(
+    async (character: ChannelCharacter) => {
+      if (!activeChannel) return;
+      const authUid = getAuthenticatedUid();
+      const normalized: ChannelCharacter = {
+        ...character,
+        ownerId: authUid || character.ownerId || 'local',
+        channelId: activeChannel.id
+      };
+
+      setChannelCharacters((prev) => {
+        const exists = prev.some((c) => c.id === normalized.id);
+        const next = exists
+          ? prev.map((c) => (c.id === normalized.id ? normalized : c))
+          : [...prev, normalized];
+        next.sort((a, b) => a.code.localeCompare(b.code));
+        saveLocalChannelCharactersCache(activeChannel.id, next);
+        return next;
+      });
+
+      if (authUid) {
+        await saveFirestoreChannelCharacter(authUid, normalized);
+      }
+    },
+    [activeChannel, getAuthenticatedUid]
+  );
+
+  const handleDeleteCharacter = useCallback(
+    async (characterId: string) => {
+      if (!activeChannel) return;
+      const authUid = getAuthenticatedUid();
+
+      setChannelCharacters((prev) => {
+        const next = prev.filter((c) => c.id !== characterId);
+        saveLocalChannelCharactersCache(activeChannel.id, next);
+        return next;
+      });
+
+      if (authUid) {
+        await deleteFirestoreChannelCharacter(authUid, activeChannel.id, characterId);
+      }
+    },
+    [activeChannel, getAuthenticatedUid]
+  );
+
   // Các hàm CRUD Kênh
   const handleCreateChannel = async (params: {
     name: string;
@@ -1182,7 +1440,7 @@ export default function App() {
     setMetrics((prev) => prev.filter((m) => m.channelId !== channelId));
 
     if (selectedChannelId === channelId) {
-      setSelectedChannelId(nextChannels[0]?.id || '');
+      setSelectedChannelId(resolvePersistedChannelId({ channels: nextChannels }));
     }
   };
 
@@ -1213,30 +1471,36 @@ export default function App() {
 
   // Mục 6: Nút Hủy (Cancel) khi đang chạy -> hủy request client và báo server abort
   const handleCancelAgent = useCallback(
-    (agentId: AgentId, itemId: string | null = null) => {
-      if (!activeChannel) return;
-      const lockKey = `${activeChannel.id}:${agentId}:${itemId || 'channel'}`;
-      const stepKey = itemId ? `${itemId}:${agentId}` : agentId;
+    (agentId: AgentId, itemId: string | null = null, overrideChannelId?: string) => {
+      const targetChannelId = overrideChannelId || activeChannel?.id;
+      if (!targetChannelId) return;
+      const lockKey = buildAgentLockKey(targetChannelId, agentId, itemId);
+      const stepKey = buildAgentStepKey(agentId, itemId);
       const ctrl = activeRunAbortRef.current.get(lockKey);
       if (ctrl) {
         ctrl.abort();
         activeRunAbortRef.current.delete(lockKey);
       }
       inFlightLocksRef.current.delete(lockKey);
-      setRunningAgents((prev) => ({ ...prev, [stepKey]: false }));
-      setAgentErrors((prev) => ({
-        ...prev,
-        [stepKey]: {
-          message: 'Đã hủy yêu cầu chạy Agent theo lệnh người dùng.',
-          retryable: true
-        }
-      }));
+      attachedServerLockKeysRef.current.delete(lockKey);
+      clearPendingRunMeta(targetChannelId, agentId, itemId);
+      setServerActiveRuns((prev) => prev.filter((r) => r.lockKey !== lockKey));
+      if (!overrideChannelId || overrideChannelId === activeChannel?.id) {
+        setAgentRunningState(stepKey, false);
+        setAgentErrors((prev) => ({
+          ...prev,
+          [stepKey]: {
+            message: 'Đã hủy yêu cầu chạy Agent theo lệnh người dùng.',
+            retryable: true
+          }
+        }));
+      }
       void getAuthHeaders().then((headers) =>
         fetch('/api/agent/cancel', {
           method: 'POST',
           headers,
           body: JSON.stringify({
-            channelId: activeChannel.id,
+            channelId: targetChannelId,
             agentId,
             itemId
           })
@@ -1245,7 +1509,280 @@ export default function App() {
         })
       );
     },
-    [activeChannel, getAuthHeaders]
+    [activeChannel?.id, getAuthHeaders, setAgentRunningState]
+  );
+
+  // Khôi phục và gắn vào phiên Agent đang chạy trên server (sau khi tải lại trang hoặc gặp 409 CONCURRENT_RUN)
+  const attachToServerRunningJob = useCallback(
+    (run: ServerAgentRunSnapshot, serverTimeMs?: number, recoveredAfterReload = true) => {
+      const lockKey = buildAgentLockKey(run.channelId, run.agentId, run.itemId);
+      const stepKey = buildAgentStepKey(run.agentId, run.itemId);
+      const adjustedStartedAt = normalizeElapsedStartMs(run.startedAt, serverTimeMs);
+
+      inFlightLocksRef.current.add(lockKey);
+      attachedServerLockKeysRef.current.add(lockKey);
+
+      if (activeChannel?.id && run.channelId === activeChannel.id) {
+        setAgentRunningState(stepKey, true, adjustedStartedAt);
+        setAgentErrors((prev) => ({ ...prev, [stepKey]: null }));
+      }
+
+      setServerActiveRuns((prev) => {
+        const nextItem: ActiveRunBannerItem = {
+          lockKey,
+          channelId: run.channelId,
+          agentId: run.agentId,
+          itemId: run.itemId,
+          startedAt: adjustedStartedAt,
+          recoveredAfterReload
+        };
+        const exists = prev.some((r) => r.lockKey === lockKey);
+        if (!exists) return [...prev, nextItem];
+        return prev.map((r) => (r.lockKey === lockKey ? nextItem : r));
+      });
+      setDetachedPollingActive(true);
+    },
+    [activeChannel?.id, setAgentRunningState]
+  );
+
+  // Đồng bộ trạng thái các phiên Agent đang chạy / vừa hoàn tất trên server (GET /api/agent/runs)
+  const syncActiveRunsFromServer = useCallback(async () => {
+    try {
+      const res = await fetchWithFirebaseAuth('/api/agent/runs', {
+        method: 'GET'
+      });
+      if (!res.ok) return;
+      const data = await safeParseJson(res);
+      if (!data || !Array.isArray(data.runs)) return;
+
+      const serverTimeMs =
+        typeof data.serverTimeMs === 'number' && Number.isFinite(data.serverTimeMs)
+          ? data.serverTimeMs
+          : Date.now();
+      const serverRuns = data.runs as ServerAgentRunSnapshot[];
+      const reconciled = reconcileServerAgentRuns({
+        serverRuns,
+        activeChannelId: activeChannel?.id,
+        ackedRunIds: ackedServerRunIdsRef.current
+      });
+
+      const activeServerLockKeys = new Set<string>();
+      const nextBannerServerRuns: ActiveRunBannerItem[] = [];
+
+      for (const run of reconciled.allRunning) {
+        const lockKey = buildAgentLockKey(run.channelId, run.agentId, run.itemId);
+        const stepKey = buildAgentStepKey(run.agentId, run.itemId);
+        const adjustedStart = normalizeElapsedStartMs(run.startedAt, serverTimeMs);
+        activeServerLockKeys.add(lockKey);
+
+        const isLocalRequest = activeRunAbortRef.current.has(lockKey);
+        if (!isLocalRequest) {
+          inFlightLocksRef.current.add(lockKey);
+          attachedServerLockKeysRef.current.add(lockKey);
+          if (activeChannel?.id && run.channelId === activeChannel.id) {
+            setAgentRunningState(stepKey, true, adjustedStart);
+            setAgentErrors((prev) => (prev[stepKey] ? { ...prev, [stepKey]: null } : prev));
+          }
+        }
+
+        nextBannerServerRuns.push({
+          lockKey,
+          channelId: run.channelId,
+          agentId: run.agentId,
+          itemId: run.itemId,
+          startedAt: adjustedStart,
+          recoveredAfterReload: !isLocalRequest
+        });
+      }
+
+      setServerActiveRuns(nextBannerServerRuns);
+
+      // Giải phóng các khóa từng gắn theo server nhưng nay đã không còn chạy trên server
+      for (const lockKey of Array.from(attachedServerLockKeysRef.current)) {
+        if (!activeServerLockKeys.has(lockKey)) {
+          attachedServerLockKeysRef.current.delete(lockKey);
+          if (!activeRunAbortRef.current.has(lockKey)) {
+            inFlightLocksRef.current.delete(lockKey);
+            const [runChId, runAgentId, rawItem] = lockKey.split(':');
+            if (activeChannel?.id && runChId === activeChannel.id && runAgentId) {
+              const stepKey = buildAgentStepKey(
+                runAgentId as AgentId,
+                rawItem && rawItem !== 'channel' ? rawItem : null
+              );
+              setAgentRunningState(stepKey, false);
+            }
+          }
+        }
+      }
+
+      // Tự động lưu và hiển thị kết quả của các phiên chạy nền vừa hoàn tất sau khi tải lại trang
+      for (const doneRun of reconciled.recoverableCompleted) {
+        ackedServerRunIdsRef.current.add(doneRun.runId);
+        const lockKey = buildAgentLockKey(doneRun.channelId, doneRun.agentId, doneRun.itemId);
+        const stepKey = buildAgentStepKey(doneRun.agentId, doneRun.itemId);
+        const pendingMeta = loadPendingRunMeta(doneRun.channelId, doneRun.agentId, doneRun.itemId);
+        clearPendingRunMeta(doneRun.channelId, doneRun.agentId, doneRun.itemId);
+
+        inFlightLocksRef.current.delete(lockKey);
+        attachedServerLockKeysRef.current.delete(lockKey);
+        if (activeChannel?.id && doneRun.channelId === activeChannel.id) {
+          setAgentRunningState(stepKey, false);
+          setAgentErrors((prev) => ({ ...prev, [stepKey]: null }));
+        }
+
+        const currentAllOutputs = outputsLatestRef.current;
+        const channelOutputs = currentAllOutputs.filter((o) => o.channelId === doneRun.channelId);
+        const approvedOutputs = channelOutputs.filter((o) => o.status === 'approved');
+        const existingVersions = channelOutputs.filter(
+          (o) => o.agentId === doneRun.agentId && (o.itemId ?? null) === (doneRun.itemId ?? null)
+        );
+        const nextVersion =
+          existingVersions.length > 0
+            ? Math.max(...existingVersions.map((v) => v.version)) + 1
+            : 1;
+        const targetChannel = channelsLatestRef.current.find((c) => c.id === doneRun.channelId);
+        const authUid = getAuthenticatedUid();
+        const recoveredOutput: AgentOutput = {
+          id: `out_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          ownerId: authUid || 'local',
+          channelId: doneRun.channelId,
+          agentId: doneRun.agentId,
+          itemId: doneRun.itemId ?? null,
+          version: nextVersion,
+          status: 'awaiting_approval',
+          inherited: false,
+          notes: pendingMeta?.notes || '',
+          contextSent: '',
+          inputHash: pendingMeta?.inputHash,
+          result: doneRun.result as AgentResultPayload,
+          basedOn: computeOutputBasedOnVersions(doneRun.agentId, approvedOutputs),
+          platformIdAtCreation:
+            pendingMeta?.platformIdAtCreation || targetChannel?.platformId || activeChannel?.platformId || '',
+          createdAt: new Date(doneRun.completedAt || Date.now()).toISOString(),
+          approvedAt: null,
+          schemaVersion: SCHEMA_VERSION
+        };
+
+        const nextAllOutputs = [
+          ...currentAllOutputs.filter((o) => o.id !== recoveredOutput.id),
+          recoveredOutput
+        ];
+        outputsLatestRef.current = nextAllOutputs;
+        setOutputs((prev) => [...prev.filter((o) => o.id !== recoveredOutput.id), recoveredOutput]);
+
+        if (authUid && targetChannel) {
+          const channelItems = itemsLatestRef.current.filter((i) => i.channelId === targetChannel.id);
+          void saveOutputAndSyncStateAtomically({
+            uid: authUid,
+            channel: targetChannel,
+            newOutput: recoveredOutput,
+            allChannelOutputs: nextAllOutputs.filter((o) => o.channelId === targetChannel.id),
+            allChannelItems: channelItems,
+            allChannelItemsCount: channelItems.length
+          }).catch(() => undefined);
+        }
+
+        const agentDisplayName = DEFAULT_AGENTS_CONFIG[doneRun.agentId]?.name || doneRun.agentId;
+        setRecoveredRunNotice(
+          `Đã tự động khôi phục kết quả của "${agentDisplayName}" vừa hoàn tất trên máy chủ.`
+        );
+
+        void fetchWithFirebaseAuth('/api/agent/runs/ack', {
+          method: 'POST',
+          body: JSON.stringify({ runId: doneRun.runId })
+        }).catch(() => undefined);
+        void fetchServerStatus();
+      }
+
+      // Hiển thị lỗi nếu phiên chạy nền gặp sự cố sau khi tải lại trang
+      for (const failedRun of reconciled.recoverableFailed) {
+        ackedServerRunIdsRef.current.add(failedRun.runId);
+        const lockKey = buildAgentLockKey(failedRun.channelId, failedRun.agentId, failedRun.itemId);
+        const stepKey = buildAgentStepKey(failedRun.agentId, failedRun.itemId);
+        clearPendingRunMeta(failedRun.channelId, failedRun.agentId, failedRun.itemId);
+
+        inFlightLocksRef.current.delete(lockKey);
+        attachedServerLockKeysRef.current.delete(lockKey);
+        if (activeChannel?.id && failedRun.channelId === activeChannel.id) {
+          setAgentRunningState(stepKey, false);
+          setAgentErrors((prev) => ({
+            ...prev,
+            [stepKey]: {
+              message: failedRun.error || 'Lỗi không xác định khi chạy Agent trên máy chủ.',
+              retryable: Boolean(failedRun.retryable ?? true)
+            }
+          }));
+        }
+
+        void fetchWithFirebaseAuth('/api/agent/runs/ack', {
+          method: 'POST',
+          body: JSON.stringify({ runId: failedRun.runId })
+        }).catch(() => undefined);
+        void fetchServerStatus();
+      }
+
+      setDetachedPollingActive(reconciled.shouldContinuePolling);
+    } catch {
+      // ignore transient poll errors
+    }
+  }, [activeChannel?.id, activeChannel?.platformId, fetchServerStatus, getAuthenticatedUid, setAgentRunningState]);
+
+  // Kiểm tra các bước đang chạy trên server ngay khi mở/tải lại ứng dụng hoặc đổi kênh
+  useEffect(() => {
+    if (!authReady) return;
+    void syncActiveRunsFromServer();
+  }, [authReady, selectedChannelId, syncActiveRunsFromServer]);
+
+  // Tự động thăm dò trạng thái mỗi 2.5 giây khi phát hiện có Agent đang chạy nền trên server
+  useEffect(() => {
+    if (!detachedPollingActive) return;
+    const timer = window.setInterval(() => {
+      void syncActiveRunsFromServer();
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [detachedPollingActive, syncActiveRunsFromServer]);
+
+  // Gộp danh sách phiên đang chạy từ server và client hiện tại để hiển thị xuyên suốt các tab
+  const bannerRunningItems = useMemo<ActiveRunBannerItem[]>(() => {
+    const byLockKey = new Map<string, ActiveRunBannerItem>();
+    for (const srvRun of serverActiveRuns) {
+      byLockKey.set(srvRun.lockKey, srvRun);
+    }
+    if (activeChannel?.id) {
+      for (const [stepKey, isRun] of Object.entries(runningAgents)) {
+        if (!isRun) continue;
+        const colonIdx = stepKey.lastIndexOf(':');
+        const itemId = colonIdx > 0 ? stepKey.slice(0, colonIdx) : null;
+        const agentId = (colonIdx > 0 ? stepKey.slice(colonIdx + 1) : stepKey) as AgentId;
+        if (!(agentId in DEFAULT_AGENTS_CONFIG)) continue;
+        const lockKey = buildAgentLockKey(activeChannel.id, agentId, itemId);
+        if (!byLockKey.has(lockKey)) {
+          byLockKey.set(lockKey, {
+            lockKey,
+            channelId: activeChannel.id,
+            agentId,
+            itemId,
+            startedAt: runningAgentStartedAt[stepKey] || Date.now(),
+            recoveredAfterReload: false
+          });
+        }
+      }
+    }
+    return Array.from(byLockKey.values()).sort((a, b) => a.startedAt - b.startedAt);
+  }, [serverActiveRuns, activeChannel?.id, runningAgents, runningAgentStartedAt]);
+
+  const handleJumpToActiveRun = useCallback(
+    (run: ActiveRunBannerItem) => {
+      if (run.channelId && run.channelId !== activeChannel?.id) {
+        setSelectedChannelId(run.channelId);
+      }
+      const targetTab = getAgentTargetTab(run.agentId);
+      setActiveTab(targetTab);
+      if (run.agentId === 'research' || run.agentId === 'strategy' || run.agentId === 'planner') {
+        setPipelineActiveStepTab(run.agentId);
+      }
+    },
+    [activeChannel?.id]
   );
 
   // Mục 5: Tìm kết quả có thể dùng lại theo inputHash hoặc bộ đệm Search 7 ngày
@@ -1434,6 +1971,7 @@ export default function App() {
       channel: activeChannel,
       platformProfile: activePlatformProfile,
       approvedOutputs,
+      channelCharacters,
       notes
     });
 
@@ -1488,8 +2026,21 @@ export default function App() {
     inFlightLocksRef.current.add(lockKey);
     const abortCtrl = new AbortController();
     activeRunAbortRef.current.set(lockKey, abortCtrl);
-    setRunningAgents((prev) => ({ ...prev, [agentId]: true }));
+    const runStartedAt = Date.now();
+    setAgentRunningState(agentId, true, runStartedAt);
     setAgentErrors((prev) => ({ ...prev, [agentId]: null }));
+    savePendingRunMeta({
+      channelId: activeChannel.id,
+      agentId,
+      itemId: null,
+      mode: 'standard',
+      notes: notes.trim(),
+      inputHash,
+      platformIdAtCreation: activeChannel.platformId,
+      startedAt: runStartedAt
+    });
+
+    let attachedToConcurrentRun = false;
 
     try {
       const res = await fetchWithFirebaseAuth('/api/agent/run', {
@@ -1508,6 +2059,7 @@ export default function App() {
       const data = await safeParseJson(res);
 
       if (res.status === 403 || data.code === 'FORBIDDEN_EMAIL') {
+        clearPendingRunMeta(activeChannel.id, agentId, null);
         setForbiddenEmailInfo({
           email: String(data.email || firebaseUser?.email || ''),
           message: String(data.message || 'Tài khoản chưa được cấp quyền')
@@ -1515,7 +2067,33 @@ export default function App() {
         return;
       }
 
+      if (res.status === 409 && data?.errorType === 'CONCURRENT_RUN') {
+        attachedToConcurrentRun = true;
+        activeRunAbortRef.current.delete(lockKey);
+        const srvRun: ServerAgentRunSnapshot =
+          data.activeRun && typeof data.activeRun === 'object'
+            ? (data.activeRun as ServerAgentRunSnapshot)
+            : {
+                runId: '',
+                channelId: activeChannel.id,
+                agentId,
+                itemId: null,
+                mode: 'standard',
+                status: 'running',
+                startedAt: runStartedAt,
+                updatedAt: runStartedAt
+              };
+        attachToServerRunningJob(
+          srvRun,
+          typeof data.serverTimeMs === 'number' ? data.serverTimeMs : undefined,
+          true
+        );
+        void syncActiveRunsFromServer();
+        return;
+      }
+
       if (!res.ok || !data || !data.result || typeof data.result !== 'object') {
+        clearPendingRunMeta(activeChannel.id, agentId, null);
         setAgentErrors((prev) => ({
           ...prev,
           [agentId]: {
@@ -1526,6 +2104,8 @@ export default function App() {
         void fetchServerStatus();
         return;
       }
+
+      clearPendingRunMeta(activeChannel.id, agentId, null);
 
       const existingVersions = channelOutputs.filter((o) => o.agentId === agentId);
       const nextVersion =
@@ -1561,7 +2141,7 @@ export default function App() {
       setOutputs((prev) => [...prev.filter((o) => o.id !== newOutput.id), newOutput]);
       inFlightLocksRef.current.delete(lockKey);
       activeRunAbortRef.current.delete(lockKey);
-      setRunningAgents((prev) => ({ ...prev, [agentId]: false }));
+      setAgentRunningState(agentId, false);
 
       if (authUid) {
         setFirestoreActiveOperation(
@@ -1586,6 +2166,7 @@ export default function App() {
       if (err instanceof DOMException && err.name === 'AbortError') {
         return;
       }
+      clearPendingRunMeta(activeChannel.id, agentId, null);
       setAgentErrors((prev) => ({
         ...prev,
         [agentId]: {
@@ -1594,15 +2175,24 @@ export default function App() {
         }
       }));
     } finally {
-      inFlightLocksRef.current.delete(lockKey);
-      activeRunAbortRef.current.delete(lockKey);
-      setRunningAgents((prev) => ({ ...prev, [agentId]: false }));
+      if (!attachedToConcurrentRun) {
+        inFlightLocksRef.current.delete(lockKey);
+        activeRunAbortRef.current.delete(lockKey);
+        setAgentRunningState(agentId, false);
+      }
     }
   };
 
-  // Hàm chuẩn bị và đối soát danh sách 30 mục lịch từ kết quả Planner (dùng ID xác định item_{channelId}_d{day})
+  // Hàm chuẩn bị và đối soát danh sách mục lịch từ kết quả Planner (dùng ID xác định item_{channelId}_d{day})
   const buildMergedPlannerCalendarItems = useCallback(
-    (plannerOutput: AgentOutput, ownerId: string) => {
+    (
+      plannerOutput: AgentOutput,
+      ownerId: string,
+      options?: {
+        resetStatusOnContentChange?: boolean;
+        forceResetItemIds?: Iterable<string>;
+      }
+    ) => {
       if (!activeChannel || !activePlatformProfile) {
         return {
           mergedChannelItems: deduplicateChannelCalendarItems(
@@ -1610,6 +2200,7 @@ export default function App() {
           ).items,
           itemsToPersist: [] as CalendarItem[],
           duplicateIdsToDelete: [] as string[],
+          resetItemIds: [] as string[],
           changed: false
         };
       }
@@ -1621,13 +2212,16 @@ export default function App() {
         ownerId,
         channelId: activeChannel.id,
         defaultFormatId,
-        availableFormatIds
+        availableFormatIds,
+        resetStatusOnContentChange: Boolean(options?.resetStatusOnContentChange),
+        forceResetItemIds: options?.forceResetItemIds
       });
 
       return {
         mergedChannelItems: reconciled.items,
         itemsToPersist: reconciled.itemsToPersist,
         duplicateIdsToDelete: reconciled.duplicateIdsToDelete,
+        resetItemIds: reconciled.resetItemIds,
         changed: reconciled.changed
       };
     },
@@ -1648,8 +2242,11 @@ export default function App() {
           Boolean(o.result)
       )
       .sort((a, b) => b.version - a.version);
-    const chosenPlanner =
-      plannerOutputs.find((o) => o.status === 'approved') || plannerOutputs[0];
+    const existingChannelItems = items.filter((i) => i.channelId === activeChannel.id);
+    const chosenPlanner = selectAutoBackfillPlannerOutput(
+      plannerOutputs,
+      existingChannelItems.length
+    );
     if (!chosenPlanner) return;
 
     const authUid = getAuthenticatedUid();
@@ -1676,6 +2273,7 @@ export default function App() {
         uid: authUid,
         channel: activeChannel,
         itemsToSave: itemsToPersist.length > 0 ? itemsToPersist : mergedChannelItems,
+        duplicateIdsToDelete,
         allChannelOutputs: outputs.filter((o) => o.channelId === activeChannel.id),
         allChannelItems: mergedChannelItems,
         totalChannelItemsCount: mergedChannelItems.length,
@@ -1761,12 +2359,57 @@ export default function App() {
 
     const isPlannerStep =
       targetOutput.agentId === 'planner' && (targetOutput.itemId ?? null) === null;
+    const existingChannelItemsForApprove = items.filter(
+      (i) => i.channelId === targetOutput.channelId
+    );
+    const existingPlannerItemIdsForApprove = existingChannelItemsForApprove
+      .filter((i) => resolveCalendarItemOriginMeta(i).kind === 'planner')
+      .map((i) => i.id);
+    const preScanObsoleteOutputs = isPlannerStep
+      ? findObsoleteItemOutputsForPlannerSync({
+          outputs: updatedOutputs,
+          channelId: targetOutput.channelId,
+          plannerOutput: newlyApproved,
+          plannerItemIds: existingPlannerItemIdsForApprove
+        })
+      : null;
+
     const plannerItemsSync = isPlannerStep
-      ? buildMergedPlannerCalendarItems(newlyApproved, ownerId)
+      ? buildMergedPlannerCalendarItems(newlyApproved, ownerId, {
+          resetStatusOnContentChange: true,
+          forceResetItemIds: preScanObsoleteOutputs?.itemsWithOnlyObsoleteOutputs
+        })
       : {
-          mergedChannelItems: items.filter((i) => i.channelId === targetOutput.channelId),
-          itemsToPersist: [] as CalendarItem[]
+          mergedChannelItems: existingChannelItemsForApprove,
+          itemsToPersist: [] as CalendarItem[],
+          duplicateIdsToDelete: [] as string[],
+          resetItemIds: [] as string[]
         };
+
+    const mergedPlannerItemIdsAfterApprove = Array.from(
+      new Set([
+        ...existingPlannerItemIdsForApprove,
+        ...plannerItemsSync.mergedChannelItems
+          .filter((i) => resolveCalendarItemOriginMeta(i).kind === 'planner')
+          .map((i) => i.id)
+      ])
+    );
+    const obsoleteItemOutputsOnApprove = isPlannerStep
+      ? findObsoleteItemOutputsForPlannerSync({
+          outputs: updatedOutputs,
+          channelId: targetOutput.channelId,
+          plannerOutput: newlyApproved,
+          resetItemIds: plannerItemsSync.resetItemIds,
+          deletedItemIds: plannerItemsSync.duplicateIdsToDelete,
+          plannerItemIds: mergedPlannerItemIdsAfterApprove
+        })
+      : null;
+
+    const cleanedOutputsAfterApprove = obsoleteItemOutputsOnApprove
+      ? updatedOutputs.filter(
+          (o) => !obsoleteItemOutputsOnApprove.obsoleteOutputIdSet.has(o.id)
+        )
+      : updatedOutputs;
 
     if (isPlannerStep && plannerItemsSync.mergedChannelItems.length > 0) {
       setItems((prev) => [
@@ -1774,10 +2417,20 @@ export default function App() {
         ...plannerItemsSync.mergedChannelItems
       ]);
     }
+    if (
+      isPlannerStep &&
+      obsoleteItemOutputsOnApprove &&
+      obsoleteItemOutputsOnApprove.affectedItemIds.length > 0
+    ) {
+      void clearItemsMediaAssetsForReplan(
+        targetOutput.channelId,
+        obsoleteItemOutputsOnApprove.affectedItemIds
+      ).catch(() => undefined);
+    }
 
     setOutputs(
       applyReadTimeStalenessToOutputs(
-        updatedOutputs,
+        cleanedOutputsAfterApprove,
         activeChannel?.platformId || 'default'
       )
     );
@@ -1797,7 +2450,19 @@ export default function App() {
         previousApprovedSameAgent,
         staleDownstreamOutputs,
         itemsToSave: plannerItemsSync.itemsToPersist,
-        allChannelOutputsAfterApproval: updatedOutputs.filter(
+        duplicateIdsToDelete: plannerItemsSync.duplicateIdsToDelete,
+        pruneStaleFirestorePlannerItems: isPlannerStep,
+        outputIdsToDelete: obsoleteItemOutputsOnApprove?.obsoleteOutputIds,
+        pruneFirestoreOutputsContext: isPlannerStep
+          ? {
+              plannerVersion: newlyApproved.version,
+              plannerCreatedAt: newlyApproved.createdAt,
+              resetItemIds: plannerItemsSync.resetItemIds,
+              deletedItemIds: plannerItemsSync.duplicateIdsToDelete,
+              plannerItemIds: mergedPlannerItemIdsAfterApprove
+            }
+          : undefined,
+        allChannelOutputsAfterApproval: cleanedOutputsAfterApprove.filter(
           (o) => o.channelId === targetOutput.channelId
         ),
         allChannelItems: plannerItemsSync.mergedChannelItems,
@@ -1916,9 +2581,13 @@ export default function App() {
     setMetrics(nextState.metrics);
     setAgentConfigs(nextState.agentConfigs);
 
-    if (nextState.channels[0]) {
-      setSelectedChannelId(nextState.channels[0].id);
-    }
+    setSelectedChannelId((prev) =>
+      resolvePersistedChannelId({
+        channels: nextState.channels,
+        currentSelectedId: prev,
+        savedSelectedId: readSavedSelectedChannelId()
+      })
+    );
   };
 
   // Các hàm Giai đoạn 2: Lịch nội dung, Xưởng sản xuất Mục lịch, Thư viện thắng, Analytics & Adapter
@@ -2006,44 +2675,119 @@ export default function App() {
     });
   };
 
-  // Mục 3.3: Đồng bộ 30 mục lịch từ Planner bằng 1 writeBatch nguyên tử duy nhất (giữ nguyên trạng thái approved của Planner)
+  // Mục 3.3: Đồng bộ mục lịch từ Planner bằng writeBatch nguyên tử,
+  // tự động đặt lại trạng thái về 'idea', xóa ngày thuộc plan cũ và dọn toàn bộ kết quả sản xuất (4..7b + media) thuộc plan cũ
   const handleSyncPlannerToCalendar = async (plannerOutput: AgentOutput) => {
     if (!activeChannel || !activePlatformProfile) return;
     const authUid = getAuthenticatedUid();
     const ownerId = authUid || 'local';
     const nowIso = new Date().toISOString();
+    const dependentAgents = getDependentAgentsToMarkStale('planner');
 
-    const { mergedChannelItems, itemsToPersist } = buildMergedPlannerCalendarItems(
+    const existingChannelItems = items.filter((i) => i.channelId === activeChannel.id);
+    const existingPlannerItemIds = existingChannelItems
+      .filter((i) => resolveCalendarItemOriginMeta(i).kind === 'planner')
+      .map((i) => i.id);
+
+    // Bước 1: Phát hiện các mục lịch Planner đang kẹt dữ liệu/trạng thái cũ (chỉ còn output stale/cũ từ plan trước)
+    const preScanObsolete = findObsoleteItemOutputsForPlannerSync({
+      outputs,
+      channelId: activeChannel.id,
       plannerOutput,
-      ownerId
-    );
-    if (mergedChannelItems.length === 0) return;
-
-    const approvedPlanner: AgentOutput =
-      plannerOutput.status === 'approved'
-        ? plannerOutput
-        : {
-            ...plannerOutput,
-            ownerId,
-            status: 'approved',
-            approvedAt: plannerOutput.approvedAt || nowIso,
-            schemaVersion: SCHEMA_VERSION
-          };
-
-    const nextOutputs = outputs.map((o) => {
-      if (o.channelId !== activeChannel.id || (o.itemId ?? null) !== null) return o;
-      if (o.id === approvedPlanner.id) return approvedPlanner;
-      if (o.agentId === 'planner' && o.status === 'approved') {
-        return { ...o, ownerId, status: 'draft' as const };
-      }
-      return o;
+      plannerItemIds: existingPlannerItemIds
     });
 
-    const channelOutputsForState = nextOutputs
-      .filter((o) => o.channelId === activeChannel.id)
-      .some((o) => o.id === approvedPlanner.id)
-      ? nextOutputs.filter((o) => o.channelId === activeChannel.id)
-      : [...nextOutputs.filter((o) => o.channelId === activeChannel.id), approvedPlanner];
+    // Bước 2: Đối soát & cập nhật danh sách CalendarItem theo Planner mới (xóa ngày plan cũ, reset trạng thái & thể loại)
+    const { mergedChannelItems, itemsToPersist, duplicateIdsToDelete, resetItemIds } =
+      buildMergedPlannerCalendarItems(plannerOutput, ownerId, {
+        resetStatusOnContentChange: true,
+        forceResetItemIds: preScanObsolete.itemsWithOnlyObsoleteOutputs
+      });
+    if (mergedChannelItems.length === 0) return;
+
+    const allPlannerItemIds = Array.from(
+      new Set([
+        ...existingPlannerItemIds,
+        ...mergedChannelItems
+          .filter((i) => resolveCalendarItemOriginMeta(i).kind === 'planner')
+          .map((i) => i.id)
+      ])
+    );
+
+    // Bước 3: Xác định toàn bộ kết quả Agent cấp mục lịch (4..7b) thuộc plan cũ cần xóa sạch
+    const obsoleteItemOutputs = findObsoleteItemOutputsForPlannerSync({
+      outputs,
+      channelId: activeChannel.id,
+      plannerOutput,
+      resetItemIds,
+      deletedItemIds: duplicateIdsToDelete,
+      plannerItemIds: allPlannerItemIds
+    });
+
+    const channelApprovedBefore = outputs.filter(
+      (o) => o.channelId === activeChannel.id && o.status === 'approved'
+    );
+    const basedOn =
+      plannerOutput.basedOn ||
+      computeOutputBasedOnVersions('planner', channelApprovedBefore);
+
+    const approvedPlanner: AgentOutput = {
+      ...plannerOutput,
+      ownerId,
+      status: 'approved',
+      approvedAt:
+        plannerOutput.status === 'approved'
+          ? plannerOutput.approvedAt || nowIso
+          : nowIso,
+      basedOn,
+      platformIdAtCreation:
+        plannerOutput.platformIdAtCreation || activeChannel.platformId || 'default',
+      schemaVersion: SCHEMA_VERSION
+    };
+
+    const previousApprovedPlanners = outputs.filter(
+      (o) =>
+        o.channelId === activeChannel.id &&
+        (o.itemId ?? null) === null &&
+        o.agentId === 'planner' &&
+        o.status === 'approved' &&
+        o.id !== approvedPlanner.id
+    );
+
+    const hasCalendarPlanReset =
+      previousApprovedPlanners.length > 0 ||
+      itemsToPersist.length > 0 ||
+      duplicateIdsToDelete.length > 0 ||
+      obsoleteItemOutputs.obsoleteOutputIds.length > 0;
+
+    const rawNextOutputs = outputs
+      .filter((o) => !obsoleteItemOutputs.obsoleteOutputIdSet.has(o.id))
+      .map((o) => {
+        if (o.channelId !== activeChannel.id) return o;
+        if (o.id === approvedPlanner.id) return approvedPlanner;
+        if ((o.itemId ?? null) === null && o.agentId === 'planner' && o.status === 'approved') {
+          return { ...o, ownerId, status: 'draft' as const };
+        }
+        if (
+          hasCalendarPlanReset &&
+          dependentAgents.includes(o.agentId) &&
+          o.status === 'approved'
+        ) {
+          return { ...o, ownerId, status: 'stale' as const };
+        }
+        return o;
+      });
+
+    const nextOutputs = applyReadTimeStalenessToOutputs(
+      rawNextOutputs.some((o) => o.id === approvedPlanner.id)
+        ? rawNextOutputs
+        : [...rawNextOutputs, approvedPlanner],
+      activeChannel.platformId || 'default'
+    );
+
+    const channelOutputsForState = nextOutputs.filter(
+      (o) => o.channelId === activeChannel.id
+    );
 
     setOutputs(nextOutputs);
     setItems((prev) => [
@@ -2051,16 +2795,34 @@ export default function App() {
       ...mergedChannelItems
     ]);
 
+    if (obsoleteItemOutputs.affectedItemIds.length > 0) {
+      void clearItemsMediaAssetsForReplan(
+        activeChannel.id,
+        obsoleteItemOutputs.affectedItemIds
+      ).catch(() => undefined);
+    }
+
     if (authUid) {
-      setFirestoreActiveOperation('Đồng bộ 30 mục lịch từ Planner');
+      setFirestoreActiveOperation('Đồng bộ mục lịch từ Planner');
       await syncPlannerItemsBatchAtomically({
         uid: authUid,
         channel: activeChannel,
         itemsToSave: itemsToPersist.length > 0 ? itemsToPersist : mergedChannelItems,
+        duplicateIdsToDelete,
+        pruneStaleFirestorePlannerItems: true,
+        outputIdsToDelete: obsoleteItemOutputs.obsoleteOutputIds,
+        pruneFirestoreOutputsContext: {
+          plannerVersion: approvedPlanner.version,
+          plannerCreatedAt: approvedPlanner.createdAt,
+          resetItemIds,
+          deletedItemIds: duplicateIdsToDelete,
+          plannerItemIds: allPlannerItemIds
+        },
         allChannelOutputs: channelOutputsForState,
         allChannelItems: mergedChannelItems,
         totalChannelItemsCount: mergedChannelItems.length,
-        plannerOutput: approvedPlanner
+        plannerOutput: approvedPlanner,
+        previousApprovedPlanners
       });
     }
   };
@@ -2156,6 +2918,7 @@ export default function App() {
       itemId: item.id,
       calendarItem: item,
       winningItems: channelWins,
+      channelCharacters,
       notes
     });
 
@@ -2221,8 +2984,21 @@ export default function App() {
     inFlightLocksRef.current.add(lockKey);
     const abortCtrl = new AbortController();
     activeRunAbortRef.current.set(lockKey, abortCtrl);
-    setRunningAgents((prev) => ({ ...prev, [stepKey]: true }));
+    const runStartedAt = Date.now();
+    setAgentRunningState(stepKey, true, runStartedAt);
     setAgentErrors((prev) => ({ ...prev, [stepKey]: null }));
+    savePendingRunMeta({
+      channelId: activeChannel.id,
+      agentId,
+      itemId: item.id,
+      mode: 'standard',
+      notes: notes.trim(),
+      inputHash,
+      platformIdAtCreation: activeChannel.platformId,
+      startedAt: runStartedAt
+    });
+
+    let attachedToConcurrentRun = false;
 
     try {
       const res = await fetchWithFirebaseAuth('/api/agent/run', {
@@ -2240,6 +3016,7 @@ export default function App() {
 
       const data = await safeParseJson(res);
       if (res.status === 403 || data.code === 'FORBIDDEN_EMAIL') {
+        clearPendingRunMeta(activeChannel.id, agentId, item.id);
         setForbiddenEmailInfo({
           email: String(data.email || firebaseUser?.email || ''),
           message: String(data.message || 'Tài khoản chưa được cấp quyền')
@@ -2247,7 +3024,33 @@ export default function App() {
         return;
       }
 
+      if (res.status === 409 && data?.errorType === 'CONCURRENT_RUN') {
+        attachedToConcurrentRun = true;
+        activeRunAbortRef.current.delete(lockKey);
+        const srvRun: ServerAgentRunSnapshot =
+          data.activeRun && typeof data.activeRun === 'object'
+            ? (data.activeRun as ServerAgentRunSnapshot)
+            : {
+                runId: '',
+                channelId: activeChannel.id,
+                agentId,
+                itemId: item.id,
+                mode: 'standard',
+                status: 'running',
+                startedAt: runStartedAt,
+                updatedAt: runStartedAt
+              };
+        attachToServerRunningJob(
+          srvRun,
+          typeof data.serverTimeMs === 'number' ? data.serverTimeMs : undefined,
+          true
+        );
+        void syncActiveRunsFromServer();
+        return;
+      }
+
       if (!res.ok || !data || !data.result || typeof data.result !== 'object') {
+        clearPendingRunMeta(activeChannel.id, agentId, item.id);
         setAgentErrors((prev) => ({
           ...prev,
           [stepKey]: {
@@ -2258,6 +3061,8 @@ export default function App() {
         void fetchServerStatus();
         return;
       }
+
+      clearPendingRunMeta(activeChannel.id, agentId, item.id);
 
       const existingVersions = channelOutputs.filter(
         (o) => o.agentId === agentId && o.itemId === item.id
@@ -2294,7 +3099,7 @@ export default function App() {
       setOutputs((prev) => [...prev.filter((o) => o.id !== newOutput.id), newOutput]);
       inFlightLocksRef.current.delete(lockKey);
       activeRunAbortRef.current.delete(lockKey);
-      setRunningAgents((prev) => ({ ...prev, [stepKey]: false }));
+      setAgentRunningState(stepKey, false);
 
       if (authUid) {
         void saveOutputAndSyncStateAtomically({
@@ -2311,6 +3116,7 @@ export default function App() {
       if (err instanceof DOMException && err.name === 'AbortError') {
         return;
       }
+      clearPendingRunMeta(activeChannel.id, agentId, item.id);
       setAgentErrors((prev) => ({
         ...prev,
         [stepKey]: {
@@ -2319,9 +3125,11 @@ export default function App() {
         }
       }));
     } finally {
-      inFlightLocksRef.current.delete(lockKey);
-      activeRunAbortRef.current.delete(lockKey);
-      setRunningAgents((prev) => ({ ...prev, [stepKey]: false }));
+      if (!attachedToConcurrentRun) {
+        inFlightLocksRef.current.delete(lockKey);
+        activeRunAbortRef.current.delete(lockKey);
+        setAgentRunningState(stepKey, false);
+      }
     }
   };
 
@@ -2402,8 +3210,21 @@ export default function App() {
     inFlightLocksRef.current.add(lockKey);
     const abortCtrl = new AbortController();
     activeRunAbortRef.current.set(lockKey, abortCtrl);
-    setRunningAgents((prev) => ({ ...prev, analytics: true }));
+    const runStartedAt = Date.now();
+    setAgentRunningState('analytics', true, runStartedAt);
     setAgentErrors((prev) => ({ ...prev, analytics: null }));
+    savePendingRunMeta({
+      channelId: activeChannel.id,
+      agentId: 'analytics',
+      itemId: null,
+      mode: 'standard',
+      notes: notes.trim(),
+      inputHash,
+      platformIdAtCreation: activeChannel.platformId,
+      startedAt: runStartedAt
+    });
+
+    let attachedToConcurrentRun = false;
 
     try {
       const res = await fetchWithFirebaseAuth('/api/agent/run', {
@@ -2420,7 +3241,33 @@ export default function App() {
       });
 
       const data = await safeParseJson(res);
+      if (res.status === 409 && data?.errorType === 'CONCURRENT_RUN') {
+        attachedToConcurrentRun = true;
+        activeRunAbortRef.current.delete(lockKey);
+        const srvRun: ServerAgentRunSnapshot =
+          data.activeRun && typeof data.activeRun === 'object'
+            ? (data.activeRun as ServerAgentRunSnapshot)
+            : {
+                runId: '',
+                channelId: activeChannel.id,
+                agentId: 'analytics',
+                itemId: null,
+                mode: 'standard',
+                status: 'running',
+                startedAt: runStartedAt,
+                updatedAt: runStartedAt
+              };
+        attachToServerRunningJob(
+          srvRun,
+          typeof data.serverTimeMs === 'number' ? data.serverTimeMs : undefined,
+          true
+        );
+        void syncActiveRunsFromServer();
+        return;
+      }
+
       if (!res.ok || !data || !data.result || typeof data.result !== 'object') {
+        clearPendingRunMeta(activeChannel.id, 'analytics', null);
         setAgentErrors((prev) => ({
           ...prev,
           analytics: {
@@ -2431,6 +3278,8 @@ export default function App() {
         void fetchServerStatus();
         return;
       }
+
+      clearPendingRunMeta(activeChannel.id, 'analytics', null);
 
       const existingVersions = channelOutputs.filter(
         (o) => o.agentId === 'analytics' && (o.itemId ?? null) === null
@@ -2467,7 +3316,7 @@ export default function App() {
       setOutputs((prev) => [...prev.filter((o) => o.id !== newOutput.id), newOutput]);
       inFlightLocksRef.current.delete(lockKey);
       activeRunAbortRef.current.delete(lockKey);
-      setRunningAgents((prev) => ({ ...prev, analytics: false }));
+      setAgentRunningState('analytics', false);
 
       if (authUid) {
         void saveOutputAndSyncStateAtomically({
@@ -2484,6 +3333,7 @@ export default function App() {
       if (err instanceof DOMException && err.name === 'AbortError') {
         return;
       }
+      clearPendingRunMeta(activeChannel.id, 'analytics', null);
       setAgentErrors((prev) => ({
         ...prev,
         analytics: {
@@ -2492,9 +3342,11 @@ export default function App() {
         }
       }));
     } finally {
-      inFlightLocksRef.current.delete(lockKey);
-      activeRunAbortRef.current.delete(lockKey);
-      setRunningAgents((prev) => ({ ...prev, analytics: false }));
+      if (!attachedToConcurrentRun) {
+        inFlightLocksRef.current.delete(lockKey);
+        activeRunAbortRef.current.delete(lockKey);
+        setAgentRunningState('analytics', false);
+      }
     }
   };
 
@@ -2591,8 +3443,21 @@ export default function App() {
     inFlightLocksRef.current.add(lockKey);
     const abortCtrl = new AbortController();
     activeRunAbortRef.current.set(lockKey, abortCtrl);
-    setRunningAgents((prev) => ({ ...prev, adapter: true }));
+    const runStartedAt = Date.now();
+    setAgentRunningState('adapter', true, runStartedAt);
     setAgentErrors((prev) => ({ ...prev, adapter: null }));
+    savePendingRunMeta({
+      channelId: activeChannel.id,
+      agentId: 'adapter',
+      itemId: sourceItem?.id || null,
+      mode: params.mode,
+      notes: params.notes.trim(),
+      inputHash,
+      platformIdAtCreation: activeChannel.platformId,
+      startedAt: runStartedAt
+    });
+
+    let attachedToConcurrentRun = false;
 
     try {
       const res = await fetchWithFirebaseAuth('/api/agent/run', {
@@ -2609,7 +3474,33 @@ export default function App() {
       });
 
       const data = await safeParseJson(res);
+      if (res.status === 409 && data?.errorType === 'CONCURRENT_RUN') {
+        attachedToConcurrentRun = true;
+        activeRunAbortRef.current.delete(lockKey);
+        const srvRun: ServerAgentRunSnapshot =
+          data.activeRun && typeof data.activeRun === 'object'
+            ? (data.activeRun as ServerAgentRunSnapshot)
+            : {
+                runId: '',
+                channelId: activeChannel.id,
+                agentId: 'adapter',
+                itemId: sourceItem?.id || null,
+                mode: params.mode,
+                status: 'running',
+                startedAt: runStartedAt,
+                updatedAt: runStartedAt
+              };
+        attachToServerRunningJob(
+          srvRun,
+          typeof data.serverTimeMs === 'number' ? data.serverTimeMs : undefined,
+          true
+        );
+        void syncActiveRunsFromServer();
+        return;
+      }
+
       if (!res.ok || !data || !data.result || typeof data.result !== 'object') {
+        clearPendingRunMeta(activeChannel.id, 'adapter', sourceItem?.id || null);
         setAgentErrors((prev) => ({
           ...prev,
           adapter: {
@@ -2620,6 +3511,8 @@ export default function App() {
         void fetchServerStatus();
         return;
       }
+
+      clearPendingRunMeta(activeChannel.id, 'adapter', sourceItem?.id || null);
 
       const existingVersions = channelOutputs.filter((o) => o.agentId === 'adapter');
       const nextVersion =
@@ -2654,7 +3547,7 @@ export default function App() {
       setOutputs((prev) => [...prev.filter((o) => o.id !== newOutput.id), newOutput]);
       inFlightLocksRef.current.delete(lockKey);
       activeRunAbortRef.current.delete(lockKey);
-      setRunningAgents((prev) => ({ ...prev, adapter: false }));
+      setAgentRunningState('adapter', false);
 
       if (authUid) {
         void saveOutputAndSyncStateAtomically({
@@ -2671,6 +3564,7 @@ export default function App() {
       if (err instanceof DOMException && err.name === 'AbortError') {
         return;
       }
+      clearPendingRunMeta(activeChannel.id, 'adapter', sourceItem?.id || null);
       setAgentErrors((prev) => ({
         ...prev,
         adapter: {
@@ -2679,9 +3573,11 @@ export default function App() {
         }
       }));
     } finally {
-      inFlightLocksRef.current.delete(lockKey);
-      activeRunAbortRef.current.delete(lockKey);
-      setRunningAgents((prev) => ({ ...prev, adapter: false }));
+      if (!attachedToConcurrentRun) {
+        inFlightLocksRef.current.delete(lockKey);
+        activeRunAbortRef.current.delete(lockKey);
+        setAgentRunningState('adapter', false);
+      }
     }
   };
 
@@ -2817,16 +3713,16 @@ export default function App() {
   // Màn hình "Tài khoản chưa được cấp quyền" (Mục 12 & T11)
   if (forbiddenEmailInfo) {
     return (
-      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
+      <div className="min-h-screen bg-slate-50 dark:bg-[#1C222D] flex items-center justify-center p-6">
         <div
           data-testid="forbidden-email-screen"
-          className="max-w-md w-full bg-white border border-red-200 rounded-xl p-6 text-center space-y-4 shadow-sm"
+          className="max-w-md w-full bg-white dark:bg-[#161B22] border border-red-200 dark:border-red-500/35 rounded-xl p-6 text-center space-y-4 shadow-sm"
         >
-          <div className="w-12 h-12 rounded-full bg-red-50 text-red-600 flex items-center justify-center mx-auto">
+          <div className="w-12 h-12 rounded-full bg-red-50 dark:bg-red-500/15 text-red-600 dark:text-red-400 flex items-center justify-center mx-auto">
             <ShieldX className="w-6 h-6" />
           </div>
-          <h1 className="text-lg font-bold text-slate-900">Tài khoản chưa được cấp quyền</h1>
-          <p className="text-xs text-slate-600 leading-relaxed">
+          <h1 className="text-lg font-bold text-slate-900 dark:text-slate-100">Tài khoản chưa được cấp quyền</h1>
+          <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
             Email <strong>{forbiddenEmailInfo.email}</strong> không nằm trong danh sách{' '}
             <code>ALLOWED_EMAILS</code> được cấp quyền sử dụng hệ thống Channel Studio.
           </p>
@@ -2837,7 +3733,7 @@ export default function App() {
                 setForbiddenEmailInfo(null);
                 await logoutFirebase();
               }}
-              className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg"
+              className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-2xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/35"
             >
               Đăng xuất & Đổi tài khoản
             </button>
@@ -2847,28 +3743,55 @@ export default function App() {
     );
   }
 
+  const groupedNavSections = groupNavigationTabsBySection(NAV_TABS);
+  const activeSection =
+    groupedNavSections.find((sec) => sec.items.some((t) => t.id === activeTab)) ||
+    groupedNavSections[0];
+  const activeNavItem = NAV_TABS.find((t) => t.id === activeTab) || NAV_TABS[0];
+  const geminiQuotaSummary = computeGeminiDailyQuotaSummary({
+    statusData,
+    fallbackOutputs: outputs
+  });
+  const isGoogleSessionUrgent =
+    googleSessionStatus.phase === 'expiring_soon' ||
+    googleSessionStatus.phase === 'expired';
+
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
-      {/* Banner bắt buộc khi chưa đăng nhập Firebase (Mục 3) */}
-      {!firebaseUser && (
+    <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-[#0E1117] text-slate-900 dark:text-slate-100">
+      {/* Banner bắt buộc khi chưa đăng nhập Firebase (Mục 3) — Gọn 1 dòng & có thể ẩn tạm trên màn hình nhỏ */}
+      {!firebaseUser && !isLocalBannerDismissed && (
         <div
           data-testid="local-mode-banner"
-          className="bg-amber-50 border-b border-amber-200 px-4 py-1 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2 shrink-0"
+          className="bg-amber-50 dark:bg-amber-500/15 border-b border-amber-200 dark:border-amber-500/35 px-3 sm:px-4 py-1 text-[11px] sm:text-xs text-amber-950 dark:text-amber-200 flex items-center justify-between gap-2 shrink-0"
         >
-          <div className="flex items-center gap-1.5">
-            <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-            <span>
+          <div className="flex items-center gap-1.5 min-w-0">
+            <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+            <span className="sm:hidden truncate font-semibold">
+              Chế độ cục bộ · Chưa đăng nhập
+            </span>
+            <span className="hidden sm:inline">
               <strong>Chế độ cục bộ: dữ liệu chỉ nằm trên trình duyệt này, chưa có đăng nhập</strong>
             </span>
           </div>
-          <span className="text-[11px] text-amber-800 hidden sm:inline">
-            Đăng nhập bằng Google để đồng bộ Firestore và gọi Gemini API trên server.
-          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="text-[11px] text-amber-800 dark:text-amber-300 hidden lg:inline">
+              Đăng nhập bằng Google để đồng bộ Firestore và gọi Gemini API trên server.
+            </span>
+            <button
+              type="button"
+              data-testid="dismiss-local-mode-banner-btn"
+              aria-label="Ẩn thông báo chế độ cục bộ"
+              onClick={() => setIsLocalBannerDismissed(true)}
+              className="sm:hidden inline-flex items-center justify-center w-6 h-6 rounded text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-500/25 transition-colors"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
       )}
 
       {authErrorMsg && (
-        <div className="bg-red-50 border-b border-red-200 px-4 py-2 text-xs text-red-900 flex items-center justify-between">
+        <div className="bg-red-50 dark:bg-red-500/15 border-b border-red-200 dark:border-red-500/35 px-4 py-2 text-xs text-red-900 dark:text-red-200 flex items-center justify-between">
           <span>Lỗi xác thực: {authErrorMsg}</span>
           <button
             type="button"
@@ -2885,10 +3808,10 @@ export default function App() {
         firestoreHealthState.unsavedOutputsCount > 0) && (
         <div
           data-testid="firestore-degraded-banner"
-          className="bg-amber-50 border-b border-amber-300 px-4 py-2 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2"
+          className="bg-amber-50 dark:bg-amber-500/15 border-b border-amber-300 dark:border-amber-500/45 px-4 py-2 text-xs text-amber-950 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2"
         >
           <div className="flex items-center gap-2">
-            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+            <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
             <span>
               <strong>Chế độ dự phòng Firestore:</strong>{' '}
               {firestoreHealthState.lastErrorMessage ||
@@ -2916,14 +3839,14 @@ export default function App() {
             <button
               type="button"
               onClick={() => setActiveTab('status')}
-              className="px-2.5 py-1 text-xs font-medium text-amber-900 bg-white border border-amber-300 hover:bg-amber-100 rounded-md"
+              className="px-2.5 py-1 text-xs font-medium text-amber-900 dark:text-amber-200 bg-white dark:bg-[#161B22] border border-amber-300 dark:border-amber-500/45 hover:bg-amber-100 dark:hover:bg-amber-500/25 rounded-md"
             >
               Mở Kiểm toán & Tình trạng
             </button>
             <button
               type="button"
               onClick={() => setActiveTab('backup')}
-              className="px-2.5 py-1 text-xs font-medium text-amber-900 bg-white border border-amber-300 hover:bg-amber-100 rounded-md"
+              className="px-2.5 py-1 text-xs font-medium text-amber-900 dark:text-amber-200 bg-white dark:bg-[#161B22] border border-amber-300 dark:border-amber-500/45 hover:bg-amber-100 dark:hover:bg-amber-500/25 rounded-md"
             >
               Mở Sao lưu JSON
             </button>
@@ -2931,894 +3854,909 @@ export default function App() {
         </div>
       )}
 
-      {/* Thanh trên cùng (Top Bar): Bộ chọn kênh tức thì + Nhãn nền tảng + Đăng nhập Google */}
-      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200 px-2 sm:px-3 lg:px-5 py-1.5 sm:py-2 min-h-[48px] flex flex-wrap items-center justify-between gap-1.5 sm:gap-2 lg:gap-3 shrink-0">
-        <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
-          <span className="text-xs sm:text-sm lg:text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
-            Channel Studio
-          </span>
-        </div>
-
-        {/* Bộ chọn kênh có thanh tìm kiếm nhanh & nhãn nền tảng của kênh (Mục 6 & T1) */}
-        <div
-          data-testid="header-channel-selector-group"
-          className="flex flex-wrap items-center gap-1 sm:gap-2 min-w-0"
-        >
-          <div className="flex items-center gap-1 sm:gap-2 min-w-0">
-            <label htmlFor="top-channel-selector" className="hidden xl:inline text-xs font-medium text-slate-500 whitespace-nowrap">
-              Kênh:
-            </label>
-
-            {/* Thanh tìm kiếm kênh nhanh trong Header (ẩn trên màn hình < 640px để giữ Header 1 dòng gọn gàng) */}
-            <div className="hidden sm:block relative">
-              <div className="h-8 flex items-center bg-slate-100 hover:bg-slate-200/70 focus-within:bg-white border border-slate-300 focus-within:ring-2 focus-within:ring-slate-900 rounded-lg px-2 lg:px-2.5 transition-colors">
-                {isChannelSearchBusy ? (
-                  <Loader2
-                    data-testid="header-channel-search-spinner"
-                    className="w-3.5 h-3.5 text-slate-600 shrink-0 mr-1.5 animate-spin pointer-events-none"
-                  />
-                ) : (
-                  <Search className="w-3.5 h-3.5 text-slate-400 shrink-0 mr-1.5 pointer-events-none" />
-                )}
-                <input
-                  ref={channelSearchInputRef}
-                  id="top-channel-search"
-                  data-testid="header-channel-search"
-                  type="text"
-                  role="searchbox"
-                  aria-label="Tìm kiếm kênh theo tên, nền tảng hoặc loại kênh"
-                  aria-keyshortcuts="Control+K Meta+K"
-                  placeholder="Tìm tên, nền tảng, loại kênh..."
-                  value={channelSearchQuery}
-                  onFocus={() => {
-                    if (channelSearchBlurTimeoutRef.current !== null) {
-                      window.clearTimeout(channelSearchBlurTimeoutRef.current);
-                      channelSearchBlurTimeoutRef.current = null;
-                    }
-                    setShowChannelSearchDropdown(true);
-                  }}
-                  onBlur={() => {
-                    if (channelSearchBlurTimeoutRef.current !== null) {
-                      window.clearTimeout(channelSearchBlurTimeoutRef.current);
-                    }
-                    channelSearchBlurTimeoutRef.current = window.setTimeout(() => {
-                      if (document.activeElement !== channelSearchInputRef.current) {
-                        setShowChannelSearchDropdown(false);
-                      }
-                      channelSearchBlurTimeoutRef.current = null;
-                    }, 160);
-                  }}
-                  onChange={(e) => {
-                    setChannelSearchQuery(e.target.value);
-                    setActiveChannelOptionIndex(-1);
-                    setShowChannelSearchDropdown(true);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-                      const nav = computeAutocompleteKeyNavigation({
-                        key: e.key,
-                        isOpen: showChannelSearchDropdown,
-                        activeIndex: activeChannelOptionIndex,
-                        itemCount: filteredActiveChannels.length
-                      });
-                      e.preventDefault();
-                      setShowChannelSearchDropdown(nav.nextIsOpen);
-                      setActiveChannelOptionIndex(nav.nextActiveIndex);
-                      const highlighted = filteredActiveChannels[nav.nextActiveIndex];
-                      if (highlighted) {
-                        setHoveredDropdownChannelId(highlighted.id);
-                      }
-                      return;
-                    }
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      // Nếu đang trong chu kỳ chờ debounce 300ms thì kích hoạt search ngay lập tức
-                      const wasPendingDebounce =
-                        isChannelSearchDebouncing ||
-                        isChannelSearchDebouncePending(
-                          channelSearchQuery,
-                          debouncedChannelSearchQuery
-                        );
-                      const committedQuery = flushChannelSearchImmediate();
-                      setShowChannelSearchDropdown(true);
-                      if (wasPendingDebounce && activeChannelOptionIndex < 0) {
-                        return;
-                      }
-                      const immediateMatches = filterChannelsBySearchQuery(
-                        channels,
-                        platformProfiles,
-                        committedQuery,
-                        false,
-                        {
-                          platformId: channelFilterPlatformId,
-                          channelType: channelFilterChannelType
-                        }
-                      );
-                      const targetMatch =
-                        activeChannelOptionIndex >= 0 &&
-                        immediateMatches[activeChannelOptionIndex]
-                          ? immediateMatches[activeChannelOptionIndex]
-                          : immediateMatches[0];
-                      if (targetMatch) {
-                        setSelectedChannelId(targetMatch.id);
-                        setAgentErrors({});
-                        clearChannelSearchImmediately();
-                        setShowChannelSearchDropdown(false);
-                      }
-                    } else if (e.key === 'Escape') {
-                      setShowChannelSearchDropdown(false);
-                      setActiveChannelOptionIndex(-1);
-                      channelSearchInputRef.current?.blur();
-                    }
-                  }}
-                  className="w-24 md:w-28 lg:w-36 xl:w-44 min-w-0 text-xs text-slate-900 placeholder:text-slate-400 bg-transparent focus:outline-none"
-                />
-                {hasActiveChannelFilter ? (
-                  <div className="flex items-center gap-1 ml-1 shrink-0">
-                    <span
-                      data-testid="header-channel-search-count"
-                      className="text-[11px] font-mono tabular-nums text-slate-500"
-                    >
-                      {filteredActiveChannels.length}/{activeChannelsList.length}
-                    </span>
-                    <button
-                      type="button"
-                      data-testid="header-channel-search-clear"
-                      aria-label="Xóa tìm kiếm kênh"
-                      onClick={() => {
-                        clearChannelSearchImmediately();
-                        setChannelFilterPlatformId('all');
-                        setChannelFilterChannelType('all');
-                        setShowChannelSearchDropdown(false);
-                      }}
-                      className="p-0.5 text-slate-400 hover:text-slate-700 rounded transition-colors"
-                    >
-                      <X className="w-3 h-3" />
-                    </button>
-                  </div>
-                ) : (
-                  <kbd
-                    data-testid="header-channel-search-shortcut"
-                    title="Phím tắt mở nhanh tìm kiếm kênh (Ctrl+K hoặc Cmd+K)"
-                    className="hidden xl:inline-block ml-1.5 px-1.5 py-0.5 text-[10px] font-mono font-medium text-slate-500 bg-white/80 border border-slate-200 rounded shrink-0 pointer-events-none select-none"
-                  >
-                    Ctrl+K
-                  </kbd>
-                )}
-              </div>
-
-              {/* Danh sách kết quả tìm kiếm & chuyển kênh tức thì kèm Hover Card thông tin kênh */}
-              {(showChannelSearchDropdown &&
-                (hasActiveChannelFilter || activeChannelsList.length > 0)) && (
-                <div
-                  onMouseLeave={() => setHoveredDropdownChannelId(null)}
-                  className="absolute left-0 top-full mt-1.5 z-50 flex items-start gap-2 max-w-[calc(100vw-1.5rem)]"
+      {/* Thanh trên cùng tối giản 3 vùng (Linear Light Top Bar) */}
+      <header className="sticky top-0 z-30 h-14 bg-white/95 dark:bg-[#161B22]/95 backdrop-blur-sm border-b border-slate-200/90 dark:border-[#2A3240]/90 px-3 sm:px-4 lg:px-5 flex items-center justify-between gap-2 sm:gap-5 shrink-0">
+              {/* Vùng 1: Tên ứng dụng + Bộ chọn kênh hợp nhất (mở tìm kiếm, lọc & kênh gần đây) + Tạo kênh nhanh */}
+              <div
+                data-testid="header-channel-selector-group"
+                className="flex flex-1 lg:flex-initial items-center gap-1.5 sm:gap-2.5 min-w-0"
+              >
+                <span
+                  aria-hidden="true"
+                  className="sm:hidden inline-flex items-center justify-center w-7 h-7 rounded-lg bg-blue-600 text-white font-display text-[11px] font-bold tracking-tight shrink-0"
                 >
-                  <div
-                    role="listbox"
-                    aria-label="Kết quả tìm kiếm kênh"
-                    aria-busy={isChannelSearchBusy}
-                    data-testid="header-channel-search-results"
-                    onMouseDown={() => {
-                      if (channelSearchBlurTimeoutRef.current !== null) {
-                        window.clearTimeout(channelSearchBlurTimeoutRef.current);
-                        channelSearchBlurTimeoutRef.current = null;
-                      }
+                  CS
+                </span>
+                <span className="hidden sm:inline font-display text-[15px] font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0">
+                  Channel Studio
+                </span>
+
+                <span aria-hidden="true" className="hidden sm:inline text-slate-300 select-none shrink-0">
+                  /
+                </span>
+
+                <div ref={channelSwitcherContainerRef} className="static sm:relative flex-1 sm:flex-initial min-w-0 max-w-[190px] sm:max-w-[260px] lg:max-w-[300px]">
+                  <button
+                    type="button"
+                    id="top-channel-selector"
+                    data-testid="header-channel-switcher-btn"
+                    aria-haspopup="listbox"
+                    aria-expanded={showChannelSearchDropdown}
+                    aria-label="Chọn hoặc tìm kiếm kênh"
+                    onClick={() => {
+                      setShowAccountMenu(false);
+                      setShowChannelSearchDropdown((prev) => !prev);
                     }}
-                    className="w-[min(20rem,calc(100vw-1.5rem))] sm:w-96 max-w-[calc(100vw-1.5rem)] bg-white border border-slate-200 rounded-xl shadow-lg py-1.5 max-h-96 overflow-y-auto"
+                    className="h-9 w-full inline-flex items-center gap-1.5 sm:gap-2 px-2 sm:px-2.5 rounded-lg border border-slate-200 dark:border-[#2A3240] bg-slate-50/70 dark:bg-[#1C222D]/70 hover:bg-slate-100/90 dark:hover:bg-[#252E3D]/90 hover:border-slate-300 dark:hover:border-[#475569] text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/30 focus-visible:border-blue-600 min-w-0 cursor-pointer"
                   >
-                    {/* Bộ lọc nhanh theo Tên nền tảng & Loại kênh */}
-                    <div
-                      data-testid="header-channel-search-filters"
-                      className="px-3 py-1.5 border-b border-slate-200 bg-slate-50/70 space-y-1.5"
+                    <span className="min-w-0 flex-1 flex items-center gap-1.5 truncate">
+                      <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                        {activeChannel?.name || 'Chưa có kênh'}
+                      </span>
+                      {activePlatformProfile && (
+                        <span
+                          data-testid="active-platform-label"
+                          className="hidden sm:inline text-[11px] text-slate-500 dark:text-[#8B98AB] truncate"
+                        >
+                          · {activePlatformProfile.name}
+                        </span>
+                      )}
+                    </span>
+                    <kbd
+                      data-testid="header-channel-search-shortcut"
+                      title="Phím tắt mở nhanh bộ chọn kênh (Ctrl+K hoặc Cmd+K)"
+                      className="hidden xl:inline-block px-1.5 py-0.5 text-[10px] font-mono font-medium text-slate-400 dark:text-slate-500 bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded shrink-0"
                     >
-                      <div className="flex items-center justify-between text-[11px] text-slate-500">
-                        <span>Lọc theo tên kênh, nền tảng hoặc loại kênh</span>
-                        {(channelFilterPlatformId !== 'all' ||
-                          channelFilterChannelType !== 'all') && (
-                          <button
-                            type="button"
-                            data-testid="header-channel-reset-filters"
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              setChannelFilterPlatformId('all');
-                              setChannelFilterChannelType('all');
-                              triggerChannelSearchFilteringFeedback();
-                            }}
-                            className="text-[11px] font-medium text-slate-700 hover:text-slate-900 underline"
-                          >
-                            Đặt lại bộ lọc
-                          </button>
-                        )}
-                      </div>
-                      <div className="grid grid-cols-2 gap-1.5">
-                        <select
-                          id="header-channel-filter-platform"
-                          data-testid="header-channel-filter-platform"
-                          aria-label="Lọc kênh theo nền tảng"
-                          value={channelFilterPlatformId}
-                          onFocus={() => {
-                            if (channelSearchBlurTimeoutRef.current !== null) {
-                              window.clearTimeout(channelSearchBlurTimeoutRef.current);
-                              channelSearchBlurTimeoutRef.current = null;
-                            }
-                          }}
-                          onChange={(e) => {
-                            setChannelFilterPlatformId(e.target.value);
-                            setChannelFilterChannelType('all');
-                            setShowChannelSearchDropdown(true);
-                            triggerChannelSearchFilteringFeedback();
-                          }}
-                          className="w-full min-w-0 max-w-full min-h-[34px] sm:min-h-[30px] px-2 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-1 focus:ring-slate-900 truncate"
-                        >
-                          <option value="all">Tất cả nền tảng ({availableFilterPlatforms.length})</option>
-                          {availableFilterPlatforms.map((plat) => (
-                            <option key={plat.id} value={plat.id}>
-                              {plat.name}
-                            </option>
-                          ))}
-                        </select>
+                      Ctrl+K
+                    </kbd>
+                    <ChevronsUpDown className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 shrink-0" />
+                  </button>
 
-                        <select
-                          id="header-channel-filter-type"
-                          data-testid="header-channel-filter-type"
-                          aria-label="Lọc kênh theo loại kênh"
-                          value={channelFilterChannelType}
-                          onFocus={() => {
-                            if (channelSearchBlurTimeoutRef.current !== null) {
-                              window.clearTimeout(channelSearchBlurTimeoutRef.current);
-                              channelSearchBlurTimeoutRef.current = null;
-                            }
-                          }}
-                          onChange={(e) => {
-                            setChannelFilterChannelType(e.target.value);
-                            setShowChannelSearchDropdown(true);
-                            triggerChannelSearchFilteringFeedback();
-                          }}
-                          className="w-full min-w-0 max-w-full min-h-[34px] sm:min-h-[30px] px-2 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-1 focus:ring-slate-900 truncate"
-                        >
-                          <option value="all">Tất cả loại kênh ({availableFilterChannelTypes.length})</option>
-                          {availableFilterChannelTypes.map((ct) => (
-                            <option key={ct} value={ct}>
-                              {ct}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    </div>
-
-                    {/* Mục Recent Channels: Hiển thị tối đa 3 ID kênh truy cập gần đây nhất ở trên cùng */}
-                    {recentChannelsList.length > 0 && (
+                  {/* Popover tìm kiếm, lọc nền tảng, kênh gần đây & Hover Card chỉ số kênh */}
+                  {showChannelSearchDropdown && (
+                    <div
+                      onMouseLeave={() => setHoveredDropdownChannelId(null)}
+                      className="absolute inset-x-3 sm:inset-x-auto sm:left-0 top-full mt-1.5 z-50 flex items-start gap-2 sm:max-w-[calc(100vw-1.5rem)]"
+                    >
                       <div
-                        data-testid="header-recent-channels-section"
-                        className="pb-1.5 mb-1 border-b border-slate-200"
+                        role="listbox"
+                        aria-label="Kết quả tìm kiếm kênh"
+                        aria-busy={isChannelSearchBusy}
+                        data-testid="header-channel-search-results"
+                        className="w-full sm:w-[25rem] max-w-full bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl shadow-lg overflow-hidden"
                       >
-                        <div className="px-3 py-1 flex items-center justify-between text-[11px] font-semibold text-slate-600 bg-slate-50/80">
-                          <span className="flex items-center gap-1.5">
-                            <Clock className="w-3 h-3 text-slate-500 shrink-0" />
-                            <span>Recent Channels · Kênh gần đây</span>
-                          </span>
-                          <span
-                            data-testid="header-recent-channels-count"
-                            className="text-[10px] font-mono tabular-nums text-slate-500"
-                          >
-                            Top {recentChannelsList.length}/3
-                          </span>
-                        </div>
-                        <div className="divide-y divide-slate-100">
-                          {recentChannelsList.map((ch) => {
-                            const p = platformProfiles.find((pl) => pl.id === ch.platformId);
-                            const isSelected = ch.id === activeChannel?.id;
-                            const hoverMeta = channelHoverMetadataMap.get(ch.id);
-                            return (
-                              <button
-                                key={`recent-${ch.id}`}
-                                type="button"
-                                title={hoverMeta?.tooltipSummaryText}
-                                data-testid={`header-recent-channel-${ch.id}`}
-                                onMouseEnter={() => setHoveredDropdownChannelId(ch.id)}
-                                onFocus={() => setHoveredDropdownChannelId(ch.id)}
-                                onMouseDown={(e) => {
+                        {/* Ô tìm kiếm bên trong popover */}
+                        <div className="p-2.5 border-b border-slate-200/80 dark:border-[#2A3240]/80 bg-white dark:bg-[#161B22]">
+                          <div className="h-9 flex items-center bg-slate-50 dark:bg-[#1C222D] focus-within:bg-white dark:focus-within:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] focus-within:border-blue-600 focus-within:ring-2 focus-within:ring-blue-600/15 rounded-lg px-2.5 transition-colors">
+                            {isChannelSearchBusy ? (
+                              <Loader2
+                                data-testid="header-channel-search-spinner"
+                                className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0 mr-2 animate-spin pointer-events-none"
+                              />
+                            ) : (
+                              <Search className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 shrink-0 mr-2 pointer-events-none" />
+                            )}
+                            <input
+                              ref={channelSearchInputRef}
+                              id="top-channel-search"
+                              data-testid="header-channel-search"
+                              type="text"
+                              role="searchbox"
+                              aria-label="Tìm kiếm kênh theo tên, nền tảng hoặc loại kênh"
+                              aria-keyshortcuts="Control+K Meta+K"
+                              placeholder="Tìm tên kênh, nền tảng, ngách..."
+                              value={channelSearchQuery}
+                              onChange={(e) => {
+                                setChannelSearchQuery(e.target.value);
+                                setActiveChannelOptionIndex(-1);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                                  const nav = computeAutocompleteKeyNavigation({
+                                    key: e.key,
+                                    isOpen: showChannelSearchDropdown,
+                                    activeIndex: activeChannelOptionIndex,
+                                    itemCount: filteredActiveChannels.length
+                                  });
                                   e.preventDefault();
-                                  setSelectedChannelId(ch.id);
-                                  setRecentChannelIds((prev) =>
-                                    updateRecentChannelIds(prev, ch.id, 3)
+                                  setActiveChannelOptionIndex(nav.nextActiveIndex);
+                                  const highlighted = filteredActiveChannels[nav.nextActiveIndex];
+                                  if (highlighted) {
+                                    setHoveredDropdownChannelId(highlighted.id);
+                                  }
+                                  return;
+                                }
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  const wasPendingDebounce =
+                                    isChannelSearchDebouncing ||
+                                    isChannelSearchDebouncePending(
+                                      channelSearchQuery,
+                                      debouncedChannelSearchQuery
+                                    );
+                                  const committedQuery = flushChannelSearchImmediate();
+                                  if (wasPendingDebounce && activeChannelOptionIndex < 0) {
+                                    return;
+                                  }
+                                  const immediateMatches = filterChannelsBySearchQuery(
+                                    channels,
+                                    platformProfiles,
+                                    committedQuery,
+                                    false,
+                                    {
+                                      platformId: channelFilterPlatformId,
+                                      channelType: channelFilterChannelType
+                                    }
                                   );
-                                  setAgentErrors({});
-                                  clearChannelSearchImmediately();
-                                  setHoveredDropdownChannelId(null);
+                                  const targetMatch =
+                                    activeChannelOptionIndex >= 0 &&
+                                    immediateMatches[activeChannelOptionIndex]
+                                      ? immediateMatches[activeChannelOptionIndex]
+                                      : immediateMatches[0];
+                                  if (targetMatch) {
+                                    setSelectedChannelId(targetMatch.id);
+                                    setAgentErrors({});
+                                    clearChannelSearchImmediately();
+                                    setShowChannelSearchDropdown(false);
+                                  }
+                                } else if (e.key === 'Escape') {
                                   setShowChannelSearchDropdown(false);
+                                  setActiveChannelOptionIndex(-1);
+                                }
+                              }}
+                              className="w-full min-w-0 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 bg-transparent focus:outline-none"
+                            />
+                            {hasActiveChannelFilter && (
+                              <div className="flex items-center gap-1 ml-1.5 shrink-0">
+                                <span
+                                  data-testid="header-channel-search-count"
+                                  className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-[#8B98AB]"
+                                >
+                                  {filteredActiveChannels.length}/{activeChannelsList.length}
+                                </span>
+                                <button
+                                  type="button"
+                                  data-testid="header-channel-search-clear"
+                                  aria-label="Xóa tìm kiếm kênh"
+                                  onClick={() => {
+                                    clearChannelSearchImmediately();
+                                    setChannelFilterPlatformId('all');
+                                    setChannelFilterChannelType('all');
+                                  }}
+                                  className="p-0.5 text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200 rounded transition-colors"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Bộ lọc nhanh theo nền tảng & loại kênh */}
+                          <div
+                            data-testid="header-channel-search-filters"
+                            className="grid grid-cols-2 gap-1.5 mt-2"
+                          >
+                            <select
+                              id="header-channel-filter-platform"
+                              data-testid="header-channel-filter-platform"
+                              aria-label="Lọc kênh theo nền tảng"
+                              value={channelFilterPlatformId}
+                              onChange={(e) => {
+                                setChannelFilterPlatformId(e.target.value);
+                                setChannelFilterChannelType('all');
+                                triggerChannelSearchFilteringFeedback();
+                              }}
+                              className="w-full min-w-0 min-h-[38px] sm:min-h-[32px] px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-[#1C222D] border border-slate-200 dark:border-[#2A3240] rounded-md focus:outline-none focus:border-blue-600 truncate"
+                            >
+                              <option value="all">
+                                Tất cả nền tảng ({availableFilterPlatforms.length})
+                              </option>
+                              {availableFilterPlatforms.map((plat) => (
+                                <option key={plat.id} value={plat.id}>
+                                  {plat.name}
+                                </option>
+                              ))}
+                            </select>
+
+                            <select
+                              id="header-channel-filter-type"
+                              data-testid="header-channel-filter-type"
+                              aria-label="Lọc kênh theo loại kênh"
+                              value={channelFilterChannelType}
+                              onChange={(e) => {
+                                setChannelFilterChannelType(e.target.value);
+                                triggerChannelSearchFilteringFeedback();
+                              }}
+                              className="w-full min-w-0 min-h-[38px] sm:min-h-[32px] px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-[#1C222D] border border-slate-200 dark:border-[#2A3240] rounded-md focus:outline-none focus:border-blue-600 truncate"
+                            >
+                              <option value="all">
+                                Tất cả loại kênh ({availableFilterChannelTypes.length})
+                              </option>
+                              {availableFilterChannelTypes.map((ct) => (
+                                <option key={ct} value={ct}>
+                                  {ct}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          {(channelFilterPlatformId !== 'all' ||
+                            channelFilterChannelType !== 'all') && (
+                            <div className="mt-1.5 flex justify-end">
+                              <button
+                                type="button"
+                                data-testid="header-channel-reset-filters"
+                                onClick={() => {
+                                  setChannelFilterPlatformId('all');
+                                  setChannelFilterChannelType('all');
+                                  triggerChannelSearchFilteringFeedback();
                                 }}
-                                className={`w-full px-3 py-1.5 text-left flex items-center justify-between gap-2 text-xs transition-colors ${
-                                  isSelected
-                                    ? 'bg-slate-900/5 text-slate-900 font-semibold'
-                                    : 'text-slate-700 hover:bg-slate-100'
-                                }`}
+                                className="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:text-blue-700 dark:hover:text-blue-200 hover:underline"
                               >
-                                <div className="min-w-0 flex-1">
-                                  <div className="flex items-center gap-1.5">
-                                    <span className="truncate">{ch.name}</span>
-                                    <code
-                                      data-testid={`header-recent-channel-id-${ch.id}`}
-                                      className="px-1.5 py-0.5 text-[10px] font-mono bg-slate-100 text-slate-600 border border-slate-200 rounded shrink-0"
-                                    >
-                                      {ch.id}
-                                    </code>
-                                  </div>
-                                  <div className="text-[11px] text-slate-500 truncate">
-                                    {p?.name || ch.platformId} · {ch.channelType}
+                                Đặt lại bộ lọc
+                              </button>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="max-h-[min(20rem,calc(100dvh-13rem))] overflow-y-auto py-1">
+                          {/* Kênh truy cập gần đây */}
+                          {recentChannelsList.length > 0 && !hasActiveChannelFilter && (
+                            <div
+                              data-testid="header-recent-channels-section"
+                              className="pb-1 mb-1 border-b border-slate-100 dark:border-[#212836]"
+                            >
+                              <div className="px-3 py-1 flex items-center justify-between text-[11px] font-medium text-slate-400 dark:text-slate-500">
+                                <span className="flex items-center gap-1.5">
+                                  <Clock className="w-3 h-3 shrink-0" />
+                                  <span>Kênh gần đây</span>
+                                </span>
+                                <span
+                                  data-testid="header-recent-channels-count"
+                                  className="text-[10px] font-mono tabular-nums"
+                                >
+                                  {recentChannelsList.length}/3
+                                </span>
+                              </div>
+                              {recentChannelsList.map((ch) => {
+                                const p = platformProfiles.find((pl) => pl.id === ch.platformId);
+                                const isSelected = ch.id === activeChannel?.id;
+                                const hoverMeta = channelHoverMetadataMap.get(ch.id);
+                                return (
+                                  <button
+                                    key={`recent-${ch.id}`}
+                                    type="button"
+                                    title={hoverMeta?.tooltipSummaryText}
+                                    data-testid={`header-recent-channel-${ch.id}`}
+                                    onMouseEnter={() => setHoveredDropdownChannelId(ch.id)}
+                                    onFocus={() => setHoveredDropdownChannelId(ch.id)}
+                                    onClick={() => {
+                                      setSelectedChannelId(ch.id);
+                                      setRecentChannelIds((prev) =>
+                                        updateRecentChannelIds(prev, ch.id, 3)
+                                      );
+                                      setAgentErrors({});
+                                      clearChannelSearchImmediately();
+                                      setHoveredDropdownChannelId(null);
+                                      setShowChannelSearchDropdown(false);
+                                    }}
+                                    className={`w-full px-3 py-2 min-h-[44px] sm:min-h-[38px] text-left flex items-center justify-between gap-2 text-xs transition-colors ${
+                                      isSelected
+                                        ? 'bg-blue-50/80 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300 font-semibold'
+                                        : 'text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#1F2631]'
+                                    }`}
+                                  >
+                                    <div className="min-w-0 flex-1">
+                                      <div className="truncate">{ch.name}</div>
+                                      <div className="text-[11px] text-slate-500 dark:text-[#8B98AB] truncate">
+                                        {p?.name || ch.platformId} · {ch.channelType}
+                                      </div>
+                                    </div>
+                                    {isSelected && (
+                                      <Check className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                                    )}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          <div className="px-3 py-1 flex items-center justify-between text-[11px] text-slate-400 dark:text-slate-500 relative">
+                            {isChannelSearchBusy ? (
+                              <span
+                                data-testid="header-channel-search-loading-status"
+                                className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-400 font-medium truncate"
+                              >
+                                <Loader2 className="w-3 h-3 animate-spin text-blue-600 dark:text-blue-400 shrink-0" />
+                                <span className="truncate">
+                                  {channelSearchLoadingMeta.statusLabel}
+                                </span>
+                              </span>
+                            ) : (
+                              <span>
+                                {hasActiveChannelFilter
+                                  ? `Kết quả lọc (${filteredActiveChannels.length}/${activeChannelsList.length})`
+                                  : `Tất cả kênh (${activeChannelsList.length})`}
+                              </span>
+                            )}
+                            {filteredActiveChannels.length > 0 && !isChannelSearchBusy && (
+                              <span className="text-[10px] text-slate-400 dark:text-slate-500 shrink-0">
+                                Enter để chọn
+                              </span>
+                            )}
+                          </div>
+
+                          {isChannelSearchBusy ? (
+                            <div
+                              data-testid="header-channel-search-skeleton"
+                              aria-label="Đang lọc danh sách kênh"
+                              className="divide-y divide-slate-100 dark:divide-[#212836] py-0.5"
+                            >
+                              {channelSearchLoadingMeta.skeletonRows.map((row) => (
+                                <div
+                                  key={row.id}
+                                  data-testid={row.id}
+                                  className="px-3 py-2 flex items-center justify-between gap-2 animate-pulse"
+                                >
+                                  <div className="min-w-0 flex-1 space-y-1.5">
+                                    <div
+                                      className={`h-3 bg-slate-200 dark:bg-[#2A3240] rounded ${row.titleWidthClass}`}
+                                    />
+                                    <div
+                                      className={`h-2.5 bg-slate-100 dark:bg-[#1F2631] rounded ${row.subtitleWidthClass}`}
+                                    />
                                   </div>
                                 </div>
-                                {isSelected && (
-                                  <Check className="w-3.5 h-3.5 text-slate-900 shrink-0" />
-                                )}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    )}
-
-                    <div className="px-3 py-1 border-b border-slate-100 flex items-center justify-between text-[11px] text-slate-500 relative overflow-hidden">
-                      {isChannelSearchBusy ? (
-                        <span
-                          data-testid="header-channel-search-loading-status"
-                          className="inline-flex items-center gap-1.5 text-slate-700 font-medium truncate"
-                        >
-                          <Loader2 className="w-3 h-3 animate-spin text-slate-600 shrink-0" />
-                          <span className="truncate">{channelSearchLoadingMeta.statusLabel}</span>
-                        </span>
-                      ) : (
-                        <span>
-                          {hasActiveChannelFilter
-                            ? `Kết quả lọc (${filteredActiveChannels.length}/${activeChannelsList.length})`
-                            : `Tất cả kênh hoạt động (${activeChannelsList.length})`}
-                        </span>
-                      )}
-                      {filteredActiveChannels.length > 0 && !isChannelSearchBusy && (
-                        <span className="text-[10px] text-slate-400 shrink-0">
-                          Di chuột để xem chi tiết · <kbd className="font-mono font-semibold text-slate-500">Enter</kbd> chọn
-                        </span>
-                      )}
-                      {isChannelSearchBusy && (
-                        <div
-                          data-testid="header-channel-search-loading-bar"
-                          className="absolute bottom-0 inset-x-0 h-0.5 bg-slate-200 overflow-hidden"
-                        >
-                          <div className="h-full w-1/2 bg-slate-900 animate-pulse rounded-full" />
-                        </div>
-                      )}
-                    </div>
-
-                    {isChannelSearchBusy ? (
-                      <div
-                        data-testid="header-channel-search-skeleton"
-                        aria-label="Đang lọc danh sách kênh"
-                        className="divide-y divide-slate-100 py-0.5"
-                      >
-                        {channelSearchLoadingMeta.skeletonRows.map((row) => (
-                          <div
-                            key={row.id}
-                            data-testid={row.id}
-                            className="px-3 py-2 flex items-center justify-between gap-2 animate-pulse"
-                          >
-                            <div className="min-w-0 flex-1 space-y-1.5">
-                              <div
-                                className={`h-3.5 bg-slate-200 rounded ${row.titleWidthClass}`}
-                              />
-                              <div
-                                className={`h-2.5 bg-slate-100 rounded ${row.subtitleWidthClass}`}
-                              />
+                              ))}
                             </div>
-                            <div className="w-4 h-4 bg-slate-100 rounded shrink-0" />
-                          </div>
-                        ))}
-                      </div>
-                    ) : filteredActiveChannels.length === 0 ? (
-                      <div
-                        data-testid="header-channel-search-empty"
-                        className="px-3 py-3 text-xs text-slate-500 space-y-2 text-center"
-                      >
-                        <p>
-                          Không tìm thấy kênh phù hợp
-                          {debouncedChannelSearchQuery.trim() && (
-                            <>
-                              {' '}
-                              với từ khóa{' '}
-                              <strong className="text-slate-800">
-                                "{debouncedChannelSearchQuery.trim()}"
-                              </strong>
-                            </>
+                          ) : filteredActiveChannels.length === 0 ? (
+                            <div
+                              data-testid="header-channel-search-empty"
+                              className="px-3 py-4 text-xs text-slate-500 dark:text-[#8B98AB] space-y-2 text-center"
+                            >
+                              <p>
+                                Không tìm thấy kênh phù hợp
+                                {debouncedChannelSearchQuery.trim() && (
+                                  <>
+                                    {' '}
+                                    với{' '}
+                                    <strong className="text-slate-800 dark:text-slate-200">
+                                      "{debouncedChannelSearchQuery.trim()}"
+                                    </strong>
+                                  </>
+                                )}
+                                .
+                              </p>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  clearChannelSearchImmediately();
+                                  setChannelFilterPlatformId('all');
+                                  setChannelFilterChannelType('all');
+                                }}
+                                className="px-2.5 py-1 text-xs font-medium text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-500/15 hover:bg-blue-100 dark:hover:bg-blue-500/25 rounded-md transition-colors"
+                              >
+                                Xóa bộ lọc
+                              </button>
+                            </div>
+                          ) : (
+                            filteredActiveChannels.map((ch, idx) => {
+                              const p = platformProfiles.find((pl) => pl.id === ch.platformId);
+                              const isSelected = ch.id === activeChannel?.id;
+                              const isKeyboardHighlighted = idx === activeChannelOptionIndex;
+                              const hoverMeta = channelHoverMetadataMap.get(ch.id);
+                              const matchFields = debouncedChannelSearchQuery.trim()
+                                ? getChannelSearchMatchFields(
+                                    ch,
+                                    platformProfiles,
+                                    debouncedChannelSearchQuery
+                                  )
+                                : [];
+                              const matchLabelMap: Record<string, string> = {
+                                name: 'Tên kênh',
+                                platform: 'Nền tảng',
+                                channelType: 'Loại kênh',
+                                niche: 'Ngách'
+                              };
+                              return (
+                                <button
+                                  key={ch.id}
+                                  type="button"
+                                  role="option"
+                                  aria-selected={isSelected}
+                                  title={hoverMeta?.tooltipSummaryText}
+                                  data-testid={`header-channel-option-${ch.id}`}
+                                  onMouseEnter={() => {
+                                    setHoveredDropdownChannelId(ch.id);
+                                    setActiveChannelOptionIndex(idx);
+                                  }}
+                                  onFocus={() => {
+                                    setHoveredDropdownChannelId(ch.id);
+                                    setActiveChannelOptionIndex(idx);
+                                  }}
+                                  onClick={() => {
+                                    setSelectedChannelId(ch.id);
+                                    setAgentErrors({});
+                                    clearChannelSearchImmediately();
+                                    setHoveredDropdownChannelId(null);
+                                    setShowChannelSearchDropdown(false);
+                                  }}
+                                  className={`w-full px-3 py-2 min-h-[44px] sm:min-h-[38px] text-left flex items-center justify-between gap-2 text-xs transition-colors ${
+                                    isSelected
+                                      ? 'bg-blue-50/80 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300 font-semibold'
+                                      : isKeyboardHighlighted
+                                        ? 'bg-slate-100 dark:bg-[#1F2631] text-slate-900 dark:text-slate-100 font-medium'
+                                        : 'text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#1F2631]'
+                                  }`}
+                                >
+                                  <div className="min-w-0 flex-1">
+                                    <div className="truncate">{ch.name}</div>
+                                    <div className="text-[11px] text-slate-500 dark:text-[#8B98AB] truncate">
+                                      <span>
+                                        {p?.name || ch.platformId} · {ch.channelType}
+                                      </span>
+                                      {matchFields.length > 0 && (
+                                        <span
+                                          data-testid={`header-channel-match-fields-${ch.id}`}
+                                          className="ml-1.5 text-blue-600 dark:text-blue-400 font-medium"
+                                        >
+                                          · Khớp:{' '}
+                                          {matchFields
+                                            .map((f) => matchLabelMap[f] || f)
+                                            .join(', ')}
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+                                  {isSelected && (
+                                    <Check className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                                  )}
+                                </button>
+                              );
+                            })
                           )}
-                          .
-                        </p>
+                        </div>
+                      </div>
+
+                      {/* Hover Card xem nhanh chỉ số kênh */}
+                      {hoveredDropdownChannel &&
+                        (() => {
+                          const meta = channelHoverMetadataMap.get(hoveredDropdownChannel.id);
+                          const plat = platformProfiles.find(
+                            (pl) => pl.id === hoveredDropdownChannel.platformId
+                          );
+                          if (!meta) return null;
+                          return (
+                            <div
+                              role="tooltip"
+                              data-testid="header-channel-hover-card"
+                              className="hidden lg:block w-64 bg-white dark:bg-[#161B22] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-[#2A3240] rounded-xl shadow-lg p-3.5 text-xs space-y-2.5 pointer-events-none shrink-0"
+                            >
+                              <div className="border-b border-slate-100 dark:border-[#212836] pb-2">
+                                <div
+                                  data-testid="hover-card-channel-name"
+                                  className="font-semibold text-slate-900 dark:text-slate-100 truncate"
+                                >
+                                  {hoveredDropdownChannel.name}
+                                </div>
+                                <div className="text-[11px] text-slate-500 dark:text-[#8B98AB] truncate mt-0.5">
+                                  {plat?.name || hoveredDropdownChannel.platformId} ·{' '}
+                                  {hoveredDropdownChannel.channelType}
+                                </div>
+                              </div>
+
+                              <dl className="space-y-1.5 text-[11px]">
+                                <div className="flex items-center justify-between gap-2">
+                                  <dt className="text-slate-500 dark:text-[#8B98AB]">Kết quả AI đã tạo</dt>
+                                  <dd
+                                    data-testid="hover-card-total-outputs"
+                                    className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100"
+                                  >
+                                    {meta.totalOutputs}{' '}
+                                    <span className="text-emerald-700 dark:text-emerald-300 font-normal">
+                                      ({meta.approvedOutputs} duyệt)
+                                    </span>
+                                  </dd>
+                                </div>
+
+                                <div className="flex items-center justify-between gap-2">
+                                  <dt className="text-slate-500 dark:text-[#8B98AB]">Mục lịch nội dung</dt>
+                                  <dd
+                                    data-testid="hover-card-calendar-count"
+                                    className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100"
+                                  >
+                                    {meta.calendarItemsCount} mục
+                                  </dd>
+                                </div>
+
+                                <div className="flex items-center justify-between gap-2">
+                                  <dt className="text-slate-500 dark:text-[#8B98AB]">Hoạt động gần nhất</dt>
+                                  <dd
+                                    data-testid="hover-card-last-active"
+                                    className="font-mono tabular-nums text-slate-700 dark:text-slate-300 text-right"
+                                  >
+                                    {meta.lastActiveFormatted}
+                                  </dd>
+                                </div>
+                              </dl>
+
+                              <div className="pt-1.5 border-t border-slate-100 dark:border-[#212836] text-[11px] text-slate-600 dark:text-slate-400">
+                                <span className="text-slate-400 dark:text-slate-500">Ngách: </span>
+                                <span className="line-clamp-2">{meta.nicheSummary}</span>
+                              </div>
+                            </div>
+                          );
+                        })()}
+                    </div>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const defPlat =
+                      platformProfiles.find((p) => p.isDefault) || platformProfiles[0];
+                    setQuickPlatformId(defPlat?.id || '');
+                    setQuickChannelName('');
+                    setShowQuickCreateModal(true);
+                  }}
+                  aria-label="Tạo kênh mới"
+                  title="Tạo kênh mới"
+                  className="h-9 w-8 sm:w-auto sm:px-3 inline-flex items-center justify-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 bg-white dark:bg-[#161B22] hover:bg-slate-50 dark:hover:bg-[#1F2631] border border-slate-200 dark:border-[#2A3240] hover:border-slate-300 dark:hover:border-[#475569] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/30"
+                >
+                  <Plus className="w-3.5 h-3.5 shrink-0" />
+                  <span className="hidden md:inline">Tạo kênh</span>
+                </button>
+              </div>
+
+              {/* Vùng 2: Ngữ cảnh màn hình hiện tại (tối giản, không khung pill) */}
+              <div className="hidden lg:flex items-center gap-1.5 text-xs text-slate-500 dark:text-[#8B98AB] min-w-0 truncate">
+                <span className="truncate">{activeSection?.label}</span>
+                <span aria-hidden="true" className="text-slate-300">
+                  /
+                </span>
+                <span className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                  {activeNavItem?.label}
+                </span>
+              </div>
+
+              {/* Vùng 3: Bộ đếm Quota gọn + Chuyển Dark Mode + Cảnh báo phiên khẩn cấp + Menu Tài khoản */}
+              <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+                <ThemeSwitcherButton
+                  onOpenPopover={() => {
+                    setShowChannelSearchDropdown(false);
+                    setShowAccountMenu(false);
+                  }}
+                />
+                <button
+                  type="button"
+                  data-testid="header-gemini-quota-indicator"
+                  data-quota-level={geminiQuotaSummary.level}
+                  onClick={() =>
+                    setActiveTab(activeTab === 'agent_settings' ? 'status' : 'agent_settings')
+                  }
+                  title={`${geminiQuotaSummary.labelVi} — Đã gọi ${geminiQuotaSummary.usedToday}/${geminiQuotaSummary.dailyRunLimit} lượt hôm nay (còn ${geminiQuotaSummary.remainingToday} lượt). Nhấn để mở Cài đặt Agent.`}
+                  className={`hidden sm:inline-flex h-9 items-center gap-2 px-2.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    geminiQuotaSummary.level === 'critical'
+                      ? 'bg-rose-50 dark:bg-rose-500/15 hover:bg-rose-100 dark:hover:bg-rose-500/25 text-rose-800 dark:text-rose-300 border-rose-200 dark:border-rose-500/35'
+                      : geminiQuotaSummary.level === 'warning'
+                        ? 'bg-amber-50 dark:bg-amber-500/15 hover:bg-amber-100 dark:hover:bg-amber-500/25 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-500/35'
+                        : 'bg-white dark:bg-[#161B22] hover:bg-slate-50 dark:hover:bg-[#1F2631] text-slate-700 dark:text-slate-300 border-slate-200 dark:border-[#2A3240]'
+                  }`}
+                >
+                  <span className="text-[11px] text-slate-500 dark:text-[#8B98AB] hidden xl:inline">Gemini</span>
+                  <span
+                    data-testid="header-gemini-quota-fraction"
+                    className="font-mono tabular-nums font-semibold"
+                  >
+                    {geminiQuotaSummary.usedToday}/{geminiQuotaSummary.dailyRunLimit}
+                  </span>
+                  <span
+                    aria-hidden="true"
+                    className="w-8 h-1.5 bg-slate-100 dark:bg-[#1F2631] rounded-full overflow-hidden shrink-0 hidden md:inline-block"
+                  >
+                    <span
+                      data-testid="header-gemini-quota-bar"
+                      style={{ width: `${geminiQuotaSummary.barWidthPct}%` }}
+                      className={`block h-full transition-all duration-200 ${
+                        geminiQuotaSummary.level === 'critical'
+                          ? 'bg-rose-600'
+                          : geminiQuotaSummary.level === 'warning'
+                            ? 'bg-amber-500'
+                            : 'bg-blue-600'
+                      }`}
+                    />
+                  </span>
+                </button>
+
+                {/* Chỉ hiện nút cảnh báo Google Session trực tiếp trên thanh trên cùng khi sắp/đã hết hạn */}
+                {isGoogleSessionUrgent && (
+                  <button
+                    type="button"
+                    data-testid="header-refresh-google-session-btn"
+                    disabled={isRefreshingGoogleSession}
+                    onClick={() => void handleRefreshGoogleSessionInPlace()}
+                    aria-label={
+                      googleSessionStatus.phase === 'expired'
+                        ? 'Phiên đăng nhập Google đã hết hạn. Nhấn để làm mới phiên ngay'
+                        : `Gia hạn phiên Google (${googleSessionStatus.formattedRemainingVi})`
+                    }
+                    title={
+                      googleSessionStatus.phase === 'expired'
+                        ? 'Phiên Google Drive đã hết hạn — nhấn để làm mới ngay mà không mất dữ liệu'
+                        : `Phiên Google Drive sắp hết hạn (${googleSessionStatus.formattedRemainingVi}) — nhấn để gia hạn ngay`
+                    }
+                    className={`inline-flex h-9 items-center gap-1 sm:gap-1.5 px-2 sm:px-2.5 md:px-3 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 disabled:opacity-60 cursor-pointer ${
+                      googleSessionStatus.phase === 'expired'
+                        ? 'bg-rose-600 hover:bg-rose-700 text-white'
+                        : 'bg-amber-600 hover:bg-amber-700 text-white'
+                    }`}
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 shrink-0 ${isRefreshingGoogleSession ? 'animate-spin' : ''}`}
+                    />
+                    <span className="sm:hidden tabular-nums">
+                      {isRefreshingGoogleSession
+                        ? '...'
+                        : googleSessionStatus.phase === 'expired'
+                          ? 'Hết hạn'
+                          : googleSessionStatus.remainingSeconds < 90
+                            ? `${googleSessionStatus.remainingSeconds}s`
+                            : `${googleSessionStatus.remainingMinutes}p`}
+                    </span>
+                    <span className="hidden sm:inline md:hidden tabular-nums">
+                      {isRefreshingGoogleSession
+                        ? 'Đang gia hạn...'
+                        : googleSessionStatus.phase === 'expired'
+                          ? 'Làm mới phiên'
+                          : `Gia hạn (${googleSessionStatus.remainingMinutes}p)`}
+                    </span>
+                    <span className="hidden md:inline">
+                      {isRefreshingGoogleSession
+                        ? 'Đang gia hạn...'
+                        : googleSessionStatus.phase === 'expired'
+                          ? 'Phiên hết hạn · Làm mới'
+                          : `Gia hạn (${googleSessionStatus.formattedRemainingVi})`}
+                    </span>
+                  </button>
+                )}
+
+                {!authReady ? (
+                  <span className="text-xs text-slate-400 dark:text-slate-500 whitespace-nowrap">Đang tải...</span>
+                ) : firebaseUser ? (
+                  <div ref={accountMenuContainerRef} className="relative">
+                    <button
+                      type="button"
+                      data-testid="header-account-menu-btn"
+                      aria-haspopup="menu"
+                      aria-expanded={showAccountMenu}
+                      aria-label="Mở menu tài khoản và phiên Google"
+                      onClick={() => {
+                        setShowChannelSearchDropdown(false);
+                        setShowAccountMenu((prev) => !prev);
+                      }}
+                      className="h-9 inline-flex items-center gap-1 sm:gap-2 px-1.5 sm:px-2.5 rounded-lg border border-slate-200 dark:border-[#2A3240] bg-white dark:bg-[#161B22] hover:bg-slate-50 dark:hover:bg-[#1F2631] text-xs font-medium text-slate-700 dark:text-slate-300 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/30"
+                    >
+                      <span className="w-5 h-5 rounded-full bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300 border border-blue-200/80 dark:border-blue-500/35 inline-flex items-center justify-center text-[11px] font-semibold shrink-0">
+                        {(firebaseUser.email || 'U').charAt(0).toUpperCase()}
+                      </span>
+                      <span className="hidden xl:inline max-w-[140px] truncate text-slate-700 dark:text-slate-300">
+                        {firebaseUser.email?.split('@')[0] || 'Tài khoản'}
+                      </span>
+                      <ChevronDown className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 shrink-0" />
+                    </button>
+
+                    {showAccountMenu && (
+                      <div
+                        role="menu"
+                        data-testid="header-account-menu-popover"
+                        className="absolute right-0 top-full mt-1.5 z-50 w-[min(18rem,calc(100vw-1.5rem))] sm:w-72 bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl shadow-lg p-3 space-y-3"
+                      >
+                        <div className="space-y-0.5 pb-2.5 border-b border-slate-100 dark:border-[#212836]">
+                          <div className="flex items-center gap-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
+                            <UserIcon className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 shrink-0" />
+                            <span className="truncate">{firebaseUser.email}</span>
+                          </div>
+                          <p className="text-[11px] text-slate-500 dark:text-[#8B98AB] pl-5">
+                            Đã đăng nhập · Đồng bộ đám mây
+                          </p>
+                        </div>
+
+                        {googleSessionStatus.phase !== 'disconnected' && (
+                          <div
+                            data-testid="google-session-status-indicator"
+                            data-session-phase={googleSessionStatus.phase}
+                            className="space-y-2 pb-2.5 border-b border-slate-100 dark:border-[#212836]"
+                          >
+                            <div className="flex items-center justify-between gap-2 text-xs">
+                              <span className="text-slate-500 dark:text-[#8B98AB]">Phiên Google Drive</span>
+                              <span
+                                className={`font-mono tabular-nums font-medium ${
+                                  googleSessionStatus.phase === 'expired'
+                                    ? 'text-rose-700 dark:text-rose-300'
+                                    : googleSessionStatus.phase === 'expiring_soon'
+                                      ? 'text-amber-700 dark:text-amber-300'
+                                      : 'text-emerald-700 dark:text-emerald-300'
+                                }`}
+                              >
+                                {googleSessionStatus.phase === 'expired'
+                                  ? 'Đã hết hạn'
+                                  : googleSessionStatus.formattedRemainingVi}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              data-testid="header-refresh-google-session-btn"
+                              disabled={isRefreshingGoogleSession}
+                              onClick={() => void handleRefreshGoogleSessionInPlace()}
+                              className="w-full h-8 inline-flex items-center justify-center gap-1.5 px-3 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-[#1C222D] hover:bg-slate-100 dark:hover:bg-[#252E3D] border border-slate-200 dark:border-[#2A3240] transition-colors disabled:opacity-60"
+                            >
+                              <RefreshCw
+                                className={`w-3.5 h-3.5 ${isRefreshingGoogleSession ? 'animate-spin' : ''}`}
+                              />
+                              <span>
+                                {isRefreshingGoogleSession
+                                  ? 'Đang gia hạn...'
+                                  : 'Gia hạn phiên Google'}
+                              </span>
+                            </button>
+                          </div>
+                        )}
+
                         <button
                           type="button"
                           onClick={() => {
-                            clearChannelSearchImmediately();
-                            setChannelFilterPlatformId('all');
-                            setChannelFilterChannelType('all');
-                            setHoveredDropdownChannelId(null);
-                            setShowChannelSearchDropdown(false);
+                            setShowAccountMenu(false);
+                            void logoutFirebase();
                           }}
-                          className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors"
+                          className="w-full h-8 inline-flex items-center justify-center gap-1.5 px-3 text-xs font-medium text-slate-700 dark:text-slate-300 hover:text-rose-700 dark:hover:text-rose-200 bg-white dark:bg-[#161B22] hover:bg-rose-50 dark:hover:bg-rose-500/15 border border-slate-200 dark:border-[#2A3240] hover:border-rose-200 dark:hover:border-rose-500/35 rounded-lg transition-colors"
                         >
-                          Xóa bộ lọc tìm kiếm
+                          <LogOut className="w-3.5 h-3.5 shrink-0" />
+                          <span>Đăng xuất</span>
                         </button>
                       </div>
-                    ) : (
-                      filteredActiveChannels.map((ch, idx) => {
-                        const p = platformProfiles.find((pl) => pl.id === ch.platformId);
-                        const isSelected = ch.id === activeChannel?.id;
-                        const isKeyboardHighlighted = idx === activeChannelOptionIndex;
-                        const hoverMeta = channelHoverMetadataMap.get(ch.id);
-                        const matchFields = debouncedChannelSearchQuery.trim()
-                          ? getChannelSearchMatchFields(
-                              ch,
-                              platformProfiles,
-                              debouncedChannelSearchQuery
-                            )
-                          : [];
-                        const matchLabelMap: Record<string, string> = {
-                          name: 'Tên kênh',
-                          platform: 'Nền tảng',
-                          channelType: 'Loại kênh',
-                          niche: 'Ngách'
-                        };
-                        return (
-                          <button
-                            key={ch.id}
-                            type="button"
-                            role="option"
-                            aria-selected={isSelected}
-                            title={hoverMeta?.tooltipSummaryText}
-                            data-testid={`header-channel-option-${ch.id}`}
-                            onMouseEnter={() => {
-                              setHoveredDropdownChannelId(ch.id);
-                              setActiveChannelOptionIndex(idx);
-                            }}
-                            onFocus={() => {
-                              setHoveredDropdownChannelId(ch.id);
-                              setActiveChannelOptionIndex(idx);
-                            }}
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              setSelectedChannelId(ch.id);
-                              setAgentErrors({});
-                              clearChannelSearchImmediately();
-                              setHoveredDropdownChannelId(null);
-                              setShowChannelSearchDropdown(false);
-                            }}
-                            className={`w-full px-3 py-2 text-left flex items-center justify-between gap-2 text-xs transition-colors ${
-                              isSelected
-                                ? 'bg-slate-900 text-white font-semibold'
-                                : isKeyboardHighlighted
-                                ? 'bg-slate-200/80 text-slate-900 font-medium'
-                                : 'text-slate-700 hover:bg-slate-100'
-                            }`}
-                          >
-                            <div className="min-w-0 flex-1">
-                              <div className="truncate">{ch.name}</div>
-                              <div
-                                className={`text-[11px] truncate ${
-                                  isSelected ? 'text-slate-300' : 'text-slate-500'
-                                }`}
-                              >
-                                <span>
-                                  {p?.name || ch.platformId} · {ch.channelType}
-                                </span>
-                                {matchFields.length > 0 && (
-                                  <span
-                                    data-testid={`header-channel-match-fields-${ch.id}`}
-                                    className={`ml-1.5 ${
-                                      isSelected ? 'text-emerald-300' : 'text-emerald-700 font-medium'
-                                    }`}
-                                  >
-                                    · Khớp:{' '}
-                                    {matchFields.map((f) => matchLabelMap[f] || f).join(', ')}
-                                  </span>
-                                )}
-                              </div>
-                            </div>
-                            {isSelected && <Check className="w-3.5 h-3.5 shrink-0" />}
-                          </button>
-                        );
-                      })
                     )}
                   </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        setAuthErrorMsg(null);
+                        await loginWithGoogle();
+                      } catch (err) {
+                        setAuthErrorMsg(
+                          err instanceof Error
+                            ? err.message
+                            : 'Không thể mở cửa sổ đăng nhập Google.'
+                        );
+                      }
+                    }}
+                    className="h-9 inline-flex items-center gap-1.5 px-2.5 sm:px-3.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/40"
+                  >
+                    <LogIn className="w-3.5 h-3.5 shrink-0" />
+                    <span className="hidden sm:inline">Đăng nhập Google</span>
+                    <span className="sm:hidden">Đăng nhập</span>
+                  </button>
+                )}
+              </div>
+            </header>
 
-                  {/* Hover Card / Tooltip hiển thị thông tin tổng kết quả AI đã tạo và ngày hoạt động gần nhất */}
-                  {hoveredDropdownChannel && (() => {
-                    const meta = channelHoverMetadataMap.get(hoveredDropdownChannel.id);
-                    const plat = platformProfiles.find(
-                      (pl) => pl.id === hoveredDropdownChannel.platformId
-                    );
-                    if (!meta) return null;
-                    return (
-                      <div
-                        role="tooltip"
-                        data-testid="header-channel-hover-card"
-                        className="hidden lg:block w-64 bg-slate-900 text-white border border-slate-800 rounded-xl shadow-xl p-3.5 text-xs space-y-2.5 pointer-events-none shrink-0"
-                      >
-                        <div className="border-b border-slate-800 pb-2">
-                          <div
-                            data-testid="hover-card-channel-name"
-                            className="font-semibold text-white truncate"
-                          >
-                            {hoveredDropdownChannel.name}
-                          </div>
-                          <div className="text-[11px] text-slate-400 flex items-center justify-between gap-1 mt-0.5">
-                            <span className="truncate">
-                              {plat?.name || hoveredDropdownChannel.platformId} ·{' '}
-                              {hoveredDropdownChannel.channelType}
-                            </span>
-                            <code className="font-mono text-[10px] text-slate-300 bg-slate-800 px-1 py-0.5 rounded shrink-0">
-                              {hoveredDropdownChannel.id}
-                            </code>
-                          </div>
-                        </div>
-
-                        <dl className="space-y-1.5 text-[11px]">
-                          <div className="flex items-center justify-between gap-2">
-                            <dt className="text-slate-400">Tổng kết quả AI đã tạo:</dt>
-                            <dd
-                              data-testid="hover-card-total-outputs"
-                              className="font-mono tabular-nums font-semibold text-white"
-                            >
-                              {meta.totalOutputs}{' '}
-                              <span className="text-emerald-400 font-normal">
-                                ({meta.approvedOutputs} duyệt)
-                              </span>
-                            </dd>
-                          </div>
-
-                          <div className="flex items-center justify-between gap-2">
-                            <dt className="text-slate-400">Mục lịch nội dung:</dt>
-                            <dd
-                              data-testid="hover-card-calendar-count"
-                              className="font-mono tabular-nums font-semibold text-white"
-                            >
-                              {meta.calendarItemsCount} mục
-                            </dd>
-                          </div>
-
-                          <div className="flex items-center justify-between gap-2">
-                            <dt className="text-slate-400">Hoạt động gần nhất:</dt>
-                            <dd
-                              data-testid="hover-card-last-active"
-                              className="font-mono tabular-nums text-slate-200 text-right"
-                            >
-                              {meta.lastActiveFormatted}
-                            </dd>
-                          </div>
-                        </dl>
-
-                        <div className="pt-1.5 border-t border-slate-800 text-[11px] text-slate-300">
-                          <span className="text-slate-400">Ngách: </span>
-                          <span className="line-clamp-2">{meta.nicheSummary}</span>
-                        </div>
-                      </div>
-                    );
-                  })()}
-                </div>
-              )}
-            </div>
-
-            <select
-              id="top-channel-selector"
-              aria-label="Bộ chọn kênh"
-              value={
-                filteredActiveChannels.some((c) => c.id === activeChannel?.id)
-                  ? activeChannel?.id || ''
-                  : filteredActiveChannels[0]?.id || ''
-              }
-              onChange={(e) => {
-                if (!e.target.value) return;
-                setSelectedChannelId(e.target.value);
-                setAgentErrors({});
-              }}
-              className="h-8 pl-2 sm:pl-2.5 text-xs font-semibold text-slate-900 bg-slate-100 hover:bg-slate-200/80 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900 max-w-[86px] min-[360px]:max-w-[120px] min-[390px]:max-w-[148px] sm:max-w-[200px] md:max-w-[155px] lg:max-w-[185px] xl:max-w-[240px] 2xl:max-w-[280px] truncate"
-            >
-              {activeChannelsList.length === 0 ? (
-                <option value="">-- Chưa có kênh --</option>
-              ) : filteredActiveChannels.length === 0 ? (
-                <option value="">-- Không tìm thấy kênh phù hợp --</option>
-              ) : (
-                filteredActiveChannels.map((ch) => {
-                  const p = platformProfiles.find((pl) => pl.id === ch.platformId);
-                  return (
-                    <option key={ch.id} value={ch.id}>
-                      {ch.name} ({p?.name || ch.platformId})
-                    </option>
-                  );
-                })
-              )}
-            </select>
-          </div>
-
-          {activeChannel && activePlatformProfile && (
-            <div
-              data-testid="active-platform-label"
-              className="hidden 2xl:block text-xs text-slate-600 whitespace-nowrap"
-            >
-              <span>Nền tảng: </span>
-              <strong className="text-slate-900">{activePlatformProfile.name}</strong>
-              <span aria-hidden="true"> · </span>
-              <span>{activeChannel.channelType}</span>
-            </div>
-          )}
-
-          <button
-            type="button"
-            onClick={() => {
-              const defPlat =
-                platformProfiles.find((p) => p.isDefault) || platformProfiles[0];
-              setQuickPlatformId(defPlat?.id || '');
-              setQuickChannelName('');
-              setShowQuickCreateModal(true);
-            }}
-            aria-label="Tạo kênh nhanh"
-            title="Tạo kênh nhanh"
-            className="h-8 w-8 sm:w-auto sm:px-2.5 inline-flex items-center justify-center gap-1 text-xs font-semibold text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 border border-slate-200/80 rounded-lg transition-colors whitespace-nowrap shrink-0"
-          >
-            <Plus className="w-3.5 h-3.5 shrink-0" />
-            <span className="hidden sm:inline">Tạo kênh</span>
-          </button>
-        </div>
-
-        {/* Khu vực chỉ báo hạn mức API Gemini, trạng thái phiên Google & tài khoản Firebase Auth */}
-        <div className="flex flex-wrap items-center gap-1 sm:gap-1.5 lg:gap-2 shrink-0">
-          {(() => {
-            const geminiQuotaSummary = computeGeminiDailyQuotaSummary({
-              statusData,
-              fallbackOutputs: outputs
-            });
-            return (
-              <button
-                type="button"
-                data-testid="header-gemini-quota-indicator"
-                data-quota-level={geminiQuotaSummary.level}
-                onClick={() =>
-                  setActiveTab(activeTab === 'agent_settings' ? 'status' : 'agent_settings')
-                }
-                title={`${geminiQuotaSummary.labelVi} — Đã gọi ${geminiQuotaSummary.usedToday}/${geminiQuotaSummary.dailyRunLimit} lượt hôm nay (còn ${geminiQuotaSummary.remainingToday} lượt). Nhấn để mở Cài đặt Agent & quản lý hạn mức.`}
-                className={`hidden sm:inline-flex h-8 items-center gap-1.5 lg:gap-2 px-2 lg:px-2.5 rounded-lg border text-xs font-semibold transition-colors ${
-                  geminiQuotaSummary.level === 'critical'
-                    ? 'bg-rose-50 hover:bg-rose-100 text-rose-950 border-rose-300'
-                    : geminiQuotaSummary.level === 'warning'
-                      ? 'bg-amber-50 hover:bg-amber-100 text-amber-950 border-amber-300'
-                      : 'bg-slate-50 hover:bg-slate-100 text-slate-800 border-slate-200'
+            {/* Bố cục chính: Thanh bên 3 cụm rõ ràng + Vùng nội dung sạch thoáng */}
+            <div className="flex-1 flex flex-col md:flex-row max-w-[1760px] w-full mx-auto items-start">
+              <aside
+                data-testid="app-left-sidebar"
+                className={`hidden md:flex md:flex-col shrink-0 border-r border-slate-200/90 dark:border-[#2A3240]/90 bg-white dark:bg-[#161B22] sticky top-14 min-h-[calc(100vh-3.5rem)] transition-[width] duration-150 ${
+                  isSidebarCollapsed
+                    ? 'w-14 px-1.5 py-2.5'
+                    : 'md:w-14 md:px-1.5 md:py-2.5 lg:w-52 lg:px-2.5 lg:py-3 xl:w-60 xl:px-3'
                 }`}
               >
-                <Activity
-                  className={`w-3.5 h-3.5 shrink-0 ${
-                    geminiQuotaSummary.level === 'critical'
-                      ? 'text-rose-600'
-                      : geminiQuotaSummary.level === 'warning'
-                        ? 'text-amber-600'
-                        : 'text-emerald-600'
-                  }`}
-                />
-                <span className="whitespace-nowrap font-mono tabular-nums">
-                  <span className="hidden lg:inline">Gemini API: </span>
-                  <strong data-testid="header-gemini-quota-fraction">
-                    {geminiQuotaSummary.usedToday}/{geminiQuotaSummary.dailyRunLimit}
-                  </strong>{' '}
-                  <span className="hidden xl:inline font-sans font-normal text-[11px] opacity-85">
-                    ({geminiQuotaSummary.remainingToday} còn lại)
-                  </span>
-                </span>
-                <span
-                  aria-hidden="true"
-                  className="w-8 xl:w-12 h-1.5 bg-slate-200 rounded-full overflow-hidden shrink-0 hidden sm:inline-block"
-                >
-                  <span
-                    data-testid="header-gemini-quota-bar"
-                    style={{ width: `${geminiQuotaSummary.barWidthPct}%` }}
-                    className={`block h-full transition-all duration-300 ${
-                      geminiQuotaSummary.level === 'critical'
-                        ? 'bg-rose-600'
-                        : geminiQuotaSummary.level === 'warning'
-                          ? 'bg-amber-500'
-                          : 'bg-emerald-600'
-                    }`}
-                  />
-                </span>
-              </button>
-            );
-          })()}
-
-          {googleSessionStatus.phase !== 'disconnected' && (
-            <div
-              data-testid="google-session-status-indicator"
-              data-session-phase={googleSessionStatus.phase}
-              className={`inline-flex h-8 items-center gap-1.5 px-2 rounded-lg border text-xs font-semibold transition-colors ${
-                googleSessionStatus.phase === 'expiring_soon'
-                  ? 'bg-amber-50 text-amber-950 border-amber-300'
-                  : googleSessionStatus.phase === 'expired'
-                    ? 'bg-rose-50 text-rose-950 border-rose-300'
-                    : 'bg-emerald-50/80 text-emerald-900 border-emerald-200'
-              }`}
-            >
-              <span
-                className={`w-2 h-2 rounded-full shrink-0 ${
-                  googleSessionStatus.phase === 'expiring_soon'
-                    ? 'bg-amber-500 animate-ping'
-                    : googleSessionStatus.phase === 'expired'
-                      ? 'bg-rose-500'
-                      : 'bg-emerald-500'
-                }`}
-              />
-              <span className="whitespace-nowrap hidden md:inline">
-                {googleSessionStatus.phase === 'expiring_soon'
-                  ? `Phiên Google sắp hết hạn (${googleSessionStatus.formattedRemainingVi})`
-                  : googleSessionStatus.phase === 'expired'
-                    ? 'Phiên Google đã hết hạn'
-                    : `Phiên Google: ${googleSessionStatus.formattedRemainingVi}`}
-              </span>
-              <button
-                type="button"
-                data-testid="header-refresh-google-session-btn"
-                disabled={isRefreshingGoogleSession}
-                onClick={() => void handleRefreshGoogleSessionInPlace()}
-                title="Làm mới phiên Google ngay mà không mất dữ liệu đang làm việc"
-                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-bold transition-colors disabled:opacity-60 ${
-                  googleSessionStatus.phase === 'expiring_soon'
-                    ? 'bg-amber-600 hover:bg-amber-700 text-white'
-                    : googleSessionStatus.phase === 'expired'
-                      ? 'bg-rose-600 hover:bg-rose-700 text-white'
-                      : 'bg-white hover:bg-emerald-100 text-emerald-800 border border-emerald-200'
-                }`}
-              >
-                <RefreshCw
-                  className={`w-3 h-3 ${isRefreshingGoogleSession ? 'animate-spin' : ''}`}
-                />
-                <span>
-                  {isRefreshingGoogleSession
-                    ? 'Đang gia hạn...'
-                    : googleSessionStatus.phase === 'active'
-                      ? 'Gia hạn'
-                      : 'Làm mới phiên'}
-                </span>
-              </button>
-            </div>
-          )}
-
-          {!authReady ? (
-            <span className="text-[11px] sm:text-xs text-slate-400 whitespace-nowrap">Đang kiểm tra...</span>
-          ) : firebaseUser ? (
-            <div className="flex items-center gap-1.5 sm:gap-2">
-              <span className="text-xs text-slate-600 hidden xl:inline truncate max-w-[160px]">
-                {firebaseUser.email}
-              </span>
-              <button
-                type="button"
-                onClick={logoutFirebase}
-                className="h-8 inline-flex items-center gap-1 px-2 sm:px-3 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg whitespace-nowrap shrink-0"
-              >
-                <LogOut className="w-3.5 h-3.5 shrink-0" />
-                <span>Đăng xuất</span>
-              </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={async () => {
-                try {
-                  setAuthErrorMsg(null);
-                  await loginWithGoogle();
-                } catch (err) {
-                  setAuthErrorMsg(
-                    err instanceof Error ? err.message : 'Không thể mở cửa sổ đăng nhập Google.'
-                  );
-                }
-              }}
-              className="h-8 inline-flex items-center gap-1 min-[360px]:gap-1.5 px-1.5 min-[360px]:px-2 sm:px-3 text-[11px] sm:text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
-            >
-              <LogIn className="w-3.5 h-3.5 shrink-0" />
-              <span className="hidden lg:inline">Đăng nhập Google</span>
-              <span className="lg:hidden">Đăng nhập</span>
-            </button>
-          )}
-        </div>
-      </header>
-
-      {/* Bố cục chính: Một thanh cuộn toàn trang duy nhất + Thanh điều hướng bên trái hỗ trợ thu gọn Icon Rail từ Tablet (768px) trở lên */}
-      <div className="flex-1 flex flex-col md:flex-row max-w-[1760px] w-full mx-auto items-start">
-        <aside
-          data-testid="app-left-sidebar"
-          className={`hidden md:flex md:flex-col shrink-0 border-r border-slate-200 bg-white sticky top-12 min-h-[calc(100vh-3rem)] transition-all duration-150 ${
-            isSidebarCollapsed ? 'w-14 p-1.5' : 'md:w-14 md:p-1.5 lg:w-56 lg:p-2.5'
-          }`}
-        >
-          <div
-            className={`hidden lg:flex items-center mb-1.5 pb-1.5 border-b border-slate-100 ${
-              isSidebarCollapsed ? 'justify-center' : 'justify-between px-1.5'
-            }`}
-          >
-            {!isSidebarCollapsed && (
-              <span className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
-                Không gian làm việc
-              </span>
-            )}
-            <button
-              type="button"
-              data-testid="toggle-sidebar-collapse-btn"
-              title={
-                isSidebarCollapsed
-                  ? 'Mở rộng thanh điều hướng trái'
-                  : 'Thu gọn thanh điều hướng trái để mở rộng không gian'
-              }
-              aria-label={
-                isSidebarCollapsed
-                  ? 'Mở rộng thanh điều hướng trái'
-                  : 'Thu gọn thanh điều hướng trái'
-              }
-              onClick={() => {
-                setIsSidebarCollapsed((prev) => {
-                  const next = !prev;
-                  try {
-                    localStorage.setItem('channel_studio_sidebar_collapsed', String(next));
-                  } catch {
-                    // ignore
-                  }
-                  return next;
-                });
-              }}
-              className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors"
-            >
-              {isSidebarCollapsed ? (
-                <PanelLeftOpen className="w-4 h-4" />
-              ) : (
-                <PanelLeftClose className="w-4 h-4" />
-              )}
-            </button>
-          </div>
-
-          <nav aria-label="Điều hướng chính" className="space-y-1">
-            {NAV_TABS.map((tab) => {
-              const Icon = tab.icon;
-              const isActive = activeTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  title={tab.label}
-                  aria-label={tab.label}
-                  onClick={() => setActiveTab(tab.id)}
-                  className={`w-full flex items-center ${
-                    isSidebarCollapsed
-                      ? 'justify-center px-2 py-2.5'
-                      : 'justify-center px-2 py-2.5 lg:justify-between lg:px-2.5 lg:py-2'
-                  } text-xs font-medium rounded-lg transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
-                    isActive
-                      ? 'bg-slate-900 text-white'
-                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+                <div
+                  className={`hidden lg:flex items-center mb-2 ${
+                    isSidebarCollapsed ? 'justify-center' : 'justify-between px-2'
                   }`}
                 >
-                  <span className="flex items-center gap-2">
-                    <Icon className="w-4 h-4 shrink-0" />
-                    {!isSidebarCollapsed && (
-                      <span className="hidden lg:inline">{tab.label}</span>
-                    )}
-                  </span>
-                  {!isSidebarCollapsed && tab.phase === 2 && (
-                    <span
-                      className={`hidden lg:inline text-[10px] ${
-                        isActive ? 'text-slate-300' : 'text-slate-400'
-                      }`}
-                    >
-                      GĐ2
-                    </span>
+                  {!isSidebarCollapsed && (
+                    <span className="text-xs font-medium text-slate-400 dark:text-slate-500">Điều hướng</span>
                   )}
-                </button>
-              );
-            })}
-          </nav>
-        </aside>
+                  <button
+                    type="button"
+                    data-testid="toggle-sidebar-collapse-btn"
+                    title={
+                      isSidebarCollapsed
+                        ? 'Mở rộng thanh điều hướng trái'
+                        : 'Thu gọn thanh điều hướng trái'
+                    }
+                    aria-label={
+                      isSidebarCollapsed
+                        ? 'Mở rộng thanh điều hướng trái'
+                        : 'Thu gọn thanh điều hướng trái'
+                    }
+                    onClick={() => {
+                      setIsSidebarCollapsed((prev) => {
+                        const next = !prev;
+                        try {
+                          localStorage.setItem('channel_studio_sidebar_collapsed', String(next));
+                        } catch {
+                          // ignore
+                        }
+                        return next;
+                      });
+                    }}
+                    className="p-1.5 text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#252E3D] rounded-md transition-colors"
+                  >
+                    {isSidebarCollapsed ? (
+                      <PanelLeftOpen className="w-4 h-4" />
+                    ) : (
+                      <PanelLeftClose className="w-4 h-4" />
+                    )}
+                  </button>
+                </div>
+
+                <nav aria-label="Điều hướng chính" className="space-y-4">
+                  {groupedNavSections.map((section, secIdx) => (
+                    <div
+                      key={section.id}
+                      data-testid={`sidebar-nav-group-${section.id}`}
+                      className={secIdx > 0 ? 'pt-3 border-t border-slate-100 dark:border-[#212836]' : ''}
+                    >
+                      {!isSidebarCollapsed && (
+                        <div className="hidden lg:block px-2.5 pb-1.5 text-[11px] font-medium text-slate-400 dark:text-slate-500">
+                          {section.label}
+                        </div>
+                      )}
+                      <div className="space-y-0.5">
+                        {section.items.map((tab) => {
+                          const Icon = tab.icon;
+                          const isActive = activeTab === tab.id;
+                          return (
+                            <button
+                              key={tab.id}
+                              type="button"
+                              title={tab.label}
+                              aria-label={tab.label}
+                              aria-current={isActive ? 'page' : undefined}
+                              onClick={() => setActiveTab(tab.id)}
+                              className={`w-full flex items-center ${
+                                isSidebarCollapsed
+                                  ? 'justify-center px-2 py-2'
+                                  : 'justify-center px-2 py-2 lg:justify-start lg:gap-2.5 lg:px-2.5 lg:py-2'
+                              } text-[13px] rounded-lg transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/30 ${
+                                isActive
+                                  ? 'bg-blue-50/85 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300 font-semibold'
+                                  : 'text-slate-600 dark:text-slate-400 font-medium hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100/75 dark:hover:bg-[#252E3D]/75'
+                              }`}
+                            >
+                              <Icon
+                                className={`w-4 h-4 shrink-0 ${
+                                  isActive ? 'text-blue-600 dark:text-blue-400' : 'text-slate-400 dark:text-slate-500'
+                                }`}
+                              />
+                              {!isSidebarCollapsed && (
+                                <span className="hidden lg:inline truncate">{tab.label}</span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
+                </nav>
+              </aside>
 
         {/* Nội dung chính cuộn theo trang tự nhiên (không có scrollbar lồng nhau) */}
-        <main className="flex-1 p-3 sm:p-4 lg:p-5 pb-24 md:pb-8 space-y-4 min-w-0 w-full">
+        <main className="flex-1 p-3 sm:p-4 xl:p-6 pb-20 md:pb-10 space-y-4 sm:space-y-5 min-w-0 w-full">
+          <ActiveAgentRunsBanner
+            runs={bannerRunningItems}
+            channels={channels}
+            items={items}
+            activeChannelId={activeChannel?.id || null}
+            recoveredNotice={recoveredRunNotice}
+            onDismissRecoveredNotice={() => setRecoveredRunNotice(null)}
+            onJumpToRun={handleJumpToActiveRun}
+            onCancelRun={(run) => handleCancelAgent(run.agentId, run.itemId, run.channelId)}
+          />
           {activeTab === 'overview' && (
             <OverviewView
               channel={activeChannel}
@@ -3832,9 +4770,13 @@ export default function App() {
 
           {activeTab === 'channel_profile' && (
             <ChannelProfileView
+              ownerId={getCurrentOwnerId()}
               channels={channels}
               activeChannel={activeChannel}
               platformProfiles={platformProfiles}
+              channelCharacters={channelCharacters}
+              onSaveCharacter={handleSaveCharacter}
+              onDeleteCharacter={handleDeleteCharacter}
               onSelectChannel={(id) => {
                 setSelectedChannelId(id);
                 setAgentErrors({});
@@ -3853,6 +4795,9 @@ export default function App() {
               platformProfile={activePlatformProfile}
               outputs={outputs}
               runningAgents={runningAgents}
+              runningAgentStartedAt={runningAgentStartedAt}
+              activeStepTab={pipelineActiveStepTab}
+              onActiveStepTabChange={setPipelineActiveStepTab}
               agentErrors={agentErrors}
               onRunAgent={handleRunAgent}
               onCancelAgent={handleCancelAgent}
@@ -3866,11 +4811,15 @@ export default function App() {
 
           {activeTab === 'calendar' && (
             <CalendarAndProductionView
+              ownerId={getCurrentOwnerId()}
               channel={activeChannel}
               platformProfile={activePlatformProfile}
               items={items}
               outputs={outputs}
               winning={winning}
+              channelCharacters={channelCharacters}
+              onSaveCharacter={handleSaveCharacter}
+              onDeleteCharacter={handleDeleteCharacter}
               runningAgents={runningAgents}
               agentErrors={agentErrors}
               onSaveCalendarItem={handleSaveCalendarItem}
@@ -3960,6 +4909,7 @@ export default function App() {
               }}
               onSaveAgentConfig={handleSaveAgentConfig}
               onResetAgentConfig={handleResetAgentConfig}
+              onRefreshStatus={fetchServerStatus}
               statusData={statusData}
               outputs={outputs}
               onNavigateTab={(tab) => setActiveTab(tab)}
@@ -3996,18 +4946,28 @@ export default function App() {
                 );
               }}
               onRefreshStatus={fetchServerStatus}
-              onPingGemini={async () => {
+              onPingGemini={async (modelType = 'all') => {
                 try {
                   const headers = await getAuthHeaders();
                   const res = await fetch('/api/gemini/ping', {
                     method: 'POST',
-                    headers
+                    headers,
+                    body: JSON.stringify({ modelType })
                   });
                   return (await safeParseJson(res)) as {
                     ok: boolean;
                     model?: string;
                     latencyMs?: number;
                     error?: string;
+                    results?: Record<
+                      'MODEL_PRO' | 'MODEL_FLASH' | 'MODEL_LITE',
+                      {
+                        ok: boolean;
+                        model: string;
+                        latencyMs?: number;
+                        error?: string;
+                      }
+                    >;
                   };
                 } catch (err) {
                   return {
@@ -4044,10 +5004,10 @@ export default function App() {
           )}
 
           {/* Dòng nhắc bắt buộc ở mọi trang (Mục 12) */}
-          <footer className="pt-4 border-t border-slate-200 text-center">
+          <footer className="pt-4 border-t border-slate-200 dark:border-[#2A3240] text-center">
             <p
               data-testid="policy-reminder-footer"
-              className="text-xs text-slate-500"
+              className="text-xs text-slate-500 dark:text-[#8B98AB]"
             >
               Chính sách, thuật toán và điều kiện kiếm tiền của các nền tảng thay đổi thường xuyên, hãy xác nhận lại trên trang chính thức.
             </p>
@@ -4063,28 +5023,36 @@ export default function App() {
             <nav
               aria-label="Điều hướng di động"
               data-testid="mobile-bottom-nav"
-              className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 px-1.5 pt-1 pb-[max(0.25rem,env(safe-area-inset-bottom))] grid grid-cols-5 gap-1 shadow-lg"
+              className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 dark:bg-[#161B22]/95 backdrop-blur-md border-t border-slate-200 dark:border-[#2A3240] px-1.5 pt-1 pb-[max(0.25rem,env(safe-area-inset-bottom))] grid grid-cols-5 gap-1"
             >
               {mobileNav.primaryTabs.map((tab) => {
                 const Icon = tab.icon;
                 const isActive = activeTab === tab.id && !showMobileMoreSheet;
+                const mobileShortLabel =
+                  tab.id === 'calendar'
+                    ? 'Lịch'
+                    : tab.id === 'channel_profile'
+                      ? 'Hồ sơ'
+                      : tab.label;
                 return (
                   <button
                     key={tab.id}
                     type="button"
+                    aria-label={tab.label}
+                    title={tab.label}
                     data-testid={`mobile-nav-tab-${tab.id}`}
                     onClick={() => {
                       setActiveTab(tab.id);
                       setShowMobileMoreSheet(false);
                     }}
-                    className={`flex flex-col items-center justify-center min-h-[44px] px-1 py-1 rounded-lg text-[11px] font-medium transition-colors truncate focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+                    className={`flex flex-col items-center justify-center min-h-[44px] px-1 py-1 rounded-lg text-[11px] font-medium transition-colors truncate focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/30 ${
                       isActive
-                        ? 'bg-slate-900 text-white font-semibold'
-                        : 'text-slate-600 hover:bg-slate-100'
+                        ? 'bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300 font-semibold'
+                        : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-[#252E3D]'
                     }`}
                   >
-                    <Icon className="w-4 h-4 mb-0.5 shrink-0" />
-                    <span className="truncate max-w-full">{tab.label}</span>
+                    <Icon className={`w-4 h-4 mb-0.5 shrink-0 ${isActive ? 'text-blue-600 dark:text-blue-400' : ''}`} />
+                    <span className="truncate max-w-full">{mobileShortLabel}</span>
                   </button>
                 );
               })}
@@ -4095,15 +5063,15 @@ export default function App() {
                 aria-expanded={showMobileMoreSheet}
                 aria-label="Mở thêm các mục điều hướng"
                 onClick={() => setShowMobileMoreSheet((prev) => !prev)}
-                className={`flex flex-col items-center justify-center min-h-[44px] px-1 py-1 rounded-lg text-[11px] font-medium transition-colors truncate focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+                className={`flex flex-col items-center justify-center min-h-[44px] px-1 py-1 rounded-lg text-[11px] font-medium transition-colors truncate focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/30 ${
                   showMobileMoreSheet || mobileNav.isOverflowActive
-                    ? 'bg-indigo-600 text-white font-semibold'
-                    : 'text-slate-600 hover:bg-slate-100'
+                    ? 'bg-blue-600 text-white font-semibold'
+                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-[#252E3D]'
                 }`}
               >
                 <MoreHorizontal className="w-4 h-4 mb-0.5 shrink-0" />
                 <span className="truncate max-w-full">
-                  {mobileNav.activeOverflowTab ? mobileNav.activeOverflowTab.label : 'Mở thêm'}
+                  {mobileNav.activeOverflowTab ? mobileNav.activeOverflowTab.label : 'Thêm'}
                 </span>
               </button>
             </nav>
@@ -4119,19 +5087,19 @@ export default function App() {
                 <div
                   aria-hidden="true"
                   onClick={() => setShowMobileMoreSheet(false)}
-                  className="fixed inset-0 bg-slate-900/40 backdrop-blur-[1px]"
+                  className="fixed inset-0 bg-slate-900/35 backdrop-blur-[1px]"
                 />
-                <div className="relative bg-white rounded-t-2xl border-t border-slate-200 px-4 pt-3 pb-[max(1.25rem,env(safe-area-inset-bottom))] shadow-2xl space-y-3 z-10">
-                  <div className="w-10 h-1 bg-slate-300 rounded-full mx-auto" />
+                <div className="relative bg-white dark:bg-[#161B22] rounded-t-2xl border-t border-slate-200 dark:border-[#2A3240] px-4 pt-3 pb-[max(1.25rem,env(safe-area-inset-bottom))] shadow-xl space-y-3 z-10">
+                  <div className="w-10 h-1 bg-slate-200 dark:bg-[#2A3240] rounded-full mx-auto" />
                   <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold uppercase tracking-wider text-slate-700">
-                      Không gian làm việc & Cài đặt ({mobileNav.overflowTabs.length})
+                    <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                      Mục khác ({mobileNav.overflowTabs.length})
                     </span>
                     <button
                       type="button"
                       data-testid="close-mobile-more-sheet-btn"
                       onClick={() => setShowMobileMoreSheet(false)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 min-h-[36px] text-xs font-semibold text-slate-600 hover:text-slate-900 bg-slate-100 rounded-lg"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 min-h-[36px] text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 bg-slate-100 dark:bg-[#1F2631] rounded-lg"
                     >
                       <X className="w-3.5 h-3.5" />
                       <span>Đóng</span>
@@ -4153,11 +5121,15 @@ export default function App() {
                           }}
                           className={`flex items-center gap-2.5 px-3 py-2.5 min-h-[44px] rounded-xl text-xs font-medium text-left border transition-colors ${
                             isActive
-                              ? 'bg-slate-900 text-white border-slate-900 font-semibold'
-                              : 'bg-slate-50 text-slate-800 border-slate-200 hover:bg-slate-100'
+                              ? 'bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-500/35 font-semibold'
+                              : 'bg-white dark:bg-[#161B22] text-slate-700 dark:text-slate-300 border-slate-200 dark:border-[#2A3240] hover:bg-slate-50 dark:hover:bg-[#1F2631]'
                           }`}
                         >
-                          <Icon className="w-4 h-4 shrink-0" />
+                          <Icon
+                            className={`w-4 h-4 shrink-0 ${
+                              isActive ? 'text-blue-600 dark:text-blue-400' : 'text-slate-400 dark:text-slate-500'
+                            }`}
+                          />
                           <span className="truncate">{tab.label}</span>
                         </button>
                       );
@@ -4178,20 +5150,20 @@ export default function App() {
           data-testid="result-reuse-modal"
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
         >
-          <div className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-5 space-y-4 shadow-xl">
+          <div className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl max-w-md w-full p-5 space-y-4 shadow-xl">
             <div className="flex items-start justify-between gap-2">
-              <h3 className="text-sm font-semibold text-slate-900">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                 Đã có kết quả cho đúng đầu vào này ({formatDateTimeVN(reusePromptModal.existingOutput.createdAt)})
               </h3>
               <button
                 type="button"
                 onClick={() => setReusePromptModal(null)}
-                className="p-1 text-slate-400 hover:text-slate-700 rounded"
+                className="p-1 text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200 rounded"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <p className="text-xs text-slate-600 leading-relaxed min-w-0 [overflow-wrap:anywhere]">
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed min-w-0 [overflow-wrap:anywhere]">
               Hệ thống phát hiện bản kết quả{' '}
               <strong>{DEFAULT_AGENTS_CONFIG[reusePromptModal.agentId]?.name}</strong> (v
               {reusePromptModal.existingOutput.version}) có mã băm đầu vào (
@@ -4205,7 +5177,7 @@ export default function App() {
                 className={`w-full sm:w-auto min-h-[44px] sm:min-h-[36px] px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors ${
                   reusePromptModal.preferReuse
                     ? 'text-white bg-emerald-600 hover:bg-emerald-700'
-                    : 'text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-300'
+                    : 'text-slate-800 dark:text-slate-200 bg-slate-100 dark:bg-[#1F2631] hover:bg-slate-200 dark:hover:bg-[#2E384A] border border-slate-300 dark:border-[#394457]'
                 }`}
               >
                 Dùng lại (không tốn lượt)
@@ -4218,10 +5190,10 @@ export default function App() {
                   setReusePromptModal(null);
                   void rerunFn();
                 }}
-                className={`w-full sm:w-auto min-h-[44px] sm:min-h-[36px] px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors ${
+                className={`w-full sm:w-auto min-h-[44px] sm:min-h-[36px] px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/35 ${
                   !reusePromptModal.preferReuse
-                    ? 'text-white bg-slate-900 hover:bg-slate-800'
-                    : 'text-slate-700 bg-white hover:bg-slate-100 border border-slate-300'
+                    ? 'text-white bg-blue-600 hover:bg-blue-700 shadow-2xs'
+                    : 'text-slate-700 dark:text-slate-300 bg-white dark:bg-[#161B22] hover:bg-slate-100 dark:hover:bg-[#252E3D] border border-slate-300 dark:border-[#394457]'
                 }`}
               >
                 Chạy lại (tốn 1 lượt)
@@ -4255,11 +5227,11 @@ export default function App() {
               });
               setShowQuickCreateModal(false);
             }}
-            className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-5 space-y-4 shadow-xl"
+            className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl max-w-md w-full p-5 space-y-4 shadow-xl"
           >
-            <h3 className="text-base font-semibold text-slate-900">Tạo Kênh Mới</h3>
+            <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">Tạo Kênh Mới</h3>
             <div>
-              <label htmlFor="quick-channel-name" className="block text-xs font-medium text-slate-700 mb-1">
+              <label htmlFor="quick-channel-name" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                 Tên kênh *
               </label>
               <input
@@ -4269,18 +5241,18 @@ export default function App() {
                 placeholder="Nhập tên kênh..."
                 value={quickChannelName}
                 onChange={(e) => setQuickChannelName(e.target.value)}
-                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                className="w-full px-3 py-2 text-sm bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg"
               />
             </div>
             <div>
-              <label htmlFor="quick-channel-platform" className="block text-xs font-medium text-slate-700 mb-1">
+              <label htmlFor="quick-channel-platform" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                 Nền tảng
               </label>
               <select
                 id="quick-channel-platform"
                 value={quickPlatformId}
                 onChange={(e) => setQuickPlatformId(e.target.value)}
-                className="w-full min-h-[42px] sm:min-h-[38px] min-w-0 max-w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900 truncate"
+                className="w-full min-h-[42px] sm:min-h-[38px] min-w-0 max-w-full px-3 py-2 text-sm bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900 truncate"
               >
                 {platformProfiles.map((p) => (
                   <option key={p.id} value={p.id}>
@@ -4293,13 +5265,13 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setShowQuickCreateModal(false)}
-                className="px-3 py-1.5 text-xs font-medium text-slate-600 bg-slate-100 rounded-lg"
+                className="px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-400 bg-slate-100 dark:bg-[#1F2631] rounded-lg"
               >
                 Hủy
               </button>
               <button
                 type="submit"
-                className="px-4 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg"
+                className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-2xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/35"
               >
                 Tạo kênh
               </button>
@@ -4316,21 +5288,21 @@ export default function App() {
             aria-live="polite"
             data-testid="google-session-expiry-toast"
             data-session-phase={googleSessionStatus.phase}
-            className={`fixed bottom-4 right-4 z-50 max-w-md w-[calc(100vw-2rem)] rounded-xl border p-4 shadow-xl transition-all ${
+            className={`fixed inset-x-3 sm:inset-x-auto sm:right-4 bottom-[calc(4.5rem+env(safe-area-inset-bottom))] md:bottom-4 z-40 sm:w-full sm:max-w-md rounded-xl border p-3.5 sm:p-4 shadow-xl transition-all ${
               googleSessionStatus.phase === 'expired'
                 ? 'bg-rose-950 text-white border-rose-700'
                 : 'bg-amber-950 text-white border-amber-700'
             }`}
           >
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-start gap-2.5">
+            <div className="flex items-start justify-between gap-2.5 sm:gap-3">
+              <div className="flex items-start gap-2.5 min-w-0">
                 <Clock
                   className={`w-5 h-5 shrink-0 mt-0.5 ${
                     googleSessionStatus.phase === 'expired' ? 'text-rose-300' : 'text-amber-300'
                   }`}
                 />
-                <div className="space-y-1">
-                  <h4 className="text-xs font-bold tracking-wide uppercase">
+                <div className="space-y-1 min-w-0">
+                  <h4 className="text-xs font-bold tracking-wide uppercase leading-snug">
                     {googleSessionStatus.phase === 'expired'
                       ? 'Phiên đăng nhập Google đã hết hạn'
                       : `Phiên đăng nhập Google sắp hết hạn (${googleSessionStatus.formattedRemainingVi})`}
@@ -4349,16 +5321,16 @@ export default function App() {
                 aria-label="Đóng thông báo hết hạn phiên"
                 data-testid="toast-dismiss-google-session-btn"
                 onClick={() => setDismissedSessionWarningPhase(googleSessionStatus.phase)}
-                className="text-slate-300 hover:text-white p-1 rounded"
+                className="text-slate-300 hover:text-white p-1 rounded shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="mt-3 flex items-center justify-end gap-2">
+            <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setDismissedSessionWarningPhase(googleSessionStatus.phase)}
-                className="px-3 py-1.5 text-xs font-medium text-slate-200 hover:text-white bg-white/10 hover:bg-white/15 rounded-lg"
+                className="px-3 py-1.5 text-xs font-medium text-slate-200 hover:text-white bg-white/10 hover:bg-white/15 rounded-lg transition-colors"
               >
                 Để sau
               </button>
@@ -4374,7 +5346,7 @@ export default function App() {
                 }`}
               >
                 <RefreshCw
-                  className={`w-3.5 h-3.5 ${isRefreshingGoogleSession ? 'animate-spin' : ''}`}
+                  className={`w-3.5 h-3.5 shrink-0 ${isRefreshingGoogleSession ? 'animate-spin' : ''}`}
                 />
                 <span>
                   {isRefreshingGoogleSession ? 'Đang làm mới phiên...' : 'Làm mới phiên ngay'}
@@ -4390,9 +5362,9 @@ export default function App() {
           role="status"
           aria-live="polite"
           data-testid="google-session-refreshed-toast"
-          className="fixed bottom-4 right-4 z-50 max-w-md w-[calc(100vw-2rem)] rounded-xl border border-emerald-600 bg-emerald-950 text-white p-3.5 shadow-xl flex items-center justify-between gap-3"
+          className="fixed inset-x-3 sm:inset-x-auto sm:right-4 bottom-[calc(4.5rem+env(safe-area-inset-bottom))] md:bottom-4 z-40 sm:w-full sm:max-w-md rounded-xl border border-emerald-600 bg-emerald-950 text-white p-3.5 shadow-xl flex items-center justify-between gap-3"
         >
-          <div className="flex items-center gap-2.5 text-xs">
+          <div className="flex items-center gap-2.5 text-xs min-w-0">
             <Check className="w-4 h-4 text-emerald-400 shrink-0" />
             <span>{sessionRefreshToastMsg}</span>
           </div>

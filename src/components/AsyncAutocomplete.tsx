@@ -76,6 +76,7 @@ export const AsyncAutocomplete: React.FC<AsyncAutocompleteProps> = ({
   const [isLoadingMore, setIsLoadingMore] = useState<boolean>(false);
   const [activeIndex, setActiveIndex] = useState<number>(-1);
   const [apiSelectedOption, setApiSelectedOption] = useState<SearchOptionItem | null>(null);
+  const [alignDropdownRight, setAlignDropdownRight] = useState<boolean>(false);
 
   const {
     inputValue,
@@ -326,11 +327,34 @@ export const AsyncAutocomplete: React.FC<AsyncAutocompleteProps> = ({
     };
   }, []);
 
+  const updateDropdownHorizontalAlignment = useCallback(() => {
+    if (typeof window === 'undefined' || !containerRef.current) return;
+    if (window.innerWidth < 640) {
+      setAlignDropdownRight(false);
+      return;
+    }
+    const rect = containerRef.current.getBoundingClientRect();
+    const desiredWidth = Math.max(rect.width, 340);
+    const wouldOverflowRight = rect.left + desiredWidth > window.innerWidth - 12;
+    const fitsIfRightAligned = rect.right - desiredWidth >= 12;
+    setAlignDropdownRight(wouldOverflowRight && fitsIfRightAligned);
+  }, []);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    updateDropdownHorizontalAlignment();
+    window.addEventListener('resize', updateDropdownHorizontalAlignment);
+    return () => {
+      window.removeEventListener('resize', updateDropdownHorizontalAlignment);
+    };
+  }, [isOpen, updateDropdownHorizontalAlignment]);
+
   const handleOpenDropdown = useCallback(() => {
     if (disabled) return;
     setIsOpen((prev) => {
       const next = !prev;
       if (next) {
+        updateDropdownHorizontalAlignment();
         window.setTimeout(() => {
           searchInputRef.current?.focus();
         }, 15);
@@ -339,7 +363,7 @@ export const AsyncAutocomplete: React.FC<AsyncAutocompleteProps> = ({
       }
       return next;
     });
-  }, [disabled]);
+  }, [disabled, updateDropdownHorizontalAlignment]);
 
   const handleSelectOption = useCallback(
     (opt: SearchOptionItem) => {
@@ -452,25 +476,27 @@ export const AsyncAutocomplete: React.FC<AsyncAutocompleteProps> = ({
         aria-controls={listboxId}
         onClick={handleOpenDropdown}
         onKeyDown={handleKeyDown}
-        className={`w-full min-h-[42px] sm:min-h-[36px] min-w-0 max-w-full flex items-center justify-between gap-2 text-left bg-white border rounded-lg px-3 py-1.5 text-xs text-slate-900 transition-colors focus:outline-none focus:ring-2 focus:ring-slate-900 ${
-          isOpen ? 'border-slate-900 ring-1 ring-slate-900/20' : 'border-slate-300 hover:border-slate-400'
-        } ${disabled ? 'opacity-60 cursor-not-allowed bg-slate-50' : 'cursor-pointer'}`}
+        className={`w-full min-h-[42px] sm:min-h-[36px] min-w-0 max-w-full flex items-center justify-between gap-2 text-left bg-white dark:bg-[#161B22] border rounded-lg px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/30 ${
+          isOpen
+            ? 'border-blue-600 dark:border-blue-500 ring-2 ring-blue-600/15 dark:ring-blue-500/20'
+            : 'border-slate-300 dark:border-[#394457] hover:border-slate-400 dark:hover:border-[#4B586E]'
+        } ${disabled ? 'opacity-60 cursor-not-allowed bg-slate-50 dark:bg-[#1C222D]' : 'cursor-pointer'}`}
       >
         <span className="min-w-0 flex-1 truncate">
           {resolvedSelectedOption ? (
-            <span className="text-slate-900">{resolvedSelectedOption.label}</span>
+            <span className="text-slate-900 dark:text-slate-100">{resolvedSelectedOption.label}</span>
           ) : (
-            <span className="text-slate-400">{placeholder}</span>
+            <span className="text-slate-400 dark:text-slate-500">{placeholder}</span>
           )}
         </span>
         <span className="flex items-center gap-1.5 shrink-0">
           {resolvedSelectedOption?.badge && value !== '' && (
-            <span className="hidden sm:inline-block px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[10px] font-medium text-slate-600">
+            <span className="hidden sm:inline-block px-1.5 py-0.5 rounded bg-slate-100 dark:bg-[#1F2631] border border-slate-200 dark:border-[#2A3240] text-[10px] font-medium text-slate-600 dark:text-slate-400">
               {resolvedSelectedOption.badge}
             </span>
           )}
           <ChevronDown
-            className={`w-3.5 h-3.5 text-slate-500 transition-transform ${isOpen ? 'rotate-180 text-slate-900' : ''}`}
+            className={`w-3.5 h-3.5 text-slate-500 dark:text-[#8B98AB] transition-transform ${isOpen ? 'rotate-180 text-blue-600 dark:text-blue-400' : ''}`}
           />
         </span>
       </button>
@@ -480,12 +506,14 @@ export const AsyncAutocomplete: React.FC<AsyncAutocompleteProps> = ({
           id={listboxId}
           role="listbox"
           aria-label={ariaLabel ? `Danh sách ${ariaLabel}` : 'Danh sách kết quả tìm kiếm'}
-          className="absolute left-0 right-0 mt-1.5 min-w-full max-w-[calc(100vw-1.5rem)] bg-white border border-slate-200 rounded-xl shadow-xl z-50 overflow-hidden"
+          className={`absolute top-full mt-1.5 w-full sm:w-auto sm:min-w-[max(100%,21rem)] max-w-[calc(100vw-1.5rem)] bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl shadow-xl z-50 overflow-hidden ${
+            alignDropdownRight ? 'right-0 left-auto' : 'left-0 right-0 sm:right-auto'
+          }`}
         >
           {/* Thanh tìm kiếm có Debounce 300ms + Enter tìm ngay + Xóa reset ngay */}
-          <div className="p-2 border-b border-slate-200 bg-slate-50">
+          <div className="p-2 border-b border-slate-200 dark:border-[#2A3240] bg-slate-50 dark:bg-[#1C222D]">
             <div className="relative flex items-center">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 pointer-events-none" />
+              <Search className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 absolute left-2.5 pointer-events-none" />
               <input
                 ref={searchInputRef}
                 type="text"
@@ -502,12 +530,12 @@ export const AsyncAutocomplete: React.FC<AsyncAutocompleteProps> = ({
                   }
                 }}
                 onKeyDown={handleKeyDown}
-                className="w-full bg-white border border-slate-300 rounded-lg pl-8 pr-7 py-1.5 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-slate-900"
+                className="w-full min-h-[38px] sm:min-h-[34px] bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg pl-8 pr-7 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-blue-600 dark:focus:border-blue-500 focus:ring-2 focus:ring-blue-600/15 dark:focus:ring-blue-500/20"
               />
               {showLoadingState ? (
                 <Loader2
                   aria-label="Đang tải kết quả tìm kiếm"
-                  className="w-3.5 h-3.5 text-slate-600 animate-spin absolute right-2.5"
+                  className="w-3.5 h-3.5 text-slate-600 dark:text-slate-400 animate-spin absolute right-2.5"
                 />
               ) : (
                 inputValue && (
@@ -520,14 +548,14 @@ export const AsyncAutocomplete: React.FC<AsyncAutocompleteProps> = ({
                       fetchOptionsFromServer('', 1, false, true);
                       searchInputRef.current?.focus();
                     }}
-                    className="absolute right-2 text-slate-400 hover:text-slate-700 p-0.5"
+                    className="absolute right-2 text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200 p-0.5"
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>
                 )
               )}
             </div>
-            <div className="flex flex-wrap items-center justify-between gap-1 mt-1.5 px-1 text-[10px] text-slate-500">
+            <div className="flex flex-wrap items-center justify-between gap-1 mt-1.5 px-1 text-[10px] text-slate-500 dark:text-[#8B98AB]">
               <span>
                 {showLoadingState
                   ? 'Đang tìm kiếm (debounce 300ms)...'
@@ -541,7 +569,7 @@ export const AsyncAutocomplete: React.FC<AsyncAutocompleteProps> = ({
           <div
             ref={listContainerRef}
             onScroll={handleListScroll}
-            className="max-h-60 overflow-y-auto divide-y divide-slate-100"
+            className="max-h-[min(15rem,calc(100dvh-14rem))] overflow-y-auto divide-y divide-slate-100 dark:divide-[#212836]"
           >
             {showLoadingState && displayOptions.length === 0 ? (
               <div
@@ -552,18 +580,18 @@ export const AsyncAutocomplete: React.FC<AsyncAutocompleteProps> = ({
                 {[0, 1, 2].map((idx) => (
                   <div
                     key={idx}
-                    className="px-2.5 py-2 rounded-lg bg-slate-50 border border-slate-200/70 animate-pulse flex items-center justify-between gap-2"
+                    className="px-2.5 py-2 rounded-lg bg-slate-50 dark:bg-[#1C222D] border border-slate-200/70 dark:border-[#2A3240]/70 animate-pulse flex items-center justify-between gap-2"
                   >
                     <div className="space-y-1.5 flex-1">
-                      <div className="h-3 w-2/3 bg-slate-200 rounded" />
-                      <div className="h-2.5 w-1/2 bg-slate-100 rounded" />
+                      <div className="h-3 w-2/3 bg-slate-200 dark:bg-[#2A3240] rounded" />
+                      <div className="h-2.5 w-1/2 bg-slate-100 dark:bg-[#1F2631] rounded" />
                     </div>
-                    <div className="h-4 w-12 bg-slate-200 rounded" />
+                    <div className="h-4 w-12 bg-slate-200 dark:bg-[#2A3240] rounded" />
                   </div>
                 ))}
               </div>
             ) : displayOptions.length === 0 ? (
-              <div className="px-3 py-5 text-center text-xs text-slate-500">
+              <div className="px-3 py-5 text-center text-xs text-slate-500 dark:text-[#8B98AB]">
                 Không tìm thấy kết quả phù hợp{inputValue.trim() ? ` với "${inputValue.trim()}"` : ''}
               </div>
             ) : (
@@ -579,23 +607,23 @@ export const AsyncAutocomplete: React.FC<AsyncAutocompleteProps> = ({
                     data-autocomplete-index={index}
                     onMouseEnter={() => setActiveIndex(index)}
                     onClick={() => handleSelectOption(opt)}
-                    className={`w-full text-left px-3 py-2 text-xs transition-colors flex items-start justify-between gap-2 ${
+                    className={`w-full text-left px-3 py-2 min-h-[44px] sm:min-h-[38px] text-xs transition-colors flex items-start justify-between gap-2 ${
                       isSelected
-                        ? 'bg-slate-900 text-white font-semibold'
+                        ? 'bg-blue-50 dark:bg-blue-500/15 text-blue-900 dark:text-blue-200 font-semibold'
                         : isHighlighted
-                        ? 'bg-slate-100 text-slate-900 font-medium'
-                        : 'text-slate-700 hover:bg-slate-50'
+                        ? 'bg-slate-100 dark:bg-[#1F2631] text-slate-900 dark:text-slate-100 font-medium'
+                        : 'text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#1F2631]'
                     }`}
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex items-start gap-1.5">
-                        {isSelected && <Check className="w-3.5 h-3.5 text-white shrink-0 mt-0.5" />}
+                        {isSelected && <Check className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />}
                         <span className="whitespace-normal [overflow-wrap:anywhere] leading-snug">{opt.label}</span>
                       </div>
                       {opt.sublabel && (
                         <div
                           className={`text-[11px] whitespace-normal [overflow-wrap:anywhere] leading-snug mt-0.5 ${
-                            isSelected ? 'text-slate-300' : 'text-slate-500'
+                            isSelected ? 'text-blue-700/80 dark:text-blue-300/80' : 'text-slate-500 dark:text-[#8B98AB]'
                           }`}
                         >
                           {opt.sublabel}
@@ -606,8 +634,8 @@ export const AsyncAutocomplete: React.FC<AsyncAutocompleteProps> = ({
                       <span
                         className={`shrink-0 px-1.5 py-0.5 rounded border text-[10px] ${
                           isSelected
-                            ? 'bg-slate-800 border-slate-700 text-slate-200'
-                            : 'bg-slate-100 border-slate-200 text-slate-600'
+                            ? 'bg-blue-100 dark:bg-blue-500/20 border-blue-200 dark:border-blue-500/35 text-blue-800 dark:text-blue-300'
+                            : 'bg-slate-100 dark:bg-[#1F2631] border-slate-200 dark:border-[#2A3240] text-slate-600 dark:text-slate-400'
                         }`}
                       >
                         {opt.badge}
@@ -620,12 +648,12 @@ export const AsyncAutocomplete: React.FC<AsyncAutocompleteProps> = ({
 
             {/* Nút tải thêm kết quả / trạng thái phân trang */}
             {hasMore && (
-              <div className="p-2 bg-slate-50 text-center">
+              <div className="p-2 bg-slate-50 dark:bg-[#1C222D] text-center">
                 <button
                   type="button"
                   onClick={handleLoadMore}
                   disabled={isLoadingMore}
-                  className="w-full py-1.5 px-3 rounded-lg bg-white hover:bg-slate-100 border border-slate-300 text-[11px] text-slate-800 font-medium flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
+                  className="w-full py-1.5 px-3 rounded-lg bg-white dark:bg-[#161B22] hover:bg-slate-100 dark:hover:bg-[#252E3D] border border-slate-300 dark:border-[#394457] text-[11px] text-slate-800 dark:text-slate-200 font-medium flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
                 >
                   {isLoadingMore ? (
                     <>

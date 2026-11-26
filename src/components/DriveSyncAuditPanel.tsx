@@ -54,28 +54,28 @@ function renderDriveStateLabel(row: DriveAssetAuditRow) {
   switch (row.driveState) {
     case 'alive':
       return (
-        <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
+        <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300 font-medium">
           <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
           <span>Còn sống trên Drive</span>
         </span>
       );
     case 'discovered_unlinked':
       return (
-        <span className="inline-flex items-center gap-1 text-amber-700 font-medium">
+        <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-300 font-medium">
           <Link2 className="w-3.5 h-3.5 shrink-0" />
           <span>Đã có trên Drive (chưa nối)</span>
         </span>
       );
     case 'deleted':
       return (
-        <span className="inline-flex items-center gap-1 text-rose-700 font-medium">
+        <span className="inline-flex items-center gap-1 text-rose-700 dark:text-rose-300 font-medium">
           <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
           <span>Đã xóa trên Drive</span>
         </span>
       );
     case 'not_uploaded':
       return (
-        <span className="inline-flex items-center gap-1 text-slate-600 font-medium">
+        <span className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-400 font-medium">
           <CloudUpload className="w-3.5 h-3.5 shrink-0" />
           <span>Chưa tải lên Drive</span>
         </span>
@@ -83,7 +83,7 @@ function renderDriveStateLabel(row: DriveAssetAuditRow) {
     case 'unverified':
     default:
       return (
-        <span className="inline-flex items-center gap-1 text-amber-700 font-medium">
+        <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-300 font-medium">
           <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
           <span>Chưa xác minh (chưa kết nối)</span>
         </span>
@@ -97,14 +97,14 @@ function renderFirestoreStateText(state: DriveAssetAuditRow['firestoreState']): 
 } {
   switch (state) {
     case 'synced_match':
-      return { text: 'Firestore: Khớp', className: 'text-emerald-700' };
+      return { text: 'Firestore: Khớp', className: 'text-emerald-700 dark:text-emerald-300' };
     case 'drift':
-      return { text: 'Firestore: Lệch trạng thái', className: 'text-amber-700 font-semibold' };
+      return { text: 'Firestore: Lệch trạng thái', className: 'text-amber-700 dark:text-amber-300 font-semibold' };
     case 'missing':
-      return { text: 'Firestore: Thiếu bản ghi', className: 'text-rose-700 font-semibold' };
+      return { text: 'Firestore: Thiếu bản ghi', className: 'text-rose-700 dark:text-rose-300 font-semibold' };
     case 'not_checked':
     default:
-      return { text: 'Firestore: Chế độ cục bộ', className: 'text-slate-500' };
+      return { text: 'Firestore: Chế độ cục bộ', className: 'text-slate-500 dark:text-[#8B98AB]' };
   }
 }
 
@@ -114,12 +114,12 @@ function renderLocalBlobStateText(state: DriveAssetAuditRow['localBlobState']): 
 } {
   switch (state) {
     case 'available':
-      return { text: 'Local: Có Blob', className: 'text-slate-700' };
+      return { text: 'Local: Có Blob', className: 'text-slate-700 dark:text-slate-300' };
     case 'can_regenerate':
-      return { text: 'Local: Tự tái tạo được', className: 'text-indigo-700' };
+      return { text: 'Local: Tự tái tạo được', className: 'text-indigo-700 dark:text-indigo-300' };
     case 'missing':
     default:
-      return { text: 'Local: Thiếu Blob', className: 'text-amber-700 font-medium' };
+      return { text: 'Local: Thiếu Blob', className: 'text-amber-700 dark:text-amber-300 font-medium' };
   }
 }
 
@@ -164,18 +164,18 @@ export function DriveSyncAuditPanel({
     <div
       data-testid={`drive-sync-audit-panel-${viewContext}`}
       aria-label={`Bảng chẩn đoán đối soát Google Drive của kênh ${channelName}`}
-      className="pt-3 border-t border-slate-200 space-y-3 min-w-0"
+      className="pt-3 border-t border-slate-200 dark:border-[#2A3240] space-y-3 min-w-0"
     >
       {/* Thanh tiêu đề & hành động chính */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 min-w-0">
         <div className="min-w-0 space-y-0.5">
           <div className="flex items-center gap-2 min-w-0">
-            <ShieldCheck className="w-4 h-4 text-indigo-700 shrink-0" />
-            <h3 className="text-sm font-semibold text-slate-900 truncate">
+            <ShieldCheck className="w-4 h-4 text-indigo-700 dark:text-indigo-300 shrink-0" />
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
               Chẩn đoán &amp; Đối soát 3 Tầng Google Drive
             </h3>
           </div>
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 font-mono tabular-nums">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-[#8B98AB] font-mono tabular-nums">
             <span>Kênh: {channelName}</span>
             <span aria-hidden="true">·</span>
             <span>Quét lúc: {formatAuditTimeVi(report?.auditedAtIso)}</span>
@@ -216,10 +216,10 @@ export function DriveSyncAuditPanel({
             disabled={isAuditing || isAutoHealing}
             data-testid={`drive-audit-rescan-btn-${viewContext}`}
             onClick={() => onRunAudit(true)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-60 border border-slate-200 rounded-lg transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] text-xs font-semibold text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-[#1F2631] hover:bg-slate-200 dark:hover:bg-[#2E384A] disabled:opacity-60 border border-slate-200 dark:border-[#2A3240] rounded-lg transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
           >
             <RefreshCw
-              className={`w-3.5 h-3.5 text-indigo-600 shrink-0 ${
+              className={`w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0 ${
                 isAuditing ? 'animate-spin' : ''
               }`}
             />
@@ -230,7 +230,7 @@ export function DriveSyncAuditPanel({
             type="button"
             aria-label="Đóng bảng chẩn đoán Google Drive"
             onClick={onClose}
-            className="inline-flex items-center justify-center w-9 h-9 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+            className="inline-flex items-center justify-center w-9 h-9 text-slate-500 dark:text-[#8B98AB] hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-[#252E3D] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
           >
             <X className="w-4 h-4" />
           </button>
@@ -243,10 +243,10 @@ export function DriveSyncAuditPanel({
           data-testid={`drive-audit-feedback-${viewContext}`}
           className={`px-3 py-2 rounded-lg border text-xs flex items-center justify-between gap-2 ${
             feedbackMessage.type === 'error'
-              ? 'bg-rose-50 border-rose-200 text-rose-900'
+              ? 'bg-rose-50 dark:bg-rose-500/15 border-rose-200 dark:border-rose-500/35 text-rose-900 dark:text-rose-200'
               : feedbackMessage.type === 'success'
-                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                : 'bg-slate-50 border-slate-200 text-slate-800'
+                ? 'bg-emerald-50 dark:bg-emerald-500/15 border-emerald-200 dark:border-emerald-500/35 text-emerald-900 dark:text-emerald-200'
+                : 'bg-slate-50 dark:bg-[#1C222D] border-slate-200 dark:border-[#2A3240] text-slate-800 dark:text-slate-200'
           }`}
         >
           <span className="min-w-0 [overflow-wrap:anywhere]">{feedbackMessage.text}</span>
@@ -257,43 +257,43 @@ export function DriveSyncAuditPanel({
       {summary && (
         <div
           data-testid={`drive-audit-summary-strip-${viewContext}`}
-          className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-x-4 gap-y-2 py-2.5 px-3 rounded-lg bg-slate-50 border border-slate-200 text-xs"
+          className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-x-4 gap-y-2 py-2.5 px-3 rounded-lg bg-slate-50 dark:bg-[#1C222D] border border-slate-200 dark:border-[#2A3240] text-xs"
         >
           <div>
-            <div className="text-slate-500">Tổng tệp</div>
-            <div className="text-sm font-semibold font-mono tabular-nums text-slate-900">
+            <div className="text-slate-500 dark:text-[#8B98AB]">Tổng tệp</div>
+            <div className="text-sm font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
               {summary.totalAssets}
             </div>
           </div>
           <div>
-            <div className="text-slate-500">Khớp 3 tầng</div>
-            <div className="text-sm font-semibold font-mono tabular-nums text-emerald-700">
+            <div className="text-slate-500 dark:text-[#8B98AB]">Khớp 3 tầng</div>
+            <div className="text-sm font-semibold font-mono tabular-nums text-emerald-700 dark:text-emerald-300">
               {summary.healthyCount}
             </div>
           </div>
           <div>
-            <div className="text-slate-500">Đã có trên Drive</div>
-            <div className="text-sm font-semibold font-mono tabular-nums text-amber-700">
+            <div className="text-slate-500 dark:text-[#8B98AB]">Đã có trên Drive</div>
+            <div className="text-sm font-semibold font-mono tabular-nums text-amber-700 dark:text-amber-300">
               {summary.existsOnDriveUnlinkedCount}
             </div>
           </div>
           <div>
-            <div className="text-slate-500">Đã xóa trên Drive</div>
-            <div className="text-sm font-semibold font-mono tabular-nums text-rose-700">
+            <div className="text-slate-500 dark:text-[#8B98AB]">Đã xóa trên Drive</div>
+            <div className="text-sm font-semibold font-mono tabular-nums text-rose-700 dark:text-rose-300">
               {summary.deletedOnDriveCount}
             </div>
           </div>
           <div>
-            <div className="text-slate-500">Sai thư mục / Lệch</div>
-            <div className="text-sm font-semibold font-mono tabular-nums text-amber-700">
+            <div className="text-slate-500 dark:text-[#8B98AB]">Sai thư mục / Lệch</div>
+            <div className="text-sm font-semibold font-mono tabular-nums text-amber-700 dark:text-amber-300">
               {summary.wrongFolderCount +
                 summary.firestoreDriftCount +
                 summary.missingLocalBlobCount}
             </div>
           </div>
           <div>
-            <div className="text-slate-500">Tệp bước 6c</div>
-            <div className="text-sm font-semibold font-mono tabular-nums text-indigo-700">
+            <div className="text-slate-500 dark:text-[#8B98AB]">Tệp bước 6c</div>
+            <div className="text-sm font-semibold font-mono tabular-nums text-indigo-700 dark:text-indigo-300">
               {summary.step6cAssetsCount}
             </div>
           </div>
@@ -304,10 +304,10 @@ export function DriveSyncAuditPanel({
       {report && report.duplicateGroups.length > 0 && (
         <div
           data-testid={`drive-audit-duplicates-${viewContext}`}
-          className="p-3 rounded-lg border border-amber-200 bg-amber-50/70 space-y-2"
+          className="p-3 rounded-lg border border-amber-200 dark:border-amber-500/35 bg-amber-50/70 dark:bg-amber-500/15 space-y-2"
         >
-          <div className="flex items-center gap-2 text-xs font-semibold text-amber-950">
-            <FolderSync className="w-4 h-4 text-amber-700 shrink-0" />
+          <div className="flex items-center gap-2 text-xs font-semibold text-amber-950 dark:text-amber-200">
+            <FolderSync className="w-4 h-4 text-amber-700 dark:text-amber-300 shrink-0" />
             <span>
               Phát hiện {report.duplicateGroups.length} nhóm thư mục trùng lặp trên Google Drive
             </span>
@@ -322,10 +322,10 @@ export function DriveSyncAuditPanel({
                   className="py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
                 >
                   <div className="min-w-0 space-y-0.5">
-                    <div className="font-mono font-semibold text-slate-900 [overflow-wrap:anywhere]">
+                    <div className="font-mono font-semibold text-slate-900 dark:text-slate-100 [overflow-wrap:anywhere]">
                       {group.parentFolderLabel} / {group.canonicalFolderName}
                     </div>
-                    <div className="text-slate-600">
+                    <div className="text-slate-600 dark:text-slate-400">
                       Bản trùng:{' '}
                       {group.duplicateFolders
                         .map((d) => `${d.name} (${d.fileCount} mục)`)
@@ -336,12 +336,12 @@ export function DriveSyncAuditPanel({
                     type="button"
                     disabled={Boolean(mergingFolderKey)}
                     onClick={() => setPendingConfirmGroup(group)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[34px] text-xs font-semibold text-amber-950 bg-white hover:bg-amber-100 border border-amber-300 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[34px] text-xs font-semibold text-amber-950 dark:text-amber-200 bg-white dark:bg-[#161B22] hover:bg-amber-100 dark:hover:bg-amber-500/25 border border-amber-300 dark:border-amber-500/45 rounded-lg transition-colors whitespace-nowrap shrink-0"
                   >
                     {isMerging ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
                     ) : (
-                      <Trash2 className="w-3.5 h-3.5 text-amber-700" />
+                      <Trash2 className="w-3.5 h-3.5 text-amber-700 dark:text-amber-300" />
                     )}
                     <span>Gộp &amp; dọn thư mục trùng</span>
                   </button>
@@ -359,13 +359,13 @@ export function DriveSyncAuditPanel({
           aria-modal="true"
           aria-label="Xác nhận gộp và xóa thư mục trùng lặp trên Google Drive"
           data-testid={`drive-audit-confirm-merge-dialog-${viewContext}`}
-          className="p-3.5 rounded-xl border border-rose-300 bg-rose-50 space-y-2.5"
+          className="p-3.5 rounded-xl border border-rose-300 dark:border-rose-500/45 bg-rose-50 dark:bg-rose-500/15 space-y-2.5"
         >
-          <div className="text-xs font-semibold text-rose-950">
+          <div className="text-xs font-semibold text-rose-950 dark:text-rose-200">
             Xác nhận gộp {pendingConfirmGroup.duplicateFolders.length} thư mục trùng vào &ldquo;
             {pendingConfirmGroup.canonicalFolderName}&rdquo; trên Google Drive?
           </div>
-          <p className="text-xs text-rose-900 leading-relaxed">
+          <p className="text-xs text-rose-900 dark:text-rose-200 leading-relaxed">
             Hệ thống sẽ di chuyển toàn bộ tệp bên trong các thư mục trùng (
             {pendingConfirmGroup.duplicateFolders.map((d) => d.name).join(', ')}) về thư mục chuẩn{' '}
             <span className="font-mono font-semibold">
@@ -377,7 +377,7 @@ export function DriveSyncAuditPanel({
             <button
               type="button"
               onClick={() => setPendingConfirmGroup(null)}
-              className="px-3 py-1.5 min-h-[34px] text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg transition-colors"
+              className="px-3 py-1.5 min-h-[34px] text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-[#161B22] hover:bg-slate-100 dark:hover:bg-[#252E3D] border border-slate-300 dark:border-[#394457] rounded-lg transition-colors"
             >
               Hủy bỏ
             </button>
@@ -402,7 +402,7 @@ export function DriveSyncAuditPanel({
           <div
             role="tablist"
             aria-label="Lọc danh sách tệp đối soát"
-            className="inline-flex items-center gap-1 p-1 rounded-lg bg-slate-100 border border-slate-200"
+            className="inline-flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-[#1F2631] border border-slate-200 dark:border-[#2A3240]"
           >
             {(
               [
@@ -421,8 +421,8 @@ export function DriveSyncAuditPanel({
                 onClick={() => setActiveFilter(tab.key)}
                 className={`px-2.5 py-1 min-h-[30px] rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
                   activeFilter === tab.key
-                    ? 'bg-white text-slate-900 shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-900'
+                    ? 'bg-white dark:bg-[#262F3F] text-slate-900 dark:text-slate-100 shadow-2xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
                 }`}
               >
                 {tab.label}
@@ -434,30 +434,30 @@ export function DriveSyncAuditPanel({
 
       {/* Nội dung bảng kiểm toán */}
       {isAuditing && !report ? (
-        <div className="py-6 flex items-center justify-center gap-2 text-xs text-slate-600 border border-slate-200 rounded-lg bg-slate-50/50">
-          <Loader2 className="w-4 h-4 animate-spin text-indigo-600" />
+        <div className="py-6 flex items-center justify-center gap-2 text-xs text-slate-600 dark:text-slate-400 border border-slate-200 dark:border-[#2A3240] rounded-lg bg-slate-50/50 dark:bg-[#1C222D]/50">
+          <Loader2 className="w-4 h-4 animate-spin text-indigo-600 dark:text-indigo-400" />
           <span>Đang đối soát từng tệp với Google Drive, Firestore và IndexedDB...</span>
         </div>
       ) : !report || report.rows.length === 0 ? (
         <div
           data-testid={`drive-audit-empty-${viewContext}`}
-          className="py-6 px-4 text-center border border-slate-200 rounded-lg bg-slate-50/50 space-y-2"
+          className="py-6 px-4 text-center border border-slate-200 dark:border-[#2A3240] rounded-lg bg-slate-50/50 dark:bg-[#1C222D]/50 space-y-2"
         >
-          <p className="text-xs font-medium text-slate-700">
+          <p className="text-xs font-medium text-slate-700 dark:text-slate-300">
             Kênh &ldquo;{channelName}&rdquo; chưa có tài sản media nào trong bộ nhớ để đối soát.
           </p>
-          <p className="text-xs text-slate-500">
+          <p className="text-xs text-slate-500 dark:text-[#8B98AB]">
             Khi bạn tạo ảnh, video, giọng đọc (6a/6b) hoặc xuất bản dựng hoàn chỉnh / FCPXML (6c), từng tệp sẽ xuất hiện tại đây để đối soát 3 tầng.
           </p>
         </div>
       ) : (
-        <div className="overflow-x-auto border border-slate-200 rounded-lg bg-white">
+        <div className="overflow-x-auto border border-slate-200 dark:border-[#2A3240] rounded-lg bg-white dark:bg-[#161B22]">
           <table
             data-testid={`drive-audit-table-${viewContext}`}
             className="w-full text-left border-collapse text-xs min-w-[760px]"
           >
             <thead>
-              <tr className="border-b border-slate-200 bg-slate-50 text-slate-600 font-semibold">
+              <tr className="border-b border-slate-200 dark:border-[#2A3240] bg-slate-50 dark:bg-[#1C222D] text-slate-600 dark:text-slate-400 font-semibold">
                 <th className="py-2 px-3">Tệp &amp; Ô vị trí</th>
                 <th className="py-2 px-3">Thư mục chuẩn (01..04)</th>
                 <th className="py-2 px-3">Google Drive thực tế</th>
@@ -465,10 +465,10 @@ export function DriveSyncAuditPanel({
                 <th className="py-2 px-3 text-right">Hành động 1 chạm</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100">
+            <tbody className="divide-y divide-slate-100 dark:divide-[#212836]">
               {filteredRows.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="py-5 px-3 text-center text-slate-500">
+                  <td colSpan={5} className="py-5 px-3 text-center text-slate-500 dark:text-[#8B98AB]">
                     Không có tệp nào thuộc nhóm lọc đang chọn.
                   </td>
                 </tr>
@@ -485,35 +485,35 @@ export function DriveSyncAuditPanel({
                     <tr
                       key={row.assetId}
                       data-testid={`drive-audit-row-${row.slotKey}`}
-                      className="hover:bg-slate-50/70 align-top"
+                      className="hover:bg-slate-50/70 dark:hover:bg-[#1F2631]/70 align-top"
                     >
                       <td className="py-2.5 px-3 max-w-[240px]">
-                        <div className="font-mono font-semibold text-slate-900 break-all leading-snug">
+                        <div className="font-mono font-semibold text-slate-900 dark:text-slate-100 break-all leading-snug">
                           {row.driveFileName}
                         </div>
-                        <div className="mt-0.5 text-[11px] text-slate-500 font-mono tabular-nums flex flex-wrap items-center gap-x-1.5">
+                        <div className="mt-0.5 text-[11px] text-slate-500 dark:text-[#8B98AB] font-mono tabular-nums flex flex-wrap items-center gap-x-1.5">
                           <span>{row.slotKey}</span>
                           <span aria-hidden="true">·</span>
                           <span>{formatUploadBytesVi(row.sizeBytes)}</span>
                           {row.isStep6cAsset && (
                             <>
                               <span aria-hidden="true">·</span>
-                              <span className="text-indigo-700 font-semibold">Bước 6c</span>
+                              <span className="text-indigo-700 dark:text-indigo-300 font-semibold">Bước 6c</span>
                             </>
                           )}
                         </div>
                       </td>
 
                       <td className="py-2.5 px-3">
-                        <div className="font-mono text-slate-800 font-medium">
+                        <div className="font-mono text-slate-800 dark:text-slate-200 font-medium">
                           {row.expectedTypeFolderKey}
                         </div>
                         {folderMismatch ? (
-                          <div className="mt-0.5 text-[11px] text-amber-700 font-mono">
+                          <div className="mt-0.5 text-[11px] text-amber-700 dark:text-amber-300 font-mono">
                             Hiện ở: {row.actualTypeFolderKey}
                           </div>
                         ) : (
-                          <div className="mt-0.5 text-[11px] text-slate-500 truncate max-w-[180px]" title={row.expectedFolderPath}>
+                          <div className="mt-0.5 text-[11px] text-slate-500 dark:text-[#8B98AB] truncate max-w-[180px]" title={row.expectedFolderPath}>
                             {row.expectedFolderPath}
                           </div>
                         )}
@@ -521,7 +521,7 @@ export function DriveSyncAuditPanel({
 
                       <td className="py-2.5 px-3">
                         <div>{renderDriveStateLabel(row)}</div>
-                        <p className="mt-0.5 text-[11px] text-slate-500 leading-snug max-w-[220px]">
+                        <p className="mt-0.5 text-[11px] text-slate-500 dark:text-[#8B98AB] leading-snug max-w-[220px]">
                           {row.summaryVi}
                         </p>
                       </td>
@@ -541,13 +541,13 @@ export function DriveSyncAuditPanel({
                                 href={row.driveWebViewLink}
                                 target="_blank"
                                 rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1 px-2.5 py-1 min-h-[30px] text-xs font-medium text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-md transition-colors"
+                                className="inline-flex items-center gap-1 px-2.5 py-1 min-h-[30px] text-xs font-medium text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-500/15 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 border border-indigo-200 dark:border-indigo-500/35 rounded-md transition-colors"
                               >
                                 <ExternalLink className="w-3 h-3" />
                                 <span>Mở Drive</span>
                               </a>
                             ) : (
-                              <span className="text-emerald-700 font-medium">Đã khớp</span>
+                              <span className="text-emerald-700 dark:text-emerald-300 font-medium">Đã khớp</span>
                             )
                           ) : row.recommendedAction === 'connect_drive' ? (
                             <button
@@ -565,7 +565,7 @@ export function DriveSyncAuditPanel({
                               disabled={isRowHealing}
                               data-testid={`drive-audit-heal-row-btn-${row.slotKey}`}
                               onClick={() => onHealRow(row)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 min-h-[30px] text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-60 rounded-md transition-colors"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 min-h-[30px] text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-60 rounded-md shadow-2xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/35"
                             >
                               {isRowHealing ? (
                                 <Loader2 className="w-3 h-3 animate-spin" />
@@ -577,7 +577,7 @@ export function DriveSyncAuditPanel({
                               <span>{row.actionLabelVi}</span>
                             </button>
                           ) : (
-                            <span className="text-[11px] text-rose-700 font-medium">
+                            <span className="text-[11px] text-rose-700 dark:text-rose-300 font-medium">
                               {row.actionLabelVi}
                             </span>
                           )}

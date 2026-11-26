@@ -38,16 +38,23 @@ import {
   validateTtsRequest
 } from './phonicStudioEngine';
 import {
+  groupNavigationTabsBySection,
+  resolveMediaAdvancedPanelDefaultOpen,
   resolveMediaStudioSubTabVisibility,
-  resolveProductionDrawerStepAccess
+  resolveProductionDrawerStepAccess,
+  resolveResponsiveViewportProfile,
+  resolveSecondaryDisclosureDefaultOpen
 } from './contextBuilder';
 import { attachMediaAndBudgetRoutes } from '../server/mediaHandler';
 import {
+  CHANNEL_STUDIO_API_HEADER,
   extractHtmlTitle,
+  isAuthRedirectResponse,
   looksLikeHtmlBuffer,
   looksLikeHtmlPayload,
   parseJsonTextSafe,
-  readResponseJsonSafe
+  readResponseJsonSafe,
+  shouldRetryProxyInterceptedResponse
 } from './safeHttpJson';
 
 // ============================================================================
@@ -540,6 +547,57 @@ test('S4 — resolveMediaStudioSubTabVisibility exposes cleanframe_studio and ph
   assert.equal(slots.showPromptPackSection, true);
   assert.equal(Boolean(slots.showCleanFrameSection), false);
   assert.equal(Boolean(slots.showPhonicSection), false);
+
+  // Nội dung Ảnh / không hỗ trợ video (allowVideoRender: false):
+  // - Bước 6a (image_gen): vẫn giữ Canvas Tiếng Việt, ẩn hoàn toàn Phonic Studio
+  const imgCompact = resolveMediaStudioSubTabVisibility({
+    subTab: 'compact_all',
+    activeAgentId: 'image_gen',
+    allowVideoRender: false
+  });
+  assert.equal(imgCompact.showPhonicSubTab, false);
+  assert.equal(imgCompact.showPhonicSection, false);
+  assert.equal(imgCompact.showCanvasOrTimelineSubTab, true);
+  assert.equal(imgCompact.showCanvasOrTimelineSection, true);
+
+  // - Nếu state cũ đang trỏ vào phonic_studio ở bài ảnh -> tự lùi về compact_all & ẩn Phonic
+  const imgStalePhonic = resolveMediaStudioSubTabVisibility({
+    subTab: 'phonic_studio',
+    activeAgentId: 'image_gen',
+    allowVideoRender: false
+  });
+  assert.equal(imgStalePhonic.subTab, 'compact_all');
+  assert.equal(imgStalePhonic.showPhonicSection, false);
+  assert.equal(imgStalePhonic.showPhonicSubTab, false);
+
+  // - Bước 7b (post_publisher) ở bài ảnh: ẩn hoàn toàn Multi-Track Timeline Previewer & Phonic Studio
+  const imgPublisherCompact = resolveMediaStudioSubTabVisibility({
+    subTab: 'compact_all',
+    activeAgentId: 'post_publisher',
+    allowVideoRender: false
+  });
+  assert.equal(imgPublisherCompact.showCanvasOrTimelineSubTab, false);
+  assert.equal(imgPublisherCompact.showCanvasOrTimelineSection, false);
+  assert.equal(imgPublisherCompact.showPhonicSubTab, false);
+  assert.equal(imgPublisherCompact.showPhonicSection, false);
+
+  const imgPublisherStaleTimeline = resolveMediaStudioSubTabVisibility({
+    subTab: 'studio_canvas_timeline',
+    activeAgentId: 'post_publisher',
+    allowVideoRender: false
+  });
+  assert.equal(imgPublisherStaleTimeline.subTab, 'compact_all');
+  assert.equal(imgPublisherStaleTimeline.showCanvasOrTimelineSection, false);
+
+  // - Nội dung Video ở bước 7b (post_publisher) vẫn hiển thị đầy đủ Timeline & Phonic Studio
+  const vidPublisher = resolveMediaStudioSubTabVisibility({
+    subTab: 'compact_all',
+    activeAgentId: 'post_publisher',
+    allowVideoRender: true
+  });
+  assert.equal(vidPublisher.showCanvasOrTimelineSubTab, true);
+  assert.equal(vidPublisher.showCanvasOrTimelineSection, true);
+  assert.equal(vidPublisher.showPhonicSubTab, true);
 });
 
 // ============================================================================
@@ -642,6 +700,112 @@ test('S5.2 — looksLikeHtmlBuffer & readResponseJsonSafe distinguish HTML from 
   }
 });
 
+test('S5.3 — HTTP 200 proxy HTML interstitial & auth redirect handling never retries real Express API responses', () => {
+  // 1. Proxy preview trả về HTML 200 khi server vừa khởi động lại (không có X-Channel-Studio-Api) -> an toàn thử lại 1 lần
+  assert.equal(
+    shouldRetryProxyInterceptedResponse({
+      status: 200,
+      headers: new Headers({ 'content-type': 'text/html; charset=utf-8' }),
+      redirected: false,
+      url: 'https://ais-dev.run.app/api/agent/run'
+    }),
+    true
+  );
+
+  // 2. Proxy trả về 503 HTML (không có X-Channel-Studio-Api) -> an toàn thử lại 1 lần
+  assert.equal(
+    shouldRetryProxyInterceptedResponse({
+      status: 503,
+      headers: new Headers({ 'content-type': 'text/html' }),
+      redirected: false,
+      url: 'https://ais-dev.run.app/api/agent/run'
+    }),
+    true
+  );
+
+  // 3. Phản hồi thật từ Express (có X-Channel-Studio-Api: 1) -> TUYỆT ĐỐI KHÔNG retry để tránh gọi trùng Gemini
+  assert.equal(
+    shouldRetryProxyInterceptedResponse({
+      status: 200,
+      headers: new Headers({
+        'content-type': 'text/html',
+        [CHANNEL_STUDIO_API_HEADER]: '1'
+      }),
+      redirected: false,
+      url: 'https://ais-dev.run.app/api/agent/run'
+    }),
+    false
+  );
+  assert.equal(
+    shouldRetryProxyInterceptedResponse({
+      status: 429,
+      headers: new Headers({
+        'content-type': 'application/json',
+        [CHANNEL_STUDIO_API_HEADER]: '1'
+      }),
+      redirected: false,
+      url: 'https://ais-dev.run.app/api/agent/run'
+    }),
+    false
+  );
+
+  // 4. Chuyển hướng sang trang đăng nhập Google -> KHÔNG retry vô ích, báo thẳng F5
+  assert.equal(
+    shouldRetryProxyInterceptedResponse({
+      status: 200,
+      headers: new Headers({ 'content-type': 'text/html' }),
+      redirected: true,
+      url: 'https://accounts.google.com/v3/signin/identifier'
+    }),
+    false
+  );
+  assert.equal(
+    isAuthRedirectResponse({
+      redirected: true,
+      url: 'https://accounts.google.com/ServiceLogin',
+      htmlTitle: 'Sign in - Google Accounts'
+    }),
+    true
+  );
+
+  // 5. parseJsonTextSafe giải thích rõ ràng khi gặp HTML HTTP 200 (server vừa khởi động lại)
+  const html200 = parseJsonTextSafe(
+    '<!doctype html><html><head><title>App Loading</title></head><body>Starting...</body></html>',
+    200,
+    {
+      serviceLabel: 'Máy chủ Agent API',
+      contentType: 'text/html; charset=utf-8',
+      redirected: false,
+      fromChannelStudioApi: false
+    }
+  );
+  assert.equal(html200.ok, false);
+  if (!html200.ok) {
+    assert.equal(html200.isHtml, true);
+    assert.equal(html200.isTransient, true);
+    assert.ok(html200.error.includes('HTTP 200 · App Loading'));
+    assert.ok(html200.error.includes('F5'));
+  }
+
+  // 6. parseJsonTextSafe phân biệt lỗi chuyển hướng đăng nhập (HTTP 200 auth redirect)
+  const auth200 = parseJsonTextSafe(
+    '<!doctype html><html><head><title>Sign in - Google Accounts</title></head><body>Login</body></html>',
+    200,
+    {
+      serviceLabel: 'Máy chủ Agent API',
+      contentType: 'text/html',
+      redirected: true,
+      responseUrl: 'https://accounts.google.com/ServiceLogin'
+    }
+  );
+  assert.equal(auth200.ok, false);
+  if (!auth200.ok) {
+    assert.equal(auth200.isHtml, true);
+    assert.ok(auth200.error.includes('Phiên truy cập ứng dụng đã hết hạn'));
+    assert.ok(auth200.error.includes('F5'));
+  }
+});
+
 // ============================================================================
 // S6: Production Drawer Tab 6b/6c Strict Video Gating
 // ============================================================================
@@ -709,3 +873,163 @@ test('S6 — resolveProductionDrawerStepAccess strictly blocks tab 6b & 6c on no
   assert.equal(video6b.isStepDisabled('video_edit'), false);
   assert.equal(video6b.allowedSteps.length, 8);
 });
+
+// ============================================================================
+// S7: Linear Minimal Light Redesign — 3-Cluster Sidebar & Media Disclosure
+// ============================================================================
+
+test('S7.1 — groupNavigationTabsBySection organizes all 11 tabs into 3 clear clusters without loss', () => {
+  const allTabs = [
+    { id: 'overview', label: 'Tổng quan' },
+    { id: 'channel_profile', label: 'Hồ sơ kênh' },
+    { id: 'pipeline', label: 'Pipeline Kênh' },
+    { id: 'calendar', label: 'Lịch nội dung' },
+    { id: 'analytics', label: 'Hiệu suất & Đo lường' },
+    { id: 'winning', label: 'Kho ý tưởng thắng' },
+    { id: 'convert', label: 'Chuyển đổi đa kênh' },
+    { id: 'platforms', label: 'Nền tảng' },
+    { id: 'agent_settings', label: 'Cài đặt Agent' },
+    { id: 'status', label: 'Trạng thái hệ thống' },
+    { id: 'backup', label: 'Sao lưu & Khôi phục' }
+  ];
+
+  const grouped = groupNavigationTabsBySection(allTabs);
+  assert.equal(grouped.length, 3);
+  assert.deepEqual(
+    grouped.map((g) => g.id),
+    ['production', 'channel_data', 'system']
+  );
+  assert.deepEqual(
+    grouped.map((g) => g.label),
+    ['Sản xuất', 'Kênh & Dữ liệu', 'Hệ thống']
+  );
+  assert.deepEqual(
+    grouped[0].items.map((i) => i.id),
+    ['overview', 'pipeline', 'calendar', 'winning']
+  );
+  assert.deepEqual(
+    grouped[1].items.map((i) => i.id),
+    ['channel_profile', 'analytics', 'convert']
+  );
+  assert.deepEqual(
+    grouped[2].items.map((i) => i.id),
+    ['platforms', 'agent_settings', 'status', 'backup']
+  );
+
+  const totalCount = grouped.reduce((sum, g) => sum + g.items.length, 0);
+  assert.equal(totalCount, 11);
+});
+
+test('S7.2 — resolveMediaAdvancedPanelDefaultOpen collapses by default and auto-expands on Drive/error/expiry', () => {
+  assert.equal(
+    resolveMediaAdvancedPanelDefaultOpen({
+      activeSubTab: 'compact_all',
+      failedSyncCount: 0,
+      isSessionExpiringOrExpired: false
+    }),
+    false
+  );
+  assert.equal(
+    resolveMediaAdvancedPanelDefaultOpen({
+      activeSubTab: 'slots_prompts',
+      failedSyncCount: 0,
+      isSessionExpiringOrExpired: false
+    }),
+    false
+  );
+  assert.equal(
+    resolveMediaAdvancedPanelDefaultOpen({
+      activeSubTab: 'drive_storage',
+      failedSyncCount: 0,
+      isSessionExpiringOrExpired: false
+    }),
+    true
+  );
+  assert.equal(
+    resolveMediaAdvancedPanelDefaultOpen({
+      activeSubTab: 'compact_all',
+      failedSyncCount: 2,
+      isSessionExpiringOrExpired: false
+    }),
+    true
+  );
+  assert.equal(
+    resolveMediaAdvancedPanelDefaultOpen({
+      activeSubTab: 'compact_all',
+      failedSyncCount: 0,
+      isSessionExpiringOrExpired: true
+    }),
+    true
+  );
+});
+
+// ============================================================================
+// S8: Small-Screen Responsive Profile & Smart Secondary Disclosure Rules
+// ============================================================================
+
+test('S8.1 — resolveResponsiveViewportProfile classifies mobile, compact_laptop, and desktop_wide accurately', () => {
+  const mobile = resolveResponsiveViewportProfile(390, 844);
+  assert.equal(mobile.tier, 'mobile');
+  assert.equal(mobile.drawerMode, 'fullscreen');
+  assert.equal(mobile.defaultSecondaryBlocksCollapsed, true);
+  assert.equal(mobile.defaultStepRailWidth, 'horizontal');
+  assert.equal(mobile.promptGridColumns, 1);
+
+  const laptop1024 = resolveResponsiveViewportProfile(1024, 768);
+  assert.equal(laptop1024.tier, 'compact_laptop');
+  assert.equal(laptop1024.drawerMode, 'compact_split');
+  assert.equal(laptop1024.defaultSecondaryBlocksCollapsed, true);
+  assert.equal(laptop1024.defaultStepRailWidth, 'slim');
+  assert.equal(laptop1024.promptGridColumns, 1);
+
+  const laptopShort = resolveResponsiveViewportProfile(1280, 720);
+  assert.equal(laptopShort.tier, 'compact_laptop');
+  assert.equal(laptopShort.drawerMode, 'compact_split');
+  assert.equal(laptopShort.defaultSecondaryBlocksCollapsed, true);
+  assert.equal(laptopShort.defaultStepRailWidth, 'slim');
+  assert.equal(laptopShort.promptGridColumns, 2);
+
+  const desktopWide = resolveResponsiveViewportProfile(1440, 900);
+  assert.equal(desktopWide.tier, 'desktop_wide');
+  assert.equal(desktopWide.drawerMode, 'wide_split');
+  assert.equal(desktopWide.defaultSecondaryBlocksCollapsed, false);
+  assert.equal(desktopWide.defaultStepRailWidth, 'standard');
+  assert.equal(desktopWide.promptGridColumns, 2);
+});
+
+test('S8.2 — resolveSecondaryDisclosureDefaultOpen collapses on small screens unless alert or active filters exist', () => {
+  assert.equal(
+    resolveSecondaryDisclosureDefaultOpen({
+      viewportTier: 'mobile',
+      hasUrgentAlert: false,
+      activeFilterCount: 0
+    }),
+    false
+  );
+  assert.equal(
+    resolveSecondaryDisclosureDefaultOpen({
+      viewportTier: 'mobile',
+      hasUrgentAlert: true,
+      activeFilterCount: 0
+    }),
+    true
+  );
+  assert.equal(
+    resolveSecondaryDisclosureDefaultOpen({
+      viewportTier: 'compact_laptop',
+      hasUrgentAlert: false,
+      activeFilterCount: 2
+    }),
+    true
+  );
+  assert.equal(
+    resolveSecondaryDisclosureDefaultOpen({
+      viewportTier: 'desktop_wide',
+      hasUrgentAlert: false,
+      activeFilterCount: 0
+    }),
+    true
+  );
+});
+
+

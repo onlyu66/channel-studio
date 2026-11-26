@@ -2,8 +2,10 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { GoogleGenAI, Modality } from '@google/genai';
 import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
 import {
-  MODEL_IMAGE_GEN,
-  MODEL_MUSIC_LYRIA,
+  getConfiguredImageModel,
+  getConfiguredMusicModel,
+  getConfiguredTtsModel,
+  hasExplicitTtsModelConfig,
   MODEL_TTS_LITE,
   MODEL_TTS_PRO,
   MODEL_VIDEO_OMNI
@@ -16,6 +18,10 @@ import {
   ensureNoTextPromptSuffix,
   sanitizeScriptForTts
 } from '../utils/contextBuilder';
+import {
+  formatGeminiQuotaErrorMessage,
+  isQuota429Error
+} from '../utils/geminiQuotaError';
 import {
   getPixelDimensions,
   type CleanFrameImageSize,
@@ -379,9 +385,20 @@ export function attachMediaAndBudgetRoutes(params: {
       return;
     }
 
+    const requestedModelRaw =
+      typeof body.model === 'string' ? body.model.trim().replace(/^models\//i, '') : '';
+    if (
+      requestedModelRaw &&
+      (requestedModelRaw.length > 128 || !/^[a-zA-Z0-9._-]+$/.test(requestedModelRaw))
+    ) {
+      res.status(400).json({ error: `Tên model tạo ảnh không hợp lệ: "${requestedModelRaw}".` });
+      return;
+    }
+    const targetImageModel = requestedModelRaw || getConfiguredImageModel();
+
     const estimatedUsd = estimateMediaCallCostUsd({
       mediaKind: 'image',
-      model: MODEL_IMAGE_GEN,
+      model: targetImageModel,
       imageTier: imageSize
     });
 
@@ -402,17 +419,77 @@ export function attachMediaAndBudgetRoutes(params: {
       return;
     }
 
+    // Validate optional multimodal referenceImages (tối đa 4 ảnh: Neo 1A + tối đa 3 Ảnh Nhân vật)
+    const allowedMimeSet = new Set(['image/jpeg', 'image/png', 'image/webp']);
+    const rawRefs = Array.isArray(body.referenceImages) ? body.referenceImages : [];
+    const validatedRefs: Array<{
+      role: 'character_sheet' | 'scene_anchor' | 'style_ref';
+      label: string;
+      mimeType: string;
+      base64Data: string;
+    }> = [];
+    for (const item of rawRefs.slice(0, 4)) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      const mimeType = String(obj.mimeType || 'image/jpeg').trim().toLowerCase();
+      const base64Data = String(obj.base64Data || '')
+        .trim()
+        .replace(/^data:[^;]+;base64,/i, '');
+      const roleRaw = String(obj.role || 'character_sheet').trim();
+      const role: 'character_sheet' | 'scene_anchor' | 'style_ref' =
+        roleRaw === 'scene_anchor' || roleRaw === 'style_ref' ? roleRaw : 'character_sheet';
+      const label = String(obj.label || role).trim().slice(0, 160);
+      if (!allowedMimeSet.has(mimeType)) {
+        res.status(400).json({ error: `Định dạng ảnh tham chiếu không hỗ trợ: ${mimeType}.` });
+        return;
+      }
+      if (!base64Data || base64Data.length > 4_000_000) {
+        res.status(400).json({ error: 'Ảnh tham chiếu trống hoặc vượt giới hạn dung lượng (~3MB).' });
+        return;
+      }
+      validatedRefs.push({ role, label, mimeType, base64Data });
+    }
+
     try {
       const ai = getGenAiClient();
       const cleanPrompt = ensureNoTextPromptSuffix(rawPrompt);
+      const omitImageSize = /^gemini-2\.5-flash-image/i.test(targetImageModel);
+
+      const multimodalContents:
+        | string
+        | { parts: Array<{ text: string } | { inlineData: { data: string; mimeType: string } }> } =
+        validatedRefs.length > 0
+          ? {
+              parts: [
+                ...validatedRefs.flatMap((ref, idx) => [
+                  {
+                    text:
+                      ref.role === 'scene_anchor'
+                        ? `[Reference Image ${idx + 1} — SCENE MASTER ANCHOR (${ref.label})]: Preserve exact room geometry, background props, lighting direction, color palette, and wardrobe from this anchor frame.`
+                        : `[Reference Image ${idx + 1} — CHARACTER REFERENCE SHEET (${ref.label})]: Preserve this exact person's facial identity, hair, age, skin tone, and outfit.`
+                  },
+                  {
+                    inlineData: {
+                      data: ref.base64Data,
+                      mimeType: ref.mimeType
+                    }
+                  }
+                ]),
+                { text: cleanPrompt }
+              ]
+            }
+          : cleanPrompt;
+
       const response = await ai.models.generateContent({
-        model: MODEL_IMAGE_GEN,
-        contents: cleanPrompt,
+        model: targetImageModel,
+        contents: multimodalContents,
         config: {
-          imageConfig: {
-            aspectRatio: normalizedRatio,
-            imageSize
-          }
+          imageConfig: omitImageSize
+            ? { aspectRatio: normalizedRatio }
+            : {
+                aspectRatio: normalizedRatio,
+                imageSize
+              }
         }
       });
 
@@ -428,7 +505,7 @@ export function attachMediaAndBudgetRoutes(params: {
       }
 
       if (!base64Image) {
-        throw new Error('Mô hình ảnh không trả về dữ liệu inlineData.');
+        throw new Error(`Mô hình ảnh "${targetImageModel}" không trả về dữ liệu ảnh (inlineData).`);
       }
 
       const ledger = await settleBudgetTransactional({
@@ -444,10 +521,11 @@ export function attachMediaAndBudgetRoutes(params: {
         slotKey,
         sceneNumber,
         provider: 'gemini',
-        modelUsed: MODEL_IMAGE_GEN,
+        modelUsed: targetImageModel,
         imageSize,
         aspectRatio: normalizedRatio,
         promptUsed: cleanPrompt,
+        referenceCountUsed: validatedRefs.length,
         mimeType,
         dataUrl: `data:${mimeType};base64,${base64Image}`,
         estimatedCostUsd: estimatedUsd,
@@ -459,11 +537,24 @@ export function attachMediaAndBudgetRoutes(params: {
         channelId,
         reservedUsd: reservation.reservedUsd
       });
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      if (isQuota429Error(err)) {
+        const formattedQuota = formatGeminiQuotaErrorMessage(
+          targetImageModel,
+          err,
+          'Bạn có thể đổi MODEL_IMAGE trong Cài đặt agent, chuyển sang AI Horde ($0) hoặc sao chép Prompt.'
+        );
+        res.status(429).json({
+          modelUsed: targetImageModel,
+          errorType: 'QUOTA_EXCEEDED',
+          quotaDetails: formattedQuota.details,
+          error: formattedQuota.message
+        });
+        return;
+      }
       res.status(502).json({
-        error:
-          err instanceof Error
-            ? `Lỗi gọi Gemini Image API: ${err.message}. Bạn có thể chuyển sang engine Miễn phí (AI Horde $0) hoặc sao chép Prompt sang Gemini Web.`
-            : 'Lỗi gọi Gemini Image API.'
+        modelUsed: targetImageModel,
+        error: `Lỗi gọi model tạo ảnh "${targetImageModel}" (không tự chuyển model dự phòng): ${extractCleanGeminiRpcMessage(rawMsg)}. Bạn có thể đổi MODEL_IMAGE trong Cài đặt agent, chuyển sang AI Horde ($0) hoặc sao chép Prompt.`
       });
     }
   });
@@ -765,6 +856,27 @@ export function attachMediaAndBudgetRoutes(params: {
       return;
     }
 
+    const parseValidatedMediaModel = (rawVal: unknown): string | null => {
+      if (typeof rawVal !== 'string') return null;
+      const clean = rawVal.trim().replace(/^models\//i, '');
+      if (!clean) return null;
+      if (clean.length > 128 || !/^[a-zA-Z0-9._-]+$/.test(clean)) {
+        throw new Error(`Tên model không hợp lệ: "${clean}"`);
+      }
+      return clean;
+    };
+
+    let requestedOverrideModel: string | null = null;
+    try {
+      requestedOverrideModel = parseValidatedMediaModel(body.model);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Tên model TTS không hợp lệ.' });
+      return;
+    }
+
+    const supportsSpeechMetadata = (modelId: string): boolean =>
+      /^gemini-3\.8-/i.test(modelId) || !/^gemini-2\.5-/i.test(modelId);
+
     // Luồng Đối thoại 2 người (Dual-Speaker) của Phonic Studio
     if (isDualMode) {
       const validated = validateTtsRequest(body);
@@ -777,12 +889,15 @@ export function attachMediaAndBudgetRoutes(params: {
 
       const dualData = validated.data;
       const totalChars = dualData.turns.reduce((sum, t) => sum + t.text.length, 0);
+      const targetDualTtsModel =
+        requestedOverrideModel ||
+        (hasExplicitTtsModelConfig() ? getConfiguredTtsModel() : MODEL_TTS_PRO);
 
       let reservedUsd = 0;
       let shouldTrackBudget = true;
       const estimatedUsd = estimateMediaCallCostUsd({
         mediaKind: 'voice',
-        model: MODEL_TTS_PRO,
+        model: targetDualTtsModel,
         inputChars: totalChars
       });
 
@@ -792,7 +907,8 @@ export function attachMediaAndBudgetRoutes(params: {
           channelId,
           itemId,
           mediaKind: 'voice',
-          requestedTtsModel: MODEL_TTS_PRO
+          requestedTtsModel:
+            targetDualTtsModel === MODEL_TTS_LITE ? MODEL_TTS_LITE : MODEL_TTS_PRO
         });
 
         if (!gate.allowed) {
@@ -826,22 +942,35 @@ export function attachMediaAndBudgetRoutes(params: {
       }
 
       try {
+        const useSpeechMeta = supportsSpeechMetadata(targetDualTtsModel);
         const response = await generateTtsWithRetry((ai) =>
           ai.models.generateContent({
-            model: MODEL_TTS_PRO,
+            model: targetDualTtsModel,
             contents: [
               {
                 role: 'user',
-                parts: dualData.turns.map((turn) => {
-                  const speaker = turn.speakerKey === 'A' ? dualData.speakerA : dualData.speakerB;
-                  return {
-                    text: `${speaker.name}: ${turn.text}`,
-                    speechMetadata: {
-                      speaker: speaker.name,
-                      ...(speaker.style ? { style: speaker.style } : {})
-                    }
-                  } as unknown as { text: string };
-                })
+                parts: useSpeechMeta
+                  ? dualData.turns.map((turn) => {
+                      const speaker = turn.speakerKey === 'A' ? dualData.speakerA : dualData.speakerB;
+                      return {
+                        text: `${speaker.name}: ${turn.text}`,
+                        speechMetadata: {
+                          speaker: speaker.name,
+                          ...(speaker.style ? { style: speaker.style } : {})
+                        }
+                      } as unknown as { text: string };
+                    })
+                  : [
+                      {
+                        text: dualData.turns
+                          .map((turn) => {
+                            const speaker =
+                              turn.speakerKey === 'A' ? dualData.speakerA : dualData.speakerB;
+                            return `${speaker.name}: ${turn.text}`;
+                          })
+                          .join('\n')
+                      }
+                    ]
               }
             ],
             config: {
@@ -872,7 +1001,7 @@ export function attachMediaAndBudgetRoutes(params: {
           response.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data)?.inlineData
             ?.data || '';
         if (!inlineAudio) {
-          throw new Error('Gemini 3.8 Flash TTS không trả về dữ liệu âm thanh đối thoại.');
+          throw new Error(`Model ${targetDualTtsModel} không trả về dữ liệu âm thanh đối thoại.`);
         }
 
         const rawBytes = new Uint8Array(Buffer.from(inlineAudio, 'base64'));
@@ -905,7 +1034,7 @@ export function attachMediaAndBudgetRoutes(params: {
 
         res.status(200).json({
           slotKey: 'master_voiceover',
-          modelUsed: MODEL_TTS_PRO,
+          modelUsed: targetDualTtsModel,
           voicePreset: `${dualData.speakerA.name} (${dualData.speakerA.voicePreset}) & ${dualData.speakerB.name} (${dualData.speakerB.voicePreset})`,
           chunksCount: dualData.turns.length,
           durationSec: combined.durationSec,
@@ -923,10 +1052,24 @@ export function attachMediaAndBudgetRoutes(params: {
             reservedUsd
           });
         }
+        if (isQuota429Error(err)) {
+          const formattedQuota = formatGeminiQuotaErrorMessage(
+            targetDualTtsModel,
+            err,
+            'Bạn có thể chọn model TTS khác hoặc chuyển sang engine Miễn phí Edge Neural VI ($0).'
+          );
+          res.status(429).json({
+            modelUsed: targetDualTtsModel,
+            errorType: 'QUOTA_EXCEEDED',
+            quotaDetails: formattedQuota.details,
+            error: formattedQuota.message
+          });
+          return;
+        }
         const cleanMsg =
           err instanceof Error ? extractCleanGeminiRpcMessage(err.message) : 'Lỗi tạo giọng đọc đối thoại TTS.';
         res.status(502).json({
-          error: `Lỗi tạo giọng đọc đối thoại TTS: ${cleanMsg}. Bạn có thể chuyển sang engine Miễn phí Edge Neural VI ($0).`
+          error: `Lỗi tạo giọng đọc đối thoại TTS (model: ${targetDualTtsModel}): ${cleanMsg}. Bạn có thể chọn model TTS khác hoặc chuyển sang engine Miễn phí Edge Neural VI ($0).`
         });
       }
       return;
@@ -940,21 +1083,15 @@ export function attachMediaAndBudgetRoutes(params: {
         body.speaking_style_prompt ||
         'Đọc rõ ràng, tự nhiên, truyền cảm'
     ).trim();
-    const requestedModel =
-      body.model === MODEL_TTS_PRO
-        ? MODEL_TTS_PRO
-        : body.model === MODEL_TTS_LITE
-          ? MODEL_TTS_LITE
-          : directPhonicTts
-            ? MODEL_TTS_PRO
-            : MODEL_TTS_LITE;
+    const configuredTtsModel = getConfiguredTtsModel();
+    const requestedModel = requestedOverrideModel || configuredTtsModel;
 
     if (!rawScriptVi) {
       res.status(400).json({ error: 'Thiếu nội dung kịch bản tiếng Việt (textVi).' });
       return;
     }
 
-    let effectiveTtsModel: 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts' = requestedModel;
+    let effectiveTtsModel: string = requestedModel;
     let shouldTrackBudget = true;
     let reservedUsd = 0;
 
@@ -964,7 +1101,8 @@ export function attachMediaAndBudgetRoutes(params: {
         channelId,
         itemId,
         mediaKind: 'voice',
-        requestedTtsModel: requestedModel
+        requestedTtsModel:
+          requestedModel === MODEL_TTS_PRO ? MODEL_TTS_PRO : MODEL_TTS_LITE
       });
 
       if (!gate.allowed) {
@@ -975,7 +1113,11 @@ export function attachMediaAndBudgetRoutes(params: {
         });
         return;
       }
-      effectiveTtsModel = gate.effectiveTtsModel;
+      // Giữ nguyên model TTS tùy chỉnh do người dùng cấu hình (.env/override), không tự chuyển sang model khác
+      effectiveTtsModel =
+        requestedModel === MODEL_TTS_PRO || requestedModel === MODEL_TTS_LITE
+          ? gate.effectiveTtsModel
+          : requestedModel;
     } else {
       shouldTrackBudget = false;
     }
@@ -1017,20 +1159,25 @@ export function attachMediaAndBudgetRoutes(params: {
 
     try {
       const wavBuffers: Uint8Array[] = [];
+      const useSpeechMeta = supportsSpeechMetadata(effectiveTtsModel);
 
       for (const chunkText of chunks) {
+        const partPayload = useSpeechMeta
+          ? ({
+              text: chunkText,
+              ...(speakingStyle ? { speechMetadata: { style: speakingStyle } } : {})
+            } as unknown as { text: string })
+          : {
+              text: speakingStyle ? `(${speakingStyle})\n${chunkText}` : chunkText
+            };
+
         const response = await generateTtsWithRetry((ai) =>
           ai.models.generateContent({
             model: effectiveTtsModel,
             contents: [
               {
                 role: 'user',
-                parts: [
-                  {
-                    text: chunkText,
-                    ...(speakingStyle ? { speechMetadata: { style: speakingStyle } } : {})
-                  } as unknown as { text: string }
-                ]
+                parts: [partPayload]
               }
             ],
             config: {
@@ -1050,7 +1197,7 @@ export function attachMediaAndBudgetRoutes(params: {
           response.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data)?.inlineData
             ?.data || '';
         if (!inlineAudio) {
-          throw new Error('Gemini TTS không trả về dữ liệu âm thanh PCM/WAV.');
+          throw new Error(`Model ${effectiveTtsModel} không trả về dữ liệu âm thanh PCM/WAV.`);
         }
         const rawBytes = new Uint8Array(Buffer.from(inlineAudio, 'base64'));
         const check = measureWavDurationFromBytes(rawBytes);
@@ -1104,112 +1251,182 @@ export function attachMediaAndBudgetRoutes(params: {
           reservedUsd
         });
       }
+      if (isQuota429Error(err)) {
+        const formattedQuota = formatGeminiQuotaErrorMessage(
+          effectiveTtsModel,
+          err,
+          'Bạn có thể chọn model TTS khác, chuyển sang engine Miễn phí Edge Neural VI ($0) hoặc tải file thu âm sẵn có.'
+        );
+        res.status(429).json({
+          modelUsed: effectiveTtsModel,
+          errorType: 'QUOTA_EXCEEDED',
+          quotaDetails: formattedQuota.details,
+          error: formattedQuota.message
+        });
+        return;
+      }
       const cleanMsg =
         err instanceof Error ? extractCleanGeminiRpcMessage(err.message) : 'Lỗi tạo giọng đọc TTS.';
       res.status(502).json({
-        error: `Lỗi tạo giọng đọc TTS: ${cleanMsg}. Bạn có thể chuyển sang engine Miễn phí Edge Neural VI ($0) hoặc tải file thu âm sẵn có.`
+        error: `Lỗi tạo giọng đọc TTS (model: ${effectiveTtsModel}): ${cleanMsg}. Bạn có thể chọn model TTS khác, chuyển sang engine Miễn phí Edge Neural VI ($0) hoặc tải file thu âm sẵn có.`
       });
     }
   });
 
-  // 5. Tạo Nhạc nền không lời (`lyria-3-clip-preview`)
+  // 5. Tạo Nhạc nền không lời (MODEL_MUSIC — ví dụ `lyria-3-clip-preview` / `lyria-3-pro-preview`; KHÔNG tự fallback model)
   router.post('/media/music', requireAuth, async (req: Request, res: Response) => {
     const authReq = req as AuthenticatedRequest;
     const uid = authReq.user?.uid || '';
     const body = (req.body || {}) as Record<string, unknown>;
     const channelId = String(body.channelId || '').trim();
     const itemId = String(body.itemId || 'channel_item').trim();
+    const directPhonicMusic = body.directPhonicMusic === true || body.source === 'phonic_studio';
     const promptEn = String(
       body.promptEn || 'Modern clean instrumental background music, no vocals'
     ).trim();
+
+    let requestedMusicModel = '';
+    if (typeof body.model === 'string' && body.model.trim()) {
+      const clean = body.model.trim().replace(/^models\//i, '');
+      if (clean.length > 128 || !/^[a-zA-Z0-9._-]+$/.test(clean)) {
+        res.status(400).json({ error: `Tên model nhạc nền không hợp lệ: "${clean}"` });
+        return;
+      }
+      requestedMusicModel = clean;
+    }
+    const targetMusicModel = requestedMusicModel || getConfiguredMusicModel();
 
     if (!channelId) {
       res.status(400).json({ error: 'Thiếu channelId.' });
       return;
     }
 
-    const gate = await evaluateModeGateServer({
-      ownerId: uid,
-      channelId,
-      itemId,
-      mediaKind: 'music'
-    });
+    let shouldTrackBudget = true;
+    let reservedUsd = 0;
 
-    if (!gate.allowed) {
-      res.status(gate.httpStatus).json({
-        error: gate.reasonVi,
-        errorCode: gate.errorCode,
-        productionMode: gate.productionMode
+    if (!directPhonicMusic) {
+      const gate = await evaluateModeGateServer({
+        ownerId: uid,
+        channelId,
+        itemId,
+        mediaKind: 'music'
       });
-      return;
+
+      if (!gate.allowed) {
+        res.status(gate.httpStatus).json({
+          error: gate.reasonVi,
+          errorCode: gate.errorCode,
+          productionMode: gate.productionMode
+        });
+        return;
+      }
+    } else {
+      shouldTrackBudget = false;
     }
 
     const estimatedUsd = estimateMediaCallCostUsd({
       mediaKind: 'music',
-      model: MODEL_MUSIC_LYRIA
+      model: targetMusicModel
     });
 
-    const reservation = await reserveBudgetTransactional({
-      ownerId: uid,
-      channelId,
-      itemId,
-      mediaKind: 'music',
-      estimatedUsd
-    });
-
-    if (!reservation.allowed) {
-      res.status(402).json({
-        error: reservation.reasonVi,
-        exceededScope: reservation.exceededScope,
-        channelLedger: reservation.channelLedger
-      });
-      return;
-    }
-
-    try {
-      const ai = getGenAiClient();
-      const response = await ai.models.generateContent({
-        model: MODEL_MUSIC_LYRIA,
-        contents: `${promptEn}. Instrumental only, no vocals, no lyrics.`,
-        config: {
-          responseModalities: [Modality.AUDIO]
-        }
-      });
-
-      const part = response.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
-      if (!part?.inlineData?.data) {
-        throw new Error('Lyria API không trả về dữ liệu âm thanh.');
-      }
-
-      const mimeType = part.inlineData.mimeType || 'audio/wav';
-      const ledger = await settleBudgetTransactional({
+    if (shouldTrackBudget) {
+      const reservation = await reserveBudgetTransactional({
         ownerId: uid,
         channelId,
         itemId,
         mediaKind: 'music',
-        reservedUsd: reservation.reservedUsd,
-        actualUsd: estimatedUsd
+        estimatedUsd
       });
+
+      if (!reservation.allowed) {
+        res.status(402).json({
+          error: reservation.reasonVi,
+          exceededScope: reservation.exceededScope,
+          channelLedger: reservation.channelLedger
+        });
+        return;
+      }
+      reservedUsd = reservation.reservedUsd;
+    }
+
+    try {
+      const ai = getGenAiClient();
+      const responseStream = await ai.models.generateContentStream({
+        model: targetMusicModel,
+        contents: `${promptEn}. Instrumental only, no vocals, no lyrics.`
+      });
+
+      const audioChunks: Buffer[] = [];
+      let lyrics = '';
+      let mimeType = 'audio/mpeg';
+
+      for await (const chunk of responseStream) {
+        const parts = chunk.candidates?.[0]?.content?.parts;
+        if (!parts) continue;
+        for (const part of parts) {
+          if (part.inlineData?.data) {
+            if (audioChunks.length === 0 && part.inlineData.mimeType) {
+              mimeType = part.inlineData.mimeType;
+            }
+            audioChunks.push(Buffer.from(part.inlineData.data, 'base64'));
+          }
+          if (part.text) {
+            lyrics += part.text;
+          }
+        }
+      }
+
+      if (audioChunks.length === 0) {
+        throw new Error(`Model ${targetMusicModel} không trả về dữ liệu âm thanh.`);
+      }
+
+      const audioBase64 = Buffer.concat(audioChunks).toString('base64');
+      const ledger = shouldTrackBudget
+        ? await settleBudgetTransactional({
+            ownerId: uid,
+            channelId,
+            itemId,
+            mediaKind: 'music',
+            reservedUsd,
+            actualUsd: estimatedUsd
+          })
+        : undefined;
 
       res.status(200).json({
         slotKey: 'background_music',
-        modelUsed: MODEL_MUSIC_LYRIA,
+        modelUsed: targetMusicModel,
         mimeType,
-        dataUrl: `data:${mimeType};base64,${part.inlineData.data}`,
-        estimatedCostUsd: estimatedUsd,
-        channelLedger: ledger
+        dataUrl: `data:${mimeType};base64,${audioBase64}`,
+        ...(lyrics.trim() ? { lyrics: lyrics.trim() } : {}),
+        estimatedCostUsd: shouldTrackBudget ? estimatedUsd : 0,
+        ...(ledger ? { channelLedger: ledger } : {})
       });
     } catch (err) {
-      await releaseBudgetTransactional({
-        ownerId: uid,
-        channelId,
-        reservedUsd: reservation.reservedUsd
-      });
+      if (shouldTrackBudget && reservedUsd > 0) {
+        await releaseBudgetTransactional({
+          ownerId: uid,
+          channelId,
+          reservedUsd
+        });
+      }
+      if (isQuota429Error(err)) {
+        const formattedQuota = formatGeminiQuotaErrorMessage(
+          targetMusicModel,
+          err,
+          'Bạn có thể chọn model nhạc khác, dùng Bộ tổng hợp trình duyệt ($0 WAV) hoặc tạo nhạc trên Gemini Web.'
+        );
+        res.status(429).json({
+          modelUsed: targetMusicModel,
+          errorType: 'QUOTA_EXCEEDED',
+          quotaDetails: formattedQuota.details,
+          error: formattedQuota.message
+        });
+        return;
+      }
+      const cleanMsg =
+        err instanceof Error ? extractCleanGeminiRpcMessage(err.message) : 'Lỗi gọi Lyria Music API.';
       res.status(502).json({
-        error:
-          err instanceof Error
-            ? `Lỗi gọi Lyria Music API: ${err.message}. Bạn có thể tạo nhạc miễn phí trên Gemini Web (Google AI Pro) rồi kéo thả vào ứng dụng.`
-            : 'Lỗi gọi Lyria Music API.'
+        error: `Lỗi gọi Lyria Music API (model: ${targetMusicModel}): ${cleanMsg}. Bạn có thể chọn model nhạc khác, dùng Bộ tổng hợp trình duyệt ($0 WAV) hoặc tạo nhạc trên Gemini Web.`
       });
     }
   });
@@ -1278,6 +1495,45 @@ export function attachMediaAndBudgetRoutes(params: {
       return;
     }
 
+    // Parse optional Omni Flash multimodal references (Start Frame + End Frame + Character Sheets, tối đa 6 ảnh)
+    const allowedVideoRefMimes = new Set(['image/jpeg', 'image/png', 'image/webp']);
+    const normalizeVideoRef = (
+      raw: unknown,
+      fallbackRole: 'start_frame' | 'end_frame' | 'character_sheet'
+    ): { role: string; label: string; mimeType: string; base64Data: string } | null => {
+      if (!raw || typeof raw !== 'object') return null;
+      const obj = raw as Record<string, unknown>;
+      const mimeType = String(obj.mimeType || 'image/jpeg').trim().toLowerCase();
+      const base64Data = String(obj.base64Data || '')
+        .trim()
+        .replace(/^data:[^;]+;base64,/i, '');
+      if (!allowedVideoRefMimes.has(mimeType) || !base64Data || base64Data.length > 4_000_000) {
+        return null;
+      }
+      return {
+        role: String(obj.role || fallbackRole),
+        label: String(obj.label || fallbackRole).trim().slice(0, 120),
+        mimeType,
+        base64Data
+      };
+    };
+
+    const videoRefs: Array<{ role: string; label: string; mimeType: string; base64Data: string }> = [];
+    const parsedStart = normalizeVideoRef(body.startFrame, 'start_frame');
+    if (parsedStart) videoRefs.push(parsedStart);
+    const parsedEnd = normalizeVideoRef(body.endFrame, 'end_frame');
+    if (parsedEnd) videoRefs.push(parsedEnd);
+    const rawCharRefs = Array.isArray(body.characterRefs) ? body.characterRefs : [];
+    for (const item of rawCharRefs) {
+      if (videoRefs.length >= 6) break;
+      const parsedChar = normalizeVideoRef(item, 'character_sheet');
+      if (parsedChar) videoRefs.push(parsedChar);
+    }
+    const previousInteractionId =
+      typeof body.previousInteractionId === 'string' && body.previousInteractionId.trim().length > 0
+        ? body.previousInteractionId.trim().slice(0, 256)
+        : null;
+
     const nowIso = new Date().toISOString();
     const jobId = `vjob_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
@@ -1287,6 +1543,7 @@ export function attachMediaAndBudgetRoutes(params: {
           create: (cfg: Record<string, unknown>) => Promise<{
             id?: string;
             status?: string;
+            output_video?: { data?: string; mime_type?: string };
             outputs?: Array<{ type?: string; data?: string; mime_type?: string }>;
           }>;
         };
@@ -1297,9 +1554,19 @@ export function attachMediaAndBudgetRoutes(params: {
       let inlineDataUrl: string | null = null;
 
       if (ai.interactions?.create) {
-        const interaction = await ai.interactions.create({
+        const inputParts: Array<Record<string, unknown>> = [];
+        for (const ref of videoRefs) {
+          inputParts.push({
+            type: 'image',
+            mime_type: ref.mimeType,
+            data: ref.base64Data
+          });
+        }
+        inputParts.push({ type: 'text', text: promptEn });
+
+        const createPayload: Record<string, unknown> = {
           model: MODEL_VIDEO_OMNI,
-          input: [{ type: 'text', text: promptEn }],
+          input: inputParts,
           response_modalities: ['video'],
           background: true,
           store: true,
@@ -1308,9 +1575,21 @@ export function attachMediaAndBudgetRoutes(params: {
             resolution: gate.effectiveResolution,
             duration_seconds: gate.effectiveDurationSec
           }
-        });
+        };
+        if (previousInteractionId) {
+          createPayload.previous_interaction_id = previousInteractionId;
+        }
+
+        const interaction = await ai.interactions.create(createPayload);
         interactionId = interaction.id || null;
-        const vidOut = interaction.outputs?.find((o) => o.type === 'video' && o.data);
+        const vidOut =
+          interaction.outputs?.find((o) => o.type === 'video' && o.data) ||
+          (interaction.output_video?.data
+            ? {
+                data: interaction.output_video.data,
+                mime_type: interaction.output_video.mime_type || 'video/mp4'
+              }
+            : null);
         if (vidOut?.data) {
           initialStatus = 'completed';
           inlineDataUrl = `data:${vidOut.mime_type || 'video/mp4'};base64,${vidOut.data}`;
@@ -1395,6 +1674,7 @@ export function attachMediaAndBudgetRoutes(params: {
             get: (id: string) => Promise<{
               status?: string;
               error?: { message?: string };
+              output_video?: { data?: string; mime_type?: string };
               outputs?: Array<{ type?: string; data?: string; mime_type?: string }>;
             }>;
           };
@@ -1404,7 +1684,14 @@ export function attachMediaAndBudgetRoutes(params: {
           const remote = await ai.interactions.get(job.interactionId);
           const remoteStatus = String(remote.status || '').toLowerCase();
           if (remoteStatus === 'completed' || remoteStatus === 'succeeded') {
-            const vidOut = remote.outputs?.find((o) => o.type === 'video' && o.data);
+            const vidOut =
+              remote.outputs?.find((o) => o.type === 'video' && o.data) ||
+              (remote.output_video?.data
+                ? {
+                    data: remote.output_video.data,
+                    mime_type: remote.output_video.mime_type || 'video/mp4'
+                  }
+                : null);
             const actualCost = job.reservedUsd;
             await settleBudgetTransactional({
               ownerId: uid,

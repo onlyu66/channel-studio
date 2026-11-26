@@ -402,10 +402,10 @@ test('O3, O4, O5, O6, O7, O8, O10: Single-flight lock, result reuse, MAX_TOKENS 
     assert.equal(truncBody.resultStatus, 'truncated');
     assert.ok(truncBody.error.includes('Đầu ra bị cắt'));
     assert.ok(!truncBody.error.includes('JSON lỗi'));
-    // Attempt 1 used base 4096 (packaging default), Attempt 2 used 1.5x = 6144
+    // Attempt 1 used base 8192 (packaging default for Gemini 4), Attempt 2 used 1.5x = 12288
     assert.equal(maxTokensSeen.length, 2);
-    assert.equal(maxTokensSeen[0], 4096);
-    assert.equal(maxTokensSeen[1], 6144);
+    assert.equal(maxTokensSeen[0], 8192);
+    assert.equal(maxTokensSeen[1], 12288);
 
     // O6: 429 retries 1 time (2 attempts total) and succeeds; 400 does NOT retry (1 attempt total)
     const res429 = await fetch(`${srv.baseUrl}/api/agent/run`, {
@@ -429,7 +429,7 @@ test('O3, O4, O5, O6, O7, O8, O10: Single-flight lock, result reuse, MAX_TOKENS 
         contextXml: '<task>TEST_400_NO_RETRY</task>'
       })
     });
-    assert.equal(res400.status, 502);
+    assert.equal(res400.status, 400);
     assert.equal(nonRetry400Attempts, 1);
 
     // O8: Unsupported thinking parameter 400 error strips thinkingConfig, retries once, and succeeds
@@ -848,5 +848,727 @@ test('B1 & B3 Sample Flow (16 runs: Research -> Strategy -> Planner -> 3 items x
   assert.equal(baselineStats.qa.searchCalls, 3);
   assert.equal(optimizedStats.qa.searchCalls, 0);
 });
+
+test('Strict env model enforcement: honors env MODEL_PRO/MODEL_FLASH verbatim and fails immediately without fallback on 404, 503, and /api/gemini/ping', async () => {
+  const {
+    getConfiguredFlashModel,
+    getConfiguredProModel,
+    getFallbackModels,
+    resolveModelName
+  } = await import('../config/models.config');
+  const { getDisplayModelLabel, resolveLiveModelName } = await import('../config/agents.config');
+
+  const prevPro = process.env.MODEL_PRO;
+  const prevFlash = process.env.MODEL_FLASH;
+
+  try {
+    // 1. Env model is read verbatim (including gemini-4-argon and custom names) with zero fallback models
+    process.env.MODEL_PRO = 'gemini-4-argon';
+    process.env.MODEL_FLASH = 'gemini-custom-broken-flash';
+    assert.equal(getConfiguredProModel(), 'gemini-4-argon');
+    assert.equal(getConfiguredFlashModel(), 'gemini-custom-broken-flash');
+    assert.equal(resolveModelName('MODEL_PRO'), 'gemini-4-argon');
+    assert.equal(resolveModelName('MODEL_FLASH'), 'gemini-custom-broken-flash');
+    assert.deepEqual(getFallbackModels('gemini-4-argon'), []);
+    assert.deepEqual(getFallbackModels('gemini-custom-broken-flash'), []);
+    assert.equal(
+      resolveLiveModelName('MODEL_PRO', { modelPro: 'gemini-4-hydrogen', modelFlash: 'gemini-4-neon' }),
+      'gemini-4-hydrogen'
+    );
+    assert.equal(
+      getDisplayModelLabel('MODEL_PRO', { modelPro: 'gemini-4-hydrogen', modelFlash: 'gemini-4-neon' }),
+      'MODEL_PRO (gemini-4-hydrogen)'
+    );
+    assert.equal(
+      getDisplayModelLabel('MODEL_FLASH', { modelPro: 'gemini-4-hydrogen', modelFlash: 'gemini-4-neon' }),
+      'MODEL_FLASH (gemini-4-neon)'
+    );
+
+    const modelsCalledOn404: string[] = [];
+    const modelsCalledOn503: string[] = [];
+    const modelsCalledOnPing: string[] = [];
+
+    const srv = await startTestServer({
+      tokenVerifier: mockTokenVerifier,
+      initialConfig: { dailyRunLimit: 50, rateLimitPerMinute: 50, maxRetryDelayMs: 10 },
+      geminiGenerator: async (params) => {
+        if (params.mode === 'ping') {
+          modelsCalledOnPing.push(params.model);
+          const err = new Error(`404 NOT_FOUND: models/${params.model} is not found for API version v1beta`) as Error & {
+            status?: number;
+          };
+          err.status = 404;
+          throw err;
+        }
+        if (params.contents.includes('TEST_STRICT_404')) {
+          modelsCalledOn404.push(params.model);
+          const err = new Error(`404 NOT_FOUND: models/${params.model} is not found for API version v1beta`) as Error & {
+            status?: number;
+          };
+          err.status = 404;
+          throw err;
+        }
+        if (params.contents.includes('TEST_STRICT_503')) {
+          modelsCalledOn503.push(params.model);
+          const err = new Error('503 UNAVAILABLE: high demand') as Error & { status?: number };
+          err.status = 503;
+          throw err;
+        }
+        return {
+          text: validResearchJson,
+          groundingSources: [],
+          finishReason: 'STOP'
+        };
+      }
+    });
+
+    try {
+      const authHeader = {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid_allowed_token'
+      };
+
+      // A. /api/agent/run with unavailable MODEL_PRO (404): fails on attempt 1 with 404, zero fallback calls
+      const res404 = await fetch(`${srv.baseUrl}/api/agent/run`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({
+          agentId: 'strategy',
+          channelId: 'ch_strict_404',
+          contextXml: '<task>TEST_STRICT_404</task>'
+        })
+      });
+      assert.equal(res404.status, 404);
+      const body404 = (await res404.json()) as {
+        error: string;
+        errorType: string;
+        modelUsed: string;
+        attempts: number;
+        retryable: boolean;
+      };
+      assert.equal(body404.errorType, 'MODEL_NOT_FOUND');
+      assert.equal(body404.modelUsed, 'gemini-4-argon');
+      assert.equal(body404.attempts, 1);
+      assert.equal(body404.retryable, false);
+      assert.ok(body404.error.includes('gemini-4-argon'));
+      assert.deepEqual(modelsCalledOn404, ['gemini-4-argon']);
+
+      // B. /api/agent/run with 503 overload: retries ONLY the exact configured model, never switches model
+      const res503 = await fetch(`${srv.baseUrl}/api/agent/run`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({
+          agentId: 'strategy',
+          channelId: 'ch_strict_503',
+          contextXml: '<task>TEST_STRICT_503</task>'
+        })
+      });
+      assert.equal(res503.status, 503);
+      const body503 = (await res503.json()) as {
+        error: string;
+        errorType: string;
+        modelUsed: string;
+      };
+      assert.equal(body503.errorType, 'MODEL_OVERLOADED');
+      assert.equal(body503.modelUsed, 'gemini-4-argon');
+      assert.ok(modelsCalledOn503.length >= 1);
+      assert.deepEqual(Array.from(new Set(modelsCalledOn503)), ['gemini-4-argon']);
+      assert.ok(!body503.error.includes('chuyển sang các model dự phòng'));
+
+      // C. /api/gemini/ping with unavailable MODEL_FLASH: fails immediately on attempt 1 with 404, zero fallback calls
+      const pingRes = await fetch(`${srv.baseUrl}/api/gemini/ping`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({ modelType: 'flash' })
+      });
+      assert.equal(pingRes.status, 404);
+      const pingBody = (await pingRes.json()) as {
+        ok: boolean;
+        model: string;
+        errorType: string;
+        error: string;
+      };
+      assert.equal(pingBody.ok, false);
+      assert.equal(pingBody.model, 'gemini-custom-broken-flash');
+      assert.equal(pingBody.errorType, 'MODEL_NOT_FOUND');
+      assert.ok(pingBody.error.includes('gemini-custom-broken-flash'));
+      assert.deepEqual(modelsCalledOnPing, ['gemini-custom-broken-flash']);
+    } finally {
+      await srv.close();
+    }
+  } finally {
+    if (prevPro === undefined) delete process.env.MODEL_PRO;
+    else process.env.MODEL_PRO = prevPro;
+    if (prevFlash === undefined) delete process.env.MODEL_FLASH;
+    else process.env.MODEL_FLASH = prevFlash;
+  }
+});
+
+test('Live model discovery (/api/gemini/models), runtime apply-tiers, and 3-tier /api/gemini/ping work without fallback', async () => {
+  const { clearRuntimeModelTierOverrides } = await import('../config/models.config');
+  const prevPro = process.env.MODEL_PRO;
+  const prevFlash = process.env.MODEL_FLASH;
+  const prevLite = process.env.MODEL_LITE;
+
+  let listCalls = 0;
+  const pingedModels: string[] = [];
+
+  try {
+    clearRuntimeModelTierOverrides();
+    process.env.MODEL_PRO = 'gemini-4-argon';
+    process.env.MODEL_FLASH = 'gemini-4-hydrogen';
+    process.env.MODEL_LITE = 'gemini-3.1-flash-lite';
+
+    const srv = await startTestServer({
+      tokenVerifier: mockTokenVerifier,
+      modelLister: async () => {
+        listCalls += 1;
+        return [
+          {
+            name: 'models/gemini-4-neon',
+            displayName: 'Gemini 4 Neon',
+            inputTokenLimit: 1_048_576,
+            outputTokenLimit: 65_536,
+            supportedActions: ['generateContent']
+          },
+          {
+            name: 'models/gemini-4-hydrogen',
+            displayName: 'Gemini 4 Hydrogen',
+            inputTokenLimit: 1_048_576,
+            outputTokenLimit: 65_536,
+            supportedActions: ['generateContent']
+          },
+          {
+            name: 'models/gemini-3.1-flash-lite',
+            displayName: 'Gemini 3.1 Flash Lite',
+            inputTokenLimit: 1_048_576,
+            outputTokenLimit: 65_536,
+            supportedActions: ['generateContent']
+          },
+          {
+            name: 'models/gemini-3.8-flash-tts',
+            displayName: 'Gemini 3.8 Flash TTS',
+            supportedActions: ['generateContent']
+          },
+          {
+            name: 'models/lyria-3-pro-preview',
+            displayName: 'Lyria 3 Pro Preview',
+            supportedActions: ['generateContent']
+          }
+        ];
+      },
+      geminiGenerator: async (params) => {
+        if (params.mode === 'ping') {
+          pingedModels.push(params.model);
+          if (params.model === 'gemini-4-argon') {
+            const err = new Error('404 NOT_FOUND: models/gemini-4-argon is not found') as Error & {
+              status?: number;
+            };
+            err.status = 404;
+            throw err;
+          }
+          return { text: '{"ok": true}', groundingSources: [], finishReason: 'STOP' };
+        }
+        return { text: validResearchJson, groundingSources: [], finishReason: 'STOP' };
+      }
+    });
+
+    try {
+      const authHeader = {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid_allowed_token'
+      };
+
+      // 1. GET /api/gemini/models fetches & classifies + recommends all 6 tiers
+      const res1 = await fetch(`${srv.baseUrl}/api/gemini/models`, { headers: authHeader });
+      assert.equal(res1.status, 200);
+      const body1 = (await res1.json()) as {
+        ok: boolean;
+        fromCache: boolean;
+        ttsCount: number;
+        musicCount: number;
+        recommendations: {
+          MODEL_PRO: { recommendedModel: string; currentAvailableOnKey: boolean };
+          MODEL_FLASH: { recommendedModel: string; currentAvailableOnKey: boolean };
+          MODEL_LITE: { recommendedModel: string; currentAvailableOnKey: boolean };
+          MODEL_TTS: { recommendedModel: string; currentAvailableOnKey: boolean };
+          MODEL_MUSIC: { recommendedModel: string; currentAvailableOnKey: boolean };
+        };
+      };
+      assert.equal(body1.ok, true);
+      assert.equal(body1.fromCache, false);
+      assert.equal(body1.ttsCount, 1);
+      assert.equal(body1.musicCount, 1);
+      assert.equal(listCalls, 1);
+      assert.equal(body1.recommendations.MODEL_PRO.currentAvailableOnKey, false);
+      assert.equal(body1.recommendations.MODEL_PRO.recommendedModel, 'gemini-4-neon');
+      assert.equal(body1.recommendations.MODEL_FLASH.recommendedModel, 'gemini-4-hydrogen');
+      assert.equal(body1.recommendations.MODEL_LITE.recommendedModel, 'gemini-3.1-flash-lite');
+      assert.equal(body1.recommendations.MODEL_TTS.recommendedModel, 'gemini-3.8-flash-tts');
+      assert.equal(body1.recommendations.MODEL_MUSIC.recommendedModel, 'lyria-3-pro-preview');
+
+      // 2. Second call hits 60s cache; ?refresh=1 bypasses cache
+      const res2 = await fetch(`${srv.baseUrl}/api/gemini/models`, { headers: authHeader });
+      const body2 = (await res2.json()) as { fromCache: boolean };
+      assert.equal(body2.fromCache, true);
+      assert.equal(listCalls, 1);
+
+      const res3 = await fetch(`${srv.baseUrl}/api/gemini/models?refresh=1`, { headers: authHeader });
+      const body3 = (await res3.json()) as { fromCache: boolean };
+      assert.equal(body3.fromCache, false);
+      assert.equal(listCalls, 2);
+
+      // 3. Ping all 3 tiers before override -> 207 partial failure (PRO 404, FLASH & LITE ok, zero fallback)
+      const pingBefore = await fetch(`${srv.baseUrl}/api/gemini/ping`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({ modelType: 'all' })
+      });
+      assert.equal(pingBefore.status, 207);
+      const pingBeforeBody = (await pingBefore.json()) as {
+        ok: boolean;
+        results: Record<'MODEL_PRO' | 'MODEL_FLASH' | 'MODEL_LITE', { ok: boolean; model: string }>;
+      };
+      assert.equal(pingBeforeBody.ok, false);
+      assert.equal(pingBeforeBody.results.MODEL_PRO.ok, false);
+      assert.equal(pingBeforeBody.results.MODEL_PRO.model, 'gemini-4-argon');
+      assert.equal(pingBeforeBody.results.MODEL_FLASH.ok, true);
+      assert.equal(pingBeforeBody.results.MODEL_LITE.ok, true);
+
+      // 4. POST /api/gemini/models/apply-tiers rejects malformed model names
+      const badApply = await fetch(`${srv.baseUrl}/api/gemini/models/apply-tiers`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({ modelPro: 'invalid model with spaces!' })
+      });
+      assert.equal(badApply.status, 400);
+
+      // 5. Apply recommended PRO, IMAGE, TTS & MUSIC tiers for session -> /api/status & ping all now succeed (200)
+      const applyRes = await fetch(`${srv.baseUrl}/api/gemini/models/apply-tiers`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({
+          modelPro: 'gemini-4-neon',
+          modelImage: 'gemini-3-pro-image',
+          modelTts: 'gemini-3.8-flash-tts',
+          modelMusic: 'lyria-3-pro-preview'
+        })
+      });
+      assert.equal(applyRes.status, 200);
+      const applyBody = (await applyRes.json()) as {
+        ok: boolean;
+        modelPro: string;
+        modelImage: string;
+        modelTts: string;
+        modelMusic: string;
+        runtimeModelOverridesActive: boolean;
+      };
+      assert.equal(applyBody.ok, true);
+      assert.equal(applyBody.modelPro, 'gemini-4-neon');
+      assert.equal(applyBody.modelImage, 'gemini-3-pro-image');
+      assert.equal(applyBody.modelTts, 'gemini-3.8-flash-tts');
+      assert.equal(applyBody.modelMusic, 'lyria-3-pro-preview');
+      assert.equal(applyBody.runtimeModelOverridesActive, true);
+
+      const statusRes = await fetch(`${srv.baseUrl}/api/status`, { headers: authHeader });
+      const statusBody = (await statusRes.json()) as {
+        modelPro: string;
+        modelFlash: string;
+        modelLite: string;
+        modelImage: string;
+        modelTts: string;
+        modelMusic: string;
+        runtimeModelOverridesActive: boolean;
+        envModels: { modelPro: string; modelImage: string; modelTts: string; modelMusic: string };
+      };
+      assert.equal(statusBody.modelPro, 'gemini-4-neon');
+      assert.equal(statusBody.modelLite, 'gemini-3.1-flash-lite');
+      assert.equal(statusBody.modelImage, 'gemini-3-pro-image');
+      assert.equal(statusBody.modelTts, 'gemini-3.8-flash-tts');
+      assert.equal(statusBody.modelMusic, 'lyria-3-pro-preview');
+      assert.equal(statusBody.runtimeModelOverridesActive, true);
+      assert.equal(statusBody.envModels.modelPro, 'gemini-4-argon');
+
+      const pingAfter = await fetch(`${srv.baseUrl}/api/gemini/ping`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({ modelType: 'all' })
+      });
+      assert.equal(pingAfter.status, 200);
+      const pingAfterBody = (await pingAfter.json()) as { ok: boolean };
+      assert.equal(pingAfterBody.ok, true);
+
+      // 6. Reset back to .env restores original MODEL_PRO, MODEL_IMAGE, MODEL_TTS & MODEL_MUSIC
+      const resetRes = await fetch(`${srv.baseUrl}/api/gemini/models/apply-tiers`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({ reset: true })
+      });
+      assert.equal(resetRes.status, 200);
+      const resetBody = (await resetRes.json()) as {
+        modelPro: string;
+        modelImage: string;
+        modelTts: string;
+        modelMusic: string;
+        runtimeModelOverridesActive: boolean;
+      };
+      assert.equal(resetBody.modelPro, 'gemini-4-argon');
+      assert.equal(resetBody.modelImage, 'gemini-nano-banana-2.1');
+      assert.equal(resetBody.modelTts, 'gemini-3.8-flash-lite-tts');
+      assert.equal(resetBody.modelMusic, 'lyria-3-clip-preview');
+      assert.equal(resetBody.runtimeModelOverridesActive, false);
+    } finally {
+      await srv.close();
+    }
+  } finally {
+    clearRuntimeModelTierOverrides();
+    if (prevPro === undefined) delete process.env.MODEL_PRO;
+    else process.env.MODEL_PRO = prevPro;
+    if (prevFlash === undefined) delete process.env.MODEL_FLASH;
+    else process.env.MODEL_FLASH = prevFlash;
+    if (prevLite === undefined) delete process.env.MODEL_LITE;
+    else process.env.MODEL_LITE = prevLite;
+  }
+});
+
+test('HTTP 429 Quota errors surface exact Google quota metric, limit, retryDelay, and fail fast on hard daily/zero limits', async () => {
+  let rpmAttempts = 0;
+  let dailyAttempts = 0;
+  const srv = await startTestServer({
+    tokenVerifier: mockTokenVerifier,
+    initialConfig: { dailyRunLimit: 50, rateLimitPerMinute: 50, maxRetryDelayMs: 10 },
+    geminiGenerator: async (params) => {
+      if (params.contents.includes('TEST_429_RPM_DETAIL')) {
+        rpmAttempts += 1;
+        const err = new Error(
+          JSON.stringify({
+            error: {
+              code: 429,
+              status: 'RESOURCE_EXHAUSTED',
+              message:
+                'You exceeded your current quota.\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 5, model: gemini-4-hydrogen\nPlease retry in 37.4s.',
+              details: [
+                {
+                  '@type': 'type.googleapis.com/google.rpc.QuotaFailure',
+                  violations: [
+                    {
+                      quotaMetric:
+                        'generativelanguage.googleapis.com/generate_content_free_tier_requests',
+                      quotaId: 'GenerateRequestsPerMinutePerProjectPerModel-FreeTier',
+                      quotaValue: '5'
+                    }
+                  ]
+                },
+                {
+                  '@type': 'type.googleapis.com/google.rpc.RetryInfo',
+                  retryDelay: '37s'
+                }
+              ]
+            }
+          })
+        ) as Error & { status?: number };
+        err.status = 429;
+        throw err;
+      }
+      if (params.contents.includes('TEST_429_DAILY_FAILFAST')) {
+        dailyAttempts += 1;
+        const err = new Error(
+          JSON.stringify({
+            error: {
+              code: 429,
+              status: 'RESOURCE_EXHAUSTED',
+              message: 'Daily quota exhausted.',
+              details: [
+                {
+                  '@type': 'type.googleapis.com/google.rpc.QuotaFailure',
+                  violations: [
+                    {
+                      quotaMetric:
+                        'generativelanguage.googleapis.com/generate_content_free_tier_requests',
+                      quotaId: 'GenerateRequestsPerDayPerProjectPerModel-FreeTier',
+                      quotaValue: '20'
+                    }
+                  ]
+                }
+              ]
+            }
+          })
+        ) as Error & { status?: number };
+        err.status = 429;
+        throw err;
+      }
+      return { text: validResearchJson, groundingSources: [], finishReason: 'STOP' };
+    }
+  });
+
+  try {
+    const authHeader = {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer valid_allowed_token'
+    };
+
+    const resRpm = await fetch(`${srv.baseUrl}/api/agent/run`, {
+      method: 'POST',
+      headers: authHeader,
+      body: JSON.stringify({
+        agentId: 'research',
+        channelId: 'ch_429_rpm',
+        contextXml: '<task>TEST_429_RPM_DETAIL</task>'
+      })
+    });
+    assert.equal(resRpm.status, 429);
+    const bodyRpm = (await resRpm.json()) as {
+      error: string;
+      errorType: string;
+      quotaDetails?: { retryAfterSeconds: number; violations: Array<{ quotaValue?: string }> };
+    };
+    assert.equal(bodyRpm.errorType, 'QUOTA_EXCEEDED');
+    assert.equal(rpmAttempts, 2); // transient RPM retried once
+    assert.ok(bodyRpm.error.includes('GenerateRequestsPerMinutePerProjectPerModel-FreeTier'));
+    assert.ok(bodyRpm.error.includes('giới hạn: 5'));
+    assert.ok(bodyRpm.error.includes('38 giây'));
+    assert.ok(bodyRpm.error.includes('Chi tiết gốc từ Google:'));
+    assert.equal(bodyRpm.quotaDetails?.retryAfterSeconds, 38);
+
+    const resDaily = await fetch(`${srv.baseUrl}/api/agent/run`, {
+      method: 'POST',
+      headers: authHeader,
+      body: JSON.stringify({
+        agentId: 'research',
+        channelId: 'ch_429_daily',
+        contextXml: '<task>TEST_429_DAILY_FAILFAST</task>'
+      })
+    });
+    assert.equal(resDaily.status, 429);
+    assert.equal(dailyAttempts, 1); // hard daily limit fails fast without futile retry
+    const bodyDaily = (await resDaily.json()) as { error: string; quotaDetails?: { isDailyLimit: boolean } };
+    assert.equal(bodyDaily.quotaDetails?.isDailyLimit, true);
+    assert.ok(bodyDaily.error.includes('RPD'));
+    assert.ok(bodyDaily.error.includes('giới hạn: 20'));
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Reload recovery (/api/agent/runs & /api/agent/runs/ack): survives HTTP disconnect, returns activeRun on 409, isolates users, recovers completed output, and honors explicit cancel', async () => {
+  let resolveSlowRun!: () => void;
+  let slowRunStartedResolve!: () => void;
+  const slowRunStarted = new Promise<void>((r) => {
+    slowRunStartedResolve = r;
+  });
+
+  let releaseCancelRun!: () => void;
+  let cancelRunStartedResolve!: () => void;
+  const cancelRunStarted = new Promise<void>((r) => {
+    cancelRunStartedResolve = r;
+  });
+
+  const multiUserVerifier = async (token: string) => {
+    if (token === 'token_user_a') {
+      return { uid: 'uid_a', email: 'usera@example.com', emailVerified: true };
+    }
+    if (token === 'token_user_b') {
+      return { uid: 'uid_b', email: 'userb@example.com', emailVerified: true };
+    }
+    throw new Error('Invalid JWT');
+  };
+
+  const srv = await startTestServer({
+    tokenVerifier: multiUserVerifier,
+    initialConfig: {
+      dailyRunLimit: 50,
+      rateLimitPerMinute: 50,
+      allowedEmails: ['usera@example.com', 'userb@example.com']
+    },
+    geminiGenerator: async (params) => {
+      if (params.contents.includes('RELOAD_DETACHED_RUN')) {
+        slowRunStartedResolve();
+        await new Promise<void>((resolve) => {
+          resolveSlowRun = resolve;
+        });
+      } else if (params.contents.includes('CANCEL_DETACHED_RUN')) {
+        cancelRunStartedResolve();
+        await new Promise<void>((resolve, reject) => {
+          releaseCancelRun = resolve;
+          if (params.signal) {
+            params.signal.addEventListener('abort', () => {
+              const err = new Error('ABORTED') as Error & { code?: string };
+              err.code = 'ABORTED';
+              reject(err);
+            });
+          }
+        });
+      }
+      return { text: validResearchJson, groundingSources: [], finishReason: 'STOP' };
+    }
+  });
+
+  try {
+    const headersA = { 'Content-Type': 'application/json', Authorization: 'Bearer token_user_a' };
+    const headersB = { 'Content-Type': 'application/json', Authorization: 'Bearer token_user_b' };
+
+    // 1. User A starts a slow run and simulates browser reload by aborting client fetch mid-flight
+    const clientAbort = new AbortController();
+    const detachedReqPromise = fetch(`${srv.baseUrl}/api/agent/run`, {
+      method: 'POST',
+      headers: headersA,
+      signal: clientAbort.signal,
+      body: JSON.stringify({
+        agentId: 'research',
+        channelId: 'ch_reload_1',
+        contextXml: '<task>RELOAD_DETACHED_RUN</task>'
+      })
+    }).catch(() => null);
+
+    await slowRunStarted;
+    clientAbort.abort();
+    await detachedReqPromise;
+    await new Promise((r) => setTimeout(r, 40));
+
+    // 2. Reloaded browser for User A queries GET /api/agent/runs -> sees status='running' with startedAt
+    const activeRunsResA = await fetch(`${srv.baseUrl}/api/agent/runs`, { headers: headersA });
+    assert.equal(activeRunsResA.status, 200);
+    const activeRunsA = (await activeRunsResA.json()) as {
+      ok: boolean;
+      serverTimeMs: number;
+      runs: Array<{ runId: string; channelId: string; agentId: string; status: string; startedAt: number }>;
+    };
+    assert.equal(activeRunsA.ok, true);
+    assert.equal(activeRunsA.runs.length, 1);
+    assert.equal(activeRunsA.runs[0].status, 'running');
+    assert.equal(activeRunsA.runs[0].channelId, 'ch_reload_1');
+    assert.equal(activeRunsA.runs[0].agentId, 'research');
+    assert.ok(activeRunsA.runs[0].startedAt > 0);
+    const trackedRunId = activeRunsA.runs[0].runId;
+
+    // 3. User B isolation: User B cannot see, ack, or cancel User A's run
+    const activeRunsResB = await fetch(`${srv.baseUrl}/api/agent/runs`, { headers: headersB });
+    const activeRunsB = (await activeRunsResB.json()) as { runs: unknown[] };
+    assert.equal(activeRunsB.runs.length, 0);
+
+    const cancelByB = await fetch(`${srv.baseUrl}/api/agent/cancel`, {
+      method: 'POST',
+      headers: headersB,
+      body: JSON.stringify({ channelId: 'ch_reload_1', agentId: 'research', itemId: null })
+    });
+    const cancelByBBody = (await cancelByB.json()) as { cancelled: boolean };
+    assert.equal(cancelByBBody.cancelled, false);
+
+    // 4. Duplicate POST /api/agent/run while active returns 409 WITH activeRun metadata so UI can attach
+    const dupRes = await fetch(`${srv.baseUrl}/api/agent/run`, {
+      method: 'POST',
+      headers: headersA,
+      body: JSON.stringify({
+        agentId: 'research',
+        channelId: 'ch_reload_1',
+        contextXml: '<task>RELOAD_DETACHED_RUN_RETRY</task>'
+      })
+    });
+    assert.equal(dupRes.status, 409);
+    const dupBody = (await dupRes.json()) as {
+      errorType: string;
+      activeRun: { runId: string; status: string; agentId: string; channelId: string } | null;
+    };
+    assert.equal(dupBody.errorType, 'CONCURRENT_RUN');
+    assert.equal(dupBody.activeRun?.runId, trackedRunId);
+    assert.equal(dupBody.activeRun?.status, 'running');
+
+    // 5. Detached run finishes on server -> GET /api/agent/runs delivers completed result
+    resolveSlowRun();
+    await new Promise((r) => setTimeout(r, 60));
+
+    const completedResA = await fetch(`${srv.baseUrl}/api/agent/runs`, { headers: headersA });
+    const completedBodyA = (await completedResA.json()) as {
+      runs: Array<{ runId: string; status: string; result?: { core?: { niche_summary?: string } } }>;
+    };
+    assert.equal(completedBodyA.runs.length, 1);
+    assert.equal(completedBodyA.runs[0].runId, trackedRunId);
+    assert.equal(completedBodyA.runs[0].status, 'completed');
+    assert.equal(completedBodyA.runs[0].result?.core?.niche_summary, 'Tóm tắt ngách kiểm thử');
+
+    // User B still cannot ack User A's completed run
+    const ackByB = await fetch(`${srv.baseUrl}/api/agent/runs/ack`, {
+      method: 'POST',
+      headers: headersB,
+      body: JSON.stringify({ runId: trackedRunId })
+    });
+    const ackByBBody = (await ackByB.json()) as { acknowledged: boolean };
+    assert.equal(ackByBBody.acknowledged, false);
+
+    // User A acks completed run -> removed from registry
+    const ackByA = await fetch(`${srv.baseUrl}/api/agent/runs/ack`, {
+      method: 'POST',
+      headers: headersA,
+      body: JSON.stringify({ runId: trackedRunId })
+    });
+    const ackByABody = (await ackByA.json()) as { acknowledged: boolean };
+    assert.equal(ackByABody.acknowledged, true);
+
+    const afterAckRes = await fetch(`${srv.baseUrl}/api/agent/runs`, { headers: headersA });
+    const afterAckBody = (await afterAckRes.json()) as { runs: unknown[] };
+    assert.equal(afterAckBody.runs.length, 0);
+
+    // 6. Normal connected run leaves zero lingering records in /api/agent/runs
+    const normalRes = await fetch(`${srv.baseUrl}/api/agent/run`, {
+      method: 'POST',
+      headers: headersA,
+      body: JSON.stringify({
+        agentId: 'research',
+        channelId: 'ch_normal_1',
+        contextXml: '<task>NORMAL_RUN</task>'
+      })
+    });
+    assert.equal(normalRes.status, 200);
+    const afterNormalRes = await fetch(`${srv.baseUrl}/api/agent/runs`, { headers: headersA });
+    const afterNormalBody = (await afterNormalRes.json()) as { runs: unknown[] };
+    assert.equal(afterNormalBody.runs.length, 0);
+
+    // 7. Explicit POST /api/agent/cancel after reload aborts active run and allows immediate retry
+    const cancelAbort = new AbortController();
+    const cancelReqPromise = fetch(`${srv.baseUrl}/api/agent/run`, {
+      method: 'POST',
+      headers: headersA,
+      signal: cancelAbort.signal,
+      body: JSON.stringify({
+        agentId: 'research',
+        channelId: 'ch_cancel_1',
+        contextXml: '<task>CANCEL_DETACHED_RUN</task>'
+      })
+    }).catch(() => null);
+
+    await cancelRunStarted;
+    cancelAbort.abort();
+    await cancelReqPromise;
+    await new Promise((r) => setTimeout(r, 30));
+
+    const cancelRes = await fetch(`${srv.baseUrl}/api/agent/cancel`, {
+      method: 'POST',
+      headers: headersA,
+      body: JSON.stringify({ channelId: 'ch_cancel_1', agentId: 'research', itemId: null })
+    });
+    assert.equal(cancelRes.status, 200);
+    const cancelBody = (await cancelRes.json()) as { ok: boolean; cancelled: boolean };
+    assert.equal(cancelBody.ok, true);
+    assert.equal(cancelBody.cancelled, true);
+
+    const retryAfterCancel = await fetch(`${srv.baseUrl}/api/agent/run`, {
+      method: 'POST',
+      headers: headersA,
+      body: JSON.stringify({
+        agentId: 'research',
+        channelId: 'ch_cancel_1',
+        contextXml: '<task>RETRY_AFTER_CANCEL</task>'
+      })
+    });
+    assert.equal(retryAfterCancel.status, 200);
+    if (releaseCancelRun) releaseCancelRun();
+  } finally {
+    await srv.close();
+  }
+});
+
+
+
+
 
 

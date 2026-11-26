@@ -73,7 +73,7 @@ export function estimateMediaCallCostUsd(params: {
   }
 
   if (params.mediaKind === 'music') {
-    return sched.lyriaClipUsd;
+    return /lyria-3-pro/i.test(params.model) ? Number((sched.lyriaClipUsd * 2).toFixed(4)) : sched.lyriaClipUsd;
   }
 
   if (params.mediaKind === 'voice') {
@@ -81,7 +81,7 @@ export function estimateMediaCallCostUsd(params: {
     const inputTokens = Math.ceil(chars / 3.5);
     const estAudioSec = Math.max(5, params.durationSec || Math.ceil(chars / 14));
     const audioOutputTokens = estAudioSec * 25;
-    const isPremium = params.model === 'gemini-3.8-flash-tts';
+    const isPremium = /flash-tts|pro.*tts/i.test(params.model) && !/lite/i.test(params.model);
     const inRate =
       (isPremium ? sched.ttsFlashInputPerMillionUsd : sched.ttsFlashLiteInputPerMillionUsd) *
       hikeMultiplier;
@@ -106,11 +106,27 @@ export function estimateMediaCallCostUsd(params: {
 
 export const DEFAULT_PRICING_CONFIG: PricingConfig = {
   models: {
-    'gemini-3-flash-preview': {
+    'gemini-4-neon': {
       inputPricePerMillionUsd: null,
       outputPricePerMillionUsd: null
     },
-    'gemini-2.5-flash': {
+    'gemini-4-hydrogen': {
+      inputPricePerMillionUsd: null,
+      outputPricePerMillionUsd: null
+    },
+    'gemini-4-carbon': {
+      inputPricePerMillionUsd: null,
+      outputPricePerMillionUsd: null
+    },
+    'gemini-4-argon': {
+      inputPricePerMillionUsd: null,
+      outputPricePerMillionUsd: null
+    },
+    'gemini-3.1-flash-lite': {
+      inputPricePerMillionUsd: null,
+      outputPricePerMillionUsd: null
+    },
+    'gemini-3-flash-preview': {
       inputPricePerMillionUsd: null,
       outputPricePerMillionUsd: null
     },
@@ -118,7 +134,15 @@ export const DEFAULT_PRICING_CONFIG: PricingConfig = {
       inputPricePerMillionUsd: null,
       outputPricePerMillionUsd: null
     },
-    'gemini-3.1-flash-lite': {
+    'gemini-2.5-pro': {
+      inputPricePerMillionUsd: null,
+      outputPricePerMillionUsd: null
+    },
+    'gemini-2.5-flash': {
+      inputPricePerMillionUsd: null,
+      outputPricePerMillionUsd: null
+    },
+    'gemini-2.5-flash-lite': {
       inputPricePerMillionUsd: null,
       outputPricePerMillionUsd: null
     },
@@ -127,10 +151,6 @@ export const DEFAULT_PRICING_CONFIG: PricingConfig = {
       outputPricePerMillionUsd: null
     },
     'gemini-flash-latest': {
-      inputPricePerMillionUsd: null,
-      outputPricePerMillionUsd: null
-    },
-    'gemini-4-argon': {
       inputPricePerMillionUsd: null,
       outputPricePerMillionUsd: null
     }

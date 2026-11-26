@@ -1,4 +1,5 @@
 import { FIREBASE_BUDGET_CONSTANTS, getFirebaseOptimizationFlags } from '../../config/firebase.config';
+import { normalizeContentGenreId } from '../../config/contentGenres.config';
 import {
   AgentConfigOverride,
   AgentId,
@@ -162,9 +163,10 @@ export function computeEffectiveOutputStatus(
       if (currentUp.version > (output.basedOn[upAgent] as number)) {
         return 'stale';
       }
-    } else if (output.approvedAt && currentUp.approvedAt) {
-      // Tương thích ngược cho dữ liệu cũ chưa có basedOn: so sánh thời điểm duyệt
-      if (currentUp.approvedAt > output.approvedAt) {
+    } else {
+      const outTime = output.approvedAt || output.createdAt;
+      const upTime = currentUp.approvedAt;
+      if (outTime && upTime && upTime > outTime) {
         return 'stale';
       }
     }
@@ -285,17 +287,22 @@ export function buildPipelineStateSummary(params: {
     .filter((i) => i.channelId === channelId)
     .map((i) => migrateCalendarItemInMemory(i as Record<string, any>, ownerId));
 
-  // Đối chiếu chItems với kết quả Planner trong steps.planner để đảm bảo 30 mục lịch luôn khớp 100% với Planner Agent
-  const chItems = reconcileCalendarItemsWithPlannerOutput({
-    existingItems: migratedItems,
-    plannerOutput: steps.planner?.result
+  // Chỉ đối soát thụ động với Planner khi bản Planner đã được duyệt hoặc kênh chưa có mục lịch nào
+  const plannerForPassiveReconcile =
+    steps.planner?.result &&
+    (steps.planner.status === 'approved' || migratedItems.length === 0)
       ? {
+          version: steps.planner.version,
           result: steps.planner.result,
           createdAt: steps.planner.createdAt,
           approvedAt: steps.planner.approvedAt,
           platformIdAtCreation: steps.planner.platformIdAtCreation || platformId
         }
-      : null,
+      : null;
+
+  const chItems = reconcileCalendarItemsWithPlannerOutput({
+    existingItems: migratedItems,
+    plannerOutput: plannerForPassiveReconcile,
     ownerId,
     channelId,
     defaultFormatId: 'standard'
@@ -400,16 +407,21 @@ export function extractItemsFromPipelineStateSummary(
     : [];
 
   const plannerStep = summary.steps?.planner;
-  return reconcileCalendarItemsWithPlannerOutput({
-    existingItems: existingSummaryItems,
-    plannerOutput: plannerStep?.result
+  const plannerForPassiveReconcile =
+    plannerStep?.result &&
+    (plannerStep.status === 'approved' || existingSummaryItems.length === 0)
       ? {
+          version: plannerStep.version,
           result: plannerStep.result,
           createdAt: plannerStep.createdAt,
           approvedAt: plannerStep.approvedAt,
           platformIdAtCreation: plannerStep.platformIdAtCreation || summary.platformId
         }
-      : null,
+      : null;
+
+  return reconcileCalendarItemsWithPlannerOutput({
+    existingItems: existingSummaryItems,
+    plannerOutput: plannerForPassiveReconcile,
     ownerId,
     channelId: summary.channelId,
     defaultFormatId: 'standard'
@@ -424,6 +436,7 @@ export function migrateChannelInMemory(raw: Record<string, any>, fallbackOwnerId
   const defaultProfile = createDefaultChannelProfile();
   const rawProfile = raw.profile && typeof raw.profile === 'object' ? raw.profile : {};
   const nowIso = new Date().toISOString();
+  const normalizedChannelGenre = normalizeContentGenreId(rawProfile.contentGenre);
 
   return {
     id: String(raw.id || ''),
@@ -436,6 +449,10 @@ export function migrateChannelInMemory(raw: Record<string, any>, fallbackOwnerId
     profile: {
       ...defaultProfile,
       ...rawProfile,
+      ...(normalizedChannelGenre ? { contentGenre: normalizedChannelGenre } : {}),
+      ...(typeof rawProfile.contentGenreNotes === 'string'
+        ? { contentGenreNotes: rawProfile.contentGenreNotes.slice(0, 600) }
+        : {}),
       resources: {
         ...defaultProfile.resources,
         ...(rawProfile.resources || {})
@@ -496,6 +513,7 @@ export function migrateCalendarItemInMemory(
   fallbackOwnerId: string
 ): CalendarItem {
   const nowIso = new Date().toISOString();
+  const normalizedItemGenre = normalizeContentGenreId(raw.contentGenre);
   return {
     id: String(raw.id || ''),
     ownerId: String(raw.ownerId || fallbackOwnerId),
@@ -505,6 +523,9 @@ export function migrateCalendarItemInMemory(
     formatId: String(raw.formatId || 'standard'),
     goal: String(raw.goal || 'tiếp cận'),
     pillar: String(raw.pillar || ''),
+    ...(normalizedItemGenre && normalizedItemGenre !== 'auto_from_profile'
+      ? { contentGenre: normalizedItemGenre }
+      : {}),
     origin:
       raw.origin === 'adapter'
         ? 'adapter'

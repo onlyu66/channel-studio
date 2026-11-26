@@ -223,7 +223,7 @@ service cloud.firestore {
       return data is map
         && data.keys().hasOnly([
           'id', 'ownerId', 'channelId', 'day', 'topic',
-          'formatId', 'goal', 'pillar', 'origin', 'status',
+          'formatId', 'goal', 'pillar', 'contentGenre', 'origin', 'status',
           'basedOn', 'platformIdAtCreation', 'publishedAt', 'publishedUrl',
           'createdAt', 'updatedAt', 'schemaVersion'
         ])
@@ -236,6 +236,10 @@ service cloud.firestore {
         && isOptionalString(data, 'formatId', 128)
         && isOptionalString(data, 'goal', 500)
         && isOptionalString(data, 'pillar', 500)
+        && (!('contentGenre' in data) || data.contentGenre == null || (data.contentGenre is string && data.contentGenre.size() <= 64 && data.contentGenre in [
+          'short_film_drama', 'tips_howto', 'storytelling_doc',
+          'product_review', 'vlog_lifestyle', 'auto_from_profile'
+        ]))
         && (!('origin' in data) || data.origin in ['planner', 'adapter', 'manual'])
         && data.status in ['idea', 'in_progress', 'ready', 'published']
         && (!('basedOn' in data) || data.basedOn == null || data.basedOn is map)
@@ -282,6 +286,40 @@ service cloud.firestore {
         && isOptionalString(data, 'period', 200)
         && (!('values' in data) || data.values is map)
         && isOptionalString(data, 'notes', 5000)
+        && isOptionalString(data, 'createdAt', 64)
+        && isOptionalString(data, 'updatedAt', 64)
+        && isOptionalNumber(data, 'schemaVersion');
+    }
+
+    function isValidChannelCharacter(data, uid, channelId, characterId) {
+      return data is map
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'channelId', 'code', 'name', 'roleVi',
+          'visualDnaVi', 'visualDnaEn', 'defaultOutfitEn',
+          'signaturePropsEn', 'negativeTraitsEn',
+          'referenceSheetLocalKey', 'referenceSheetDriveFileId',
+          'referenceSheetDriveUrl', 'referenceSheetMimeType',
+          'referenceSheetSource', 'isLocked',
+          'createdAt', 'updatedAt', 'schemaVersion'
+        ])
+        && data.id == characterId
+        && data.ownerId == uid
+        && data.ownerId != 'local'
+        && data.channelId == channelId
+        && data.code is string && data.code.size() >= 2 && data.code.size() <= 32
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
+        && isOptionalString(data, 'roleVi', 240)
+        && isOptionalString(data, 'visualDnaVi', 2500)
+        && isOptionalString(data, 'visualDnaEn', 2500)
+        && isOptionalString(data, 'defaultOutfitEn', 1200)
+        && isOptionalString(data, 'signaturePropsEn', 800)
+        && isOptionalString(data, 'negativeTraitsEn', 800)
+        && isOptionalString(data, 'referenceSheetLocalKey', 256)
+        && isOptionalString(data, 'referenceSheetDriveFileId', 256)
+        && isOptionalString(data, 'referenceSheetDriveUrl', 1000)
+        && isOptionalString(data, 'referenceSheetMimeType', 128)
+        && (!('referenceSheetSource' in data) || data.referenceSheetSource == null || data.referenceSheetSource in ['ai_turnaround', 'uploaded'])
+        && data.isLocked is bool
         && isOptionalString(data, 'createdAt', 64)
         && isOptionalString(data, 'updatedAt', 64)
         && isOptionalNumber(data, 'schemaVersion');
@@ -420,6 +458,13 @@ service cloud.firestore {
         allow create: if isOwner(uid) && isValidId(channelId) && isValidId(metricId) && isValidMetric(incoming(), uid, channelId, metricId);
         allow update: if isOwner(uid) && isValidId(channelId) && isValidId(metricId) && isValidMetric(incoming(), uid, channelId, metricId) && isUnchangedCreatedAt();
         allow delete: if isOwner(uid) && isValidId(channelId) && isValidId(metricId);
+      }
+
+      match /characters/{characterId} {
+        allow get, list: if isOwner(uid);
+        allow create: if isOwner(uid) && isValidId(channelId) && isValidId(characterId) && isValidChannelCharacter(incoming(), uid, channelId, characterId);
+        allow update: if isOwner(uid) && isValidId(channelId) && isValidId(characterId) && isValidChannelCharacter(incoming(), uid, channelId, characterId) && isUnchangedCreatedAt();
+        allow delete: if isOwner(uid) && isValidId(channelId) && isValidId(characterId);
       }
     }
 

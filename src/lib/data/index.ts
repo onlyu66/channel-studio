@@ -40,8 +40,12 @@ import {
 } from '../../types/domain';
 import {
   deduplicateChannelCalendarItems,
-  reconcileCalendarItemsWithPlannerOutput
+  findObsoleteItemOutputsForPlannerSync,
+  reconcileCalendarItemsWithPlannerOutput,
+  resolveCalendarItemOriginMeta,
+  selectAutoBackfillPlannerOutput
 } from '../../utils/contextBuilder';
+import { shouldRetryProxyInterceptedResponse } from '../../utils/safeHttpJson';
 import {
   clearAllTrackedListeners,
   recordFirestoreDelete,
@@ -236,7 +240,8 @@ export async function getFirebaseAuthHeaders(
   forceRefresh = false
 ): Promise<Record<string, string>> {
   const headers: Record<string, string> = {
-    'Content-Type': 'application/json'
+    'Content-Type': 'application/json',
+    Accept: 'application/json'
   };
   if (auth.currentUser) {
     const token = await auth.currentUser.getIdToken(forceRefresh);
@@ -254,31 +259,56 @@ export async function getFirebaseAuthHeaders(
   return headers;
 }
 
+function waitAbortable(ms: number, signal?: AbortSignal | null): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export async function fetchWithFirebaseAuth(
   input: RequestInfo | URL,
   init?: RequestInit
 ): Promise<Response> {
   const baseHeaders = await getFirebaseAuthHeaders(false);
-  const firstRes = await fetch(input, {
-    ...init,
-    headers: {
-      ...baseHeaders,
-      ...(init?.headers || {})
-    }
-  });
-
-  if (firstRes.status === 401 && auth.currentUser) {
-    const refreshedHeaders = await getFirebaseAuthHeaders(true);
-    return fetch(input, {
+  const executeFetch = (authHeaders: Record<string, string>) =>
+    fetch(input, {
+      credentials: init?.credentials ?? 'same-origin',
       ...init,
       headers: {
-        ...refreshedHeaders,
+        ...authHeaders,
         ...(init?.headers || {})
       }
     });
+
+  let response = await executeFetch(baseHeaders);
+
+  // Nếu proxy preview chặn tạm bằng trang HTML (server vừa khởi động lại, chưa có header X-Channel-Studio-Api)
+  // thì Express chưa hề xử lý lệnh này -> an toàn thử lại đúng 1 lần sau 1.5s để tự phục hồi mượt mà
+  if (shouldRetryProxyInterceptedResponse(response) && !init?.signal?.aborted) {
+    const waited = await waitAbortable(1500, init?.signal);
+    if (waited) {
+      response = await executeFetch(baseHeaders);
+    }
   }
 
-  return firstRes;
+  if (response.status === 401 && auth.currentUser) {
+    const refreshedHeaders = await getFirebaseAuthHeaders(true);
+    return executeFetch(refreshedHeaders);
+  }
+
+  return response;
 }
 
 /**
@@ -457,7 +487,7 @@ export async function rebuildPipelineStateSummaryFromCollections(params: {
     .filter((o) => o.channelId === channel.id && o.agentId === 'planner' && (o.itemId ?? null) === null)
     .sort((a, b) => b.version - a.version);
   const chosenPlanner =
-    plannerCandidates.find((o) => o.status === 'approved') || plannerCandidates[0] || null;
+    selectAutoBackfillPlannerOutput(plannerCandidates, rawLoadedItems.length) || null;
 
   const {
     items: reconciledItems,
@@ -788,6 +818,127 @@ export async function saveOutputAndSyncStateAtomically(params: {
   }
 }
 
+interface PruneFirestoreItemOutputsContext {
+  plannerVersion?: number;
+  plannerCreatedAt?: string | null;
+  resetItemIds: string[];
+  deletedItemIds: string[];
+  plannerItemIds: string[];
+}
+
+const MEDIA_ASSET_SUBCOLLECTION_AGENTS = new Set<string>([
+  'image_gen',
+  'video_gen',
+  'video_edit',
+  'post_publisher'
+]);
+
+async function purgeObsoleteFirestoreItemOutputs(params: {
+  uid: string;
+  channelId: string;
+  outputIdsToDelete?: string[];
+  protectedOutputIds?: Iterable<string>;
+  pruneContext?: PruneFirestoreItemOutputsContext;
+}): Promise<number> {
+  const { uid, channelId, outputIdsToDelete = [], pruneContext } = params;
+  const protectedIds = new Set<string>(params.protectedOutputIds || []);
+  const idsToDelete = new Set<string>(
+    outputIdsToDelete.filter((id) => Boolean(id) && !protectedIds.has(id))
+  );
+  const mediaOutputIds = new Set<string>();
+
+  if (pruneContext) {
+    try {
+      const existingSnap = await getDocs(
+        collection(db, `users/${uid}/channels/${channelId}/outputs`)
+      );
+      recordFirestoreRead(Math.max(1, existingSnap.docs.length), {
+        fromCache: existingSnap.metadata?.fromCache,
+        operationLabel: 'Dọn kết quả sản xuất (Script/Media) thuộc plan cũ trên Firestore'
+      });
+      const firestoreOutputs = existingSnap.docs.map((docSnap) => {
+        const raw = docSnap.data() as Record<string, any>;
+        return {
+          id: docSnap.id,
+          channelId: String(raw?.channelId || channelId),
+          itemId: typeof raw?.itemId === 'string' && raw.itemId.trim() ? raw.itemId : null,
+          agentId: String(raw?.agentId || ''),
+          status: (raw?.status || 'draft') as AgentOutput['status'],
+          createdAt: typeof raw?.createdAt === 'string' ? raw.createdAt : '',
+          basedOn: raw?.basedOn && typeof raw.basedOn === 'object' ? raw.basedOn : undefined
+        };
+      });
+      const detected = findObsoleteItemOutputsForPlannerSync({
+        outputs: firestoreOutputs,
+        channelId,
+        plannerOutput: {
+          version: pruneContext.plannerVersion,
+          createdAt: pruneContext.plannerCreatedAt
+        },
+        resetItemIds: pruneContext.resetItemIds,
+        deletedItemIds: pruneContext.deletedItemIds,
+        plannerItemIds: pruneContext.plannerItemIds
+      });
+      for (const out of firestoreOutputs) {
+        if (protectedIds.has(out.id)) continue;
+        if (detected.obsoleteOutputIdSet.has(out.id) || idsToDelete.has(out.id)) {
+          idsToDelete.add(out.id);
+          if (MEDIA_ASSET_SUBCOLLECTION_AGENTS.has(out.agentId)) {
+            mediaOutputIds.add(out.id);
+          }
+        }
+      }
+    } catch {
+      // Bỏ qua lỗi đọc mạng khi dọn bổ sung để không chặn việc lưu kế hoạch mới
+    }
+  }
+
+  if (idsToDelete.size === 0) return 0;
+
+  const refsToDelete: ReturnType<typeof doc>[] = [];
+  for (const mediaOutId of mediaOutputIds) {
+    try {
+      const assetsSnap = await getDocs(
+        collection(db, `users/${uid}/channels/${channelId}/outputs/${mediaOutId}/assets`)
+      );
+      if (assetsSnap.docs.length > 0) {
+        recordFirestoreRead(assetsSnap.docs.length, {
+          fromCache: assetsSnap.metadata?.fromCache,
+          operationLabel: 'Dọn siêu dữ liệu tệp media của plan cũ trên Firestore'
+        });
+        for (const assetDoc of assetsSnap.docs) {
+          refsToDelete.push(
+            doc(
+              db,
+              `users/${uid}/channels/${channelId}/outputs/${mediaOutId}/assets/${assetDoc.id}`
+            )
+          );
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  for (const outId of idsToDelete) {
+    refsToDelete.push(doc(db, `users/${uid}/channels/${channelId}/outputs/${outId}`));
+  }
+
+  const MAX_BATCH_DELETE_OPS = 400;
+  let totalDeleted = 0;
+  for (let i = 0; i < refsToDelete.length; i += MAX_BATCH_DELETE_OPS) {
+    const chunk = refsToDelete.slice(i, i + MAX_BATCH_DELETE_OPS);
+    const delBatch = writeBatch(db);
+    for (const ref of chunk) {
+      delBatch.delete(ref);
+    }
+    await withFirestoreWriteTimeout(delBatch.commit());
+    recordFirestoreDelete(chunk.length);
+    totalDeleted += chunk.length;
+  }
+  return totalDeleted;
+}
+
 /**
  * Mục 3.2 & 3.3: Duyệt một phiên bản đầu ra Agent (và đồng bộ các mục lịch nếu là Planner) + cập nhật state/pipeline trong 1 writeBatch duy nhất.
  * Khi enableReadTimeStaleness = true, KHÔNG ghi đè hàng loạt tài liệu phụ thuộc sang 'stale' (tiết kiệm N lệnh ghi)!
@@ -805,11 +956,22 @@ export async function approveOutputAndSyncStateAtomically(params: {
   allChannelOutputsAfterApproval?: AgentOutput[];
   allChannelItems?: CalendarItem[];
   itemsToSave?: CalendarItem[];
+  duplicateIdsToDelete?: string[];
+  pruneStaleFirestorePlannerItems?: boolean;
+  outputIdsToDelete?: string[];
+  pruneFirestoreOutputsContext?: PruneFirestoreItemOutputsContext;
   allChannelItemsCount?: number;
   winningCount?: number;
   metricsCount?: number;
 }): Promise<PipelineStateSummary> {
-  const { uid, channel, itemsToSave = [] } = params;
+  const {
+    uid,
+    channel,
+    itemsToSave = [],
+    pruneStaleFirestorePlannerItems = false,
+    outputIdsToDelete = [],
+    pruneFirestoreOutputsContext
+  } = params;
   const cachedState = getCachedPipelineState(uid, channel.id);
   const allChannelItems =
     params.allChannelItems && params.allChannelItems.length > 0
@@ -843,8 +1005,48 @@ export async function approveOutputAndSyncStateAtomically(params: {
     normalizedApprovedOutput
   ];
 
-  const { items: dedupedChannelItems, duplicateIdsToDelete } =
+  const { items: dedupedChannelItems, duplicateIdsToDelete: dedupedDups } =
     deduplicateChannelCalendarItems(allChannelItems);
+  const activeItemIds = new Set<string>([
+    ...dedupedChannelItems.map((i) => i.id),
+    ...itemsToSave.map((i) => i.id)
+  ]);
+  const staleFirestorePlannerIds: string[] = [];
+  if (pruneStaleFirestorePlannerItems) {
+    try {
+      const existingSnap = await getDocs(
+        collection(db, `users/${uid}/channels/${channel.id}/items`)
+      );
+      recordFirestoreRead(Math.max(1, existingSnap.docs.length), {
+        fromCache: existingSnap.metadata?.fromCache,
+        operationLabel: 'Dọn mục lịch Planner cũ trên Firestore'
+      });
+      for (const docSnap of existingSnap.docs) {
+        if (activeItemIds.has(docSnap.id)) continue;
+        const raw = docSnap.data() as Record<string, unknown>;
+        const originMeta = resolveCalendarItemOriginMeta({
+          id: docSnap.id,
+          channelId: String(raw?.channelId || channel.id),
+          origin:
+            raw?.origin === 'manual' || raw?.origin === 'adapter' || raw?.origin === 'planner'
+              ? raw.origin
+              : 'planner'
+        });
+        if (originMeta.kind === 'planner') {
+          staleFirestorePlannerIds.push(docSnap.id);
+        }
+      }
+    } catch {
+      // Bỏ qua lỗi đọc mạng khi dọn bổ sung để không chặn việc lưu kế hoạch mới
+    }
+  }
+  const duplicateIdsToDelete = Array.from(
+    new Set([
+      ...(params.duplicateIdsToDelete || []),
+      ...dedupedDups,
+      ...staleFirestorePlannerIds
+    ])
+  ).filter((id) => !activeItemIds.has(id));
 
   const summary = buildPipelineStateSummary({
     ownerId: uid,
@@ -944,6 +1146,22 @@ export async function approveOutputAndSyncStateAtomically(params: {
       );
       recordFirestoreWrite(1);
     }
+    for (const dupId of duplicateIdsToDelete) {
+      await withFirestoreWriteTimeout(
+        deleteDoc(doc(db, `users/${uid}/channels/${channel.id}/items/${dupId}`))
+      );
+      recordFirestoreDelete(1);
+    }
+  }
+
+  if (outputIdsToDelete.length > 0 || pruneFirestoreOutputsContext) {
+    await purgeObsoleteFirestoreItemOutputs({
+      uid,
+      channelId: channel.id,
+      outputIdsToDelete,
+      protectedOutputIds: [normalizedApprovedOutput.id],
+      pruneContext: pruneFirestoreOutputsContext
+    });
   }
 
   markFirestoreHealthy();
@@ -958,14 +1176,28 @@ export async function syncPlannerItemsBatchAtomically(params: {
   channel: Channel;
   itemsToWrite?: CalendarItem[];
   itemsToSave?: CalendarItem[];
+  duplicateIdsToDelete?: string[];
+  pruneStaleFirestorePlannerItems?: boolean;
+  outputIdsToDelete?: string[];
+  pruneFirestoreOutputsContext?: PruneFirestoreItemOutputsContext;
   allChannelOutputs: AgentOutput[];
   allChannelItems?: CalendarItem[];
   plannerOutput?: AgentOutput;
+  previousApprovedPlanners?: AgentOutput[];
   totalChannelItemsCount?: number;
   winningCount?: number;
   metricsCount?: number;
 }): Promise<PipelineStateSummary | void> {
-  const { uid, channel, allChannelOutputs, plannerOutput } = params;
+  const {
+    uid,
+    channel,
+    allChannelOutputs,
+    plannerOutput,
+    previousApprovedPlanners = [],
+    pruneStaleFirestorePlannerItems = false,
+    outputIdsToDelete = [],
+    pruneFirestoreOutputsContext
+  } = params;
   const itemsToWrite = params.itemsToWrite || params.itemsToSave || [];
   const cachedState = getCachedPipelineState(uid, channel.id);
   const allChannelItems =
@@ -974,9 +1206,19 @@ export async function syncPlannerItemsBatchAtomically(params: {
       : itemsToWrite.length > 0
         ? itemsToWrite
         : cachedState?.calendarSummary || [];
-  if (itemsToWrite.length === 0 && allChannelItems.length === 0) return;
+  if (
+    itemsToWrite.length === 0 &&
+    allChannelItems.length === 0 &&
+    (params.duplicateIdsToDelete?.length ?? 0) === 0
+  ) {
+    return;
+  }
 
-  // Đảm bảo không bao giờ ghi đè trạng thái approved của Planner về awaiting_approval do closure cũ
+  const isPromotingNewPlanner =
+    Boolean(plannerOutput) && plannerOutput?.status === 'approved';
+
+  // Đảm bảo không ghi đè nhầm bản approved do closure cũ, nhưng CHO PHÉP hạ bản Planner cũ về draft
+  // và đánh dấu stale các bước phụ thuộc khi một bản Planner mới hơn vừa được duyệt/đồng bộ
   const cachedOutputs = cachedState
     ? extractOutputsFromPipelineStateSummary(cachedState, channel.platformId)
     : [];
@@ -986,7 +1228,19 @@ export async function syncPlannerItemsBatchAtomically(params: {
   }
   for (const ao of allChannelOutputs) {
     const existing = mergedOutputsMap.get(ao.id);
-    if (existing && existing.status === 'approved' && ao.status !== 'approved') {
+    const isDemotedOlderPlanner =
+      isPromotingNewPlanner &&
+      ao.agentId === 'planner' &&
+      (ao.itemId ?? null) === null &&
+      ao.id !== plannerOutput?.id;
+    const isMarkedStale = ao.status === 'stale';
+    if (
+      existing &&
+      existing.status === 'approved' &&
+      ao.status !== 'approved' &&
+      !isDemotedOlderPlanner &&
+      !isMarkedStale
+    ) {
       mergedOutputsMap.set(ao.id, existing);
     } else {
       mergedOutputsMap.set(ao.id, ao);
@@ -1007,10 +1261,62 @@ export async function syncPlannerItemsBatchAtomically(params: {
           ? plannerOutput.approvedAt || existingPlanner?.approvedAt || new Date().toISOString()
           : plannerOutput.approvedAt
     });
+    if (effectiveStatus === 'approved') {
+      for (const [id, out] of mergedOutputsMap.entries()) {
+        if (
+          id !== plannerOutput.id &&
+          out.agentId === 'planner' &&
+          (out.itemId ?? null) === null &&
+          out.status === 'approved'
+        ) {
+          mergedOutputsMap.set(id, { ...out, ownerId: uid, status: 'draft' });
+        }
+      }
+    }
   }
 
-  const { items: dedupedChannelItems, duplicateIdsToDelete } =
+  const { items: dedupedChannelItems, duplicateIdsToDelete: dedupedDups } =
     deduplicateChannelCalendarItems(allChannelItems);
+  const activeItemIds = new Set<string>([
+    ...dedupedChannelItems.map((i) => i.id),
+    ...itemsToWrite.map((i) => i.id)
+  ]);
+  const staleFirestorePlannerIds: string[] = [];
+  if (pruneStaleFirestorePlannerItems) {
+    try {
+      const existingSnap = await getDocs(
+        collection(db, `users/${uid}/channels/${channel.id}/items`)
+      );
+      recordFirestoreRead(Math.max(1, existingSnap.docs.length), {
+        fromCache: existingSnap.metadata?.fromCache,
+        operationLabel: 'Dọn mục lịch Planner cũ trên Firestore'
+      });
+      for (const docSnap of existingSnap.docs) {
+        if (activeItemIds.has(docSnap.id)) continue;
+        const raw = docSnap.data() as Record<string, unknown>;
+        const originMeta = resolveCalendarItemOriginMeta({
+          id: docSnap.id,
+          channelId: String(raw?.channelId || channel.id),
+          origin:
+            raw?.origin === 'manual' || raw?.origin === 'adapter' || raw?.origin === 'planner'
+              ? raw.origin
+              : 'planner'
+        });
+        if (originMeta.kind === 'planner') {
+          staleFirestorePlannerIds.push(docSnap.id);
+        }
+      }
+    } catch {
+      // Bỏ qua lỗi đọc mạng khi dọn bổ sung để không chặn việc lưu kế hoạch mới
+    }
+  }
+  const duplicateIdsToDelete = Array.from(
+    new Set([
+      ...(params.duplicateIdsToDelete || []),
+      ...dedupedDups,
+      ...staleFirestorePlannerIds
+    ])
+  ).filter((id) => !activeItemIds.has(id));
 
   const summary = buildPipelineStateSummary({
     ownerId: uid,
@@ -1026,6 +1332,40 @@ export async function syncPlannerItemsBatchAtomically(params: {
 
   const batch = writeBatch(db);
   let writeCount = 0;
+
+  // Đồng bộ trạng thái Planner mới được duyệt và hạ các bản Planner cũ về draft ngay trong cùng 1 writeBatch
+  if (plannerOutput && plannerOutput.status === 'approved') {
+    const normalizedPlanner = stripUndefined({
+      ...migrateAgentOutputInMemory(plannerOutput as Record<string, any>, uid),
+      ownerId: uid,
+      status: 'approved' as const,
+      approvedAt: plannerOutput.approvedAt || new Date().toISOString(),
+      platformIdAtCreation: plannerOutput.platformIdAtCreation || channel.platformId,
+      schemaVersion: SCHEMA_VERSION
+    });
+    batch.set(
+      doc(db, `users/${uid}/channels/${channel.id}/outputs/${normalizedPlanner.id}`),
+      normalizedPlanner,
+      { merge: true }
+    );
+    writeCount += 1;
+
+    for (const prev of previousApprovedPlanners) {
+      if (prev.id === normalizedPlanner.id) continue;
+      const normalizedPrev = stripUndefined({
+        ...migrateAgentOutputInMemory(prev as Record<string, any>, uid),
+        ownerId: uid,
+        status: 'draft' as const,
+        schemaVersion: SCHEMA_VERSION
+      });
+      batch.set(
+        doc(db, `users/${uid}/channels/${channel.id}/outputs/${prev.id}`),
+        normalizedPrev,
+        { merge: true }
+      );
+      writeCount += 1;
+    }
+  }
 
   for (const item of itemsToWrite) {
     const normalizedItem = stripUndefined({
@@ -1059,6 +1399,16 @@ export async function syncPlannerItemsBatchAtomically(params: {
       recordFirestoreDelete(duplicateIdsToDelete.length);
     }
   }
+  if (outputIdsToDelete.length > 0 || pruneFirestoreOutputsContext) {
+    await purgeObsoleteFirestoreItemOutputs({
+      uid,
+      channelId: channel.id,
+      outputIdsToDelete,
+      protectedOutputIds: plannerOutput ? [plannerOutput.id] : [],
+      pruneContext: pruneFirestoreOutputsContext
+    });
+  }
+
   markFirestoreHealthy();
   return summary;
 }

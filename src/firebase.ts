@@ -95,6 +95,7 @@ import {
   AgentOutput,
   CalendarItem,
   Channel,
+  ChannelCharacter,
   MetricEntry,
   PlatformProfile,
   SCHEMA_VERSION,
@@ -106,7 +107,8 @@ import {
   isPermissionError,
   isValidFirestoreUid,
   reconcileCalendarItemsWithPlannerOutput,
-  resolveEffectiveFirestoreUid
+  resolveEffectiveFirestoreUid,
+  selectAutoBackfillPlannerOutput
 } from './utils/contextBuilder';
 import {
   FirestoreDailyMetricsSnapshot,
@@ -366,10 +368,11 @@ export async function loadFirestoreChannelSubcollections(
     .filter((o) => o.channelId === channelId && o.agentId === 'planner' && (o.itemId ?? null) === null)
     .sort((a, b) => b.version - a.version);
   const chosenPlanner =
-    plannerCandidates.find((o) => o.status === 'approved') ||
-    plannerCandidates[0] ||
-    (cachedState?.steps?.planner?.result
+    selectAutoBackfillPlannerOutput(plannerCandidates, baseItems.length) ||
+    (cachedState?.steps?.planner?.result &&
+    (cachedState.steps.planner.status === 'approved' || baseItems.length === 0)
       ? {
+          version: cachedState.steps.planner.version,
           result: cachedState.steps.planner.result,
           createdAt: cachedState.steps.planner.createdAt,
           approvedAt: cachedState.steps.planner.approvedAt,
@@ -2037,6 +2040,87 @@ export async function repairChannelOwnershipStructure(params: {
 
   return { repairedChannel, repairedOutputs };
 }
+
+export async function loadFirestoreChannelCharacters(
+  uid: string,
+  channelId: string
+): Promise<ChannelCharacter[]> {
+  if (!channelId) return [];
+  const effectiveUid = resolveUidForFirestoreRequest(uid);
+  if (!isValidFirestoreUid(effectiveUid)) return [];
+  const path = `users/${effectiveUid}/channels/${channelId}/characters`;
+  try {
+    const snap = await getDocs(
+      query(collection(db, path), limit(FIREBASE_BUDGET_CONSTANTS.DEFAULT_LIST_LIMIT))
+    );
+    recordFirestoreRead(Math.max(1, snap.docs.length), {
+      fromCache: snap.metadata?.fromCache
+    });
+    return snap.docs
+      .map((d) => d.data() as ChannelCharacter)
+      .sort((a, b) => a.code.localeCompare(b.code));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+    return [];
+  }
+}
+
+export async function saveFirestoreChannelCharacter(
+  uid: string,
+  character: ChannelCharacter
+): Promise<void> {
+  const effectiveUid = resolveUidForFirestoreRequest(uid);
+  if (!isValidFirestoreUid(effectiveUid)) return;
+  const path = `users/${effectiveUid}/channels/${character.channelId}/characters/${character.id}`;
+  const payload = stripUndefined({
+    ...character,
+    ownerId: effectiveUid,
+    schemaVersion: SCHEMA_VERSION
+  });
+  const logId = recordFirestoreWriteAttempt('setDoc', path, payload);
+  try {
+    await executeWithPermissionBackoff(
+      async () => {
+        await setDoc(doc(db, path), payload);
+        recordFirestoreWrite(1);
+      },
+      3,
+      400,
+      logId
+    );
+    finalizeFirestoreWriteAttempt(logId, 'success');
+  } catch (err) {
+    finalizeFirestoreWriteAttempt(logId, 'error', err instanceof Error ? err.message : String(err));
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteFirestoreChannelCharacter(
+  uid: string,
+  channelId: string,
+  characterId: string
+): Promise<void> {
+  const effectiveUid = resolveUidForFirestoreRequest(uid);
+  if (!isValidFirestoreUid(effectiveUid)) return;
+  const path = `users/${effectiveUid}/channels/${channelId}/characters/${characterId}`;
+  const logId = recordFirestoreWriteAttempt('deleteDoc', path, null);
+  try {
+    await executeWithPermissionBackoff(
+      async () => {
+        await deleteDoc(doc(db, path));
+        recordFirestoreDelete(1);
+      },
+      3,
+      400,
+      logId
+    );
+    finalizeFirestoreWriteAttempt(logId, 'success');
+  } catch (err) {
+    finalizeFirestoreWriteAttempt(logId, 'error', err instanceof Error ? err.message : String(err));
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
 
 
 
