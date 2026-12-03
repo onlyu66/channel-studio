@@ -157,6 +157,7 @@ import {
 } from '../firebase';
 import { readResponseJsonSafe } from '../utils/safeHttpJson';
 import { computeItemScriptSyncStatus } from '../utils/pipelineConsistencyAuditor';
+import { resolveMediaStudioSyncBannerState } from '../utils/agentSyncNoticeHelper';
 
 export interface MediaStudioWorkspaceProps {
   uid: string;
@@ -175,6 +176,8 @@ export interface MediaStudioWorkspaceProps {
   styleLock?: ChannelStyleLock | null;
   onSaveStyleLock?: (styleLock: ChannelStyleLock) => Promise<void>;
   onRequestResyncStep?: (stepId: AgentId, suggestedFixNoteVi: string) => void;
+  /** True khi banner đồng bộ cấp bước ở Phase2Views đã hiển thị ngay phía trên để tránh chồng 2 banner */
+  suppressStepSyncBanner?: boolean;
 }
 
 export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
@@ -193,7 +196,8 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
   onDeleteLocation,
   styleLock = null,
   onSaveStyleLock,
-  onRequestResyncStep
+  onRequestResyncStep,
+  suppressStepSyncBanner = false
 }) => {
   const currentWorkspaceItemKey = buildStudioItemKey(channel.id, item.id);
   const initialChannelProdPref = useMemo(
@@ -2211,77 +2215,61 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
     [item, allItemOutputs, assets]
   );
 
-  const isCurrentStudioAffectedByScriptEdit = useMemo(() => {
-    if (!studioScriptSyncStatus.needsSync) return false;
-    if (studioScriptSyncStatus.outdatedSteps.includes(activeAgentId)) return true;
-    const kinds = studioScriptSyncStatus.outdatedMediaKinds;
-    if (activeAgentId === 'image_gen') return kinds.includes('image');
-    if (activeAgentId === 'video_gen') {
-      return kinds.includes('voice') || kinds.includes('music') || kinds.includes('video');
-    }
-    if (activeAgentId === 'video_edit') return kinds.includes('edit');
-    if (activeAgentId === 'post_publisher') {
-      return studioScriptSyncStatus.outdatedMediaAssetsCount > 0;
-    }
-    return false;
-  }, [studioScriptSyncStatus, activeAgentId]);
-
-  const studioSpecificSyncDetailVi = useMemo(() => {
-    switch (activeAgentId) {
-      case 'image_gen':
-        return 'Cảnh quay, mã nhân vật (CHAR_XX) hoặc chữ ảnh bìa ở CleanFrame Studio có thể đã lệch so với Kịch bản mới. Hãy chạy lại 6a và tạo lại các khung ảnh bị ảnh hưởng.';
-      case 'video_gen':
-        return 'Lời thoại Phonic TTS, nhạc nền hoặc clip cảnh ở 6b có thể đang đọc theo bản Kịch bản cũ. Hãy đồng bộ lại 6b và tạo lại giọng đọc/video tương ứng.';
-      case 'video_edit':
-        return 'Bảng cắt dựng, phụ đề .SRT và khung giờ timeline 6c có thể đã lệch nhịp với Kịch bản mới. Hãy đồng bộ lại 6c trước khi xuất bản dựng cuối.';
-      case 'post_publisher':
-        return 'Nội dung bài đăng 7b có thể chưa phản ánh thông điệp hoặc lời thoại mới sửa trong Kịch bản. Hãy chạy đồng bộ lại 7b trước khi đăng tải.';
-      default:
-        return 'Hãy đồng bộ lại bước này theo phiên bản Kịch bản mới nhất.';
-    }
-  }, [activeAgentId]);
+  const studioSyncBanner = useMemo(
+    () =>
+      resolveMediaStudioSyncBannerState({
+        activeAgentId,
+        activeOutput,
+        allItemOutputs,
+        scriptSyncStatus: studioScriptSyncStatus,
+        suppressStepResyncBanner: suppressStepSyncBanner
+      }),
+    [
+      activeAgentId,
+      activeOutput,
+      allItemOutputs,
+      studioScriptSyncStatus,
+      suppressStepSyncBanner
+    ]
+  );
 
   return (
     <div
       data-testid={`media-studio-workspace-${activeAgentId}`}
       className="mt-4 border-t border-slate-200/90 dark:border-[#2A3240]/90 pt-4 space-y-4 min-w-0 @container"
     >
-      {isCurrentStudioAffectedByScriptEdit && (
+      {studioSyncBanner.show && (
         <div
           data-testid={`media-studio-script-sync-banner-${activeAgentId}`}
+          data-sync-mode={studioSyncBanner.mode}
           className="rounded-xl border border-amber-200/90 dark:border-amber-500/35 bg-amber-50/85 dark:bg-amber-950/25 px-3.5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
         >
           <div className="flex items-start gap-2.5 min-w-0">
             <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
             <div className="min-w-0">
               <div className="text-xs font-semibold text-amber-950 dark:text-amber-200">
-                {studioScriptSyncStatus.scriptEditMeta
-                  ? `Kịch bản vừa chỉnh sửa lên v${studioScriptSyncStatus.latestScriptVersion} — Yêu cầu đồng bộ lại Xưởng Media`
-                  : `Kịch bản đã cập nhật lên v${studioScriptSyncStatus.latestScriptVersion} — Cần đồng bộ lại Xưởng Media`}
+                {studioSyncBanner.headlineVi}
               </div>
               <p className="text-[11px] text-amber-900/90 dark:text-amber-300/85 mt-0.5 leading-relaxed">
-                {studioScriptSyncStatus.scriptEditMeta?.summaryVi
-                  ? `${studioScriptSyncStatus.scriptEditMeta.summaryVi} `
-                  : ''}
-                {studioSpecificSyncDetailVi}
+                {studioSyncBanner.detailVi}
               </p>
             </div>
           </div>
 
-          {onRequestResyncStep && (
+          {studioSyncBanner.showResyncAgentButton && onRequestResyncStep && (
             <button
               type="button"
               data-testid={`media-studio-resync-btn-${activeAgentId}`}
               onClick={() =>
                 onRequestResyncStep(
                   activeAgentId,
-                  studioScriptSyncStatus.suggestedSyncNoteVi
+                  studioSyncBanner.suggestedSyncNoteVi
                 )
               }
               className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-xs font-medium text-white transition-colors"
             >
               <RefreshCw className="w-3.5 h-3.5" />
-              <span>Đồng bộ lại bước này</span>
+              <span>{studioSyncBanner.resyncButtonLabelVi}</span>
             </button>
           )}
         </div>

@@ -54,6 +54,7 @@ import {
   resolveContextPreviewDecision,
   resolveEffectiveRunNotes
 } from '../utils/agentRevisionHelper';
+import { computeAgentUpstreamSyncState } from '../utils/agentSyncNoticeHelper';
 
 interface PipelineViewProps {
   channel?: Channel;
@@ -742,11 +743,19 @@ export function PipelineView({
             const latest = vers[0];
             const isRun = Boolean(effectiveRunningAgents[agId]);
             const isTabSelected = activeStepTab === agId;
+            const tabSyncState = computeAgentUpstreamSyncState({
+              output: latest,
+              channel,
+              channelOutputs,
+              itemId: null
+            });
+            const isTabNeedsSync = Boolean(latest && (latest.status === 'stale' || tabSyncState.needsSync));
             return (
               <button
                 key={agId}
                 type="button"
                 data-testid={`pipeline-step-tab-${agId}`}
+                title={isTabNeedsSync ? tabSyncState.headlineVi : undefined}
                 onClick={() => setActiveStepTab(agId)}
                 className={`flex items-center justify-between gap-2 px-3 py-2 min-h-[40px] sm:min-h-[36px] rounded-md text-xs font-semibold transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
                   isTabSelected
@@ -759,20 +768,24 @@ export function PipelineView({
                   className={`inline-flex items-center gap-1 text-[11px] font-mono tabular-nums font-medium shrink-0 ${
                     isRun
                       ? 'text-blue-600 dark:text-blue-400'
-                      : latest?.status === 'approved'
-                        ? 'text-emerald-700 dark:text-emerald-300'
-                        : latest
-                          ? 'text-amber-700 dark:text-amber-300'
-                          : 'text-slate-400 dark:text-slate-500'
+                      : isTabNeedsSync
+                        ? 'text-orange-700 dark:text-orange-300'
+                        : latest?.status === 'approved'
+                          ? 'text-emerald-700 dark:text-emerald-300'
+                          : latest
+                            ? 'text-amber-700 dark:text-amber-300'
+                            : 'text-slate-400 dark:text-slate-500'
                   }`}
                 >
                   {isRun
                     ? 'Đang chạy...'
-                    : latest?.status === 'approved'
-                      ? `v${latest.version} ✓ Đã duyệt`
-                      : latest
-                        ? `v${latest.version} · Chờ duyệt`
-                        : 'Chưa chạy'}
+                    : isTabNeedsSync && latest
+                      ? `v${latest.version} · Cần đồng bộ`
+                      : latest?.status === 'approved'
+                        ? `v${latest.version} ✓ Đã duyệt`
+                        : latest
+                          ? `v${latest.version} · Chờ duyệt`
+                          : 'Chưa chạy'}
                 </span>
               </button>
             );
@@ -1012,33 +1025,70 @@ export function PipelineView({
                 </div>
               )}
 
-              {/* Cảnh báo Có thể lỗi thời (stale) */}
-              {displayedOutput?.status === 'stale' && (
-                <div className="p-3 bg-orange-50 dark:bg-orange-500/15 border border-orange-200 dark:border-orange-500/35 rounded-lg flex items-center justify-between gap-3 text-xs text-orange-900 dark:text-orange-200">
-                  <span>
-                    <strong>Có thể lỗi thời:</strong> Bước phụ thuộc phía trước hoặc nền tảng kênh đã thay đổi. Bạn nên chạy lại hoặc duyệt lại bước này.
-                  </span>
-                  <AgentExecutionButton
-                    agentId={agentId}
-                    isRunning={isRunning}
-                    disabled={!lockCheck.allowed}
-                    progress={processingProgress}
-                    onClick={() =>
-                      onRunAgent(
-                        agentId,
-                        effectiveRunNotes,
-                        effectiveRunNotes && displayedOutput
-                          ? { baseVersion: displayedOutput.version }
-                          : undefined
-                      )
-                    }
-                    testId={`stale-run-button-${agentId}`}
-                    idleLabel="Chạy cập nhật ngay"
-                    idleIcon="refresh"
-                    variant="stale"
-                  />
-                </div>
-              )}
+              {/* Cảnh báo cần đồng bộ khi bước trước hoặc nền tảng kênh vừa thay đổi */}
+              {(() => {
+                const stepSyncState = computeAgentUpstreamSyncState({
+                  output: displayedOutput,
+                  channel,
+                  channelOutputs,
+                  itemId: null
+                });
+                if (!stepSyncState.needsSync) return null;
+                return (
+                  <div
+                    data-testid={`pipeline-sync-banner-${agentId}`}
+                    className="p-3 bg-orange-50 dark:bg-orange-500/15 border border-orange-200 dark:border-orange-500/35 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-orange-900 dark:text-orange-200"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="font-semibold text-orange-950 dark:text-orange-100">
+                        {stepSyncState.headlineVi}
+                      </div>
+                      <p className="text-[11px] text-orange-900/90 dark:text-orange-200/85 leading-relaxed">
+                        {stepSyncState.detailVi}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {lockCheck.allowed && (
+                        <button
+                          type="button"
+                          disabled={isRunning}
+                          onClick={() => {
+                            setRedoNotesMap((prev) => ({
+                              ...prev,
+                              [noteKey]: stepSyncState.suggestedSyncNoteVi
+                            }));
+                            setShowRedoInputMap((prev) => ({
+                              ...prev,
+                              [noteKey]: true
+                            }));
+                          }}
+                          className="px-2.5 py-1.5 text-xs font-medium text-orange-900 dark:text-orange-100 bg-white dark:bg-[#161B22] hover:bg-orange-100/70 dark:hover:bg-orange-500/20 disabled:opacity-50 border border-orange-300/90 dark:border-orange-500/40 rounded-lg transition-colors whitespace-nowrap"
+                        >
+                          Điền ghi chú đồng bộ
+                        </button>
+                      )}
+                      <AgentExecutionButton
+                        agentId={agentId}
+                        isRunning={isRunning}
+                        disabled={!lockCheck.allowed}
+                        progress={processingProgress}
+                        onClick={() => {
+                          const runNote = effectiveRunNotes || stepSyncState.suggestedSyncNoteVi;
+                          onRunAgent(
+                            agentId,
+                            runNote,
+                            displayedOutput ? { baseVersion: displayedOutput.version } : undefined
+                          );
+                        }}
+                        testId={`stale-run-button-${agentId}`}
+                        idleLabel="Chạy cập nhật ngay"
+                        idleIcon="refresh"
+                        variant="stale"
+                      />
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* Hiển thị trạng thái đang xử lý (Progress Bar + 4 Giai đoạn + Skeleton Loader) khi Agent đang chạy */}
               {isRunning && (

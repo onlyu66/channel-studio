@@ -138,6 +138,12 @@ import {
   resolveContextPreviewDecision,
   resolveEffectiveRunNotes
 } from '../utils/agentRevisionHelper';
+import {
+  computeAgentUpstreamSyncState,
+  formatOutdatedMediaAssetLabelVi,
+  getRelevantOutdatedMediaAssetsForStep,
+  MediaStudioStepAgentId
+} from '../utils/agentSyncNoticeHelper';
 
 const ITEM_PIPELINE_AGENTS: AgentId[] = [
   'script',
@@ -777,7 +783,7 @@ export function CalendarAndProductionView({
       channel,
       platformProfile,
       item: activeItem,
-      outputs: activeItemOutputsForMedia,
+      outputs: channelOutputs,
       channelCharacters,
       channelLocations,
       mediaAssets: activeItemMediaAssets
@@ -786,7 +792,7 @@ export function CalendarAndProductionView({
     channel,
     platformProfile,
     activeItem,
-    activeItemOutputsForMedia,
+    channelOutputs,
     channelCharacters,
     channelLocations,
     activeItemMediaAssets
@@ -2316,6 +2322,26 @@ export function CalendarAndProductionView({
                   outputs: itemOuts,
                   mediaAssets: getItemMediaAssets(channel.id, item.id)
                 });
+                const itemUpstreamSyncHit = !itemScriptSync.needsSync
+                  ? ITEM_PIPELINE_AGENTS.map((agId) => {
+                      const latestOut = itemOuts
+                        .filter((o) => o.agentId === agId)
+                        .sort((a, b) => b.version - a.version)[0];
+                      return computeAgentUpstreamSyncState({
+                        output: latestOut,
+                        channel,
+                        channelOutputs,
+                        itemId: item.id
+                      });
+                    }).find((s) => s.needsSync) || null
+                  : null;
+                const itemNeedsAnySync = itemScriptSync.needsSync || Boolean(itemUpstreamSyncHit);
+                const itemSyncTooltip = itemScriptSync.needsSync
+                  ? itemScriptSync.summaryVi
+                  : itemUpstreamSyncHit?.detailVi || '';
+                const itemSyncMobileLabel = itemScriptSync.needsSync
+                  ? `Cần đồng bộ lại (Kịch bản v${itemScriptSync.latestScriptVersion} vừa đổi)`
+                  : itemUpstreamSyncHit?.headlineVi || 'Cần đồng bộ lại';
                 const dayMeta =
                   originMeta.kind === 'planner' ? resolvePlannerMetaForItem(item) : undefined;
 
@@ -2364,15 +2390,15 @@ export function CalendarAndProductionView({
                       {item.topic}
                     </div>
 
-                    {itemScriptSync.needsSync && (
+                    {itemNeedsAnySync && (
                       <div
                         data-testid={`calendar-sync-required-mobile-${item.id}`}
-                        title={itemScriptSync.summaryVi}
+                        title={itemSyncTooltip}
                         className="px-2.5 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200/90 dark:border-amber-500/35 text-[11px] text-amber-900 dark:text-amber-200 flex items-center gap-1.5"
                       >
                         <RefreshCw className="w-3 h-3 text-amber-600 dark:text-amber-400 shrink-0" />
                         <span className="font-medium truncate">
-                          Cần đồng bộ lại (Kịch bản v{itemScriptSync.latestScriptVersion} vừa đổi)
+                          {itemSyncMobileLabel}
                         </span>
                       </div>
                     )}
@@ -2553,6 +2579,23 @@ export function CalendarAndProductionView({
                       outputs: itemOuts,
                       mediaAssets: getItemMediaAssets(channel.id, item.id)
                     });
+                    const itemUpstreamSyncHit = !itemScriptSync.needsSync
+                      ? ITEM_PIPELINE_AGENTS.map((agId) => {
+                          const latestOut = itemOuts
+                            .filter((o) => o.agentId === agId)
+                            .sort((a, b) => b.version - a.version)[0];
+                          return computeAgentUpstreamSyncState({
+                            output: latestOut,
+                            channel,
+                            channelOutputs,
+                            itemId: item.id
+                          });
+                        }).find((s) => s.needsSync) || null
+                      : null;
+                    const itemNeedsAnySync = itemScriptSync.needsSync || Boolean(itemUpstreamSyncHit);
+                    const itemSyncTooltip = itemScriptSync.needsSync
+                      ? itemScriptSync.summaryVi
+                      : itemUpstreamSyncHit?.detailVi || '';
                     const dayMeta =
                       originMeta.kind === 'planner' ? resolvePlannerMetaForItem(item) : undefined;
                     const isBeingDragged = draggedItemId === item.id;
@@ -2636,10 +2679,10 @@ export function CalendarAndProductionView({
                               )}
                               <span>{originMeta.label}</span>
                             </span>
-                            {itemScriptSync.needsSync && (
+                            {itemNeedsAnySync && (
                               <span
                                 data-testid={`calendar-sync-required-${item.id}`}
-                                title={itemScriptSync.summaryVi}
+                                title={itemSyncTooltip}
                                 className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium bg-amber-50 dark:bg-amber-950/35 text-amber-800 dark:text-amber-300 border border-amber-200/90 dark:border-amber-500/40 rounded-md whitespace-nowrap shrink-0"
                               >
                                 <RefreshCw className="w-3 h-3 text-amber-600 dark:text-amber-400 shrink-0" />
@@ -3282,16 +3325,26 @@ export function CalendarAndProductionView({
                       activeItemConsistencyReport?.findingsByTargetStep[agId] || [];
                     const hasStepError = stepFindings.some((f) => f.severity === 'error');
                     const hasStepWarning = stepFindings.length > 0;
+                    const latestStepOutForRail = [...stepOuts].sort((a, b) => b.version - a.version)[0];
+                    const railStepSync = computeAgentUpstreamSyncState({
+                      output: latestStepOutForRail,
+                      channel,
+                      channelOutputs,
+                      itemId: activeItem.id
+                    });
                     const needsStepScriptSync = Boolean(
-                      activeItemScriptSyncStatus?.outdatedSteps.includes(agId)
+                      activeItemScriptSyncStatus?.outdatedSteps.includes(agId) ||
+                        railStepSync.needsSync
                     );
                     const stepTooltip = isVideoStepDisabled
                       ? `Không hỗ trợ video: ${activeItemFormatMediaReq.skipReasonForVideoVi}`
-                      : needsStepScriptSync
-                        ? `${meta.code}. ${meta.label} — Kịch bản đã đổi, cần đồng bộ lại`
-                        : hasStepWarning
-                          ? `${meta.code}. ${meta.label} — ${stepFindings[0].titleVi}`
-                          : `${meta.code}. ${meta.label}`;
+                      : railStepSync.needsSync
+                        ? `${meta.code}. ${meta.label} — ${railStepSync.headlineVi}`
+                        : activeItemScriptSyncStatus?.outdatedSteps.includes(agId)
+                          ? `${meta.code}. ${meta.label} — Kịch bản đã đổi, cần đồng bộ lại`
+                          : hasStepWarning
+                            ? `${meta.code}. ${meta.label} — ${stepFindings[0].titleVi}`
+                            : `${meta.code}. ${meta.label}`;
 
                     return (
                       <button
@@ -3547,6 +3600,40 @@ export function CalendarAndProductionView({
                       stepViewModeMap[stepKey] ||
                       resolveDefaultDrawerStepSubViewMode(hasMediaStudio);
 
+                    const stepSyncState = displayedOutput
+                      ? computeAgentUpstreamSyncState({
+                          output: displayedOutput,
+                          channel,
+                          channelOutputs,
+                          itemId: activeItem.id
+                        })
+                      : null;
+                    const isOutdatedByScriptOnly = Boolean(
+                      displayedOutput &&
+                        agentId !== 'script' &&
+                        activeItemScriptSyncStatus?.outdatedSteps.includes(agentId) &&
+                        (!stepSyncState?.needsSync ||
+                          stepSyncState.changedUpstreams.every((c) => c.agentId === 'script'))
+                    );
+                    const mediaStudioHandlesPureScriptBanner =
+                      hasMediaStudio &&
+                      stepViewMode !== 'output_only' &&
+                      isOutdatedByScriptOnly;
+                    const shouldShowStepSyncBanner = Boolean(
+                      displayedOutput &&
+                        !mediaStudioHandlesPureScriptBanner &&
+                        (stepSyncState?.needsSync ||
+                          (agentId !== 'script' &&
+                            activeItemScriptSyncStatus?.outdatedSteps.includes(agentId)))
+                    );
+                    const relevantOutdatedMediaForStep =
+                      hasMediaStudio && activeItemScriptSyncStatus
+                        ? getRelevantOutdatedMediaAssetsForStep(
+                            agentId as MediaStudioStepAgentId,
+                            activeItemScriptSyncStatus.outdatedMediaAssets || []
+                          )
+                        : [];
+
                     return (
                       <article
                         key={stepKey}
@@ -3739,12 +3826,41 @@ export function CalendarAndProductionView({
                           }
                         />
 
-                        {/* Cảnh báo đồng bộ ngay trong bước 5 -> 7b khi Kịch bản (Bước 4) vừa thay đổi (tránh trùng khi Xưởng Media đang hiển thị banner riêng) */}
-                        {agentId !== 'script' &&
-                          displayedOutput &&
-                          !(hasMediaStudio && stepViewMode !== 'output_only') &&
-                          (activeItemScriptSyncStatus?.outdatedSteps.includes(agentId) ||
-                            displayedOutput.status === 'stale') && (
+                        {/* Cảnh báo đồng bộ ngay trong bước 4 -> 7b khi bất kỳ bước đầu nguồn nào thay đổi (tránh trùng khi Xưởng Media đang hiển thị đúng banner Kịch bản) */}
+                        {(() => {
+                          if (!shouldShowStepSyncBanner || !displayedOutput) return null;
+
+                          const bannerHeadline = stepSyncState?.needsSync
+                            ? stepSyncState.headlineVi
+                            : activeItemScriptSyncStatus?.scriptEditMeta
+                              ? `Kịch bản đã sửa đổi (v${activeItemScriptSyncStatus.latestScriptVersion}) — Yêu cầu đồng bộ lại`
+                              : 'Bước trước đã cập nhật — Dữ liệu bước này có thể đã lỗi thời';
+                          const baseBannerDetail = stepSyncState?.needsSync
+                            ? stepSyncState.detailVi
+                            : activeItemScriptSyncStatus?.scriptEditMeta?.summaryVi ||
+                              activeItemScriptSyncStatus?.summaryVi ||
+                              'Hãy chạy cập nhật lại bước này để đảm bảo dữ liệu khớp hoàn toàn với các bước trước.';
+                          const mediaSuffix =
+                            relevantOutdatedMediaForStep.length > 0
+                              ? ` Sau khi cập nhật bước này, hãy tạo lại ${relevantOutdatedMediaForStep.length} tệp media cũ (${relevantOutdatedMediaForStep
+                                  .slice(0, 3)
+                                  .map(formatOutdatedMediaAssetLabelVi)
+                                  .join(', ')}${
+                                  relevantOutdatedMediaForStep.length > 3
+                                    ? ` và ${relevantOutdatedMediaForStep.length - 3} tệp khác`
+                                    : ''
+                                }).`
+                              : '';
+                          const bannerDetail = `${baseBannerDetail}${mediaSuffix}`;
+                          const bannerButtonLabel = stepSyncState?.needsSync
+                            ? stepSyncState.buttonLabelVi
+                            : 'Đồng bộ lại theo kịch bản mới';
+                          const bannerSyncNote = stepSyncState?.needsSync
+                            ? stepSyncState.suggestedSyncNoteVi
+                            : activeItemScriptSyncStatus?.suggestedSyncNoteVi ||
+                              'Đồng bộ lại nội dung bám sát phiên bản mới nhất của các bước trước.';
+
+                          return (
                             <div
                               data-testid={`step-script-sync-banner-${agentId}`}
                               className="p-3 rounded-xl border border-amber-200/90 dark:border-amber-500/35 bg-amber-50/85 dark:bg-amber-950/25 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs"
@@ -3753,29 +3869,22 @@ export function CalendarAndProductionView({
                                 <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
                                 <div className="min-w-0">
                                   <div className="font-semibold text-amber-950 dark:text-amber-200">
-                                    {activeItemScriptSyncStatus?.scriptEditMeta
-                                      ? `Kịch bản đã sửa đổi (v${activeItemScriptSyncStatus.latestScriptVersion}) — Yêu cầu đồng bộ lại`
-                                      : 'Bước trước đã cập nhật — Dữ liệu bước này có thể đã lỗi thời'}
+                                    {bannerHeadline}
                                   </div>
                                   <p className="text-[11px] text-amber-900/90 dark:text-amber-300/85 mt-0.5 leading-relaxed">
-                                    {activeItemScriptSyncStatus?.scriptEditMeta?.summaryVi ||
-                                      activeItemScriptSyncStatus?.summaryVi ||
-                                      'Hãy chạy cập nhật lại bước này để đảm bảo dữ liệu khớp hoàn toàn với Kịch bản và các bước trước.'}
+                                    {bannerDetail}
                                   </p>
                                 </div>
                               </div>
-                              {lockCheck.allowed && (
+                              {lockCheck.allowed && !stepVideoBlocked && (
                                 <button
                                   type="button"
                                   data-testid={`step-script-resync-btn-${agentId}`}
                                   disabled={isRunning}
                                   onClick={() => {
-                                    const syncNote =
-                                      activeItemScriptSyncStatus?.suggestedSyncNoteVi ||
-                                      'Đồng bộ lại nội dung bám sát phiên bản Kịch bản (Bước 4) mới nhất.';
                                     setRedoNotesMap((prev) => ({
                                       ...prev,
-                                      [noteKey]: syncNote
+                                      [noteKey]: bannerSyncNote
                                     }));
                                     setShowRedoInputMap((prev) => ({
                                       ...prev,
@@ -3785,11 +3894,12 @@ export function CalendarAndProductionView({
                                   className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-xs font-medium text-white transition-colors"
                                 >
                                   <RefreshCw className="w-3.5 h-3.5" />
-                                  <span>Đồng bộ lại theo kịch bản mới</span>
+                                  <span>{bannerButtonLabel}</span>
                                 </button>
                               )}
                             </div>
-                          )}
+                          );
+                        })()}
 
                         {/* Trình chỉnh sửa kịch bản thủ công trực tiếp ngay tại Bước 4 */}
                         {agentId === 'script' &&
@@ -4389,6 +4499,7 @@ export function CalendarAndProductionView({
                             onDeleteLocation={onDeleteLocation}
                             styleLock={styleLock}
                             onSaveStyleLock={onSaveStyleLock}
+                            suppressStepSyncBanner={shouldShowStepSyncBanner}
                             onRequestResyncStep={
                               lockCheck.allowed
                                 ? (targetStepId, syncNoteVi) => {
@@ -5423,6 +5534,44 @@ export function AnalyticsView({
           onEnsureVisualView={() => setShowRawJson(false)}
         />
 
+        {(() => {
+          const analyticsSyncState = computeAgentUpstreamSyncState({
+            output: displayedOutput,
+            channel,
+            channelOutputs: outputs.filter((o) => o.channelId === channel.id),
+            itemId: null,
+            metricEntries: channelMetrics
+          });
+          if (!analyticsSyncState.needsSync) return null;
+          return (
+            <div
+              data-testid="analytics-sync-banner"
+              className="rounded-xl border border-amber-200/90 dark:border-amber-500/35 bg-amber-50/85 dark:bg-amber-950/25 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs"
+            >
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <div className="font-semibold text-amber-950 dark:text-amber-200">
+                    {analyticsSyncState.headlineVi}
+                  </div>
+                  <p className="text-[11px] text-amber-900/90 dark:text-amber-300/85 mt-0.5 leading-relaxed">
+                    {analyticsSyncState.detailVi}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isRunning}
+                onClick={() => setAgentNotes(analyticsSyncState.suggestedSyncNoteVi)}
+                className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-xs font-medium text-white transition-colors"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Điền ghi chú đồng bộ</span>
+              </button>
+            </div>
+          );
+        })()}
+
         <div className="space-y-1.5">
           <div className="flex items-center justify-between gap-2">
             <label htmlFor="analytics-run-notes" className="text-xs font-medium text-slate-700 dark:text-slate-300">
@@ -5811,70 +5960,66 @@ export function ConvertAdapterView({
           </div>
         </div>
 
-        {adapterMode === 'REPURPOSE' &&
-          sourceItemId &&
-          (() => {
-            const selectedSrcItem = channelItems.find((i) => i.id === sourceItemId);
-            if (!selectedSrcItem) return null;
-            const srcItemOutputs = outputs.filter(
-              (o) => o.channelId === channel.id && o.itemId === selectedSrcItem.id
-            );
-            const latestSrcScript = getLatestApprovedOutputForAgent(
-              srcItemOutputs,
-              'script',
-              selectedSrcItem.id
-            );
-            const latestItemAdapter = adapterVersions.find(
-              (o) => o.itemId === selectedSrcItem.id
-            );
-            if (!latestSrcScript) return null;
-            const scriptEditMeta = extractScriptManualEditMeta(latestSrcScript);
-            const isAdapterOutdated = Boolean(
-              latestItemAdapter &&
-                (latestItemAdapter.status === 'stale' ||
-                  (typeof latestItemAdapter.basedOn?.script === 'number' &&
-                    latestSrcScript.version > latestItemAdapter.basedOn.script) ||
-                  (latestSrcScript.approvedAt &&
-                    latestItemAdapter.createdAt &&
-                    Date.parse(latestSrcScript.approvedAt) >
-                      Date.parse(latestItemAdapter.createdAt)))
-            );
-            if (!isAdapterOutdated && !scriptEditMeta) return null;
-            return (
-              <div
-                data-testid="adapter-script-sync-banner"
-                className="rounded-xl border border-amber-200/90 dark:border-amber-500/35 bg-amber-50/85 dark:bg-amber-950/25 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs"
-              >
-                <div className="flex items-start gap-2 min-w-0">
-                  <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-                  <div className="min-w-0">
-                    <div className="font-semibold text-amber-950 dark:text-amber-200">
-                      {isAdapterOutdated
-                        ? `Kịch bản nguồn đã cập nhật lên v${latestSrcScript.version} — Cần chạy lại Adapter để đồng bộ`
-                        : `Kịch bản nguồn v${latestSrcScript.version} vừa được chỉnh sửa thủ công`}
-                    </div>
-                    <p className="text-[11px] text-amber-900/90 dark:text-amber-300/85 mt-0.5">
-                      {scriptEditMeta?.summaryVi ||
-                        'Bản chuyển đổi đa nền tảng trước đó có thể chưa phản ánh nội dung kịch bản mới nhất.'}
-                    </p>
+        {(() => {
+          const allChannelOuts = outputs.filter((o) => o.channelId === channel.id);
+          const getOutputAdapterMode = (out: AgentOutput): 'REPURPOSE' | 'MIGRATE' | '' => {
+            const rawMode = String(
+              (out.result?.core as Record<string, unknown> | undefined)?.mode || ''
+            )
+              .trim()
+              .toUpperCase();
+            if (rawMode === 'MIGRATE' || rawMode === 'REPURPOSE') return rawMode;
+            return out.itemId ? 'REPURPOSE' : '';
+          };
+          const scopedTargetOutput =
+            adapterMode === 'REPURPOSE'
+              ? sourceItemId
+                ? adapterVersions.find((o) => o.itemId === sourceItemId) || null
+                : adapterVersions.find(
+                    (o) =>
+                      (o.itemId ?? null) === null &&
+                      getOutputAdapterMode(o) === 'REPURPOSE'
+                  ) || null
+              : adapterVersions.find((o) => {
+                  const m = getOutputAdapterMode(o);
+                  return (o.itemId ?? null) === null && (m === 'MIGRATE' || m === '');
+                }) || null;
+          const adapterSyncState = computeAgentUpstreamSyncState({
+            output: scopedTargetOutput,
+            channel,
+            channelOutputs: allChannelOuts,
+            itemId: adapterMode === 'REPURPOSE' ? sourceItemId || null : null,
+            adapterMode
+          });
+          if (!adapterSyncState.needsSync) return null;
+          return (
+            <div
+              data-testid="adapter-script-sync-banner"
+              className="rounded-xl border border-amber-200/90 dark:border-amber-500/35 bg-amber-50/85 dark:bg-amber-950/25 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs"
+            >
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <div className="font-semibold text-amber-950 dark:text-amber-200">
+                    {adapterSyncState.headlineVi}
                   </div>
+                  <p className="text-[11px] text-amber-900/90 dark:text-amber-300/85 mt-0.5 leading-relaxed">
+                    {adapterSyncState.detailVi}
+                  </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setNotes(
-                      scriptEditMeta?.suggestedSyncNoteVi ||
-                        `Chuyển đổi đồng bộ theo Kịch bản Bước 4 phiên bản v${latestSrcScript.version} mới nhất.`
-                    )
-                  }
-                  className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-xs font-medium text-white transition-colors"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>Điền ghi chú đồng bộ</span>
-                </button>
               </div>
-            );
-          })()}
+              <button
+                type="button"
+                disabled={isRunning}
+                onClick={() => setNotes(adapterSyncState.suggestedSyncNoteVi)}
+                className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-xs font-medium text-white transition-colors"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Điền ghi chú đồng bộ</span>
+              </button>
+            </div>
+          );
+        })()}
 
         <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
           <div className="text-xs text-slate-500 dark:text-[#8B98AB]">

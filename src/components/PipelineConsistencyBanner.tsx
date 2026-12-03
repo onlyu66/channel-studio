@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -50,6 +50,19 @@ export const PipelineConsistencyBanner: React.FC<PipelineConsistencyBannerProps>
   const [expanded, setExpanded] = useState<boolean>(
     hasScriptBanner || report.errorCount > 0
   );
+  const urgentSig = `${report.scope}:${report.scriptSyncBanner?.latestScriptVersion ?? 0}:${report.errorCount}`;
+  const prevUrgentSigRef = useRef<string>(urgentSig);
+
+  useEffect(() => {
+    if (prevUrgentSigRef.current !== urgentSig) {
+      prevUrgentSigRef.current = urgentSig;
+      if (hasScriptBanner || report.errorCount > 0) {
+        setExpanded(true);
+      } else if (!hasFindings) {
+        setExpanded(false);
+      }
+    }
+  }, [urgentSig, hasScriptBanner, report.errorCount, hasFindings]);
 
   const scopeTitle =
     titleVi ||
@@ -99,7 +112,7 @@ export const PipelineConsistencyBanner: React.FC<PipelineConsistencyBannerProps>
               </div>
               <p className="text-[11px] text-amber-800/90 dark:text-amber-300/85 mt-0.5 leading-relaxed">
                 {report.scriptSyncBanner.editedSummaryVi}{' '}
-                {report.scriptSyncBanner.outdatedSteps.length > 0 && (
+                {report.scriptSyncBanner.outdatedSteps.length > 0 ? (
                   <span>
                     Các bước cần chạy lại:{' '}
                     <strong className="font-semibold">
@@ -109,7 +122,11 @@ export const PipelineConsistencyBanner: React.FC<PipelineConsistencyBannerProps>
                     </strong>
                     .
                   </span>
-                )}
+                ) : report.scriptSyncBanner.outdatedMediaKinds.length > 0 ? (
+                  <span>
+                    Các bước agent đã khớp Kịch bản mới — chỉ cần tạo lại các tệp media cũ trong Xưởng Media.
+                  </span>
+                ) : null}
               </p>
             </div>
           </div>
@@ -257,7 +274,7 @@ export const PipelineConsistencyBanner: React.FC<PipelineConsistencyBannerProps>
                       <ArrowRight className="w-3 h-3" />
                     </button>
                   )}
-                  {onApplyFixNote && (
+                  {onApplyFixNote && finding.suggestedFixNoteVi.trim().length > 0 && (
                     <button
                       type="button"
                       onClick={() =>

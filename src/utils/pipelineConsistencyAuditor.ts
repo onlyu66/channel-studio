@@ -15,6 +15,7 @@ import {
   normalizeSpeakerCodeInput,
   ScriptManualEditMeta
 } from './scriptManualEditor';
+import { computeAgentUpstreamSyncState } from './agentSyncNoticeHelper';
 
 export type ConsistencyFindingSeverity = 'error' | 'warning';
 
@@ -50,6 +51,14 @@ export interface PipelineConsistencyReport {
   } | null;
 }
 
+export interface OutdatedMediaAssetInfo {
+  id: string;
+  slotKey: string;
+  fileName: string;
+  kind: 'image' | 'voice' | 'music' | 'video' | 'edit';
+  agentId: AgentId;
+}
+
 export interface ItemScriptSyncStatus {
   needsSync: boolean;
   latestScriptVersion: number;
@@ -58,6 +67,7 @@ export interface ItemScriptSyncStatus {
   outdatedSteps: AgentId[];
   outdatedMediaKinds: Array<'image' | 'voice' | 'music' | 'video' | 'edit'>;
   outdatedMediaAssetsCount: number;
+  outdatedMediaAssets: OutdatedMediaAssetInfo[];
   summaryVi: string;
   suggestedSyncNoteVi: string;
 }
@@ -98,6 +108,31 @@ function getLatestEffectiveOutput(
     .sort((a, b) => b.version - a.version);
   if (scoped.length === 0) return undefined;
   return scoped.find((o) => o.status === 'approved') || scoped[0];
+}
+
+function getLatestApprovedOutput(
+  outputs: AgentOutput[],
+  agentId: AgentId,
+  itemId: string | null
+): AgentOutput | undefined {
+  return outputs
+    .filter(
+      (o) =>
+        o.agentId === agentId &&
+        o.status === 'approved' &&
+        (o.itemId ?? null) === (itemId ?? null)
+    )
+    .sort((a, b) => b.version - a.version)[0];
+}
+
+function getLatestVersionOutput(
+  outputs: AgentOutput[],
+  agentId: AgentId,
+  itemId: string | null
+): AgentOutput | undefined {
+  return outputs
+    .filter((o) => o.agentId === agentId && (o.itemId ?? null) === (itemId ?? null))
+    .sort((a, b) => b.version - a.version)[0];
 }
 
 function normalizeVietnameseForCompare(text: string): string {
@@ -167,31 +202,71 @@ function buildReport(
 }
 
 /**
- * Kiểm tra xem một bước phía sau (5 -> 7b, hoặc 9. Adapter) đã lỗi thời so với phiên bản Kịch bản (Bước 4) mới nhất chưa.
+ * Kiểm tra xem một bước phía sau (5 -> 7b, hoặc 9. Adapter) đã lỗi thời SO VỚI PHIÊN BẢN KỊCH BẢN (Bước 4) mới nhất chưa.
+ * - Nếu bản downstream có `basedOn.script`, chỉ so sánh trực tiếp theo số phiên bản (tránh lệch timestamp giả).
+ * - KHÔNG tự động đổ lỗi cho Kịch bản chỉ vì `downstream.status === 'stale'` (vì có thể do Bước 5/6/6a/6b/6c/Strategy đổi).
  */
 function isOutputOutdatedAgainstScript(
   downstream: AgentOutput,
   latestScript: AgentOutput
 ): boolean {
-  if (downstream.status === 'stale') return true;
-  if (
-    downstream.basedOn &&
-    typeof downstream.basedOn.script === 'number' &&
-    latestScript.version > downstream.basedOn.script
-  ) {
-    return true;
+  if (downstream.basedOn && typeof downstream.basedOn.script === 'number') {
+    return latestScript.version > downstream.basedOn.script;
   }
-  const scriptTime = parseTimestampMs(latestScript.approvedAt || latestScript.createdAt);
-  const downTime = parseTimestampMs(downstream.approvedAt || downstream.createdAt);
+  const scriptEditMeta = extractScriptManualEditMeta(latestScript);
+  const scriptTime = parseTimestampMs(
+    scriptEditMeta?.editedAt || latestScript.createdAt || latestScript.approvedAt
+  );
+  const downTime = parseTimestampMs(downstream.createdAt || downstream.approvedAt);
   if (scriptTime > 0 && downTime > 0 && scriptTime > downTime) {
     return true;
   }
   return false;
 }
 
+function classifyMediaAssetKind(
+  asset: DriveMediaAsset
+): 'image' | 'voice' | 'music' | 'video' | 'edit' {
+  const kind = asset.kind;
+  const slotLower = String(asset.slotKey || '').toLowerCase();
+  if (kind === 'image') return 'image';
+  if (kind === 'audio') {
+    if (
+      slotLower.includes('music') ||
+      slotLower.includes('bgm') ||
+      slotLower.includes('lyria')
+    ) {
+      return 'music';
+    }
+    return 'voice';
+  }
+  if (kind === 'video') {
+    if (asset.agentId === 'video_edit' || slotLower.includes('final')) {
+      return 'edit';
+    }
+    return 'video';
+  }
+  if (kind === 'subtitle' || kind === 'manifest') {
+    return 'edit';
+  }
+  return 'image';
+}
+
 /**
  * Tính trạng thái cần đồng bộ lại sau khi Kịch bản (Bước 4) được cập nhật/chỉnh sửa thủ công.
  * Dùng chung cho Step Rail, Banner Media Studio (6a/6b/6c/7b), Thẻ Lịch 30 ngày và Adapter.
+ *
+ * Nguyên tắc chống cảnh báo sai:
+ * 1. Nguồn đối chiếu là bản 4. Script ĐÃ DUYỆT mới nhất (không bắt bước sau chạy lại theo bản nháp chưa duyệt).
+ * 2. Với mỗi bước phía sau (5 → 7b), kiểm tra phiên bản mới nhất (`version` cao nhất) để khi người dùng
+ *    đã chạy lại bước đó (kể cả đang `awaiting_approval` nhưng `basedOn.script === latestScript.version`)
+ *    thì không còn bắt "Hãy chạy lại bước này" nữa.
+ * 3. Với từng tài sản Media:
+ *    - Chỉ xét tài sản thuộc đúng `item.id` (bỏ qua tài sản rỗng/cấp kênh).
+ *    - Nếu `asset.outputId` trỏ tới bản output đã mang `basedOn.script >= latestScript.version` → coi là ĐÃ KHỚP.
+ *    - Nếu `asset.outputId` trỏ tới bản output có `basedOn.script < latestScript.version` → coi là CŨ.
+ *    - Nếu không có `outputId` khớp trong danh sách output, so sánh `max(updatedAt, createdAt)` của tài sản
+ *      với mốc nội dung của Kịch bản (`editedAt || createdAt`, KHÔNG lấy mốc duyệt lại sau đó nếu nội dung không đổi).
  */
 export function computeItemScriptSyncStatus(params: {
   item: Pick<CalendarItem, 'id' | 'channelId' | 'topic' | 'status'>;
@@ -202,7 +277,7 @@ export function computeItemScriptSyncStatus(params: {
   const itemOutputs = outputs.filter(
     (o) => o.channelId === item.channelId && (o.itemId ?? null) === item.id
   );
-  const latestScript = getLatestEffectiveOutput(itemOutputs, 'script', item.id);
+  const latestScript = getLatestApprovedOutput(itemOutputs, 'script', item.id);
 
   if (!latestScript) {
     return {
@@ -213,58 +288,66 @@ export function computeItemScriptSyncStatus(params: {
       outdatedSteps: [],
       outdatedMediaKinds: [],
       outdatedMediaAssetsCount: 0,
+      outdatedMediaAssets: [],
       summaryVi: '',
       suggestedSyncNoteVi: ''
     };
   }
 
   const scriptEditMeta = extractScriptManualEditMeta(latestScript);
-  const scriptUpdatedAt = latestScript.approvedAt || latestScript.createdAt || null;
-  const scriptUpdatedMs = parseTimestampMs(scriptUpdatedAt);
+  // Mốc thời điểm nội dung Kịch bản thay đổi thực sự (tránh kích hoạt giả khi người dùng chỉ bấm duyệt lại bản cũ)
+  const scriptUpdatedAt =
+    scriptEditMeta?.editedAt || latestScript.createdAt || latestScript.approvedAt || null;
+  const scriptContentMs = parseTimestampMs(scriptUpdatedAt);
 
   const outdatedSteps: AgentId[] = [];
   for (const stepId of SCRIPT_DEPENDENT_STEPS) {
-    const out = getLatestEffectiveOutput(itemOutputs, stepId, item.id);
+    const out = getLatestVersionOutput(itemOutputs, stepId, item.id);
     if (!out) continue;
     if (isOutputOutdatedAgainstScript(out, latestScript)) {
       outdatedSteps.push(stepId);
     }
   }
 
-  const outdatedMediaKindSet = new Set<'image' | 'voice' | 'music' | 'video' | 'edit'>();
-  let outdatedMediaAssetsCount = 0;
+  const outputById = new Map<string, AgentOutput>();
+  for (const out of itemOutputs) {
+    outputById.set(out.id, out);
+  }
 
-  if (scriptUpdatedMs > 0) {
-    for (const asset of mediaAssets) {
-      if (asset.itemId && asset.itemId !== item.id) continue;
-      const assetMs = parseTimestampMs(asset.createdAt);
-      if (assetMs > 0 && assetMs < scriptUpdatedMs) {
-        outdatedMediaAssetsCount += 1;
-        const kind = asset.kind;
-        const slotLower = String(asset.slotKey || '').toLowerCase();
-        if (kind === 'image') {
-          outdatedMediaKindSet.add('image');
-        } else if (kind === 'audio') {
-          if (slotLower.includes('music') || slotLower.includes('bgm') || slotLower.includes('lyria')) {
-            outdatedMediaKindSet.add('music');
-          } else {
-            outdatedMediaKindSet.add('voice');
-          }
-        } else if (kind === 'video') {
-          if (asset.agentId === 'video_edit' || slotLower.includes('final')) {
-            outdatedMediaKindSet.add('edit');
-          } else {
-            outdatedMediaKindSet.add('video');
-          }
-        } else if (kind === 'subtitle' || kind === 'manifest') {
-          outdatedMediaKindSet.add('edit');
-        } else {
-          outdatedMediaKindSet.add('image');
-        }
+  const outdatedMediaKindSet = new Set<'image' | 'voice' | 'music' | 'video' | 'edit'>();
+  const outdatedMediaAssets: OutdatedMediaAssetInfo[] = [];
+
+  for (const asset of mediaAssets) {
+    if (!asset.itemId || asset.itemId !== item.id) continue;
+
+    let isAssetOutdated = false;
+    const linkedOutput = asset.outputId ? outputById.get(asset.outputId) : undefined;
+    if (linkedOutput && linkedOutput.basedOn && typeof linkedOutput.basedOn.script === 'number') {
+      isAssetOutdated = latestScript.version > linkedOutput.basedOn.script;
+    } else if (scriptContentMs > 0) {
+      const assetMs = Math.max(
+        parseTimestampMs(asset.updatedAt),
+        parseTimestampMs(asset.createdAt)
+      );
+      if (assetMs > 0 && assetMs < scriptContentMs) {
+        isAssetOutdated = true;
       }
+    }
+
+    if (isAssetOutdated) {
+      const classifiedKind = classifyMediaAssetKind(asset);
+      outdatedMediaKindSet.add(classifiedKind);
+      outdatedMediaAssets.push({
+        id: asset.id,
+        slotKey: asset.slotKey || asset.fileName || asset.id,
+        fileName: asset.fileName || asset.slotKey || asset.id,
+        kind: classifiedKind,
+        agentId: asset.agentId
+      });
     }
   }
 
+  const outdatedMediaAssetsCount = outdatedMediaAssets.length;
   const outdatedMediaKinds = Array.from(outdatedMediaKindSet);
   const needsSync = outdatedSteps.length > 0 || outdatedMediaAssetsCount > 0;
 
@@ -296,6 +379,7 @@ export function computeItemScriptSyncStatus(params: {
     outdatedSteps,
     outdatedMediaKinds,
     outdatedMediaAssetsCount,
+    outdatedMediaAssets,
     summaryVi,
     suggestedSyncNoteVi
   };
@@ -427,38 +511,55 @@ export function auditChannelPipelineConsistency(params: {
     }
   }
 
-  // Quy tắc 3: Lệch phiên bản / stale trong chuỗi 1 → 2 → 3 và đồng bộ Lịch
+  // Quy tắc 3: Lệch phiên bản / stale / đổi nền tảng trong chuỗi 1 → 2 → 3
   const channelItemsCount = items.filter((i) => i.channelId === channel.id).length;
-  if (researchOut && strategyOut && (strategyOut.status === 'stale' || (strategyOut.basedOn?.research && researchOut.version > strategyOut.basedOn.research))) {
-    findings.push({
-      id: 'R3_strategy_stale_vs_research',
-      ruleCode: 'R3',
-      severity: 'warning',
-      sourceStep: 'research',
-      targetStep: 'strategy',
-      pairLabelVi: '1. Research → 2. Strategy',
-      titleVi: 'Strategy đang dựa trên bản Research cũ',
-      detailVi: `Research đã lên v${researchOut.version} nhưng Strategy v${strategyOut.version} chưa cập nhật theo dữ liệu nghiên cứu mới.`,
-      suggestedFixNoteVi: `Chạy cập nhật lại 2. Strategy để đồng bộ với 1. Research v${researchOut.version} (bao gồm format_trends và content_angles mới).`
+  if (strategyOut) {
+    const strategySync = computeAgentUpstreamSyncState({
+      output: strategyOut,
+      channel,
+      channelOutputs,
+      itemId: null
     });
+    if (strategySync.needsSync) {
+      const sourceStep = strategySync.primarySourceAgentId || 'research';
+      findings.push({
+        id: 'R3_strategy_stale_vs_upstream',
+        ruleCode: 'R3',
+        severity: 'warning',
+        sourceStep,
+        targetStep: 'strategy',
+        pairLabelVi: strategySync.platformChanged && strategySync.changedUpstreams.length === 0
+          ? 'Hồ sơ nền tảng → 2. Strategy'
+          : `${STEP_SHORT_LABEL_VI[sourceStep]} → 2. Strategy`,
+        titleVi: strategySync.headlineVi,
+        detailVi: strategySync.detailVi,
+        suggestedFixNoteVi: strategySync.suggestedSyncNoteVi
+      });
+    }
   }
-  if (
-    strategyOut &&
-    plannerOut &&
-    (plannerOut.status === 'stale' ||
-      (plannerOut.basedOn?.strategy && strategyOut.version > plannerOut.basedOn.strategy))
-  ) {
-    findings.push({
-      id: 'R3_planner_stale_vs_strategy',
-      ruleCode: 'R3',
-      severity: 'warning',
-      sourceStep: 'strategy',
-      targetStep: 'planner',
-      pairLabelVi: '2. Strategy → 3. Planner',
-      titleVi: 'Lịch 30 ngày đang dựa trên bản Strategy cũ',
-      detailVi: `Strategy đã lên v${strategyOut.version} nhưng Planner v${plannerOut.version} chưa được đồng bộ lại (hiện có ${channelItemsCount} mục trên lịch).`,
-      suggestedFixNoteVi: `Chạy cập nhật lại 3. Planner để đồng bộ trụ cột, định dạng và lộ trình 30-60-90 ngày từ 2. Strategy v${strategyOut.version}.`
+  if (plannerOut) {
+    const plannerSync = computeAgentUpstreamSyncState({
+      output: plannerOut,
+      channel,
+      channelOutputs,
+      itemId: null
     });
+    if (plannerSync.needsSync) {
+      const sourceStep = plannerSync.primarySourceAgentId || 'strategy';
+      findings.push({
+        id: 'R3_planner_stale_vs_upstream',
+        ruleCode: 'R3',
+        severity: 'warning',
+        sourceStep,
+        targetStep: 'planner',
+        pairLabelVi: plannerSync.platformChanged && plannerSync.changedUpstreams.length === 0
+          ? 'Hồ sơ nền tảng → 3. Planner'
+          : `${STEP_SHORT_LABEL_VI[sourceStep]} → 3. Planner`,
+        titleVi: plannerSync.headlineVi,
+        detailVi: `${plannerSync.detailVi} (hiện có ${channelItemsCount} mục trên lịch).`,
+        suggestedFixNoteVi: plannerSync.suggestedSyncNoteVi
+      });
+    }
   }
 
   return buildReport('channel', totalChecks, findings, null);
@@ -883,9 +984,10 @@ export function auditItemProductionConsistency(params: {
     mediaAssets
   });
 
+  const scriptOutdatedStepSet = new Set<AgentId>(syncStatus.outdatedSteps);
   if (syncStatus.outdatedSteps.length > 0) {
     for (const stepId of syncStatus.outdatedSteps) {
-      const stepOut = getLatestEffectiveOutput(itemOutputs, stepId, item.id);
+      const stepOut = getLatestVersionOutput(itemOutputs, stepId, item.id);
       const prevScriptVer = stepOut?.basedOn?.script;
       findings.push({
         id: `R13_script_sync_${stepId}`,
@@ -908,6 +1010,56 @@ export function auditItemProductionConsistency(params: {
     }
   }
 
+  // Kiểm tra lệch phiên bản đầu nguồn cho MỌI cặp bước khác (1/2/3 → 4, 5 → 6 → 6a → 6b → 6c → 7 → 7b)
+  // giúp không bỏ sót cảnh báo khi các bước không phải Script (ví dụ 6. Production, 5. Packaging, 6a, 2. Strategy) vừa cập nhật.
+  const allChannelScopeOutputs = outputs.filter((o) => o.channelId === channel.id);
+  const itemStepOutputsMap: Array<{ stepId: AgentId; out: AgentOutput | undefined }> = [
+    { stepId: 'script', out: getLatestVersionOutput(itemOutputs, 'script', item.id) },
+    { stepId: 'packaging', out: getLatestVersionOutput(itemOutputs, 'packaging', item.id) },
+    { stepId: 'production', out: getLatestVersionOutput(itemOutputs, 'production', item.id) },
+    { stepId: 'image_gen', out: getLatestVersionOutput(itemOutputs, 'image_gen', item.id) },
+    { stepId: 'video_gen', out: getLatestVersionOutput(itemOutputs, 'video_gen', item.id) },
+    { stepId: 'video_edit', out: getLatestVersionOutput(itemOutputs, 'video_edit', item.id) },
+    { stepId: 'qa', out: getLatestVersionOutput(itemOutputs, 'qa', item.id) },
+    { stepId: 'post_publisher', out: getLatestVersionOutput(itemOutputs, 'post_publisher', item.id) }
+  ];
+  for (const { stepId, out } of itemStepOutputsMap) {
+    if (!out || scriptOutdatedStepSet.has(stepId)) continue;
+    // Tránh trùng với R11_7b_older_than_qa nếu đã có cảnh báo QA → 7b
+    const alreadyHasQaTo7b =
+      stepId === 'post_publisher' &&
+      findings.some((f) => f.id === 'R11_7b_older_than_qa');
+    const upSync = computeAgentUpstreamSyncState({
+      output: out,
+      channel,
+      channelOutputs: allChannelScopeOutputs,
+      itemId: item.id
+    });
+    if (!upSync.needsSync) continue;
+    if (
+      alreadyHasQaTo7b &&
+      upSync.changedUpstreams.length === 1 &&
+      upSync.primarySourceAgentId === 'qa'
+    ) {
+      continue;
+    }
+    const sourceStep = upSync.primarySourceAgentId || 'script';
+    findings.push({
+      id: `R13_upstream_sync_${stepId}`,
+      ruleCode: 'R13',
+      severity: 'warning',
+      sourceStep,
+      targetStep: stepId,
+      pairLabelVi:
+        upSync.platformChanged && upSync.changedUpstreams.length === 0
+          ? `Hồ sơ nền tảng → ${STEP_SHORT_LABEL_VI[stepId]}`
+          : `${STEP_SHORT_LABEL_VI[sourceStep]} → ${STEP_SHORT_LABEL_VI[stepId]}`,
+      titleVi: upSync.headlineVi,
+      detailVi: upSync.detailVi,
+      suggestedFixNoteVi: upSync.suggestedSyncNoteVi
+    });
+  }
+
   if (syncStatus.outdatedMediaAssetsCount > 0) {
     const kindLabels: Record<'image' | 'voice' | 'music' | 'video' | 'edit', string> = {
       image: 'Ảnh CleanFrame (6a)',
@@ -924,6 +1076,7 @@ export function auditItemProductionConsistency(params: {
         ? 'video_edit'
         : 'image_gen';
 
+    const isPrimaryStepOutdated = syncStatus.outdatedSteps.includes(primaryMediaTarget);
     findings.push({
       id: 'R14_media_assets_older_than_script',
       ruleCode: 'R14',
@@ -932,8 +1085,10 @@ export function auditItemProductionConsistency(params: {
       targetStep: primaryMediaTarget,
       pairLabelVi: `4. Script v${syncStatus.latestScriptVersion} → Media Studio`,
       titleVi: `${syncStatus.outdatedMediaAssetsCount} tài sản Media được tạo từ Kịch bản cũ`,
-      detailVi: `Các tài sản sau có thể không còn khớp kịch bản v${syncStatus.latestScriptVersion}: ${affectedLabels}. Hãy đồng bộ lại bước tương ứng và tạo lại media.`,
-      suggestedFixNoteVi: syncStatus.suggestedSyncNoteVi,
+      detailVi: isPrimaryStepOutdated
+        ? `Các tài sản sau có thể không còn khớp kịch bản v${syncStatus.latestScriptVersion}: ${affectedLabels}. Hãy đồng bộ lại bước tương ứng và tạo lại media.`
+        : `Bước ${STEP_SHORT_LABEL_VI[primaryMediaTarget]} đã khớp kịch bản v${syncStatus.latestScriptVersion}, nhưng vẫn còn tài sản tạo trước đó (${affectedLabels}). Chỉ cần tạo lại media trong Xưởng Media (không cần chạy lại agent).`,
+      suggestedFixNoteVi: isPrimaryStepOutdated ? syncStatus.suggestedSyncNoteVi : '',
       isScriptSyncRequired: true
     });
   }

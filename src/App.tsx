@@ -54,6 +54,10 @@ import {
 } from './utils/activeAgentRuns';
 import { resolvePreviousOutputForRevision } from './utils/agentRevisionHelper';
 import {
+  isOutputInApprovalStaleScope,
+  resolveApprovalSyncUpdate
+} from './utils/agentSyncNoticeHelper';
+import {
   DEFAULT_AGENTS_CONFIG,
   SYSTEM_INSTRUCTION_VERSION,
   getEffectiveAgentConfig
@@ -2543,16 +2547,15 @@ export default function App() {
     const channelApprovedBefore = outputs.filter(
       (o) => o.channelId === targetOutput.channelId && o.status === 'approved'
     );
-    const basedOn =
-      targetOutput.basedOn ||
-      computeOutputBasedOnVersions(
-        targetOutput.agentId,
-        targetOutput.itemId ?? null,
-        channelApprovedBefore
-      );
+    const { resolvedBasedOn: basedOn, resolvedPlatformIdAtCreation } =
+      resolveApprovalSyncUpdate({
+        targetOutput,
+        channelApprovedBefore,
+        activePlatformId: activeChannel?.platformId
+      });
 
     const updatedOutputs = outputs.map((o) => {
-      if (o.channelId !== targetOutput.channelId || o.itemId !== targetOutput.itemId) {
+      if (o.channelId !== targetOutput.channelId) {
         return o;
       }
       // Bản được chọn chuyển sang approved
@@ -2563,17 +2566,20 @@ export default function App() {
           status: 'approved' as const,
           approvedAt: nowIso,
           basedOn,
-          platformIdAtCreation:
-            o.platformIdAtCreation || activeChannel?.platformId || 'default',
+          platformIdAtCreation: resolvedPlatformIdAtCreation,
           schemaVersion: SCHEMA_VERSION
         };
       }
-      // Các bản đã duyệt cũ của cùng agentId chuyển về draft để bản mới là bản approved duy nhất
-      if (o.agentId === targetOutput.agentId && o.status === 'approved') {
+      // Các bản đã duyệt cũ của cùng agentId và cùng phạm vi itemId chuyển về draft để bản mới là bản approved duy nhất
+      if (
+        (o.itemId ?? null) === (targetOutput.itemId ?? null) &&
+        o.agentId === targetOutput.agentId &&
+        o.status === 'approved'
+      ) {
         return { ...o, ownerId, status: 'draft' as const };
       }
-      // Các bước phụ thuộc phía sau gắn trạng thái "stale" trong bộ nhớ (hoặc tính lúc đọc qua basedOn)
-      if (dependentAgents.includes(o.agentId) && o.status === 'approved') {
+      // Các bước phụ thuộc phía sau (kể cả từ cấp kênh sang cấp mục lịch) gắn trạng thái "stale" trong bộ nhớ
+      if (isOutputInApprovalStaleScope(o, targetOutput, dependentAgents)) {
         return { ...o, ownerId, status: 'stale' as const };
       }
       return o;
