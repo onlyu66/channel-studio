@@ -34,6 +34,7 @@ import {
   buildVideoContinuityPlan
 } from '../utils/characterContinuity';
 import {
+  buildCharacterPortraitLocalKey,
   buildCharacterSheetLocalKey,
   compressBlobToReferenceBase64,
   dataUrlToBlob,
@@ -41,6 +42,11 @@ import {
   loadCharacterSheetBlob,
   loadCharacterSheetObjectUrl
 } from '../services/characterAssetStore';
+import {
+  buildStudioItemKey,
+  loadVideoContinuityState,
+  saveVideoContinuityState
+} from '../services/studioUiStateStore';
 import { fetchWithFirebaseAuth } from '../firebase';
 import { readResponseJsonSafe } from '../utils/safeHttpJson';
 
@@ -108,14 +114,28 @@ export const VideoContinuityStudioSection: React.FC<VideoContinuityStudioSection
   onRegisterAssetWithBlob,
   onStatusBanner
 }) => {
+  const currentContinuityItemKey = buildStudioItemKey(channel.id, item.id);
+  const initialContinuityUi = useMemo(
+    () => loadVideoContinuityState({ channelId: channel.id, itemId: item.id }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
   const [charThumbUrls, setCharThumbUrls] = useState<Record<string, string>>({});
   const [availableSheetIds, setAvailableSheetIds] = useState<Set<string>>(() => new Set());
 
-  // Per-shot interactive controls
-  const [startFrameDisabledMap, setStartFrameDisabledMap] = useState<Record<string, boolean>>({});
-  const [endFrameSlotMap, setEndFrameSlotMap] = useState<Record<string, string>>({});
-  const [selectedCharIdsByShot, setSelectedCharIdsByShot] = useState<Record<string, string[]>>({});
-  const [chainEnabledMap, setChainEnabledMap] = useState<Record<string, boolean>>({});
+  // Per-shot interactive controls (persisted in localStorage)
+  const [startFrameDisabledMap, setStartFrameDisabledMap] = useState<Record<string, boolean>>(
+    initialContinuityUi.startFrameDisabledMap
+  );
+  const [endFrameSlotMap, setEndFrameSlotMap] = useState<Record<string, string>>(
+    initialContinuityUi.endFrameSlotMap
+  );
+  const [selectedCharIdsByShot, setSelectedCharIdsByShot] = useState<Record<string, string[]>>(
+    initialContinuityUi.selectedCharIdsByShot
+  );
+  const [chainEnabledMap, setChainEnabledMap] = useState<Record<string, boolean>>(
+    initialContinuityUi.chainEnabledMap
+  );
   const [completedInteractionByShot, setCompletedInteractionByShot] = useState<
     Record<string, { interactionId: string; sceneNumber: number; shotCode: string }>
   >({});
@@ -125,9 +145,47 @@ export const VideoContinuityStudioSection: React.FC<VideoContinuityStudioSection
   const [jobProgressMap, setJobProgressMap] = useState<Record<string, string>>({});
   const [jobErrorMap, setJobErrorMap] = useState<Record<string, string>>({});
   const [copiedShotId, setCopiedShotId] = useState<string | null>(null);
-  const [expandedPromptShotId, setExpandedPromptShotId] = useState<string | null>(null);
+  const [expandedPromptShotId, setExpandedPromptShotId] = useState<string | null>(
+    initialContinuityUi.expandedPromptShotId
+  );
+  const activeContinuityItemKeyRef = React.useRef<string>(currentContinuityItemKey);
 
-  // Hydrate character thumbnails from IndexedDB
+  useEffect(() => {
+    if (activeContinuityItemKeyRef.current === currentContinuityItemKey) return;
+    activeContinuityItemKeyRef.current = currentContinuityItemKey;
+    const restored = loadVideoContinuityState({ channelId: channel.id, itemId: item.id });
+    setStartFrameDisabledMap(restored.startFrameDisabledMap);
+    setEndFrameSlotMap(restored.endFrameSlotMap);
+    setSelectedCharIdsByShot(restored.selectedCharIdsByShot);
+    setChainEnabledMap(restored.chainEnabledMap);
+    setExpandedPromptShotId(restored.expandedPromptShotId);
+  }, [channel.id, currentContinuityItemKey, item.id]);
+
+  useEffect(() => {
+    if (activeContinuityItemKeyRef.current !== currentContinuityItemKey) return;
+    saveVideoContinuityState({
+      channelId: channel.id,
+      itemId: item.id,
+      state: {
+        startFrameDisabledMap,
+        endFrameSlotMap,
+        selectedCharIdsByShot,
+        chainEnabledMap,
+        expandedPromptShotId
+      }
+    });
+  }, [
+    chainEnabledMap,
+    channel.id,
+    currentContinuityItemKey,
+    endFrameSlotMap,
+    expandedPromptShotId,
+    item.id,
+    selectedCharIdsByShot,
+    startFrameDisabledMap
+  ]);
+
+  // Hydrate character thumbnails (Portrait prioritized, fallback Full-Body) from IndexedDB
   useEffect(() => {
     let active = true;
 
@@ -136,11 +194,17 @@ export const VideoContinuityStudioSection: React.FC<VideoContinuityStudioSection
       const nextIds = new Set<string>();
       for (const ch of channelCharacters) {
         try {
-          const localKey =
+          const portraitKey =
+            ch.portraitSheetLocalKey || buildCharacterPortraitLocalKey(channel.id, ch.id);
+          const bodyKey =
             ch.referenceSheetLocalKey || buildCharacterSheetLocalKey(channel.id, ch.id);
-          const url = await loadCharacterSheetObjectUrl(localKey);
-          if (url) {
-            nextUrls[ch.id] = url;
+          const [portraitUrl, bodyUrl] = await Promise.all([
+            loadCharacterSheetObjectUrl(portraitKey),
+            loadCharacterSheetObjectUrl(bodyKey)
+          ]);
+          const bestUrl = portraitUrl || bodyUrl;
+          if (bestUrl) {
+            nextUrls[ch.id] = bestUrl;
             nextIds.add(ch.id);
           }
         } catch {
@@ -391,16 +455,53 @@ export const VideoContinuityStudioSection: React.FC<VideoContinuityStudioSection
         }
       }
 
+      const maxCharRefSlots = Math.max(
+        0,
+        MAX_VIDEO_CONDITIONING_REFS - (startFramePayload ? 1 : 0) - (endFramePayload ? 1 : 0)
+      );
       const characterRefs: VideoReferencePayload[] = [];
+      const secondaryBodyCandidates: Array<{ ch: ChannelCharacter; bodyKey: string }> = [];
+
+      // Pass 1: Prioritize Portrait (facial lock) for each character, fallback to Body
       for (const ch of includedCharacters) {
-        const localKey =
+        if (characterRefs.length >= maxCharRefSlots) break;
+        const portraitKey =
+          ch.portraitSheetLocalKey || buildCharacterPortraitLocalKey(channel.id, ch.id);
+        const bodyKey =
           ch.referenceSheetLocalKey || buildCharacterSheetLocalKey(channel.id, ch.id);
-        const blob = await loadCharacterSheetBlob(localKey);
-        if (!blob) continue;
-        const compressed = await compressBlobToReferenceBase64(blob, 1024, 0.86);
+        const portraitBlob = await loadCharacterSheetBlob(portraitKey);
+        if (portraitBlob) {
+          const compressed = await compressBlobToReferenceBase64(portraitBlob, 1024, 0.86);
+          characterRefs.push({
+            role: 'character_sheet',
+            label: `${ch.code} - ${ch.name} (Close-Up Portrait)`,
+            mimeType: compressed.mimeType,
+            base64Data: compressed.base64Data
+          });
+          secondaryBodyCandidates.push({ ch, bodyKey });
+          continue;
+        }
+        const bodyBlob = await loadCharacterSheetBlob(bodyKey);
+        if (bodyBlob) {
+          const compressed = await compressBlobToReferenceBase64(bodyBlob, 1024, 0.86);
+          characterRefs.push({
+            role: 'character_sheet',
+            label: `${ch.code} - ${ch.name} (Full-Body Turnaround)`,
+            mimeType: compressed.mimeType,
+            base64Data: compressed.base64Data
+          });
+        }
+      }
+
+      // Pass 2: If spare Omni Flash slots remain, also attach Full-Body sheet for outfit/posture lock
+      for (const { ch, bodyKey } of secondaryBodyCandidates) {
+        if (characterRefs.length >= maxCharRefSlots) break;
+        const bodyBlob = await loadCharacterSheetBlob(bodyKey);
+        if (!bodyBlob) continue;
+        const compressed = await compressBlobToReferenceBase64(bodyBlob, 1024, 0.86);
         characterRefs.push({
           role: 'character_sheet',
-          label: `${ch.code} - ${ch.name}`,
+          label: `${ch.code} - ${ch.name} (Full-Body Turnaround)`,
           mimeType: compressed.mimeType,
           base64Data: compressed.base64Data
         });

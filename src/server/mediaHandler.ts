@@ -1,5 +1,5 @@
 import { Router, Request, Response, NextFunction } from 'express';
-import { GoogleGenAI, Modality } from '@google/genai';
+import { GoogleGenAI, Modality, Type } from '@google/genai';
 import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
 import {
   getConfiguredImageModel,
@@ -28,9 +28,19 @@ import {
   type SupportedAspectRatio
 } from '../utils/cleanFrameStoryboard';
 import {
+  cleanReferenceLabelEn,
+  compactPromptForAiHorde
+} from '../utils/imagePromptQuality';
+import {
+  normalizeVisionAuditResponse,
+  validateContinuityAuditPayload
+} from '../utils/sceneConsistencyEngine';
+import {
   planEdgeTtsSegments,
+  PhonicVoicePreset,
   validateTtsRequest
 } from '../utils/phonicStudioEngine';
+import { computeCharacterVoiceSeed } from '../utils/phonicDialogueStudio';
 import {
   buildWavHeader,
   concatenateGeminiWavBuffers,
@@ -137,6 +147,47 @@ async function generateTtsWithRetry<T>(
   throw lastError;
 }
 
+function isUnsupportedConfigFieldError(err: unknown, fieldName: 'temperature' | 'seed'): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  const isBadRequest =
+    msg.includes('400') ||
+    msg.includes('invalid_argument') ||
+    msg.includes('unknown name') ||
+    msg.includes('not supported') ||
+    msg.includes('unsupported');
+  if (!isBadRequest) return false;
+  return msg.includes(fieldName) || msg.includes('generation_config') || msg.includes('generationconfig');
+}
+
+async function callGeminiTtsDeterministic<T>(
+  buildCall: (ai: GoogleGenAI, determinism: { seed?: number; temperature?: number }) => Promise<T>,
+  seed: number,
+  temperature = 0.1
+): Promise<{ response: T; appliedSeed: boolean; appliedTemperature: boolean }> {
+  try {
+    const response = await generateTtsWithRetry((ai) => buildCall(ai, { seed, temperature }));
+    return { response, appliedSeed: true, appliedTemperature: true };
+  } catch (err) {
+    if (isUnsupportedConfigFieldError(err, 'temperature')) {
+      try {
+        const response = await generateTtsWithRetry((ai) => buildCall(ai, { seed }));
+        return { response, appliedSeed: true, appliedTemperature: false };
+      } catch (seedErr) {
+        if (isUnsupportedConfigFieldError(seedErr, 'seed')) {
+          const response = await generateTtsWithRetry((ai) => buildCall(ai, {}));
+          return { response, appliedSeed: false, appliedTemperature: false };
+        }
+        throw seedErr;
+      }
+    }
+    if (isUnsupportedConfigFieldError(err, 'seed')) {
+      const response = await generateTtsWithRetry((ai) => buildCall(ai, {}));
+      return { response, appliedSeed: false, appliedTemperature: false };
+    }
+    throw err;
+  }
+}
+
 function chunkPhonicScriptPreservingCues(rawText: string, maxChars = 1600): string[] {
   const cleaned = String(rawText || '').replace(/\s+/g, ' ').trim();
   if (!cleaned) return [];
@@ -167,12 +218,7 @@ async function submitAiHordeImageJob(
   imageSize: CleanFrameImageSize
 ): Promise<{ jobId: string }> {
   const { width, height } = getPixelDimensions(aspectRatio, imageSize);
-  const positive = prompt
-    .replace(/Strictly clean photographic frame only:.*$/is, '')
-    .replace(/,?\s*no text,?\s*no letters,?\s*no watermark,?\s*no typography\.?/gi, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 600);
+  const positive = compactPromptForAiHorde(prompt, 560);
   const fullPrompt = `${positive} ### text, words, letters, watermark, logo, signature, caption, typography, ui overlay, nsfw, nude`;
 
   let lastError = 'Không thể gửi yêu cầu tạo ảnh miễn phí tới AI Horde.';
@@ -419,11 +465,11 @@ export function attachMediaAndBudgetRoutes(params: {
       return;
     }
 
-    // Validate optional multimodal referenceImages (tối đa 4 ảnh: Neo 1A + tối đa 3 Ảnh Nhân vật)
+    // Validate optional multimodal referenceImages (tối đa 4 ảnh: Neo 1A / Bối cảnh trống / Cảnh trước / Style / Nhân vật)
     const allowedMimeSet = new Set(['image/jpeg', 'image/png', 'image/webp']);
     const rawRefs = Array.isArray(body.referenceImages) ? body.referenceImages : [];
     const validatedRefs: Array<{
-      role: 'character_sheet' | 'scene_anchor' | 'style_ref';
+      role: 'character_sheet' | 'scene_anchor' | 'location_plate' | 'style_ref' | 'prev_shot';
       label: string;
       mimeType: string;
       base64Data: string;
@@ -436,8 +482,13 @@ export function attachMediaAndBudgetRoutes(params: {
         .trim()
         .replace(/^data:[^;]+;base64,/i, '');
       const roleRaw = String(obj.role || 'character_sheet').trim();
-      const role: 'character_sheet' | 'scene_anchor' | 'style_ref' =
-        roleRaw === 'scene_anchor' || roleRaw === 'style_ref' ? roleRaw : 'character_sheet';
+      const role: 'character_sheet' | 'scene_anchor' | 'location_plate' | 'style_ref' | 'prev_shot' =
+        roleRaw === 'scene_anchor' ||
+        roleRaw === 'location_plate' ||
+        roleRaw === 'style_ref' ||
+        roleRaw === 'prev_shot'
+          ? roleRaw
+          : 'character_sheet';
       const label = String(obj.label || role).trim().slice(0, 160);
       if (!allowedMimeSet.has(mimeType)) {
         res.status(400).json({ error: `Định dạng ảnh tham chiếu không hỗ trợ: ${mimeType}.` });
@@ -464,9 +515,15 @@ export function attachMediaAndBudgetRoutes(params: {
                 ...validatedRefs.flatMap((ref, idx) => [
                   {
                     text:
-                      ref.role === 'scene_anchor'
-                        ? `[Reference Image ${idx + 1} — SCENE MASTER ANCHOR (${ref.label})]: Preserve exact room geometry, background props, lighting direction, color palette, and wardrobe from this anchor frame.`
-                        : `[Reference Image ${idx + 1} — CHARACTER REFERENCE SHEET (${ref.label})]: Preserve this exact person's facial identity, hair, age, skin tone, and outfit.`
+                      ref.role === 'location_plate'
+                        ? `[Reference Image ${idx + 1} — EMPTY LOCATION ESTABLISHING PLATE (${cleanReferenceLabelEn(ref.label)})]: Place the subject(s) INSIDE this exact empty room/location. Preserve walls, furniture placement, fixed props, window light, and architectural geometry identically.`
+                        : ref.role === 'prev_shot'
+                          ? `[Reference Image ${idx + 1} — PREVIOUS SHOT CONTINUITY FRAME (${cleanReferenceLabelEn(ref.label)})]: Continue seamlessly from this preceding frame, matching lighting direction, wardrobe state, held props, and color atmosphere.`
+                          : ref.role === 'style_ref'
+                            ? `[Reference Image ${idx + 1} — CHANNEL MASTER STYLE & COLOR ANCHOR (${cleanReferenceLabelEn(ref.label)})]: Match ONLY the lens aesthetic, lighting mood, color grading, and shadow contrast from this style anchor — do not copy its objects or people.`
+                            : ref.role === 'scene_anchor'
+                              ? `[Reference Image ${idx + 1} — SCENE MASTER ANCHOR (${cleanReferenceLabelEn(ref.label)})]: Preserve exact room geometry, background props, lighting direction, color palette, and wardrobe from this anchor frame.`
+                              : `[Reference Image ${idx + 1} — CHARACTER REFERENCE SHEET (${cleanReferenceLabelEn(ref.label)})]: Preserve this exact person's facial identity, hair, age, skin tone, and outfit.`
                   },
                   {
                     inlineData: {
@@ -691,31 +748,43 @@ export function attachMediaAndBudgetRoutes(params: {
       return;
     }
 
+    const strictVoiceConsistency = validated.data.strictVoiceConsistency === true;
+
     const synthesizeEdgeSegment = async (
       edgeVoice: string,
       escapedXmlText: string,
-      rate: string
+      rate: string,
+      pitch = '+0Hz'
     ): Promise<Buffer> => {
-      const tts = new MsEdgeTTS({ connectionTimeoutMs: 2500, synthesisTimeoutMs: 3500 });
-      try {
-        await tts.setMetadata(edgeVoice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
-        const { audioStream } = tts.toStream(escapedXmlText, {
-          pitch: '+0Hz',
-          rate,
-          volume: '100'
-        });
-        const chunks: Buffer[] = [];
-        for await (const chunk of audioStream) {
-          chunks.push(Buffer.from(chunk));
+      let lastErr: unknown;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const tts = new MsEdgeTTS({ connectionTimeoutMs: 7000, synthesisTimeoutMs: 12000 });
+        try {
+          await tts.setMetadata(edgeVoice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+          const { audioStream } = tts.toStream(escapedXmlText, {
+            pitch,
+            rate,
+            volume: '100'
+          });
+          const chunks: Buffer[] = [];
+          for await (const chunk of audioStream) {
+            chunks.push(Buffer.from(chunk));
+          }
+          const buf = Buffer.concat(chunks);
+          if (buf.length === 0) {
+            throw new Error('Edge Neural TTS trả về luồng âm thanh rỗng.');
+          }
+          return buf;
+        } catch (err) {
+          lastErr = err;
+          if (attempt === 0) {
+            await new Promise((r) => setTimeout(r, 450));
+          }
+        } finally {
+          tts.close();
         }
-        const buf = Buffer.concat(chunks);
-        if (buf.length === 0) {
-          throw new Error('Edge Neural TTS trả về luồng âm thanh rỗng.');
-        }
-        return buf;
-      } finally {
-        tts.close();
       }
+      throw lastErr instanceof Error ? lastErr : new Error('Edge Neural TTS không phản hồi.');
     };
 
     const synthesizeFreeFallbackSegment = async (rawText: string): Promise<Buffer> => {
@@ -763,38 +832,56 @@ export function attachMediaAndBudgetRoutes(params: {
         mimeType: 'audio/mpeg';
         pauseAfterMs: number;
         rate: string;
+        pitch: string;
         edgeVoice: string;
         playbackMultiplier: number;
       }> = [];
 
-      let edgeDisabledForRequest = false;
       let usedEdgeCount = 0;
       let usedFallbackCount = 0;
+      let edgeFailedError: Error | null = null;
 
       for (let i = 0; i < plan.segments.length; i++) {
         const seg = plan.segments[i];
-        if (!edgeDisabledForRequest) {
-          try {
-            const audioBuf = await synthesizeEdgeSegment(seg.edgeVoice, seg.text, seg.rate);
-            usedEdgeCount += 1;
-            renderedSegments.push({
-              audioBase64: audioBuf.toString('base64'),
-              mimeType: 'audio/mpeg',
-              pauseAfterMs: seg.pauseAfterMs,
-              rate: seg.rate,
-              edgeVoice: seg.edgeVoice,
-              playbackMultiplier: 1
-            });
-            continue;
-          } catch {
-            edgeDisabledForRequest = true;
-          }
+        try {
+          const audioBuf = await synthesizeEdgeSegment(
+            seg.edgeVoice,
+            seg.text,
+            seg.rate,
+            seg.pitch || '+0Hz'
+          );
+          usedEdgeCount += 1;
+          renderedSegments.push({
+            audioBase64: audioBuf.toString('base64'),
+            mimeType: 'audio/mpeg',
+            pauseAfterMs: seg.pauseAfterMs,
+            rate: seg.rate,
+            pitch: seg.pitch || '+0Hz',
+            edgeVoice: seg.edgeVoice,
+            playbackMultiplier: 1
+          });
+        } catch (edgeErr) {
+          edgeFailedError =
+            edgeErr instanceof Error ? edgeErr : new Error('Edge Neural TTS tạm thời gián đoạn.');
+          break;
+        }
+      }
+
+      if (edgeFailedError) {
+        if (strictVoiceConsistency) {
+          res.status(503).json({
+            error: `Edge Neural TTS tạm thời không phản hồi (${edgeFailedError.message}). Đã giữ khóa nhất quán giọng (chặn chuyển sang giọng dự phòng khác chất giọng) — hãy bấm Tạo lại hoặc chuyển sang Gemini TTS.`,
+            voiceConsistencyBlockedFallback: true
+          });
+          return;
         }
 
-        const remaining = plan.segments.slice(i);
-        // Chạy dự phòng theo lô nhỏ (tối đa 2 đoạn cùng lúc) để tránh bị giới hạn tần suất / trả về HTML CAPTCHA
-        for (let b = 0; b < remaining.length; b += 2) {
-          const batch = remaining.slice(b, b + 2);
+        // Nếu cho phép dự phòng: render ĐỒNG NHẤT toàn bộ các đoạn bằng fallback (không trộn lẫn 2 giọng khác nhau trong 1 câu)
+        // và giữ playbackMultiplier = 1 để không làm biến dạng cao độ giọng.
+        renderedSegments.length = 0;
+        usedEdgeCount = 0;
+        for (let b = 0; b < plan.segments.length; b += 2) {
+          const batch = plan.segments.slice(b, b + 2);
           const fallbackBuffers = await Promise.all(
             batch.map((rSeg) => synthesizeFreeFallbackSegment(rSeg.rawText))
           );
@@ -805,27 +892,27 @@ export function attachMediaAndBudgetRoutes(params: {
               mimeType: 'audio/mpeg',
               pauseAfterMs: rSeg.pauseAfterMs,
               rate: rSeg.rate,
+              pitch: '+0Hz',
               edgeVoice: rSeg.edgeVoice,
-              playbackMultiplier: rSeg.playbackMultiplier
+              playbackMultiplier: 1
             });
           });
         }
-        break;
       }
 
-      const provider =
-        usedFallbackCount > 0 && usedEdgeCount === 0
-          ? ('free-tts-fallback' as const)
-          : ('edge-neural' as const);
-      const finalVoiceLabel =
-        provider === 'free-tts-fallback'
-          ? `Free Vietnamese TTS (${plan.voiceLabel.replace(/vi-VN-\w+\s*/, '').replace(/[()]/g, '') || 'Tiêu chuẩn'})`
-          : plan.voiceLabel;
+      const fallbackUsed = usedFallbackCount > 0;
+      const provider = fallbackUsed
+        ? ('free-tts-fallback' as const)
+        : ('edge-neural' as const);
+      const finalVoiceLabel = fallbackUsed
+        ? `Free Vietnamese TTS (${plan.voiceLabel.replace(/vi-VN-\w+\s*/, '').replace(/[()]/g, '') || 'Tiêu chuẩn'})`
+        : plan.voiceLabel;
 
       res.status(200).json({
         segments: renderedSegments,
         model: 'edge-neural-tts' as const,
         provider,
+        fallbackUsed,
         voiceLabel: finalVoiceLabel,
         appliedRatesSummary: plan.appliedRatesSummary,
         estimatedCostUsd: 0
@@ -943,58 +1030,68 @@ export function attachMediaAndBudgetRoutes(params: {
 
       try {
         const useSpeechMeta = supportsSpeechMetadata(targetDualTtsModel);
-        const response = await generateTtsWithRetry((ai) =>
-          ai.models.generateContent({
-            model: targetDualTtsModel,
-            contents: [
-              {
-                role: 'user',
-                parts: useSpeechMeta
-                  ? dualData.turns.map((turn) => {
-                      const speaker = turn.speakerKey === 'A' ? dualData.speakerA : dualData.speakerB;
-                      return {
-                        text: `${speaker.name}: ${turn.text}`,
-                        speechMetadata: {
-                          speaker: speaker.name,
-                          ...(speaker.style ? { style: speaker.style } : {})
+        const resolvedDualSeed = computeCharacterVoiceSeed({
+          channelId,
+          speakerCode: `DUAL_${dualData.speakerA.name}_${dualData.speakerB.name}`,
+          voicePreset: dualData.speakerA.voicePreset,
+          customSeed: dualData.voiceSeed
+        });
+        const { response } = await callGeminiTtsDeterministic(
+          (ai, det) =>
+            ai.models.generateContent({
+              model: targetDualTtsModel,
+              contents: [
+                {
+                  role: 'user',
+                  parts: useSpeechMeta
+                    ? dualData.turns.map((turn) => {
+                        const speaker = turn.speakerKey === 'A' ? dualData.speakerA : dualData.speakerB;
+                        return {
+                          text: `${speaker.name}: ${turn.text}`,
+                          speechMetadata: {
+                            speaker: speaker.name,
+                            ...(speaker.style ? { style: speaker.style } : {})
+                          }
+                        } as unknown as { text: string };
+                      })
+                    : [
+                        {
+                          text: dualData.turns
+                            .map((turn) => {
+                              const speaker =
+                                turn.speakerKey === 'A' ? dualData.speakerA : dualData.speakerB;
+                              return `${speaker.name}: ${turn.text}`;
+                            })
+                            .join('\n')
                         }
-                      } as unknown as { text: string };
-                    })
-                  : [
+                      ]
+                }
+              ],
+              config: {
+                responseModalities: [Modality.AUDIO],
+                ...(typeof det.seed === 'number' ? { seed: det.seed } : {}),
+                ...(typeof det.temperature === 'number' ? { temperature: det.temperature } : {}),
+                speechConfig: {
+                  multiSpeakerVoiceConfig: {
+                    speakerVoiceConfigs: [
                       {
-                        text: dualData.turns
-                          .map((turn) => {
-                            const speaker =
-                              turn.speakerKey === 'A' ? dualData.speakerA : dualData.speakerB;
-                            return `${speaker.name}: ${turn.text}`;
-                          })
-                          .join('\n')
+                        speaker: dualData.speakerA.name,
+                        voiceConfig: {
+                          prebuiltVoiceConfig: { voiceName: dualData.speakerA.voicePreset }
+                        }
+                      },
+                      {
+                        speaker: dualData.speakerB.name,
+                        voiceConfig: {
+                          prebuiltVoiceConfig: { voiceName: dualData.speakerB.voicePreset }
+                        }
                       }
                     ]
-              }
-            ],
-            config: {
-              responseModalities: [Modality.AUDIO],
-              speechConfig: {
-                multiSpeakerVoiceConfig: {
-                  speakerVoiceConfigs: [
-                    {
-                      speaker: dualData.speakerA.name,
-                      voiceConfig: {
-                        prebuiltVoiceConfig: { voiceName: dualData.speakerA.voicePreset }
-                      }
-                    },
-                    {
-                      speaker: dualData.speakerB.name,
-                      voiceConfig: {
-                        prebuiltVoiceConfig: { voiceName: dualData.speakerB.voicePreset }
-                      }
-                    }
-                  ]
+                  }
                 }
               }
-            }
-          })
+            }),
+          resolvedDualSeed
         );
 
         const inlineAudio =
@@ -1036,6 +1133,8 @@ export function attachMediaAndBudgetRoutes(params: {
           slotKey: 'master_voiceover',
           modelUsed: targetDualTtsModel,
           voicePreset: `${dualData.speakerA.name} (${dualData.speakerA.voicePreset}) & ${dualData.speakerB.name} (${dualData.speakerB.voicePreset})`,
+          voiceSeedUsed: resolvedDualSeed,
+          voiceConsistencyLocked: true,
           chunksCount: dualData.turns.length,
           durationSec: combined.durationSec,
           sampleRate: combined.sampleRate,
@@ -1160,37 +1259,59 @@ export function attachMediaAndBudgetRoutes(params: {
     try {
       const wavBuffers: Uint8Array[] = [];
       const useSpeechMeta = supportsSpeechMetadata(effectiveTtsModel);
+      const speakerLabel =
+        typeof body.speakerLabel === 'string' && body.speakerLabel.trim().length > 0
+          ? body.speakerLabel.trim().slice(0, 80)
+          : '';
+      const rawVoiceSeed = body.voiceSeed;
+      const resolvedVoiceSeed = computeCharacterVoiceSeed({
+        channelId,
+        speakerCode: speakerLabel || `SINGLE_${voicePreset}`,
+        voicePreset: voicePreset as PhonicVoicePreset,
+        customSeed:
+          typeof rawVoiceSeed === 'number' && Number.isFinite(rawVoiceSeed) && rawVoiceSeed >= 1
+            ? rawVoiceSeed
+            : null
+      });
 
       for (const chunkText of chunks) {
+        const speechMetaObj: Record<string, string> = {};
+        if (speakerLabel) speechMetaObj.speaker = speakerLabel;
+        if (speakingStyle) speechMetaObj.style = speakingStyle;
+
         const partPayload = useSpeechMeta
           ? ({
               text: chunkText,
-              ...(speakingStyle ? { speechMetadata: { style: speakingStyle } } : {})
+              ...(Object.keys(speechMetaObj).length > 0 ? { speechMetadata: speechMetaObj } : {})
             } as unknown as { text: string })
           : {
               text: speakingStyle ? `(${speakingStyle})\n${chunkText}` : chunkText
             };
 
-        const response = await generateTtsWithRetry((ai) =>
-          ai.models.generateContent({
-            model: effectiveTtsModel,
-            contents: [
-              {
-                role: 'user',
-                parts: [partPayload]
-              }
-            ],
-            config: {
-              responseModalities: [Modality.AUDIO],
-              speechConfig: {
-                voiceConfig: {
-                  prebuiltVoiceConfig: {
-                    voiceName: voicePreset
+        const { response } = await callGeminiTtsDeterministic(
+          (ai, det) =>
+            ai.models.generateContent({
+              model: effectiveTtsModel,
+              contents: [
+                {
+                  role: 'user',
+                  parts: [partPayload]
+                }
+              ],
+              config: {
+                responseModalities: [Modality.AUDIO],
+                ...(typeof det.seed === 'number' ? { seed: det.seed } : {}),
+                ...(typeof det.temperature === 'number' ? { temperature: det.temperature } : {}),
+                speechConfig: {
+                  voiceConfig: {
+                    prebuiltVoiceConfig: {
+                      voiceName: voicePreset
+                    }
                   }
                 }
               }
-            }
-          })
+            }),
+          resolvedVoiceSeed
         );
 
         const inlineAudio =
@@ -1235,6 +1356,8 @@ export function attachMediaAndBudgetRoutes(params: {
         slotKey: 'master_voiceover',
         modelUsed: effectiveTtsModel,
         voicePreset,
+        voiceSeedUsed: resolvedVoiceSeed,
+        voiceConsistencyLocked: true,
         chunksCount: chunks.length,
         durationSec: combined.durationSec,
         sampleRate: combined.sampleRate,
@@ -1733,6 +1856,140 @@ export function attachMediaAndBudgetRoutes(params: {
       });
     }
   });
+
+  // 7b. Kiểm tra lệch cảnh tự động bằng AI Vision (Gemini Vision Continuity QA)
+  router.post(
+    '/media/continuity-audit',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const validated = validateContinuityAuditPayload(req.body);
+      if (!validated.ok) {
+        res.status(400).json({ error: validated.error });
+        return;
+      }
+
+      const payload = validated.data;
+
+      try {
+        const ai = getGenAiClient();
+        const parts: Array<{ text: string } | { inlineData: { data: string; mimeType: string } }> = [];
+
+        payload.references.forEach((ref, idx) => {
+          parts.push({
+            text: `[LOCKED REFERENCE ${idx + 1} — Role: ${ref.role} — ${cleanReferenceLabelEn(ref.label)}]`
+          });
+          parts.push({
+            inlineData: {
+              data: ref.base64Data,
+              mimeType: ref.mimeType
+            }
+          });
+        });
+
+        parts.push({
+          text: `[CANDIDATE RENDERED FRAME TO AUDIT — Shot ${payload.shotCode || payload.slotKey}]`
+        });
+        parts.push({
+          inlineData: {
+            data: payload.targetImage.base64Data,
+            mimeType: payload.targetImage.mimeType
+          }
+        });
+
+        const expected = payload.expectedSummary || {};
+        const expectationLines = [
+          expected.charactersEn ? `Expected Characters DNA:\n${expected.charactersEn}` : '',
+          expected.locationEn ? `Expected Locked Location:\n${expected.locationEn}` : '',
+          expected.styleEn ? `Expected Master Style & Color Lock:\n${expected.styleEn}` : '',
+          expected.actionEn ? `Expected Shot Action:\n${expected.actionEn}` : '',
+          expected.continuityNoteEn ? `Continuity State Note:\n${expected.continuityNoteEn}` : ''
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+
+        parts.push({
+          text: [
+            `Compare the CANDIDATE RENDERED FRAME against the LOCKED REFERENCES and the EXPECTED SPECIFICATIONS below.`,
+            expectationLines || 'Evaluate visual consistency, identity preservation, wardrobe fidelity, environment geometry, lighting, and absence of stray text/watermarks.',
+            `Score strictly from 0 to 100 on 4 dimensions: character (face/hair/age), outfit (clothes/accessories), location (room architecture/furniture/props), styleColor (lighting/lens/color grading).`,
+            `List concrete drift issues in Vietnamese (driftIssuesVi) — empty array only if there are zero noticeable issues.`,
+            `Write a concise, actionable English correction directive (fixPromptPatchEn) describing ONLY what must be fixed when regenerating this shot (or empty string if overallScore >= 90 and no fixes needed).`
+          ].join('\n\n')
+        });
+
+        const response = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: { parts },
+          config: {
+            systemInstruction:
+              'You are a strict film continuity supervisor auditing AI-generated storyboard frames for character identity drift, wardrobe mismatch, location/prop discontinuity, color/lighting shift, and unwanted text/watermarks. Return valid JSON matching the exact schema.',
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                overallScore: { type: Type.INTEGER },
+                scores: {
+                  type: Type.OBJECT,
+                  properties: {
+                    character: { type: Type.INTEGER },
+                    outfit: { type: Type.INTEGER },
+                    location: { type: Type.INTEGER },
+                    styleColor: { type: Type.INTEGER }
+                  },
+                  required: ['character', 'outfit', 'location', 'styleColor']
+                },
+                driftIssuesVi: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING }
+                },
+                fixPromptPatchEn: { type: Type.STRING }
+              },
+              required: ['overallScore', 'scores', 'driftIssuesVi', 'fixPromptPatchEn']
+            }
+          }
+        });
+
+        const rawText = (response.text || '').trim();
+        if (!rawText) {
+          res.status(502).json({ error: 'Gemini Vision không trả về kết quả phân tích.' });
+          return;
+        }
+
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawText);
+        } catch {
+          const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+          if (!jsonMatch) {
+            res.status(502).json({ error: 'Không thể đọc JSON kiểm duyệt từ Gemini Vision.' });
+            return;
+          }
+          parsed = JSON.parse(jsonMatch[0]);
+        }
+
+        const audit = normalizeVisionAuditResponse(parsed, {
+          slotKey: payload.slotKey,
+          sceneNumber: payload.sceneNumber,
+          shotCode: payload.shotCode
+        });
+
+        res.status(200).json({ audit });
+      } catch (err) {
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        if ((err as { code?: string })?.code === 'MISSING_API_KEY') {
+          res.status(503).json({ error: 'Chưa cấu hình GEMINI_API_KEY trên máy chủ để chạy kiểm duyệt AI Vision.' });
+          return;
+        }
+        if (isQuota429Error(err)) {
+          const quota = formatGeminiQuotaErrorMessage('gemini-4-hydrogen', err);
+          res.status(429).json({ error: quota.message, quotaDetails: quota.details });
+          return;
+        }
+        const cleanMsg = extractCleanGeminiRpcMessage(rawMsg);
+        res.status(500).json({ error: `Lỗi kiểm duyệt AI Vision: ${cleanMsg}` });
+      }
+    }
+  );
 
   // 8. Chạy bộ 36 kịch bản kiểm thử toàn trình 12 Agent (Bước 1 -> Bước 9), 5 Chế độ Sản xuất & Google Drive
   router.post(

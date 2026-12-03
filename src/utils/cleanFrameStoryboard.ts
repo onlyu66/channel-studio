@@ -6,59 +6,266 @@ export type CleanFrameEngineProvider = 'free-horde' | 'gemini';
 
 export interface RawCastSheetEntry {
   code?: string;
+  character_code?: string;
+  char_code?: string;
+  id?: string;
   name?: string;
+  character_name?: string;
+  full_name?: string;
+  label?: string;
   role_vi?: string;
+  role?: string;
   visual_dna_vi?: string;
+  appearance_vi?: string;
+  description_vi?: string;
   visual_dna_en?: string;
+  visual_dna?: string;
+  appearance_en?: string;
+  description_en?: string;
   default_outfit_en?: string;
+  outfit_en?: string;
+  wardrobe_en?: string;
+  outfit?: string;
   signature_props_en?: string;
+  props_en?: string;
+  props?: string;
+}
+
+/**
+ * Chuẩn hóa một danh sách hoặc map `cast_sheet` từ Agent 6a về mảng `RawCastSheetEntry` chuẩn.
+ * Trả `undefined` nếu không có trường `cast_sheet` (phân biệt rõ với `[]` — video không có nhân vật).
+ */
+export function normalizeRawCastSheetEntries(raw?: unknown): RawCastSheetEntry[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+
+  const normalizeSingle = (
+    item: unknown,
+    fallbackCode?: string
+  ): RawCastSheetEntry | null => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+    const obj = item as Record<string, unknown>;
+    const code = String(
+      obj.code ?? obj.character_code ?? obj.char_code ?? obj.id ?? fallbackCode ?? ''
+    ).trim();
+    const name = String(
+      obj.name ?? obj.character_name ?? obj.full_name ?? obj.label ?? ''
+    ).trim();
+    const roleVi = String(obj.role_vi ?? obj.role ?? '').trim();
+    const visualDnaVi = String(
+      obj.visual_dna_vi ?? obj.appearance_vi ?? obj.description_vi ?? ''
+    ).trim();
+    const visualDnaEn = String(
+      obj.visual_dna_en ??
+        obj.appearance_en ??
+        obj.description_en ??
+        obj.visual_dna ??
+        ''
+    ).trim();
+    const defaultOutfitEn = String(
+      obj.default_outfit_en ?? obj.outfit_en ?? obj.wardrobe_en ?? obj.outfit ?? ''
+    ).trim();
+    const signaturePropsEn = String(
+      obj.signature_props_en ?? obj.props_en ?? obj.props ?? ''
+    ).trim();
+
+    if (!code && !name && !visualDnaEn && !visualDnaVi) return null;
+    return {
+      ...(code ? { code } : {}),
+      ...(name ? { name } : {}),
+      ...(roleVi ? { role_vi: roleVi } : {}),
+      ...(visualDnaVi ? { visual_dna_vi: visualDnaVi } : {}),
+      ...(visualDnaEn ? { visual_dna_en: visualDnaEn } : {}),
+      ...(defaultOutfitEn ? { default_outfit_en: defaultOutfitEn } : {}),
+      ...(signaturePropsEn ? { signature_props_en: signaturePropsEn } : {})
+    };
+  };
+
+  if (Array.isArray(raw)) {
+    const normalized: RawCastSheetEntry[] = [];
+    for (const entry of raw) {
+      const item = normalizeSingle(entry);
+      if (item) normalized.push(item);
+    }
+    return normalized;
+  }
+
+  if (typeof raw === 'object') {
+    const entries = Object.entries(raw as Record<string, unknown>);
+    if (entries.length === 0) return [];
+    const normalized: RawCastSheetEntry[] = [];
+    for (const [key, val] of entries) {
+      if (typeof val === 'string' && val.trim()) {
+        normalized.push({
+          code: key.trim(),
+          name: key.trim(),
+          visual_dna_en: val.trim()
+        });
+      } else {
+        const item = normalizeSingle(val, key.trim());
+        if (item) normalized.push(item);
+      }
+    }
+    return normalized;
+  }
+
+  return undefined;
+}
+
+const CAST_SHEET_ALIAS_KEYS = [
+  'cast_sheet',
+  'character_sheet',
+  'character_bible',
+  'characters',
+  'cast'
+] as const;
+
+export function extractRawCastSheetFromResult(
+  result?: Record<string, unknown> | null
+): {
+  entries: RawCastSheetEntry[];
+  hasAuthoritativeCastSheet: boolean;
+} {
+  if (!result || typeof result !== 'object') {
+    return { entries: [], hasAuthoritativeCastSheet: false };
+  }
+  const core =
+    result.core && typeof result.core === 'object'
+      ? (result.core as Record<string, unknown>)
+      : {};
+  const platform =
+    result.platform && typeof result.platform === 'object'
+      ? (result.platform as Record<string, unknown>)
+      : {};
+
+  for (const src of [core, platform, result]) {
+    for (const key of CAST_SHEET_ALIAS_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(src, key)) {
+        const normalized = normalizeRawCastSheetEntries(src[key]);
+        if (normalized !== undefined) {
+          return { entries: normalized, hasAuthoritativeCastSheet: true };
+        }
+      }
+    }
+  }
+  return { entries: [], hasAuthoritativeCastSheet: false };
+}
+
+export interface RawSceneBibleEntry {
+  id?: string;
+  code?: string;
+  location_id?: string;
+  locationId?: string;
+  name_vi?: string;
+  name?: string;
+  location_name?: string;
+  location_name_vi?: string;
+  title?: string;
+  setting_dna_en?: string;
+  setting_dna?: string;
+  setting_en?: string;
+  environment_dna_en?: string;
+  description_en?: string;
+  lighting_time_en?: string;
+  lighting_en?: string;
+  lighting?: string;
+  key_props_en?: string;
+  props_en?: string;
+  color_palette_en?: string;
+  palette_en?: string;
+}
+
+export interface SceneBibleEntry {
+  id: string;
+  nameVi: string;
+  settingDnaEn: string;
+  lightingTimeEn: string;
+  keyPropsEn?: string;
+  colorPaletteEn?: string;
 }
 
 export interface StoryboardCore {
   visual_style_guide?: string;
   character_consistency_notes?: string;
   cast_sheet?: RawCastSheetEntry[];
+  scene_bible?: RawSceneBibleEntry[];
   pacing_plan?: string;
   audio_direction?: string;
 }
 
 export interface RawCoverImage {
   base_prompt_en?: string;
+  prompt_en?: string;
+  image_prompt_en?: string;
+  visual_prompt_en?: string;
   overlay_text_vi?: string;
   text_position?: string;
   composition_notes?: string;
   characters_present?: string[];
+  charactersPresent?: string[];
+  location_id?: string;
+  locationId?: string;
 }
 
 export interface RawSceneImage {
   scene?: number | string;
+  scene_number?: number | string;
+  sceneNumber?: number | string;
   shot_code?: string;
   shotCode?: string;
   is_scene_anchor?: boolean;
   isSceneAnchor?: boolean;
   camera_angle?: string;
   cameraAngle?: string;
+  location_id?: string;
+  locationId?: string;
   characters_present?: string[];
   charactersPresent?: string[];
   spatial_blocking?: string;
   spatialBlocking?: string;
   base_prompt_en?: string;
+  prompt_en?: string;
+  image_prompt_en?: string;
+  visual_prompt_en?: string;
   overlay_text_vi?: string;
   text_position?: string;
   visual_goal?: string;
 }
 
+export type ClipSpeechMode = 'on_camera_lipsync' | 'off_camera_voiceover' | 'silent';
+
+export type MotionAudioExportMode = 'veo3_native_lipsync' | 'external_dubbing';
+
 export interface RawSceneClip {
   scene?: number | string;
   shot_code?: string;
   shotCode?: string;
+  location_id?: string;
+  locationId?: string;
   characters_present?: string[];
   charactersPresent?: string[];
   duration_sec?: number;
   camera_movement?: string;
   motion_prompt_en?: string;
+  speech_mode?: string;
+  speechMode?: string;
+  speaker_code?: string;
+  speakerCode?: string;
+  speaker_name?: string;
+  speakerName?: string;
+  speaker?: string;
+  character?: string;
+  delivery_tone_en?: string;
+  deliveryToneEn?: string;
   spoken_line_vi?: string;
   on_screen_caption_vi?: string;
+}
+
+export interface ScriptDialogueLineEntry {
+  sceneNo: number | null;
+  speakerCode: string;
+  speakerName: string;
+  lineVi: string;
+  emotionTone?: string;
 }
 
 export interface RawStoryboardJson {
@@ -95,6 +302,14 @@ export interface SyncedVideoPrompt {
   cleanMotionPrompt: string;
   shotCode?: string;
   charactersPresent?: string[];
+  /** Kiểu thoại cấu trúc do Agent 6b trả về (undefined nếu là dữ liệu 6b cũ chưa có trường này) */
+  speechMode?: ClipSpeechMode;
+  /** Mã nhân vật trực tiếp nói trên khung hình (ví dụ CHAR_01) */
+  speakerCode?: string | null;
+  /** Nguyên văn câu thoại hoặc lời dẫn của clip */
+  spokenLineVi?: string;
+  /** Sắc thái diễn thoại / biểu cảm bằng tiếng Anh */
+  deliveryToneEn?: string;
   excludedFields: Array<{
     key: ExcludedFieldKey;
     value: string;
@@ -109,6 +324,7 @@ export interface CleanSceneFrame {
   shotCode?: string;
   cameraAngle?: CameraAngleId;
   isSceneAnchor?: boolean;
+  locationId?: string;
   charactersPresent?: string[];
   spatialBlocking?: string;
   anchorSlotKey?: string;
@@ -130,6 +346,8 @@ export interface ParsedStoryboardResult {
   visualStyleGuide: string;
   characterConsistencyNotes: string;
   castSheet?: RawCastSheetEntry[];
+  hasAuthoritativeCastSheet?: boolean;
+  sceneBible?: SceneBibleEntry[];
   scriptMetaSummary: string;
   frames: CleanSceneFrame[];
 }
@@ -186,10 +404,29 @@ export function normalizeAspectRatio(
   return '9:16';
 }
 
+const VN_DIACRITIC_RE =
+  /[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđÀÁẠẢÃÂẦẤẬẨẪĂẰẮẶẲẴÈÉẸẺẼÊỀẾỆỂỄÌÍỊỈĨÒÓỌỎÕÔỒỐỘỔỖƠỜỚỢỞỠÙÚỤỦŨƯỪỨỰỬỮỲÝỴỶỸĐ]/;
+
+function filterEnglishNotesForImagePrompt(rawNotes?: string): string {
+  const cleaned = sanitizeBasePrompt(rawNotes || '');
+  if (!cleaned) return '';
+  if (!VN_DIACRITIC_RE.test(cleaned)) return cleaned;
+  // Keep only English sentences/clauses; drop Vietnamese-only guidance notes
+  const kept = cleaned
+    .split(/(?<=[.!?;])\s+|\n+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 10 && !VN_DIACRITIC_RE.test(s));
+  return kept.join(' ').trim();
+}
+
 export function sanitizeBasePrompt(rawPrompt: string): string {
-  return rawPrompt
+  return String(rawPrompt || '')
     .replace(/clean background space for text overlay,?\s*/gi, '')
+    .replace(/,?\s*(?:zero text|no text),?\s*(?:no words,?\s*)?no letters(?:,?\s*no captions)?(?:,?\s*no watermark(?:s)?)?(?:,?\s*no typography)?\.?/gi, '')
+    .replace(/\s+([,.;:])/g, '$1')
+    .replace(/(?:,\s*){2,}/g, ', ')
     .replace(/\s{2,}/g, ' ')
+    .replace(/[,;\s]+$/, '')
     .trim();
 }
 
@@ -202,13 +439,16 @@ export function buildCleanPrompt(
   if (cleanScenePrompt) {
     parts.push(cleanScenePrompt);
   }
-  if (core?.visual_style_guide?.trim()) {
-    parts.push(`Visual Style: ${sanitizeBasePrompt(core.visual_style_guide)}`);
+  const cleanStyle = filterEnglishNotesForImagePrompt(core?.visual_style_guide);
+  if (cleanStyle && !cleanScenePrompt.toLowerCase().includes(cleanStyle.toLowerCase().slice(0, 28))) {
+    parts.push(`Visual Style: ${cleanStyle}`);
   }
-  if (core?.character_consistency_notes?.trim()) {
-    parts.push(
-      `Subject & Lighting Consistency: ${core.character_consistency_notes.trim()}`
-    );
+  const cleanConsistency = filterEnglishNotesForImagePrompt(core?.character_consistency_notes);
+  if (
+    cleanConsistency &&
+    !cleanScenePrompt.toLowerCase().includes(cleanConsistency.toLowerCase().slice(0, 28))
+  ) {
+    parts.push(`Subject & Lighting Consistency: ${cleanConsistency}`);
   }
   parts.push(TEXT_NEGATIVE_GUARD);
   return parts.join('\n\n');
@@ -216,7 +456,9 @@ export function buildCleanPrompt(
 
 function buildClipMotionPrompt(clip: RawSceneClip): string {
   const parts: string[] = [];
-  const motion = sanitizeBasePrompt(clip.motion_prompt_en ?? '');
+  const motion = sanitizeBasePrompt(
+    clip.motion_prompt_en ?? (clip as Record<string, unknown>).video_motion_prompt_en as string ?? ''
+  );
   const camera = sanitizeBasePrompt(clip.camera_movement ?? '');
   if (motion) {
     parts.push(motion);
@@ -285,12 +527,195 @@ function parseCameraAngleSafe(raw?: string): CameraAngleId | undefined {
   return 'establishing_wide';
 }
 
+function normalizeCharTokenPreserveName(raw: unknown): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  const charCodeMatch = trimmed.match(/^CHAR[\s_-]*(\d{1,3})$/i);
+  if (charCodeMatch) {
+    return `CHAR_${String(Number.parseInt(charCodeMatch[1], 10)).padStart(2, '0')}`;
+  }
+  return trimmed;
+}
+
 function normalizeCharacterCodeList(raw?: unknown): string[] | undefined {
   if (!Array.isArray(raw)) return undefined;
-  const list = raw
-    .map((item) => String(item || '').trim().toUpperCase())
-    .filter(Boolean);
-  return list.length > 0 ? Array.from(new Set(list)) : undefined;
+  const seen = new Set<string>();
+  const list: string[] = [];
+  for (const item of raw) {
+    const normalized = normalizeCharTokenPreserveName(item);
+    if (!normalized) continue;
+    const dedupeKey = normalized.toUpperCase();
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    list.push(normalized);
+  }
+  return list;
+}
+
+function isNarratorTokenBasic(raw?: string | null): boolean {
+  const norm = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/đ/g, 'd')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s_]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!norm) return false;
+  return (
+    /^(narrator|voiceover|voice_over|vo|mc|dan chuyen|nguoi dan|nguoi dan chuyen|nguoi ke|nguoi ke chuyen|thuyet minh|giong doc|loi dan|off_camera|offscreen|off camera|off screen)$/.test(
+      norm
+    ) ||
+    norm.includes('nguoi dan chuyen') ||
+    norm.includes('voiceover') ||
+    norm.includes('thuyet minh')
+  );
+}
+
+/**
+ * Trích xuất danh sách câu thoại phân vai chuẩn hóa từ Bước 4 (Script Agent: `platform.dialogue_lines`).
+ * Dùng làm nguồn đối chiếu chuẩn cho Bước 6a/6b và CleanFrame Studio để đảm bảo thoại khớp đúng nhân vật.
+ */
+export function extractScriptDialogueLines(
+  scriptResult?: Record<string, unknown> | null
+): ScriptDialogueLineEntry[] {
+  if (!scriptResult || typeof scriptResult !== 'object') return [];
+  const platform = (scriptResult.platform || {}) as Record<string, unknown>;
+  const core = (scriptResult.core || {}) as Record<string, unknown>;
+  const rawList = Array.isArray(platform.dialogue_lines)
+    ? platform.dialogue_lines
+    : Array.isArray(core.dialogue_lines)
+      ? core.dialogue_lines
+      : [];
+
+  const entries: ScriptDialogueLineEntry[] = [];
+  for (const rawItem of rawList) {
+    if (!rawItem || typeof rawItem !== 'object') continue;
+    const item = rawItem as Record<string, unknown>;
+    const lineVi = String(item.line_vi ?? item.lineVi ?? item.spoken_line_vi ?? item.text ?? '').trim();
+    const rawScene = item.scene_no ?? item.sceneNo ?? item.scene ?? item.scene_number;
+    const parsedScene =
+      typeof rawScene === 'number'
+        ? rawScene
+        : Number.parseInt(String(rawScene ?? '').replace(/\D+/g, ''), 10);
+    const sceneNo = Number.isFinite(parsedScene) && parsedScene > 0 ? parsedScene : null;
+    const rawCode = String(item.speaker_code ?? item.speakerCode ?? '').trim();
+    const speakerCode = normalizeCharTokenPreserveName(rawCode);
+    const speakerName = String(
+      item.speaker_name ?? item.speakerName ?? item.speaker ?? item.character ?? ''
+    ).trim();
+    const emotionTone = String(item.emotion_tone ?? item.emotionTone ?? '').trim() || undefined;
+    if (!lineVi && !speakerCode && !speakerName) continue;
+    entries.push({
+      sceneNo,
+      speakerCode,
+      speakerName,
+      lineVi,
+      ...(emotionTone ? { emotionTone } : {})
+    });
+  }
+  return entries;
+}
+
+function extractRawPromptEn(obj?: Record<string, unknown> | null): string {
+  if (!obj) return '';
+  const candidate =
+    obj.base_prompt_en ?? obj.prompt_en ?? obj.image_prompt_en ?? obj.visual_prompt_en ?? '';
+  return typeof candidate === 'string' ? candidate.trim() : String(candidate || '').trim();
+}
+
+export function normalizeLocationId(raw?: unknown): string | undefined {
+  const cleaned = String(raw || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_-]/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  if (!cleaned) return undefined;
+  const locMatch = cleaned.match(/^LOC_?(\d{1,3})$/);
+  if (locMatch) {
+    return `LOC_${String(Number.parseInt(locMatch[1], 10)).padStart(2, '0')}`;
+  }
+  return cleaned;
+}
+
+export function normalizeSceneBibleEntries(raw?: unknown): SceneBibleEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const entries: SceneBibleEntry[] = [];
+  const seen = new Set<string>();
+  raw.forEach((item, idx) => {
+    if (!item || typeof item !== 'object') return;
+    const obj = item as RawSceneBibleEntry;
+    const id =
+      normalizeLocationId(obj.id ?? obj.code ?? obj.location_id ?? obj.locationId) ||
+      `LOC_${String(idx + 1).padStart(2, '0')}`;
+    if (seen.has(id)) return;
+    seen.add(id);
+    const nameVi = String(
+      obj.name_vi ||
+        obj.location_name_vi ||
+        obj.location_name ||
+        obj.name ||
+        obj.title ||
+        `Bối cảnh ${idx + 1}`
+    ).trim();
+    const settingDnaEn = String(
+      obj.setting_dna_en ||
+        obj.setting_dna ||
+        obj.setting_en ||
+        obj.environment_dna_en ||
+        obj.description_en ||
+        ''
+    ).trim();
+    const lightingTimeEn = String(
+      obj.lighting_time_en || obj.lighting_en || obj.lighting || ''
+    ).trim();
+    const keyPropsEn = String(obj.key_props_en || obj.props_en || '').trim() || undefined;
+    const colorPaletteEn =
+      String(obj.color_palette_en || obj.palette_en || '').trim() || undefined;
+    if (!nameVi && !settingDnaEn) return;
+    entries.push({
+      id,
+      nameVi,
+      settingDnaEn,
+      lightingTimeEn,
+      ...(keyPropsEn ? { keyPropsEn } : {}),
+      ...(colorPaletteEn ? { colorPaletteEn } : {})
+    });
+  });
+  return entries;
+}
+
+export function normalizeClipSpeechMode(raw?: string | null): ClipSpeechMode | undefined {
+  const clean = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
+  if (!clean) return undefined;
+  if (
+    clean === 'on_camera_lipsync' ||
+    clean === 'lipsync' ||
+    clean === 'lip_sync' ||
+    clean === 'dialogue' ||
+    clean === 'on_camera' ||
+    clean === 'speaking'
+  ) {
+    return 'on_camera_lipsync';
+  }
+  if (
+    clean === 'off_camera_voiceover' ||
+    clean === 'voiceover' ||
+    clean === 'off_camera' ||
+    clean === 'narration' ||
+    clean === 'narrator'
+  ) {
+    return 'off_camera_voiceover';
+  }
+  if (clean === 'silent' || clean === 'none' || clean === 'mute' || clean === 'no_speech') {
+    return 'silent';
+  }
+  return undefined;
 }
 
 export function buildSyncedVideoPrompt(clip: RawSceneClip): SyncedVideoPrompt {
@@ -300,13 +725,41 @@ export function buildSyncedVideoPrompt(clip: RawSceneClip): SyncedVideoPrompt {
       : null;
   const rawShotCode = (clip.shot_code ?? clip.shotCode ?? '').trim().toUpperCase();
   const chars = normalizeCharacterCodeList(clip.characters_present ?? clip.charactersPresent);
+  const spokenLineVi = typeof clip.spoken_line_vi === 'string' ? clip.spoken_line_vi.trim() : '';
+  let explicitSpeechMode = normalizeClipSpeechMode(clip.speech_mode ?? clip.speechMode);
+  const rawSpeakerCandidate = String(
+    clip.speaker_code ?? clip.speakerCode ?? clip.speaker_name ?? clip.speakerName ?? clip.speaker ?? clip.character ?? ''
+  ).trim();
+  const rawSpeakerUpper = rawSpeakerCandidate.toUpperCase();
+  const isEmptyOrNullToken =
+    !rawSpeakerCandidate || rawSpeakerUpper === 'NONE' || rawSpeakerUpper === 'NULL';
+  const isNarratorSpeaker = !isEmptyOrNullToken && isNarratorTokenBasic(rawSpeakerCandidate);
+
+  if (isNarratorSpeaker && !explicitSpeechMode) {
+    explicitSpeechMode = 'off_camera_voiceover';
+  }
+
+  const speakerCode =
+    !isEmptyOrNullToken && !isNarratorSpeaker
+      ? normalizeCharTokenPreserveName(rawSpeakerCandidate)
+      : null;
+  const deliveryToneEn = String(clip.delivery_tone_en ?? clip.deliveryToneEn ?? '').trim();
+
   return {
     durationSec,
     cameraMovement: clip.camera_movement?.trim() ?? '',
-    motionPromptEn: clip.motion_prompt_en?.trim() ?? '',
+    motionPromptEn: (
+      clip.motion_prompt_en ??
+      ((clip as Record<string, unknown>).video_motion_prompt_en as string | undefined) ??
+      ''
+    ).trim(),
     cleanMotionPrompt: buildClipMotionPrompt(clip),
     ...(rawShotCode ? { shotCode: rawShotCode } : {}),
     ...(chars ? { charactersPresent: chars } : {}),
+    ...(explicitSpeechMode ? { speechMode: explicitSpeechMode } : {}),
+    ...(speakerCode ? { speakerCode } : {}),
+    ...(spokenLineVi ? { spokenLineVi } : {}),
+    ...(deliveryToneEn ? { deliveryToneEn } : {}),
     excludedFields: collectClipExcludedFields(clip)
   };
 }
@@ -348,41 +801,58 @@ export function parseStoryboardJson(
   );
   const frames: CleanSceneFrame[] = [];
 
+  const hasSceneImageCandidates =
+    Array.isArray(data.platform?.scene_images) &&
+    data.platform.scene_images.some((s) => Boolean(extractRawPromptEn(s as Record<string, unknown>)));
+
   if (data.platform?.cover_image) {
     const cover = data.platform.cover_image;
-    const basePrompt = cover.base_prompt_en?.trim() ?? '';
+    const basePrompt = extractRawPromptEn(cover as Record<string, unknown>);
     if (!basePrompt) {
-      return {
-        ok: false,
-        error: 'platform.cover_image đang thiếu trường "base_prompt_en".'
-      };
+      if (!hasSceneImageCandidates) {
+        return {
+          ok: false,
+          error: 'platform.cover_image đang thiếu trường "base_prompt_en".'
+        };
+      }
+    } else {
+      const coverLocationId = normalizeLocationId(cover.location_id ?? cover.locationId);
+      const coverChars = normalizeCharacterCodeList(
+        cover.characters_present ??
+          cover.charactersPresent ??
+          (Array.isArray((cover as Record<string, unknown>).character_codes)
+            ? ((cover as Record<string, unknown>).character_codes as string[])
+            : undefined)
+      );
+      frames.push({
+        id: 'cover',
+        kind: 'cover',
+        label: 'Ảnh bìa (Cover)',
+        sceneNumber: null,
+        ...(coverLocationId ? { locationId: coverLocationId } : {}),
+        ...(coverChars !== undefined ? { charactersPresent: coverChars } : {}),
+        aspectRatio,
+        basePromptEn: basePrompt,
+        cleanPrompt: buildCleanPrompt(data.core, basePrompt),
+        overlayTextVi: cover.overlay_text_vi?.trim() || undefined,
+        excludedFields: collectExcludedFields(cover),
+        videoPrompt: null
+      });
     }
-    frames.push({
-      id: 'cover',
-      kind: 'cover',
-      label: 'Ảnh bìa (Cover)',
-      sceneNumber: null,
-      charactersPresent: normalizeCharacterCodeList(cover.characters_present),
-      aspectRatio,
-      basePromptEn: basePrompt,
-      cleanPrompt: buildCleanPrompt(data.core, basePrompt),
-      overlayTextVi: cover.overlay_text_vi?.trim() || undefined,
-      excludedFields: collectExcludedFields(cover),
-      videoPrompt: null
-    });
   }
 
   if (Array.isArray(data.platform?.scene_images)) {
     const sceneCountMap = new Map<number, number>();
     const rawItems = data.platform.scene_images
       .map((sceneItem, idx) => {
-        const basePrompt = sceneItem.base_prompt_en?.trim() ?? '';
+        const basePrompt = extractRawPromptEn(sceneItem as Record<string, unknown>);
         if (!basePrompt) return null;
+        const rawSceneVal = sceneItem.scene ?? sceneItem.scene_number ?? sceneItem.sceneNumber;
         const numericScene =
-          typeof sceneItem.scene === 'number'
-            ? sceneItem.scene
-            : Number.parseInt(String(sceneItem.scene ?? idx + 1), 10);
-        const sceneNum = Number.isFinite(numericScene) ? numericScene : idx + 1;
+          typeof rawSceneVal === 'number'
+            ? rawSceneVal
+            : Number.parseInt(String(rawSceneVal ?? idx + 1).replace(/[^\d-]/g, ''), 10);
+        const sceneNum = Number.isFinite(numericScene) && numericScene > 0 ? numericScene : idx + 1;
         sceneCountMap.set(sceneNum, (sceneCountMap.get(sceneNum) || 0) + 1);
         return { sceneItem, basePrompt, sceneNum };
       })
@@ -419,8 +889,13 @@ export function parseStoryboardJson(
             : `scene-${sceneNum}`;
 
       const cameraAngle = parseCameraAngleSafe(sceneItem.camera_angle ?? sceneItem.cameraAngle);
+      const locationId = normalizeLocationId(sceneItem.location_id ?? sceneItem.locationId);
+      const rawSceneChars =
+        sceneItem.characters_present ??
+        sceneItem.charactersPresent ??
+        (sceneItem as Record<string, unknown>).character_codes;
       const charactersPresent = normalizeCharacterCodeList(
-        sceneItem.characters_present ?? sceneItem.charactersPresent
+        Array.isArray(rawSceneChars) ? (rawSceneChars as string[]) : undefined
       );
       const spatialBlocking = (sceneItem.spatial_blocking ?? sceneItem.spatialBlocking)?.trim() || undefined;
 
@@ -432,7 +907,8 @@ export function parseStoryboardJson(
         ...(derivedShotCode ? { shotCode: derivedShotCode } : {}),
         ...(cameraAngle ? { cameraAngle } : {}),
         isSceneAnchor,
-        ...(charactersPresent ? { charactersPresent } : {}),
+        ...(locationId ? { locationId } : {}),
+        ...(charactersPresent !== undefined ? { charactersPresent } : {}),
         ...(spatialBlocking ? { spatialBlocking } : {}),
         ...(isChildShot ? { anchorSlotKey: `scene_${sceneNum}_image` } : {}),
         aspectRatio,
@@ -453,7 +929,11 @@ export function parseStoryboardJson(
   if (isClipSchema && data.platform?.scene_clips) {
     const seenClipScene = new Map<number, number>();
     data.platform.scene_clips.forEach((clipItem, idx) => {
-      const motionPrompt = clipItem.motion_prompt_en?.trim() ?? '';
+      const motionPrompt = (
+        clipItem.motion_prompt_en ??
+        ((clipItem as Record<string, unknown>).video_motion_prompt_en as string | undefined) ??
+        ''
+      ).trim();
       if (!motionPrompt) return;
       const numericScene =
         typeof clipItem.scene === 'number'
@@ -505,13 +985,19 @@ export function parseStoryboardJson(
     scriptMetaSummary = metaParts.join(' · ');
   }
 
+  const sceneBible = normalizeSceneBibleEntries(data.core?.scene_bible);
+  const castExtraction = extractRawCastSheetFromResult(data as unknown as Record<string, unknown>);
+
   return {
     ok: true,
     schemaType: isClipSchema ? 'video_script' : 'image_storyboard',
     aspectRatio,
     visualStyleGuide: data.core?.visual_style_guide?.trim() ?? '',
     characterConsistencyNotes: data.core?.character_consistency_notes?.trim() ?? '',
-    ...(Array.isArray(data.core?.cast_sheet) ? { castSheet: data.core.cast_sheet } : {}),
+    ...(castExtraction.hasAuthoritativeCastSheet
+      ? { castSheet: castExtraction.entries, hasAuthoritativeCastSheet: true }
+      : {}),
+    ...(sceneBible.length > 0 ? { sceneBible } : {}),
     scriptMetaSummary,
     frames
   };
@@ -522,7 +1008,7 @@ export function syncImageAndVideoStoryboards(
   rawVideoJson: string
 ): SyncedStoryboardsResult {
   const imageStatus = parseStoryboardJson(rawImageJson);
-  const videoClipsByScene = new Map<number, SyncedVideoPrompt>();
+  const videoClipsBySceneList = new Map<number, SyncedVideoPrompt[]>();
   const videoClipsByShotCode = new Map<string, SyncedVideoPrompt>();
   let totalClipCount = 0;
   let videoOk = false;
@@ -545,12 +1031,12 @@ export function syncImageAndVideoStoryboards(
           const sceneNum = Number.isFinite(numericScene) ? numericScene : idx + 1;
           const built = buildSyncedVideoPrompt(clip);
           totalClipCount += 1;
-          if (built.shotCode) {
+          if (built.shotCode && !videoClipsByShotCode.has(built.shotCode.toUpperCase())) {
             videoClipsByShotCode.set(built.shotCode.toUpperCase(), built);
           }
-          if (!videoClipsByScene.has(sceneNum)) {
-            videoClipsByScene.set(sceneNum, built);
-          }
+          const existingList = videoClipsBySceneList.get(sceneNum) || [];
+          existingList.push(built);
+          videoClipsBySceneList.set(sceneNum, existingList);
         });
         if (totalClipCount === 0) {
           videoError = 'Không tìm thấy trường "motion_prompt_en" hợp lệ trong scene_clips.';
@@ -583,23 +1069,33 @@ export function syncImageAndVideoStoryboards(
 
   if (imageStatus.ok) {
     aspectRatio = imageStatus.aspectRatio;
-    frames = imageStatus.frames.map((frame) => {
+    const usedClips = new Set<SyncedVideoPrompt>();
+
+    // Pass 1: Match exact shot_code (e.g., 1A -> 1A, 1B -> 1B) so multi-shot dialogue never bleeds across shots
+    const firstPassMatched = imageStatus.frames.map((frame) => {
       const byShot = frame.shotCode
         ? videoClipsByShotCode.get(frame.shotCode.toUpperCase())
         : undefined;
-      const byScene =
-        !byShot && frame.sceneNumber !== null && frame.isSceneAnchor !== false
-          ? videoClipsByScene.get(frame.sceneNumber)
-          : !byShot && frame.sceneNumber !== null && !frame.shotCode
-            ? videoClipsByScene.get(frame.sceneNumber)
-            : undefined;
-      const matched = byShot || byScene;
-      if (matched) {
+      if (byShot) {
+        usedClips.add(byShot);
         matchedCount += 1;
-        return {
-          ...frame,
-          videoPrompt: matched
-        };
+        return { ...frame, videoPrompt: byShot };
+      }
+      return frame;
+    });
+
+    // Pass 2: Pair remaining unmatched frames with unused clips of the same sceneNumber in order
+    frames = firstPassMatched.map((frame) => {
+      if (frame.videoPrompt || frame.sceneNumber === null) return frame;
+      const sceneList = videoClipsBySceneList.get(frame.sceneNumber) || [];
+      const nextUnused = sceneList.find((c) => !usedClips.has(c));
+      if (!nextUnused) return frame;
+      // If a scene has multiple clips (e.g. 2 clips without shot_code for 1A & 1B), pair them 1-to-1 in order;
+      // if there is only 1 clip and this is a child shot whose anchor wasn't matched, still allow pairing only when no other frame owns it.
+      if (frame.isSceneAnchor !== false || sceneList.length > 1 || !frame.shotCode) {
+        usedClips.add(nextUnused);
+        matchedCount += 1;
+        return { ...frame, videoPrompt: nextUnused };
       }
       return frame;
     });
@@ -689,6 +1185,154 @@ export function mapCleanFrameToChannelSlotKey(frame: CleanSceneFrame): string {
 }
 
 /**
+ * Chọn đúng bản đầu ra Agent mới nhất (version cao nhất, hòa thì ưu tiên createdAt mới hơn),
+ * hoặc ưu tiên tuyệt đối bản đang được người dùng mở xem (`activeOutput`) khi đang đứng ở đúng bước Agent đó.
+ * Tránh lỗi `.find(...)` bám dính vào bản v1 cũ sau khi người dùng chạy lại Agent 6a/6b/6c/4.
+ */
+export function resolveLatestOrActiveAgentOutput(params: {
+  allItemOutputs: AgentOutput[];
+  agentId: AgentOutput['agentId'];
+  activeAgentId?: AgentOutput['agentId'] | null;
+  activeOutput?: AgentOutput | null;
+}): AgentOutput | null {
+  const { allItemOutputs, agentId, activeAgentId, activeOutput } = params;
+  if (activeAgentId === agentId && activeOutput && activeOutput.agentId === agentId) {
+    return activeOutput;
+  }
+  const matches = allItemOutputs.filter((o) => o.agentId === agentId);
+  if (matches.length === 0) return null;
+  if (matches.length === 1) return matches[0];
+  return [...matches].sort((a, b) => {
+    const verDiff = (b.version ?? 0) - (a.version ?? 0);
+    if (verDiff !== 0) return verDiff;
+    return String(b.createdAt || '').localeCompare(String(a.createdAt || ''));
+  })[0];
+}
+
+/**
+ * Chuẩn hóa đối tượng kết quả Agent 6a (`image_gen`) về cặp `cover_image` & `scene_images` thống nhất,
+ * kể cả khi dữ liệu cũ lưu trong Firestore/LocalStorage dùng tên trường thay thế (`thumbnail_prompts`, `scene_image_prompts`).
+ */
+export function normalizeImageGenResultForStoryboard(
+  result?: Record<string, unknown> | null
+): {
+  core: Record<string, unknown>;
+  platform: Record<string, unknown>;
+  coverImage: RawCoverImage | null;
+  sceneImages: RawSceneImage[];
+  aspectRatio?: string;
+} {
+  if (!result || typeof result !== 'object') {
+    return { core: {}, platform: {}, coverImage: null, sceneImages: [] };
+  }
+  const rawCore = ((result.core && typeof result.core === 'object' ? result.core : {}) || {}) as Record<
+    string,
+    unknown
+  >;
+  const rawPlatform = ((result.platform && typeof result.platform === 'object'
+    ? result.platform
+    : {}) || {}) as Record<string, unknown>;
+
+  const castExtraction = extractRawCastSheetFromResult(result);
+
+  const mergedCore: Record<string, unknown> = {
+    ...rawCore,
+    ...(rawCore.visual_style_guide === undefined &&
+    (rawPlatform.visual_style_guide !== undefined || result.visual_style_guide !== undefined)
+      ? { visual_style_guide: rawPlatform.visual_style_guide ?? result.visual_style_guide }
+      : {}),
+    ...(rawCore.character_consistency_notes === undefined &&
+    (rawPlatform.character_consistency_notes !== undefined ||
+      result.character_consistency_notes !== undefined)
+      ? {
+          character_consistency_notes:
+            rawPlatform.character_consistency_notes ?? result.character_consistency_notes
+        }
+      : {}),
+    ...(castExtraction.hasAuthoritativeCastSheet
+      ? { cast_sheet: castExtraction.entries }
+      : {}),
+    ...(!Array.isArray(rawCore.scene_bible) &&
+    (Array.isArray(rawPlatform.scene_bible) || Array.isArray(result.scene_bible))
+      ? {
+          scene_bible: Array.isArray(rawPlatform.scene_bible)
+            ? rawPlatform.scene_bible
+            : result.scene_bible
+        }
+      : {})
+  };
+
+  const pickArray = (keys: string[]): Array<Record<string, unknown>> => {
+    for (const src of [rawPlatform, rawCore, result]) {
+      for (const k of keys) {
+        if (Array.isArray(src[k]) && (src[k] as unknown[]).length > 0) {
+          return src[k] as Array<Record<string, unknown>>;
+        }
+      }
+    }
+    return [];
+  };
+
+  const thumbList = pickArray(['thumbnail_prompts']);
+  const rawCoverObj = [rawPlatform.cover_image, rawCore.cover_image, result.cover_image].find(
+    (c) => c && typeof c === 'object'
+  ) as RawCoverImage | undefined;
+
+  let coverImage: RawCoverImage | null = null;
+  if (rawCoverObj) {
+    coverImage = rawCoverObj;
+  } else if (thumbList.length > 0) {
+    const firstThumb = thumbList[0];
+    coverImage = {
+      base_prompt_en: extractRawPromptEn(firstThumb),
+      overlay_text_vi: String(firstThumb.overlay_text_vi || ''),
+      text_position: String(firstThumb.text_position || 'top_safe'),
+      composition_notes: String(firstThumb.composition_notes || firstThumb.safe_zone_note || ''),
+      ...(Array.isArray(firstThumb.characters_present)
+        ? { characters_present: firstThumb.characters_present as string[] }
+        : {}),
+      ...(firstThumb.location_id ? { location_id: String(firstThumb.location_id) } : {})
+    };
+  }
+
+  const primarySceneList = pickArray(['scene_images']);
+  const legacySceneList = pickArray(['scene_image_prompts', 'scenes', 'frames']);
+
+  let sceneImages: RawSceneImage[] = [];
+  if (primarySceneList.length > 0) {
+    sceneImages = primarySceneList as unknown as RawSceneImage[];
+  } else if (legacySceneList.length > 0) {
+    sceneImages = legacySceneList.map((s, idx) => ({
+      scene: Number(String(s.scene ?? s.scene_number ?? '').replace(/\D+/g, '')) || idx + 1,
+      ...(s.shot_code ? { shot_code: String(s.shot_code) } : {}),
+      ...(typeof s.is_scene_anchor === 'boolean' ? { is_scene_anchor: s.is_scene_anchor } : {}),
+      ...(s.camera_angle ? { camera_angle: String(s.camera_angle) } : {}),
+      ...(s.location_id ? { location_id: String(s.location_id) } : {}),
+      ...(Array.isArray(s.characters_present)
+        ? { characters_present: s.characters_present as string[] }
+        : {}),
+      ...(s.spatial_blocking ? { spatial_blocking: String(s.spatial_blocking) } : {}),
+      base_prompt_en: extractRawPromptEn(s),
+      overlay_text_vi: String(s.overlay_text_vi || ''),
+      text_position: String(s.text_position || 'top_safe'),
+      visual_goal: String(s.visual_goal || s.purpose || '')
+    }));
+  }
+
+  const aspectRatioRaw =
+    rawPlatform.aspect_ratio ||
+    rawCore.aspect_ratio ||
+    result.aspect_ratio ||
+    (coverImage as Record<string, unknown> | null)?.aspect_ratio ||
+    thumbList[0]?.aspect_ratio ||
+    (sceneImages[0] as Record<string, unknown> | undefined)?.aspect_ratio ||
+    legacySceneList[0]?.aspect_ratio;
+  const aspectRatio = aspectRatioRaw ? String(aspectRatioRaw).trim() : undefined;
+
+  return { core: mergedCore, platform: rawPlatform, coverImage, sceneImages, aspectRatio };
+}
+
+/**
  * Tự động chuyển đổi kết quả trực tiếp từ Agent 6a (`image_gen`) & Agent 6b (`video_gen`)
  * của Channel Studio thành cặp JSON chuẩn cho CleanFrame Studio mà không cần copy-paste tay.
  */
@@ -703,9 +1347,11 @@ export function buildCleanFrameJsonFromChannelOutputs(
   let rawVideoJson = '';
 
   if (imageOutput?.result) {
-    const core = (imageOutput.result.core || {}) as Record<string, unknown>;
-    const platform = (imageOutput.result.platform || {}) as Record<string, unknown>;
-    if (platform.cover_image || (Array.isArray(platform.scene_images) && platform.scene_images.length > 0)) {
+    const normalized = normalizeImageGenResultForStoryboard(
+      imageOutput.result as unknown as Record<string, unknown>
+    );
+    const { core, coverImage, sceneImages, aspectRatio } = normalized;
+    if (coverImage || sceneImages.length > 0) {
       rawImageJson = JSON.stringify(
         {
           core: {
@@ -713,14 +1359,15 @@ export function buildCleanFrameJsonFromChannelOutputs(
             ...(core.character_consistency_notes
               ? { character_consistency_notes: core.character_consistency_notes }
               : {}),
-            ...(Array.isArray(core.cast_sheet) && core.cast_sheet.length > 0
-              ? { cast_sheet: core.cast_sheet }
+            ...(Array.isArray(core.cast_sheet) ? { cast_sheet: core.cast_sheet } : {}),
+            ...(Array.isArray(core.scene_bible) && core.scene_bible.length > 0
+              ? { scene_bible: core.scene_bible }
               : {})
           },
           platform: {
-            ...(platform.aspect_ratio ? { aspect_ratio: platform.aspect_ratio } : {}),
-            ...(platform.cover_image ? { cover_image: platform.cover_image } : {}),
-            ...(Array.isArray(platform.scene_images) ? { scene_images: platform.scene_images } : {})
+            ...(aspectRatio ? { aspect_ratio: aspectRatio } : {}),
+            ...(coverImage ? { cover_image: coverImage } : {}),
+            ...(sceneImages.length > 0 ? { scene_images: sceneImages } : {})
           }
         },
         null,

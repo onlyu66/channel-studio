@@ -26,7 +26,7 @@ export type {
 };
 
 export type PhonicVoicePreset = 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr';
-export type PhonicTtsMode = 'single' | 'dual';
+export type PhonicTtsMode = 'dialogue' | 'single' | 'dual';
 export type PhonicVoiceEngine = 'edge-free' | 'gemini';
 export type PhonicBgmEngine = 'browser-synth' | 'lyria-api';
 
@@ -68,6 +68,16 @@ export interface TtsSingleRequest {
   speakingStylePrompt: string;
   text: string;
   estimatedDurationSec?: number;
+  /** Tinh chỉnh tốc độ đọc riêng theo nhân vật/câu (-35 đến +50, đơn vị %) */
+  rateDelta?: number;
+  /** Tinh chỉnh cao độ riêng cho Edge Neural TTS (-20 đến +20, đơn vị Hz) */
+  pitchHz?: number;
+  /** Hạt giống giọng cố định (1..2147483646) cho Gemini TTS */
+  voiceSeed?: number;
+  /** Mã/tên nhân vật cố định để neo bản sắc giọng nói */
+  speakerLabel?: string;
+  /** Khi bật true: chặn tự động chuyển sang giọng dự phòng Google Translate khi Edge Neural lỗi để không bị đổi giọng nhân vật */
+  strictVoiceConsistency?: boolean;
 }
 
 export interface TtsDualRequest {
@@ -86,6 +96,8 @@ export interface TtsDualRequest {
     speakerKey: 'A' | 'B';
     text: string;
   }>;
+  voiceSeed?: number;
+  strictVoiceConsistency?: boolean;
 }
 
 export type TtsRequestBody = TtsSingleRequest | TtsDualRequest;
@@ -95,6 +107,7 @@ export interface EdgeTtsSegmentAudio {
   mimeType: 'audio/mpeg';
   pauseAfterMs: number;
   rate: string;
+  pitch?: string;
   edgeVoice: string;
   playbackMultiplier?: number;
 }
@@ -103,6 +116,7 @@ export interface EdgeTtsResponseBody {
   segments: EdgeTtsSegmentAudio[];
   model: 'edge-neural-tts';
   provider?: 'edge-neural' | 'free-tts-fallback';
+  fallbackUsed?: boolean;
   voiceLabel: string;
   appliedRatesSummary: string;
 }
@@ -555,6 +569,32 @@ export function validateTtsRequest(body: unknown): ValidationSuccess | Validatio
         ? Math.round(rawDuration)
         : undefined;
 
+    const rawRateDelta = raw.rateDelta;
+    const rateDelta =
+      typeof rawRateDelta === 'number' && Number.isFinite(rawRateDelta)
+        ? Math.max(-35, Math.min(50, Math.round(rawRateDelta)))
+        : undefined;
+
+    const rawPitchHz = raw.pitchHz;
+    const pitchHz =
+      typeof rawPitchHz === 'number' && Number.isFinite(rawPitchHz)
+        ? Math.max(-20, Math.min(20, Math.round(rawPitchHz)))
+        : undefined;
+
+    const rawVoiceSeed = raw.voiceSeed;
+    const voiceSeed =
+      typeof rawVoiceSeed === 'number' && Number.isFinite(rawVoiceSeed) && rawVoiceSeed >= 1
+        ? Math.max(1, Math.min(2147483646, Math.floor(rawVoiceSeed)))
+        : undefined;
+
+    const speakerLabel =
+      typeof raw.speakerLabel === 'string' && raw.speakerLabel.trim().length > 0
+        ? raw.speakerLabel.trim().slice(0, 80)
+        : undefined;
+
+    const strictVoiceConsistency =
+      typeof raw.strictVoiceConsistency === 'boolean' ? raw.strictVoiceConsistency : undefined;
+
     return {
       ok: true,
       data: {
@@ -562,7 +602,12 @@ export function validateTtsRequest(body: unknown): ValidationSuccess | Validatio
         voicePreset: normalizedVoice,
         speakingStylePrompt: style,
         text: textRaw.trim(),
-        ...(estimatedDurationSec ? { estimatedDurationSec } : {})
+        ...(estimatedDurationSec ? { estimatedDurationSec } : {}),
+        ...(typeof rateDelta === 'number' ? { rateDelta } : {}),
+        ...(typeof pitchHz === 'number' ? { pitchHz } : {}),
+        ...(typeof voiceSeed === 'number' ? { voiceSeed } : {}),
+        ...(speakerLabel ? { speakerLabel } : {}),
+        ...(typeof strictVoiceConsistency === 'boolean' ? { strictVoiceConsistency } : {})
       }
     };
   }
@@ -618,6 +663,14 @@ export function validateTtsRequest(body: unknown): ValidationSuccess | Validatio
       };
     }
 
+    const rawDualSeed = raw.voiceSeed;
+    const voiceSeed =
+      typeof rawDualSeed === 'number' && Number.isFinite(rawDualSeed) && rawDualSeed >= 1
+        ? Math.max(1, Math.min(2147483646, Math.floor(rawDualSeed)))
+        : undefined;
+    const strictVoiceConsistency =
+      typeof raw.strictVoiceConsistency === 'boolean' ? raw.strictVoiceConsistency : undefined;
+
     return {
       ok: true,
       data: {
@@ -632,7 +685,9 @@ export function validateTtsRequest(body: unknown): ValidationSuccess | Validatio
           voicePreset: speakerB.voicePreset,
           style: typeof speakerB.style === 'string' ? speakerB.style.trim() : ''
         },
-        turns: cleanedTurns
+        turns: cleanedTurns,
+        ...(typeof voiceSeed === 'number' ? { voiceSeed } : {}),
+        ...(typeof strictVoiceConsistency === 'boolean' ? { strictVoiceConsistency } : {})
       }
     };
   }
@@ -671,6 +726,7 @@ export interface EdgeTtsSegmentPlan {
   rawText: string;
   edgeVoice: string;
   rate: string;
+  pitch: string;
   playbackMultiplier: number;
   pauseAfterMs: number;
   segmentRole: 'opening' | 'body' | 'turn';
@@ -719,6 +775,11 @@ export function mapVoicePresetToEdgeVoice(preset: PhonicVoicePreset): EdgeVoiceM
 export function formatEdgeRatePercent(rateDelta: number): string {
   const clamped = Math.max(-35, Math.min(50, Math.round(rateDelta)));
   return clamped >= 0 ? `+${clamped}%` : `${clamped}%`;
+}
+
+export function formatEdgePitchHz(pitchHz: number): string {
+  const clamped = Math.max(-20, Math.min(20, Math.round(pitchHz)));
+  return clamped >= 0 ? `+${clamped}Hz` : `${clamped}Hz`;
 }
 
 export function rateDeltaToPlaybackMultiplier(rateDelta: number): number {
@@ -859,6 +920,7 @@ export function planEdgeTtsSegments(req: TtsRequestBody): {
           rawText: chunkText,
           edgeVoice: mapping.edgeVoice,
           rate: formatEdgeRatePercent(delta),
+          pitch: '+0Hz',
           playbackMultiplier: rateDeltaToPlaybackMultiplier(delta),
           pauseAfterMs: isLastTurnChunk ? (i < req.turns.length - 1 ? 200 : 0) : 60,
           segmentRole: 'turn'
@@ -875,9 +937,11 @@ export function planEdgeTtsSegments(req: TtsRequestBody): {
   const mapping = mapVoicePresetToEdgeVoice(req.voicePreset);
   const cleanedText = stripVocalCues(req.text);
   const styleRates = analyzeStylePromptRates(req.speakingStylePrompt);
+  const explicitRateDelta = typeof req.rateDelta === 'number' ? req.rateDelta : 0;
+  const pitchStr = formatEdgePitchHz(typeof req.pitchHz === 'number' ? req.pitchHz : 0);
 
   let durationNudge = 0;
-  if (req.estimatedDurationSec && req.estimatedDurationSec > 0) {
+  if (req.estimatedDurationSec && req.estimatedDurationSec > 0 && typeof req.rateDelta !== 'number') {
     const metrics = analyzeScript(cleanedText, req.estimatedDurationSec);
     if (metrics.estimatedDurationSec > 0) {
       const ratio = metrics.estimatedDurationSec / req.estimatedDurationSec;
@@ -890,7 +954,7 @@ export function planEdgeTtsSegments(req: TtsRequestBody): {
   }
 
   const sentences = splitSentences(cleanedText);
-  if (styleRates.hasDynamicSplit && sentences.length >= 3) {
+  if (styleRates.hasDynamicSplit && sentences.length >= 3 && typeof req.rateDelta !== 'number') {
     const splitIndex = Math.max(1, Math.min(2, Math.floor(sentences.length * 0.35)));
     const openingText = sentences.slice(0, splitIndex).join(' ');
     const bodyText = sentences.slice(splitIndex).join(' ');
@@ -911,6 +975,7 @@ export function planEdgeTtsSegments(req: TtsRequestBody): {
         rawText: chunkText,
         edgeVoice: mapping.edgeVoice,
         rate: openingRate,
+        pitch: pitchStr,
         playbackMultiplier: rateDeltaToPlaybackMultiplier(openingDelta),
         pauseAfterMs: isLast ? 140 : 50,
         segmentRole: 'opening'
@@ -924,6 +989,7 @@ export function planEdgeTtsSegments(req: TtsRequestBody): {
         rawText: chunkText,
         edgeVoice: mapping.edgeVoice,
         rate: bodyRate,
+        pitch: pitchStr,
         playbackMultiplier: rateDeltaToPlaybackMultiplier(bodyDelta),
         pauseAfterMs: isLast ? 0 : 60,
         segmentRole: 'body'
@@ -932,23 +998,27 @@ export function planEdgeTtsSegments(req: TtsRequestBody): {
 
     return {
       voiceLabel: mapping.shortLabel,
-      appliedRatesSummary: `Mở đầu ${openingRate} → Nội dung ${bodyRate}`,
+      appliedRatesSummary: `Mở đầu ${openingRate} → Nội dung ${bodyRate}${pitchStr !== '+0Hz' ? ` · Cao độ ${pitchStr}` : ''}`,
       segments
     };
   }
 
-  const singleDelta = mapping.baseRateDelta + styleRates.bodyDelta + durationNudge;
+  const singleDelta =
+    typeof req.rateDelta === 'number'
+      ? explicitRateDelta
+      : mapping.baseRateDelta + styleRates.bodyDelta + durationNudge;
   const singleRate = formatEdgeRatePercent(singleDelta);
   const chunks = splitTextForFreeTts(cleanedText, 175);
 
   return {
     voiceLabel: mapping.shortLabel,
-    appliedRatesSummary: `Tốc độ ${singleRate}`,
+    appliedRatesSummary: `Tốc độ ${singleRate}${pitchStr !== '+0Hz' ? ` · Cao độ ${pitchStr}` : ''}`,
     segments: chunks.map((chunkText, idx) => ({
       text: escapeXmlForSsml(chunkText),
       rawText: chunkText,
       edgeVoice: mapping.edgeVoice,
       rate: singleRate,
+      pitch: pitchStr,
       playbackMultiplier: rateDeltaToPlaybackMultiplier(singleDelta),
       pauseAfterMs: idx === chunks.length - 1 ? 0 : 60,
       segmentRole: 'body'

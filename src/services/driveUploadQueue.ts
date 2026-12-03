@@ -1049,6 +1049,25 @@ export function getLocalPreviewUrlForAsset(
   return tryRestoreSmallBlobSynchronously(assetId, slotLookup);
 }
 
+/**
+ * Lấy Blob gốc (RAM hoặc IndexedDB / localStorage) của một tài sản media để các Studio
+ * (ví dụ Phonic Studio) khôi phục trình phát âm thanh sau khi tải lại trang.
+ */
+export async function loadLocalBlobForAsset(asset: DriveMediaAsset): Promise<Blob | null> {
+  const cached = localPreviewBlobs.get(asset.id);
+  if (cached && cached.size > 0) return cached;
+  const diskBlob = await loadBlobForAssetFromDisk(asset);
+  if (diskBlob && diskBlob.size > 0) {
+    setLocalPreviewBlobForAsset(asset.id, diskBlob, {
+      channelId: asset.channelId,
+      itemId: asset.itemId,
+      slotKey: asset.slotKey
+    });
+    return diskBlob;
+  }
+  return null;
+}
+
 export function setLocalPreviewBlobForAsset(
   assetId: string,
   blob: Blob,

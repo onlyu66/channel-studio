@@ -20,10 +20,38 @@ import {
   AgentOutput,
   CalendarItem,
   Channel,
+  ChannelCharacter,
   DiscoveredGeminiModel,
   DriveMediaAsset,
   GeminiModelsDiscoveryResponse
 } from '../types/domain';
+import {
+  buildChannelVoiceCast,
+  composeConsistentVoiceStylePrompt,
+  computeCharacterVoiceSeed,
+  DialogueLineItem,
+  DialogueLineTake,
+  extractDialogueLinesFromOutputs,
+  extractMonoPcmFromWavBytes,
+  PhonicSpeakerProfile,
+  StitchedDialogueMaster
+} from '../utils/phonicDialogueStudio';
+import {
+  buildLineBlobKey,
+  buildMasterBlobKey,
+  buildPhonicSessionKey,
+  isRealAgentVersionUpgrade,
+  loadPhonicSession,
+  mergeDialogueLinesPreservingTakes,
+  PhonicSessionSnapshotInput,
+  savePhonicSession,
+  saveSinglePhonicAudioBlob
+} from '../services/phonicSessionStore';
+import { loadLocalBlobForAsset } from '../services/driveUploadQueue';
+import {
+  PhonicDialogueCueSheet,
+  SynthesizedLineAudioResult
+} from './PhonicDialogueCueSheet';
 import {
   analyzeScript,
   BGM_GROOVE_OPTIONS,
@@ -66,6 +94,9 @@ export interface PhonicStudioPanelProps {
   item: CalendarItem;
   videoOutput: AgentOutput | null;
   scriptOutput: AgentOutput | null;
+  imageOutput?: AgentOutput | null;
+  channelCharacters?: ChannelCharacter[];
+  onSaveCharacter?: (character: ChannelCharacter) => Promise<void>;
   assets: DriveMediaAsset[];
   allowVideoRender: boolean;
   allowGeminiVoiceApi: boolean;
@@ -370,6 +401,9 @@ export const PhonicStudioPanel: React.FC<PhonicStudioPanelProps> = ({
   item,
   videoOutput,
   scriptOutput,
+  imageOutput = null,
+  channelCharacters = [],
+  onSaveCharacter,
   assets,
   allowGeminiVoiceApi,
   allowLyriaMusicApi,
@@ -382,10 +416,46 @@ export const PhonicStudioPanel: React.FC<PhonicStudioPanelProps> = ({
     [videoOutput, scriptOutput]
   );
 
+  const channelCastBase = useMemo(
+    () =>
+      buildChannelVoiceCast(channelCharacters, {
+        channelId: channel.id,
+        voicePreset: autoSynced.voicePayload.voice_preset,
+        style: autoSynced.voicePayload.speaking_style_prompt
+      }),
+    [
+      channel.id,
+      channelCharacters,
+      autoSynced.voicePayload.voice_preset,
+      autoSynced.voicePayload.speaking_style_prompt
+    ]
+  );
+
+  const autoExtractedDialogue = useMemo(
+    () =>
+      extractDialogueLinesFromOutputs({
+        videoOutput,
+        scriptOutput,
+        imageOutput,
+        cast: channelCastBase
+      }),
+    [videoOutput, scriptOutput, imageOutput, channelCastBase]
+  );
+
   const [voiceEngine, setVoiceEngine] = useState<PhonicVoiceEngine>('edge-free');
   const [bgmEngine, setBgmEngine] = useState<PhonicBgmEngine>('browser-synth');
-  const [ttsMode, setTtsMode] = useState<PhonicTtsMode>('single');
+  const [ttsMode, setTtsMode] = useState<PhonicTtsMode>(() =>
+    channelCharacters.length > 0 || autoExtractedDialogue.lines.length > 0 ? 'dialogue' : 'single'
+  );
   const [showJsonEditor, setShowJsonEditor] = useState(false);
+
+  const [speakers, setSpeakers] = useState<PhonicSpeakerProfile[]>(channelCastBase);
+  const [dialogueLines, setDialogueLines] = useState<DialogueLineItem[]>(
+    autoExtractedDialogue.lines
+  );
+  const [dialogueSourceLabel, setDialogueSourceLabel] = useState<string>(
+    autoExtractedDialogue.sourceLabel
+  );
 
   const [voicePayload, setVoicePayload] = useState<TtsScriptPayload>(autoSynced.voicePayload);
   const [bgmPayload, setBgmPayload] = useState<BgmScriptPayload>(autoSynced.bgmPayload);
@@ -408,6 +478,13 @@ export const PhonicStudioPanel: React.FC<PhonicStudioPanelProps> = ({
   const [takes, setTakes] = useState<PhonicAudioTake[]>([]);
   const [activeVoiceTakeId, setActiveVoiceTakeId] = useState<string | null>(null);
   const [activeBgmTakeId, setActiveBgmTakeId] = useState<string | null>(null);
+  const [dialogueMasterResult, setDialogueMasterResult] = useState<StitchedDialogueMaster | null>(
+    null
+  );
+  const [dialogueMasterSnapshotKey, setDialogueMasterSnapshotKey] = useState<string>('');
+  const [includeSpeakerInSrt, setIncludeSpeakerInSrt] = useState<boolean>(true);
+  const [hydratedSessionVersion, setHydratedSessionVersion] = useState<number>(0);
+  const [immediatePersistTick, setImmediatePersistTick] = useState<number>(0);
 
   const [discoveredTtsModels, setDiscoveredTtsModels] = useState<DiscoveredGeminiModel[]>([]);
   const [discoveredMusicModels, setDiscoveredMusicModels] = useState<DiscoveredGeminiModel[]>([]);
@@ -419,6 +496,19 @@ export const PhonicStudioPanel: React.FC<PhonicStudioPanelProps> = ({
   const bgmVariationCounterRef = useRef<number>(0);
 
   const createdBlobUrlsRef = useRef<Set<string>>(new Set());
+  const currentSessionKey = useMemo(
+    () => buildPhonicSessionKey(channel.id, item.id),
+    [channel.id, item.id]
+  );
+  const hydratedSessionKeyRef = useRef<string | null>(null);
+  const latestSnapshotRef = useRef<PhonicSessionSnapshotInput | null>(null);
+  const persistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastImmediateTickRef = useRef<number>(0);
+  const lastDiscreteControlsSigRef = useRef<string | null>(null);
+  const latestAutoSyncedRef = useRef(autoSynced);
+  latestAutoSyncedRef.current = autoSynced;
+  const latestAutoExtractedRef = useRef(autoExtractedDialogue);
+  latestAutoExtractedRef.current = autoExtractedDialogue;
 
   useEffect(() => {
     let cancelled = false;
@@ -499,17 +589,208 @@ export const PhonicStudioPanel: React.FC<PhonicStudioPanelProps> = ({
     };
   }, []);
 
-  // Reset khi đổi sang mục lịch khác
+  const prevSpeakersRef = useRef<PhonicSpeakerProfile[]>(channelCastBase);
+
+  // Đồng bộ danh sách nhân vật kênh vào Dàn giọng (ưu tiên khớp theo characterId để đổi mã/tên/vai trò không bị mất giọng & liên kết câu thoại)
   useEffect(() => {
-    setVoicePayload(autoSynced.voicePayload);
-    setBgmPayload(autoSynced.bgmPayload);
-    setRawVoiceJson(serializeTtsJsonPayload(autoSynced.voicePayload));
-    setRawBgmJson(serializeBgmJsonPayload(autoSynced.bgmPayload));
-    setVoiceJsonError(null);
-    setBgmJsonError(null);
-    setVoiceError(null);
-    setBgmError(null);
-  }, [item.id, autoSynced.voicePayload, autoSynced.bgmPayload]);
+    const prevList = prevSpeakersRef.current;
+    const prevById = new Map<string, PhonicSpeakerProfile>();
+    const prevByCharId = new Map<string, PhonicSpeakerProfile>();
+    prevList.forEach((p) => {
+      prevById.set(p.id, p);
+      if (p.characterId) prevByCharId.set(p.characterId, p);
+    });
+
+    const codeRemap = new Map<string, string>();
+    const nextSpeakers = channelCastBase.map((base) => {
+      const existing =
+        (base.characterId ? prevByCharId.get(base.characterId) : undefined) ||
+        prevById.get(base.id);
+      if (!existing) return base;
+      if (existing.id !== base.id) {
+        codeRemap.set(existing.id, base.id);
+      }
+      if (base.isLockedOnChannel) return base;
+      return {
+        ...base,
+        voicePreset: existing.voicePreset,
+        voiceStyleVi: existing.voiceStyleVi,
+        rateDelta: existing.rateDelta,
+        pitchHz: existing.pitchHz,
+        voiceSeed: existing.voiceSeed
+      };
+    });
+
+    prevSpeakersRef.current = nextSpeakers;
+    setSpeakers(nextSpeakers);
+
+    if (codeRemap.size > 0) {
+      setDialogueLines((prev) =>
+        prev.map((line) => {
+          const remapped = codeRemap.get(line.speakerId);
+          return remapped ? { ...line, speakerId: remapped } : line;
+        })
+      );
+    }
+  }, [channelCastBase]);
+
+  const phonicSourceSyncKey = [
+    item.id,
+    scriptOutput?.id || 'none',
+    scriptOutput?.version ?? 0,
+    videoOutput?.id || 'none',
+    videoOutput?.version ?? 0,
+    imageOutput?.id || 'none',
+    imageOutput?.version ?? 0
+  ].join('|');
+  const prevPhonicSourceSyncKeyRef = useRef<string>(phonicSourceSyncKey);
+  const latestSourceSyncKeyRef = useRef<string>(phonicSourceSyncKey);
+  latestSourceSyncKeyRef.current = phonicSourceSyncKey;
+
+  // Khôi phục toàn bộ phiên Phonic Studio (câu thoại đã thu, bản Master + SRT, giọng đơn/đôi, nhạc nền)
+  // từ IndexedDB / RAM cache ngay khi mở lại tab hoặc tải lại ứng dụng (F5).
+  useEffect(() => {
+    let cancelled = false;
+    if (persistTimerRef.current) {
+      clearTimeout(persistTimerRef.current);
+      persistTimerRef.current = null;
+      if (latestSnapshotRef.current) {
+        void savePhonicSession(latestSnapshotRef.current);
+      }
+    }
+    hydratedSessionKeyRef.current = null;
+
+    (async () => {
+      const restored = await loadPhonicSession(channel.id, item.id);
+      if (cancelled) return;
+
+      const freshAutoSynced = latestAutoSyncedRef.current;
+      const freshAutoDialogue = latestAutoExtractedRef.current;
+      const currentSyncKey = latestSourceSyncKeyRef.current;
+
+      if (restored) {
+        restored.createdUrls.forEach((u) => createdBlobUrlsRef.current.add(u));
+        setTtsMode(restored.ttsMode);
+        setVoiceEngine(restored.voiceEngine);
+        setBgmEngine(restored.bgmEngine);
+        setSelectedTtsModel(restored.selectedTtsModel);
+        setSelectedMusicModel(restored.selectedMusicModel);
+        setSelectedBgmGroove(restored.selectedBgmGroove);
+
+        if (restored.dialogueLines.length > 0) {
+          setDialogueLines(restored.dialogueLines);
+          setDialogueSourceLabel(
+            restored.dialogueSourceLabel || freshAutoDialogue.sourceLabel
+          );
+        } else {
+          setDialogueLines(freshAutoDialogue.lines);
+          setDialogueSourceLabel(freshAutoDialogue.sourceLabel);
+        }
+
+        setDialogueMasterResult(restored.masterResult);
+        setDialogueMasterSnapshotKey(restored.masterSnapshotKey);
+        setIncludeSpeakerInSrt(restored.includeSpeakerInSrt);
+        setApplyDuckingToBgm(restored.applyDuckingToBgm);
+        setShowJsonEditor(restored.showJsonEditor);
+        setTakes(restored.takes);
+        setActiveVoiceTakeId(restored.activeVoiceTakeId);
+        setActiveBgmTakeId(restored.activeBgmTakeId);
+
+        if (restored.voicePayload && restored.voicePayload.clean_text_vi !== undefined) {
+          setVoicePayload(restored.voicePayload);
+          setRawVoiceJson(serializeTtsJsonPayload(restored.voicePayload));
+        } else {
+          setVoicePayload(freshAutoSynced.voicePayload);
+          setRawVoiceJson(serializeTtsJsonPayload(freshAutoSynced.voicePayload));
+        }
+        if (restored.bgmPayload && restored.bgmPayload.lyria_prompt_en !== undefined) {
+          setBgmPayload(restored.bgmPayload);
+          setRawBgmJson(serializeBgmJsonPayload(restored.bgmPayload));
+        } else {
+          setBgmPayload(freshAutoSynced.bgmPayload);
+          setRawBgmJson(serializeBgmJsonPayload(freshAutoSynced.bgmPayload));
+        }
+        if (restored.dualConfig) {
+          setDualConfig(restored.dualConfig);
+        }
+
+        prevPhonicSourceSyncKeyRef.current = restored.sourceSyncKey || currentSyncKey;
+      } else {
+        setVoicePayload(freshAutoSynced.voicePayload);
+        setBgmPayload(freshAutoSynced.bgmPayload);
+        setRawVoiceJson(serializeTtsJsonPayload(freshAutoSynced.voicePayload));
+        setRawBgmJson(serializeBgmJsonPayload(freshAutoSynced.bgmPayload));
+        setDialogueLines(freshAutoDialogue.lines);
+        setDialogueSourceLabel(freshAutoDialogue.sourceLabel);
+        setDialogueMasterResult(null);
+        setDialogueMasterSnapshotKey('');
+        setIncludeSpeakerInSrt(true);
+        setApplyDuckingToBgm(false);
+        setShowJsonEditor(false);
+        setTakes([]);
+        setActiveVoiceTakeId(null);
+        setActiveBgmTakeId(null);
+        prevPhonicSourceSyncKeyRef.current = currentSyncKey;
+      }
+
+      setVoiceJsonError(null);
+      setBgmJsonError(null);
+      setVoiceError(null);
+      setBgmError(null);
+      hydratedSessionKeyRef.current = currentSessionKey;
+      setHydratedSessionVersion((v) => v + 1);
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [channel.id, item.id, currentSessionKey]);
+
+  // Chỉ cập nhật lại lời thoại khi Agent 4/6a/6b thực sự có phiên bản mới trong phiên làm việc
+  // (tuyệt đối không xóa dữ liệu đã khôi phục từ IndexedDB khi Firestore trả dữ liệu chậm sau reload).
+  useEffect(() => {
+    if (hydratedSessionKeyRef.current !== currentSessionKey) return;
+    const prevKey = prevPhonicSourceSyncKeyRef.current;
+    if (prevKey === phonicSourceSyncKey) return;
+
+    const upgraded = isRealAgentVersionUpgrade(prevKey, phonicSourceSyncKey);
+    prevPhonicSourceSyncKeyRef.current = phonicSourceSyncKey;
+
+    if (upgraded) {
+      setVoicePayload(autoSynced.voicePayload);
+      setBgmPayload(autoSynced.bgmPayload);
+      setRawVoiceJson(serializeTtsJsonPayload(autoSynced.voicePayload));
+      setRawBgmJson(serializeBgmJsonPayload(autoSynced.bgmPayload));
+      setDialogueLines((prev) =>
+        mergeDialogueLinesPreservingTakes(autoExtractedDialogue.lines, prev)
+      );
+      setDialogueSourceLabel(autoExtractedDialogue.sourceLabel);
+      setVoiceJsonError(null);
+      setBgmJsonError(null);
+      setVoiceError(null);
+      setBgmError(null);
+      return;
+    }
+
+    // Trường hợp mục lịch chưa có câu thoại nào lưu cục bộ và dữ liệu Agent vừa tải xong
+    if (autoExtractedDialogue.lines.length > 0) {
+      setDialogueLines((prev) => (prev.length === 0 ? autoExtractedDialogue.lines : prev));
+      setDialogueSourceLabel((prev) => prev || autoExtractedDialogue.sourceLabel);
+    }
+    if (autoSynced.voicePayload.clean_text_vi.trim()) {
+      setVoicePayload((prev) =>
+        prev.clean_text_vi.trim() ? prev : autoSynced.voicePayload
+      );
+    }
+  }, [
+    currentSessionKey,
+    hydratedSessionVersion,
+    phonicSourceSyncKey,
+    autoSynced.voicePayload,
+    autoSynced.bgmPayload,
+    autoExtractedDialogue.lines,
+    autoExtractedDialogue.sourceLabel
+  ]);
 
   const metrics = useMemo(
     () => analyzeScript(voicePayload.clean_text_vi, voicePayload.estimated_duration_sec),
@@ -538,6 +819,175 @@ export const PhonicStudioPanel: React.FC<PhonicStudioPanelProps> = ({
     () => assets.find((a) => a.slotKey === 'background_music' && a.kind === 'audio') || null,
     [assets]
   );
+  const channelSrtAsset = useMemo(
+    () => assets.find((a) => a.slotKey === 'subtitles_srt') || null,
+    [assets]
+  );
+
+  // Khôi phục dự phòng trình phát Voiceover / BGM từ tài sản đã lưu trong driveUploadQueue (IndexedDB)
+  // nếu chưa có take tương ứng trong phiên Phonic Studio hiện tại.
+  useEffect(() => {
+    if (hydratedSessionKeyRef.current !== currentSessionKey) return;
+    let cancelled = false;
+
+    const hydrateAssetIfMissing = async (
+      asset: DriveMediaAsset | null,
+      kind: 'voiceover' | 'bgm'
+    ) => {
+      if (!asset) return;
+      const alreadyHasKind = takes.some((t) => t.kind === kind);
+      if (alreadyHasKind) return;
+      const blob = await loadLocalBlobForAsset(asset);
+      if (cancelled || !blob || blob.size === 0) return;
+      const audioUrl = URL.createObjectURL(blob);
+      createdBlobUrlsRef.current.add(audioUrl);
+      const restoredId = `restored_${kind}_${asset.id}`;
+      const restoredTake: PhonicAudioTake = {
+        id: restoredId,
+        kind,
+        createdAt: asset.updatedAt || asset.createdAt || new Date().toISOString(),
+        mode: kind === 'voiceover' ? ttsMode : 'single',
+        engineLabel: asset.modelUsed || (kind === 'voiceover' ? 'Bản thu đã lưu' : 'Nhạc nền đã lưu'),
+        voiceLabel: asset.fileName,
+        styleSummary: asset.promptUsed || '',
+        scriptPreview: asset.fileName,
+        durationSec: asset.durationSec || 0,
+        estimatedDurationSec: asset.durationSec || 0,
+        audioUrl,
+        blob,
+        sizeBytes: blob.size
+      };
+      setTakes((prev) => {
+        if (prev.some((t) => t.kind === kind)) return prev;
+        return [restoredTake, ...prev];
+      });
+      if (kind === 'voiceover') {
+        setActiveVoiceTakeId((prev) => prev || restoredId);
+      } else {
+        setActiveBgmTakeId((prev) => prev || restoredId);
+      }
+    };
+
+    void hydrateAssetIfMissing(channelVoiceAsset, 'voiceover');
+    void hydrateAssetIfMissing(channelBgmAsset, 'bgm');
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentSessionKey, hydratedSessionVersion, channelVoiceAsset, channelBgmAsset, takes, ttsMode]);
+
+  // Tự động lưu bền vững toàn bộ trạng thái & tệp âm thanh Phonic Studio vào IndexedDB
+  // (lưu tức thì khi vừa render xong hoặc bấm chuyển button/checkbox/select; debounce 220ms khi gõ chỉnh sửa).
+  useEffect(() => {
+    if (hydratedSessionKeyRef.current !== currentSessionKey) return;
+    const snapshot: PhonicSessionSnapshotInput = {
+      channelId: channel.id,
+      itemId: item.id,
+      sourceSyncKey: phonicSourceSyncKey,
+      ttsMode,
+      voiceEngine,
+      bgmEngine,
+      selectedTtsModel,
+      selectedMusicModel,
+      selectedBgmGroove,
+      dialogueSourceLabel,
+      dialogueLines,
+      masterResult: dialogueMasterResult,
+      masterSnapshotKey: dialogueMasterSnapshotKey,
+      includeSpeakerInSrt,
+      applyDuckingToBgm,
+      showJsonEditor,
+      takes,
+      activeVoiceTakeId,
+      activeBgmTakeId,
+      voicePayload,
+      bgmPayload,
+      dualConfig
+    };
+    latestSnapshotRef.current = snapshot;
+
+    const discreteControlsSig = [
+      currentSessionKey,
+      ttsMode,
+      voiceEngine,
+      bgmEngine,
+      selectedTtsModel,
+      selectedMusicModel,
+      selectedBgmGroove,
+      includeSpeakerInSrt ? '1' : '0',
+      applyDuckingToBgm ? '1' : '0',
+      showJsonEditor ? '1' : '0'
+    ].join('|');
+    const discreteChanged =
+      lastDiscreteControlsSigRef.current !== null &&
+      lastDiscreteControlsSigRef.current !== discreteControlsSig;
+    lastDiscreteControlsSigRef.current = discreteControlsSig;
+
+    const isImmediate = immediatePersistTick !== lastImmediateTickRef.current || discreteChanged;
+    if (isImmediate) {
+      lastImmediateTickRef.current = immediatePersistTick;
+      if (persistTimerRef.current) {
+        clearTimeout(persistTimerRef.current);
+        persistTimerRef.current = null;
+      }
+      void savePhonicSession(snapshot);
+      return;
+    }
+
+    if (persistTimerRef.current) {
+      clearTimeout(persistTimerRef.current);
+    }
+    persistTimerRef.current = setTimeout(() => {
+      persistTimerRef.current = null;
+      if (latestSnapshotRef.current) {
+        void savePhonicSession(latestSnapshotRef.current);
+      }
+    }, 220);
+  }, [
+    currentSessionKey,
+    hydratedSessionVersion,
+    immediatePersistTick,
+    channel.id,
+    item.id,
+    phonicSourceSyncKey,
+    ttsMode,
+    voiceEngine,
+    bgmEngine,
+    selectedTtsModel,
+    selectedMusicModel,
+    selectedBgmGroove,
+    dialogueSourceLabel,
+    dialogueLines,
+    dialogueMasterResult,
+    dialogueMasterSnapshotKey,
+    includeSpeakerInSrt,
+    applyDuckingToBgm,
+    showJsonEditor,
+    takes,
+    activeVoiceTakeId,
+    activeBgmTakeId,
+    voicePayload,
+    bgmPayload,
+    dualConfig
+  ]);
+
+  // Đẩy nốt bản lưu đang chờ xuống IndexedDB nếu người dùng vừa chỉnh xong đã chuyển tab hoặc tải lại trang ngay
+  useEffect(() => {
+    const flushPending = () => {
+      if (persistTimerRef.current) {
+        clearTimeout(persistTimerRef.current);
+        persistTimerRef.current = null;
+        if (latestSnapshotRef.current) {
+          void savePhonicSession(latestSnapshotRef.current);
+        }
+      }
+    };
+    window.addEventListener('beforeunload', flushPending);
+    return () => {
+      window.removeEventListener('beforeunload', flushPending);
+      flushPending();
+    };
+  }, []);
 
   const updateVoiceField = (patch: Partial<TtsScriptPayload>) => {
     setVoicePayload((prev) => {
@@ -562,13 +1012,364 @@ export const PhonicStudioPanel: React.FC<PhonicStudioPanelProps> = ({
     setBgmPayload(autoSynced.bgmPayload);
     setRawVoiceJson(serializeTtsJsonPayload(autoSynced.voicePayload));
     setRawBgmJson(serializeBgmJsonPayload(autoSynced.bgmPayload));
+    setDialogueLines((prev) =>
+      mergeDialogueLinesPreservingTakes(autoExtractedDialogue.lines, prev)
+    );
+    setDialogueSourceLabel(autoExtractedDialogue.sourceLabel);
     setVoiceJsonError(null);
     setBgmJsonError(null);
+    setImmediatePersistTick((n) => n + 1);
     onStatusBanner({
       type: 'info',
-      text: 'Đã nạp lại lời thoại TTS và cấu hình Nhạc nền mới nhất từ Agent 6b / Kịch bản.'
+      text: `Đã nạp lại ${autoExtractedDialogue.lines.length} câu thoại theo nhân vật (giữ nguyên các câu đã thu không đổi nội dung) và Nhạc nền mới nhất từ Agent 6b / Kịch bản.`
     });
   };
+
+  const handleUpdateSpeaker = useCallback(
+    (speakerId: string, patch: Partial<PhonicSpeakerProfile>) => {
+      setSpeakers((prev) =>
+        prev.map((sp) => (sp.id === speakerId ? { ...sp, ...patch } : sp))
+      );
+    },
+    []
+  );
+
+  const handleLockSpeakerVoice = useCallback(
+    async (speaker: PhonicSpeakerProfile) => {
+      if (!onSaveCharacter) {
+        onStatusBanner({
+          type: 'error',
+          text: 'Chức năng lưu hồ sơ nhân vật kênh hiện chưa khả dụng.'
+        });
+        return;
+      }
+      const targetChar = channelCharacters.find(
+        (c) =>
+          (speaker.characterId && c.id === speaker.characterId) ||
+          c.code.toUpperCase() === speaker.code.toUpperCase()
+      );
+      if (!targetChar) {
+        onStatusBanner({
+          type: 'error',
+          text: `Không tìm thấy nhân vật ${speaker.code} trong Dàn nhân vật của kênh.`
+        });
+        return;
+      }
+
+      const updated: ChannelCharacter = {
+        ...targetChar,
+        voicePreset: speaker.voicePreset,
+        voiceStyleVi: speaker.voiceStyleVi.trim(),
+        voiceRateDelta: speaker.rateDelta,
+        voicePitchHz: speaker.pitchHz,
+        voiceSeed: speaker.voiceSeed,
+        updatedAt: new Date().toISOString()
+      };
+
+      await onSaveCharacter(updated);
+      setSpeakers((prev) =>
+        prev.map((sp) => (sp.id === speaker.id ? { ...sp, isLockedOnChannel: true } : sp))
+      );
+      onStatusBanner({
+        type: 'success',
+        text: `Đã khóa giọng cố định cho ${speaker.code} (${speaker.name}): ${speaker.voicePreset} · mã giọng #${speaker.voiceSeed} · tốc độ ${
+          speaker.rateDelta > 0 ? `+${speaker.rateDelta}%` : `${speaker.rateDelta}%`
+        } · cao độ ${speaker.pitchHz > 0 ? `+${speaker.pitchHz}Hz` : `${speaker.pitchHz}Hz`}.`
+      });
+    },
+    [channelCharacters, onSaveCharacter, onStatusBanner]
+  );
+
+  const synthesizeSingleLineWav = useCallback(
+    async (params: {
+      text: string;
+      speaker: PhonicSpeakerProfile;
+      styleOverride: string;
+      rateOffsetOverride: number;
+    }): Promise<SynthesizedLineAudioResult> => {
+      const effectiveRate = Math.max(
+        -35,
+        Math.min(50, Math.round(params.speaker.rateDelta + (params.rateOffsetOverride || 0)))
+      );
+      const effectivePitch = Math.max(-12, Math.min(12, Math.round(params.speaker.pitchHz || 0)));
+      const effectiveSeed = computeCharacterVoiceSeed({
+        channelId: channel.id,
+        speakerCode: params.speaker.code,
+        voicePreset: params.speaker.voicePreset,
+        customSeed: params.speaker.voiceSeed
+      });
+      const speakerLabel = `${params.speaker.code}_${params.speaker.name}`.slice(0, 80);
+      const effectiveStyle = composeConsistentVoiceStylePrompt({
+        speakerName: params.speaker.name,
+        speakerCode: params.speaker.code,
+        voicePreset: params.speaker.voicePreset,
+        baseVoiceStyleVi: params.speaker.voiceStyleVi,
+        lineStyleOverride: params.styleOverride,
+        rateDelta: effectiveRate,
+        pitchHz: effectivePitch,
+        engine: voiceEngine
+      });
+
+      if (voiceEngine === 'edge-free') {
+        const reqBody = {
+          mode: 'single',
+          voicePreset: params.speaker.voicePreset,
+          speakingStylePrompt: effectiveStyle,
+          text: params.text,
+          rateDelta: effectiveRate,
+          pitchHz: effectivePitch,
+          voiceSeed: effectiveSeed,
+          speakerLabel,
+          strictVoiceConsistency: true
+        };
+
+        let res = await fetchWithFirebaseAuth('/api/media/tts-free', {
+          method: 'POST',
+          body: JSON.stringify(reqBody)
+        });
+        let parsed = await readResponseJsonSafe<EdgeTtsResponseBody & { error?: string }>(
+          res,
+          'Edge Neural TTS ($0)'
+        );
+        if (!parsed.ok && (parsed.isTransient || parsed.isHtml)) {
+          await new Promise((r) => setTimeout(r, 900));
+          res = await fetchWithFirebaseAuth('/api/media/tts-free', {
+            method: 'POST',
+            body: JSON.stringify(reqBody)
+          });
+          parsed = await readResponseJsonSafe<EdgeTtsResponseBody & { error?: string }>(
+            res,
+            'Edge Neural TTS ($0)'
+          );
+        }
+        if (!parsed.ok) {
+          throw new Error(parsed.error);
+        }
+        const data = parsed.data;
+        if (!res.ok || !Array.isArray(data.segments) || data.segments.length === 0) {
+          throw new Error(data.error || `Edge Neural TTS trả về lỗi HTTP ${res.status}.`);
+        }
+
+        const stitched = await decodeAndStitchMp3SegmentsToWav(data.segments);
+        const wavBytes = new Uint8Array(await stitched.blob.arrayBuffer());
+        return {
+          wavBytes,
+          blob: stitched.blob,
+          audioUrl: stitched.blobUrl,
+          durationSec: stitched.durationSec,
+          sizeBytes: stitched.blob.size,
+          engineLabel:
+            data.provider === 'free-tts-fallback'
+              ? 'Free Vietnamese TTS ($0)'
+              : `Edge Neural VI ($0 · ${data.appliedRatesSummary})`,
+          voiceLabel: `${params.speaker.name} (${params.speaker.voicePreset})`
+        };
+      }
+
+      const reqBody = {
+        channelId: channel.id,
+        itemId: item.id,
+        source: 'phonic_studio',
+        directPhonicTts: true,
+        textVi: params.text,
+        voicePreset: params.speaker.voicePreset,
+        speakingStylePrompt: effectiveStyle,
+        voiceSeed: effectiveSeed,
+        speakerLabel,
+        ...(selectedTtsModel ? { model: selectedTtsModel } : {})
+      };
+
+      type GeminiTtsRes = {
+        error?: string;
+        dataUrl?: string;
+        durationSec?: number;
+        voicePreset?: string;
+        modelUsed?: string;
+        channelLedger?: { spentUsd?: number };
+      };
+
+      let res = await fetchWithFirebaseAuth('/api/media/tts', {
+        method: 'POST',
+        body: JSON.stringify(reqBody)
+      });
+      let parsed = await readResponseJsonSafe<GeminiTtsRes>(res, 'Gemini TTS API');
+      if (!parsed.ok && (parsed.isTransient || parsed.isHtml)) {
+        await new Promise((r) => setTimeout(r, 900));
+        res = await fetchWithFirebaseAuth('/api/media/tts', {
+          method: 'POST',
+          body: JSON.stringify(reqBody)
+        });
+        parsed = await readResponseJsonSafe<GeminiTtsRes>(res, 'Gemini TTS API');
+      }
+      if (!parsed.ok) {
+        throw new Error(parsed.error);
+      }
+      const data = parsed.data;
+      if (!res.ok || !data.dataUrl) {
+        throw new Error(data.error || `Gemini TTS trả về lỗi HTTP ${res.status}.`);
+      }
+
+      const wavBlob = await (await fetch(data.dataUrl)).blob();
+      const wavBytes = new Uint8Array(await wavBlob.arrayBuffer());
+      let exactDurationSec = data.durationSec || 2;
+      try {
+        exactDurationSec = extractMonoPcmFromWavBytes(wavBytes).durationSec;
+      } catch {
+        // Fallback sang durationSec server trả về nếu header đặc biệt
+      }
+      const audioUrl = URL.createObjectURL(wavBlob);
+
+      if (typeof data.channelLedger?.spentUsd === 'number' && onLedgerSpendUpdate) {
+        onLedgerSpendUpdate(data.channelLedger.spentUsd);
+      }
+
+      return {
+        wavBytes,
+        blob: wavBlob,
+        audioUrl,
+        durationSec: exactDurationSec,
+        sizeBytes: wavBlob.size,
+        engineLabel: data.modelUsed || activeTtsModelLabel,
+        voiceLabel: `${params.speaker.name} (${data.voicePreset || params.speaker.voicePreset})`
+      };
+    },
+    [
+      voiceEngine,
+      channel.id,
+      item.id,
+      selectedTtsModel,
+      activeTtsModelLabel,
+      onLedgerSpendUpdate
+    ]
+  );
+
+  const handleCommitMasterAndSrt = useCallback(
+    async (params: { master: StitchedDialogueMaster; includeSpeakerInSrt: boolean }) => {
+      const { master, includeSpeakerInSrt } = params;
+      const masterFileName = `voiceover_day_${item.day}_phonic_master.wav`;
+      const srtFileName = `subtitles_day_${item.day}_phonic.srt`;
+      const srtText = includeSpeakerInSrt ? master.srtWithSpeaker : master.srtClean;
+      const srtBlob = new Blob([srtText], { type: 'text/plain;charset=utf-8' });
+
+      await onRegisterAssetWithBlob({
+        slotKey: 'master_voiceover',
+        sceneNumber: null,
+        kind: 'audio',
+        source: 'api_generated',
+        fileName: masterFileName,
+        mimeType: 'audio/wav',
+        blob: master.blob,
+        durationSec: master.totalDurationSec,
+        promptUsed: `Ghép ${master.lineCount} câu thoại theo nhân vật`,
+        modelUsed:
+          voiceEngine === 'edge-free'
+            ? 'Phonic Dialogue Stitch · Edge Neural VI ($0)'
+            : `Phonic Dialogue Stitch · ${activeTtsModelLabel}`,
+        estimatedCostUsd: voiceEngine === 'edge-free' ? 0 : undefined
+      });
+
+      await onRegisterAssetWithBlob({
+        slotKey: 'subtitles_srt',
+        sceneNumber: null,
+        kind: 'subtitle',
+        source: 'api_generated',
+        fileName: srtFileName,
+        mimeType: 'text/plain;charset=utf-8',
+        blob: srtBlob,
+        durationSec: master.totalDurationSec,
+        promptUsed: `Phụ đề SRT khớp chính xác ${master.timelineEntries.length} câu thoại`,
+        modelUsed: 'Phonic Exact Timeline SRT',
+        estimatedCostUsd: 0
+      });
+
+      const newMasterTake: PhonicAudioTake = {
+        id: `voice_master_${Date.now()}`,
+        kind: 'voiceover',
+        createdAt: master.createdAt,
+        mode: 'dialogue',
+        engineLabel:
+          voiceEngine === 'edge-free'
+            ? 'Edge Neural VI ($0 · Đa nhân vật)'
+            : `${activeTtsModelLabel} · Đa nhân vật`,
+        voiceLabel: `${master.lineCount} câu theo nhân vật`,
+        styleSummary: 'Bản ghép Master từ kịch bản thoại từng nhân vật',
+        scriptPreview: master.timelineEntries
+          .map((e) => `${e.speakerName}: ${e.text}`)
+          .join(' ')
+          .slice(0, 90),
+        durationSec: master.totalDurationSec,
+        estimatedDurationSec: master.totalDurationSec,
+        audioUrl: master.audioUrl,
+        blob: master.blob,
+        sizeBytes: master.sizeBytes
+      };
+
+      setTakes((prev) => [newMasterTake, ...prev]);
+      setActiveVoiceTakeId(newMasterTake.id);
+
+      // Lưu tức thì bản Master WAV vào IndexedDB để không bao giờ mất khi tải lại trang
+      void saveSinglePhonicAudioBlob({
+        channelId: channel.id,
+        itemId: item.id,
+        blobKey: buildMasterBlobKey(currentSessionKey),
+        bytes: master.wavBytes,
+        mimeType: master.blob.type || 'audio/wav',
+        signature: `${master.createdAt}:${master.wavBytes.byteLength}`
+      });
+      setImmediatePersistTick((n) => n + 1);
+
+      onStatusBanner({
+        type: 'success',
+        text: `Đã ghép "${masterFileName}" (${master.totalDurationSec.toFixed(
+          1
+        )}s) + phụ đề "${srtFileName}" và tự nạp sang Video Editor (6c) & hàng đợi Google Drive.`
+      });
+    },
+    [
+      channel.id,
+      item.id,
+      item.day,
+      currentSessionKey,
+      onRegisterAssetWithBlob,
+      voiceEngine,
+      activeTtsModelLabel,
+      onStatusBanner
+    ]
+  );
+
+  const handleLineAudioRendered = useCallback(
+    (lineId: string, take: DialogueLineTake) => {
+      if (take.wavBytes && take.wavBytes.byteLength > 0) {
+        void saveSinglePhonicAudioBlob({
+          channelId: channel.id,
+          itemId: item.id,
+          blobKey: buildLineBlobKey(currentSessionKey, lineId),
+          bytes: take.wavBytes,
+          mimeType: take.blob?.type || 'audio/wav',
+          signature: `${take.contentHash}:${take.renderedAt}:${take.wavBytes.byteLength}`
+        });
+      }
+      setImmediatePersistTick((n) => n + 1);
+    },
+    [channel.id, item.id, currentSessionKey]
+  );
+
+  const handleChangeMasterState = useCallback(
+    (next: {
+      masterResult: StitchedDialogueMaster | null;
+      masterSnapshotKey: string;
+      includeSpeakerInSrt: boolean;
+    }) => {
+      setDialogueMasterResult(next.masterResult);
+      setDialogueMasterSnapshotKey(next.masterSnapshotKey);
+      setIncludeSpeakerInSrt(next.includeSpeakerInSrt);
+    },
+    []
+  );
+
+  const handleTrackBlobUrl = useCallback((url: string) => {
+    createdBlobUrlsRef.current.add(url);
+  }, []);
 
   const commitTakeToChannel = useCallback(
     async (take: PhonicAudioTake) => {
@@ -625,6 +1426,17 @@ export const PhonicStudioPanel: React.FC<PhonicStudioPanelProps> = ({
       let voiceLabel: string = voicePayload.voice_preset;
       let engineLabel = '';
 
+      const singleDeterministicSeed = computeCharacterVoiceSeed({
+        channelId: channel.id,
+        speakerCode: 'SINGLE_VOICEOVER',
+        voicePreset: voicePayload.voice_preset
+      });
+      const dualDeterministicSeed = computeCharacterVoiceSeed({
+        channelId: channel.id,
+        speakerCode: `DUAL_${dualConfig.speakerA.name}_${dualConfig.speakerB.name}`,
+        voicePreset: dualConfig.speakerA.voicePreset
+      });
+
       if (voiceEngine === 'edge-free') {
         const reqBody =
           ttsMode === 'single'
@@ -633,13 +1445,17 @@ export const PhonicStudioPanel: React.FC<PhonicStudioPanelProps> = ({
                 voicePreset: voicePayload.voice_preset,
                 speakingStylePrompt: voicePayload.speaking_style_prompt,
                 text: voicePayload.clean_text_vi,
-                estimatedDurationSec: voicePayload.estimated_duration_sec
+                estimatedDurationSec: voicePayload.estimated_duration_sec,
+                voiceSeed: singleDeterministicSeed,
+                strictVoiceConsistency: true
               }
             : {
                 mode: 'dual',
                 speakerA: dualConfig.speakerA,
                 speakerB: dualConfig.speakerB,
-                turns: nonEmptyTurns.map((t) => ({ speakerKey: t.speakerKey, text: t.text }))
+                turns: nonEmptyTurns.map((t) => ({ speakerKey: t.speakerKey, text: t.text })),
+                voiceSeed: dualDeterministicSeed,
+                strictVoiceConsistency: true
               };
 
         let res = await fetchWithFirebaseAuth('/api/media/tts-free', {
@@ -679,6 +1495,12 @@ export const PhonicStudioPanel: React.FC<PhonicStudioPanelProps> = ({
             ? 'Free Vietnamese TTS ($0)'
             : `Edge Neural VI ($0 · ${data.appliedRatesSummary})`;
       } else {
+        const composedSingleStyle = composeConsistentVoiceStylePrompt({
+          speakerName: 'Người đọc chính',
+          voicePreset: voicePayload.voice_preset,
+          baseVoiceStyleVi: voicePayload.speaking_style_prompt,
+          engine: 'gemini'
+        });
         const reqBody =
           ttsMode === 'single'
             ? {
@@ -688,7 +1510,9 @@ export const PhonicStudioPanel: React.FC<PhonicStudioPanelProps> = ({
                 directPhonicTts: true,
                 textVi: voicePayload.clean_text_vi,
                 voicePreset: voicePayload.voice_preset,
-                speakingStylePrompt: voicePayload.speaking_style_prompt,
+                speakingStylePrompt: composedSingleStyle,
+                voiceSeed: singleDeterministicSeed,
+                speakerLabel: `SINGLE_${voicePayload.voice_preset}`,
                 ...(selectedTtsModel ? { model: selectedTtsModel } : {})
               }
             : {
@@ -700,6 +1524,7 @@ export const PhonicStudioPanel: React.FC<PhonicStudioPanelProps> = ({
                 speakerA: dualConfig.speakerA,
                 speakerB: dualConfig.speakerB,
                 turns: nonEmptyTurns.map((t) => ({ speakerKey: t.speakerKey, text: t.text })),
+                voiceSeed: dualDeterministicSeed,
                 ...(selectedTtsModel ? { model: selectedTtsModel } : {})
               };
 
@@ -768,6 +1593,7 @@ export const PhonicStudioPanel: React.FC<PhonicStudioPanelProps> = ({
 
       setTakes((prev) => [newTake, ...prev]);
       setActiveVoiceTakeId(newTake.id);
+      setImmediatePersistTick((n) => n + 1);
       await commitTakeToChannel(newTake);
     } catch (err) {
       setVoiceError(err instanceof Error ? err.message : 'Lỗi không xác định khi tạo giọng đọc.');
@@ -857,6 +1683,7 @@ export const PhonicStudioPanel: React.FC<PhonicStudioPanelProps> = ({
 
       setTakes((prev) => [newTake, ...prev]);
       setActiveBgmTakeId(newTake.id);
+      setImmediatePersistTick((n) => n + 1);
       await commitTakeToChannel(newTake);
     } catch (err) {
       setBgmError(err instanceof Error ? err.message : 'Lỗi không xác định khi tạo nhạc nền.');
@@ -897,7 +1724,8 @@ export const PhonicStudioPanel: React.FC<PhonicStudioPanelProps> = ({
             <span>
               Kênh:{' '}
               {channelVoiceAsset ? 'Đã có Voiceover' : 'Chưa có Voiceover'} /{' '}
-              {channelBgmAsset ? 'Đã có BGM' : 'Chưa có BGM'}
+              {channelBgmAsset ? 'Đã có BGM' : 'Chưa có BGM'} /{' '}
+              {channelSrtAsset ? 'Đã có SRT' : 'Chưa có SRT'}
             </span>
           </div>
         </div>
@@ -1041,6 +1869,19 @@ export const PhonicStudioPanel: React.FC<PhonicStudioPanelProps> = ({
             <div className="inline-flex rounded-lg bg-slate-100 dark:bg-[#1F2631] border border-slate-200 dark:border-[#2A3240] p-0.5">
               <button
                 type="button"
+                data-testid="phonic-mode-dialogue"
+                onClick={() => setTtsMode('dialogue')}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 ${
+                  ttsMode === 'dialogue'
+                    ? 'bg-white dark:bg-[#262F3F] text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                }`}
+              >
+                <Users className="w-3 h-3" />
+                <span>Thoại theo Nhân vật</span>
+              </button>
+              <button
+                type="button"
                 data-testid="phonic-mode-single"
                 onClick={() => setTtsMode('single')}
                 className={`px-2.5 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 ${
@@ -1061,14 +1902,35 @@ export const PhonicStudioPanel: React.FC<PhonicStudioPanelProps> = ({
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
                 }`}
               >
-                <Users className="w-3 h-3" />
                 <span>Đối thoại 2 người</span>
               </button>
             </div>
           </div>
         </div>
 
-        {ttsMode === 'single' ? (
+        {ttsMode === 'dialogue' ? (
+          <PhonicDialogueCueSheet
+            day={item.day}
+            voiceEngine={voiceEngine}
+            activeTtsModelLabel={activeTtsModelLabel}
+            sourceLabel={dialogueSourceLabel}
+            speakers={speakers}
+            onUpdateSpeaker={handleUpdateSpeaker}
+            onLockSpeakerVoice={onSaveCharacter ? handleLockSpeakerVoice : undefined}
+            channelCharacters={channelCharacters}
+            lines={dialogueLines}
+            onChangeLines={setDialogueLines}
+            onSynthesizeSingleLine={synthesizeSingleLineWav}
+            onCommitMasterAndSrt={handleCommitMasterAndSrt}
+            onLineAudioRendered={handleLineAudioRendered}
+            masterResult={dialogueMasterResult}
+            masterSnapshotKey={dialogueMasterSnapshotKey}
+            includeSpeakerInSrt={includeSpeakerInSrt}
+            onChangeMasterState={handleChangeMasterState}
+            onTrackBlobUrl={handleTrackBlobUrl}
+            onStatusBanner={onStatusBanner}
+          />
+        ) : ttsMode === 'single' ? (
           <div className="space-y-3">
             {/* Voice Cast Picker */}
             <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-2">
@@ -1318,25 +2180,27 @@ export const PhonicStudioPanel: React.FC<PhonicStudioPanelProps> = ({
           </div>
         )}
 
-        <MiniWaveformPlayer
-          title="Bản thu Giọng đọc (Master Voiceover)"
-          subtitle={
-            voiceEngine === 'edge-free'
-              ? 'Edge Neural VI ($0 · Tự động nạp vào Kênh)'
-              : `${activeTtsModelLabel} (Tự động nạp vào Kênh)`
-          }
-          accent="indigo"
-          take={activeVoiceTake}
-          isGenerating={isGeneratingVoice}
-          generateLabel={
-            voiceEngine === 'edge-free' ? 'Tạo Giọng đọc ($0)' : 'Tạo bằng Gemini TTS'
-          }
-          downloadFileName={`voiceover_day_${item.day}_phonic.wav`}
-          errorMessage={voiceError}
-          onDismissError={() => setVoiceError(null)}
-          onGenerate={() => void handleGenerateVoiceover()}
-          testIdPrefix="phonic-voice"
-        />
+        {ttsMode !== 'dialogue' && (
+          <MiniWaveformPlayer
+            title="Bản thu Giọng đọc (Master Voiceover)"
+            subtitle={
+              voiceEngine === 'edge-free'
+                ? 'Edge Neural VI ($0 · Tự động nạp vào Kênh)'
+                : `${activeTtsModelLabel} (Tự động nạp vào Kênh)`
+            }
+            accent="indigo"
+            take={activeVoiceTake}
+            isGenerating={isGeneratingVoice}
+            generateLabel={
+              voiceEngine === 'edge-free' ? 'Tạo Giọng đọc ($0)' : 'Tạo bằng Gemini TTS'
+            }
+            downloadFileName={`voiceover_day_${item.day}_phonic.wav`}
+            errorMessage={voiceError}
+            onDismissError={() => setVoiceError(null)}
+            onGenerate={() => void handleGenerateVoiceover()}
+            testIdPrefix="phonic-voice"
+          />
+        )}
       </div>
 
       {/* SECTION 2: BACKGROUND MUSIC (BGM) SYNTHESIZER & LYRIA */}

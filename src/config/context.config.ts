@@ -47,9 +47,9 @@ export const CONTEXT_PROJECTION_CONFIG: Record<AgentId, AgentContextProjectionRu
     upstreamProjections: {
       research: {
         coreFields: ['niche_summary', 'audience_pain_points', 'content_angles'],
-        platformFields: ['competitors'],
+        platformFields: ['competitors', 'format_trends'],
         nestedPick: {
-          content_angles: ['title', 'why_it_works'],
+          content_angles: ['title', 'why_it_works', 'suggested_format_id'],
           competitors: ['name', 'gap']
         }
       }
@@ -60,6 +60,7 @@ export const CONTEXT_PROJECTION_CONFIG: Record<AgentId, AgentContextProjectionRu
   planner: {
     channelFields: [
       'niche',
+      'audience',
       'tone',
       'contentGenre',
       'contentGenreNotes',
@@ -70,15 +71,15 @@ export const CONTEXT_PROJECTION_CONFIG: Record<AgentId, AgentContextProjectionRu
     platformFields: ['formats'],
     upstreamProjections: {
       strategy: {
-        coreFields: ['pillars'],
+        coreFields: ['positioning', 'audience_persona', 'tone_guide', 'pillars'],
         platformFields: ['format_mix', 'roadmap'],
         nestedPick: {
-          roadmap: ['goal']
+          roadmap: ['goal', 'kpis']
         }
       },
       research: {
         coreFields: ['content_angles'],
-        platformFields: [],
+        platformFields: ['format_trends'],
         nestedPick: {
           content_angles: ['title', 'suggested_format_id']
         }
@@ -115,7 +116,7 @@ export const CONTEXT_PROJECTION_CONFIG: Record<AgentId, AgentContextProjectionRu
     upstreamProjections: {
       script: {
         coreFields: ['key_message', 'content_genre', 'script_mode'],
-        platformFields: ['script', 'hooks']
+        platformFields: ['script', 'hooks', 'dialogue_lines']
       },
       strategy: {
         coreFields: ['tone_guide', 'positioning'],
@@ -123,7 +124,7 @@ export const CONTEXT_PROJECTION_CONFIG: Record<AgentId, AgentContextProjectionRu
       }
     },
     maxWinningItems: 0,
-    taskFieldsDescription: ['format_detail', 'notes']
+    taskFieldsDescription: ['calendar_item', 'format_detail', 'notes']
   },
   production: {
     channelFields: ['niche', 'tone', 'contentGenre', 'contentGenreNotes', 'resources'],
@@ -139,7 +140,7 @@ export const CONTEXT_PROJECTION_CONFIG: Record<AgentId, AgentContextProjectionRu
       }
     },
     maxWinningItems: 0,
-    taskFieldsDescription: ['format_detail', 'notes']
+    taskFieldsDescription: ['calendar_item', 'format_detail', 'notes']
   },
   image_gen: {
     channelFields: ['niche', 'tone', 'contentLanguage', 'contentGenre', 'contentGenreNotes'],
@@ -150,8 +151,8 @@ export const CONTEXT_PROJECTION_CONFIG: Record<AgentId, AgentContextProjectionRu
         platformFields: []
       },
       script: {
-        coreFields: ['key_message', 'story_beats', 'content_genre', 'script_mode'],
-        platformFields: ['dialogue_lines', 'on_screen_captions', 'format_id']
+        coreFields: ['key_message', 'story_beats', 'evidence', 'content_genre', 'script_mode'],
+        platformFields: ['script', 'dialogue_lines', 'on_screen_captions', 'format_id']
       },
       packaging: {
         coreFields: [],
@@ -178,7 +179,7 @@ export const CONTEXT_PROJECTION_CONFIG: Record<AgentId, AgentContextProjectionRu
         platformFields: ['shot_list', 'aspect_ratio_and_length', 'music_notes']
       },
       image_gen: {
-        coreFields: ['visual_style_guide'],
+        coreFields: ['visual_style_guide', 'character_consistency_notes', 'cast_sheet', 'scene_bible'],
         platformFields: ['scene_images']
       }
     },
@@ -191,7 +192,7 @@ export const CONTEXT_PROJECTION_CONFIG: Record<AgentId, AgentContextProjectionRu
     upstreamProjections: {
       script: {
         coreFields: ['key_message', 'content_genre', 'script_mode'],
-        platformFields: ['script', 'dialogue_lines', 'on_screen_captions']
+        platformFields: ['dialogue_lines', 'on_screen_captions']
       },
       production: {
         coreFields: [],
@@ -199,11 +200,26 @@ export const CONTEXT_PROJECTION_CONFIG: Record<AgentId, AgentContextProjectionRu
       },
       image_gen: {
         coreFields: ['visual_style_guide'],
-        platformFields: ['aspect_ratio', 'scene_images']
+        platformFields: ['aspect_ratio', 'scene_images'],
+        nestedPick: {
+          scene_images: ['scene', 'shot_code', 'camera_angle', 'overlay_text_vi', 'text_position', 'visual_goal']
+        }
       },
       video_gen: {
         coreFields: ['pacing_plan', 'audio_direction'],
-        platformFields: ['voiceover', 'background_music', 'scene_clips', 'assembly_notes']
+        platformFields: ['voiceover', 'background_music', 'scene_clips', 'assembly_notes'],
+        nestedPick: {
+          scene_clips: [
+            'scene',
+            'shot_code',
+            'duration_sec',
+            'camera_movement',
+            'speech_mode',
+            'speaker_code',
+            'spoken_line_vi',
+            'on_screen_caption_vi'
+          ]
+        }
       }
     },
     maxWinningItems: 0,
@@ -211,19 +227,19 @@ export const CONTEXT_PROJECTION_CONFIG: Record<AgentId, AgentContextProjectionRu
   },
   qa: {
     channelFields: ['niche', 'audience', 'tone', 'contentGenre', 'contentGenreNotes'],
-    platformFields: ['restrictions', 'hookGuidelines'],
+    platformFields: ['restrictions', 'hookGuidelines', 'ctaMechanisms'],
     upstreamProjections: {
       strategy: {
         coreFields: ['positioning', 'tone_guide'],
         platformFields: []
       },
       image_gen: {
-        coreFields: ['visual_style_guide'],
-        platformFields: ['cover_image', 'scene_images']
+        coreFields: ['visual_style_guide', 'character_consistency_notes', 'cast_sheet', 'scene_bible'],
+        platformFields: ['aspect_ratio', 'cover_image', 'scene_images']
       },
       video_gen: {
-        coreFields: ['pacing_plan'],
-        platformFields: ['voiceover', 'scene_clips', 'assembly_notes']
+        coreFields: ['pacing_plan', 'audio_direction'],
+        platformFields: ['voiceover', 'background_music', 'scene_clips', 'assembly_notes']
       },
       video_edit: {
         coreFields: ['edit_strategy', 'audio_mastering_plan'],
@@ -234,12 +250,24 @@ export const CONTEXT_PROJECTION_CONFIG: Record<AgentId, AgentContextProjectionRu
     taskFieldsDescription: ['review_package', 'pillar_detail', 'format_detail', 'notes']
   },
   post_publisher: {
-    channelFields: ['niche', 'tone', 'contentLanguage', 'contentGenre', 'contentGenreNotes', 'monetization'],
+    channelFields: [
+      'niche',
+      'audience',
+      'tone',
+      'contentLanguage',
+      'contentGenre',
+      'contentGenreNotes',
+      'monetization'
+    ],
     platformFields: ['name', 'hookGuidelines', 'ctaMechanisms', 'restrictions', 'distribution'],
     upstreamProjections: {
+      strategy: {
+        coreFields: ['tone_guide', 'positioning'],
+        platformFields: []
+      },
       script: {
         coreFields: ['key_message', 'content_genre', 'script_mode'],
-        platformFields: ['hooks', 'script']
+        platformFields: ['hooks', 'script', 'dialogue_lines']
       },
       packaging: {
         coreFields: [],
@@ -253,7 +281,7 @@ export const CONTEXT_PROJECTION_CONFIG: Record<AgentId, AgentContextProjectionRu
       },
       qa: {
         coreFields: [],
-        platformFields: ['pass', 'scores', 'issues']
+        platformFields: ['pass', 'scores', 'issues', 'required_fixes']
       }
     },
     maxWinningItems: 0,

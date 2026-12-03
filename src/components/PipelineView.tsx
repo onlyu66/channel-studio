@@ -24,6 +24,7 @@ import { DEFAULT_AGENTS_CONFIG } from '../config/agents.config';
 import {
   AgentId,
   AgentOutput,
+  CalendarItem,
   Channel,
   PlatformProfile
 } from '../types/domain';
@@ -45,17 +46,30 @@ import { computeEffectiveOutputStatus } from '../lib/data/schemas';
 import { setFirestoreActiveOperation } from '../utils/firestoreMetrics';
 import { hasValidDriveToken } from '../services/googleDriveService';
 import { reconcileChannelDriveAssets } from '../services/driveUploadQueue';
+import { auditChannelPipelineConsistency } from '../utils/pipelineConsistencyAuditor';
+import { PipelineConsistencyBanner } from './PipelineConsistencyBanner';
+import {
+  buildChannelScopedNoteKey,
+  evaluateRedoNoteControlState,
+  resolveContextPreviewDecision,
+  resolveEffectiveRunNotes
+} from '../utils/agentRevisionHelper';
 
 interface PipelineViewProps {
   channel?: Channel;
   platformProfile?: PlatformProfile;
   outputs: AgentOutput[];
+  items?: CalendarItem[];
   runningAgents: Record<string, boolean>;
   runningAgentStartedAt?: Record<string, number>;
   activeStepTab?: 'all' | AgentId;
   onActiveStepTabChange?: (tab: 'all' | AgentId) => void;
   agentErrors: Record<string, { message: string; retryable: boolean } | null>;
-  onRunAgent: (agentId: AgentId, notes: string) => Promise<void>;
+  onRunAgent: (
+    agentId: AgentId,
+    notes: string,
+    options?: { forceFresh?: boolean; baseVersion?: number }
+  ) => Promise<void>;
   onCancelAgent?: (agentId: AgentId, itemId?: string | null) => void;
   onApproveOutput: (output: AgentOutput) => Promise<void>;
   onSyncPlannerToCalendar?: (plannerOutput: AgentOutput) => Promise<void>;
@@ -405,6 +419,7 @@ export function PipelineView({
   channel,
   platformProfile,
   outputs,
+  items = [],
   runningAgents,
   runningAgentStartedAt,
   activeStepTab: controlledActiveStepTab,
@@ -473,15 +488,29 @@ export function PipelineView({
     return map;
   }, [channelOutputs]);
 
-  // Tự động chọn phiên bản mới nhất vừa được sinh ra và cập nhật mốc version lúc bắt đầu chạy
+  // Tự động chọn phiên bản mới nhất vừa được sinh ra, dọn ghi chú làm lại đã dùng xong và cập nhật mốc version theo từng kênh
   useEffect(() => {
+    const chId = channel?.id || 'none';
     for (const id of GD1_ACTIVE_AGENTS) {
+      const scopedVerKey = `${chId}:${id}`;
+      const noteKey = buildChannelScopedNoteKey(chId, id);
       const curVer = latestVersionByAgent[id] || 0;
-      const prevVer = prevLatestVersionRef.current[id] || 0;
-      if (curVer > prevVer) {
+      const prevVer = prevLatestVersionRef.current[scopedVerKey];
+      if (prevVer !== undefined && curVer > prevVer) {
         setSelectedVersionMap((prev) => ({ ...prev, [id]: curVer }));
+        // Phiên bản mới đã sinh thành công -> xóa nháp ghi chú và thu gọn hộp Làm lại kèm ghi chú
+        setRedoNotesMap((prev) => {
+          if (!prev[noteKey]) return prev;
+          const next = { ...prev };
+          delete next[noteKey];
+          return next;
+        });
+        setShowRedoInputMap((prev) => {
+          if (!prev[noteKey]) return prev;
+          return { ...prev, [noteKey]: false };
+        });
       }
-      prevLatestVersionRef.current[id] = curVer;
+      prevLatestVersionRef.current[scopedVerKey] = curVer;
 
       if (runningAgents[id]) {
         if (runningBaseVersionRef.current[id] === undefined) {
@@ -491,7 +520,7 @@ export function PipelineView({
         delete runningBaseVersionRef.current[id];
       }
     }
-  }, [latestVersionByAgent, runningAgents]);
+  }, [channel?.id, latestVersionByAgent, runningAgents]);
 
   const simulatedRunningMap = useMemo(() => {
     if (typeof window === 'undefined') return {} as Record<string, boolean>;
@@ -552,6 +581,16 @@ export function PipelineView({
     return () => window.clearInterval(timer);
   }, [hasAnyRunning]);
 
+  const channelConsistencyReport = useMemo(() => {
+    if (!channel || !platformProfile) return null;
+    return auditChannelPipelineConsistency({
+      channel,
+      platformProfile,
+      outputs: channelOutputs,
+      items
+    });
+  }, [channel, platformProfile, channelOutputs, items]);
+
   if (!channel || !platformProfile) {
     return (
       <div className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl p-8 text-center">
@@ -573,29 +612,35 @@ export function PipelineView({
     }
   };
 
-  const openContextPreview = (agentId: AgentId, displayedOutput?: AgentOutput) => {
-    const notes = redoNotesMap[agentId] || displayedOutput?.notes || '';
+  const openContextPreview = (
+    agentId: AgentId,
+    displayedOutput?: AgentOutput,
+    forceLive = false
+  ) => {
+    const noteKey = buildChannelScopedNoteKey(channel.id, agentId);
+    const hasVersions = channelOutputs.some((o) => o.agentId === agentId);
+    const decision = resolveContextPreviewDecision({
+      isRedoBoxVisible: Boolean(showRedoInputMap[noteKey]),
+      isInitialRun: !hasVersions,
+      draftNotes: redoNotesMap[noteKey] || '',
+      displayedOutput
+    });
+    const useLive = forceLive || decision.mode === 'live_next_run';
+    if (!useLive && displayedOutput?.contextSent) {
+      setContextModalData({
+        title: `Ngữ cảnh đã gửi (v${displayedOutput.version}) — ${DEFAULT_AGENTS_CONFIG[agentId].name}`,
+        contextXml: displayedOutput.contextSent
+      });
+      return;
+    }
+    const effectiveNotes = useLive ? decision.effectiveNotes : '';
     const built = buildAgentContextXml({
       agentId,
       channel,
       platformProfile,
       approvedOutputs: channelOutputs.filter((o) => o.status === 'approved'),
-      notes
-    });
-    setContextModalData({
-      title: `Ngữ cảnh gửi cho ${DEFAULT_AGENTS_CONFIG[agentId].name}`,
-      contextXml: displayedOutput?.contextSent || built.contextXml
-    });
-  };
-
-  const openLiveContextPreview = (agentId: AgentId) => {
-    const notes = redoNotesMap[agentId] || '';
-    const built = buildAgentContextXml({
-      agentId,
-      channel,
-      platformProfile,
-      approvedOutputs: channelOutputs.filter((o) => o.status === 'approved'),
-      notes
+      notes: effectiveNotes,
+      previousOutput: effectiveNotes ? displayedOutput || null : null
     });
     setContextModalData({
       title: `Ngữ cảnh sẽ gửi cho lần chạy kế tiếp — ${DEFAULT_AGENTS_CONFIG[agentId].name}`,
@@ -610,6 +655,21 @@ export function PipelineView({
 
   return (
     <div className="space-y-3">
+      {channelConsistencyReport && channelOutputs.length > 0 && (
+        <PipelineConsistencyBanner
+          report={channelConsistencyReport}
+          onJumpToStep={(stepId) => {
+            setActiveStepTab(stepId);
+          }}
+          onApplyFixNote={(stepId, fixNoteVi) => {
+            const noteKey = buildChannelScopedNoteKey(channel.id, stepId);
+            setActiveStepTab(stepId);
+            setRedoNotesMap((prev) => ({ ...prev, [noteKey]: fixNoteVi }));
+            setShowRedoInputMap((prev) => ({ ...prev, [noteKey]: true }));
+          }}
+        />
+      )}
+
       {/* Tiêu đề Pipeline + Thanh Stepper Ngang 3 Bước (Research -> Strategy -> Planner) */}
       <div className="bg-white dark:bg-[#161B22] border border-slate-200/90 dark:border-[#2A3240]/90 rounded-xl px-4 py-3.5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -786,8 +846,20 @@ export function PipelineView({
           const lockCheck = canRunAgentStep(agentId, channelOutputs, null);
           const statusMeta = getStatusText(displayedOutput?.status, isRunning);
           const errObj = agentErrors[agentId];
-          const redoNotes = redoNotesMap[agentId] || '';
-          const showRedo = Boolean(showRedoInputMap[agentId]);
+          const noteKey = buildChannelScopedNoteKey(channel.id, agentId);
+          const redoNotes = redoNotesMap[noteKey] || '';
+          const showRedo = Boolean(showRedoInputMap[noteKey]);
+          const effectiveRunNotes = resolveEffectiveRunNotes({
+            isRedoBoxVisible: showRedo,
+            isInitialRun: versions.length === 0,
+            draftNotes: redoNotes
+          });
+          const redoControlState = evaluateRedoNoteControlState({
+            hasVersions: versions.length > 0,
+            lockAllowed: lockCheck.allowed,
+            lockReason: lockCheck.reason,
+            isRunning
+          });
           const showRawJson = Boolean(showJsonMap[agentId]);
 
           const isHiddenByStepTab = activeStepTab !== 'all' && activeStepTab !== agentId;
@@ -852,23 +924,30 @@ export function PipelineView({
                     <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
                       <button
                         type="button"
-                        onClick={() => openLiveContextPreview(agentId)}
-                        aria-label={`Xem ngữ cảnh đã gửi của ${cfg.name}`}
+                        onClick={() => openContextPreview(agentId, displayedOutput, true)}
+                        aria-label={`Xem ngữ cảnh sẽ gửi của ${cfg.name}`}
                         className="flex-1 sm:flex-initial justify-center inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[44px] sm:min-h-[32px] text-xs font-medium text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-[#1F2631] hover:bg-slate-200 dark:hover:bg-[#2E384A] rounded-lg transition-colors whitespace-normal sm:whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                       >
                         <Eye className="w-3.5 h-3.5 shrink-0" />
-                        <span>Xem ngữ cảnh đã gửi</span>
+                        <span>Xem ngữ cảnh sẽ gửi</span>
                       </button>
 
                       {versions.length > 0 && (
                         <button
                           type="button"
-                          disabled={isRunning}
+                          data-testid={`toggle-redo-note-${agentId}`}
+                          disabled={!redoControlState.canToggleRedo}
+                          title={redoControlState.disabledReasonVi}
                           onClick={() =>
-                            setShowRedoInputMap((prev) => ({ ...prev, [agentId]: !prev[agentId] }))
+                            setShowRedoInputMap((prev) => ({ ...prev, [noteKey]: !prev[noteKey] }))
                           }
+                          aria-expanded={showRedo}
                           aria-label={`Làm lại kèm ghi chú cho ${cfg.name}`}
-                          className="flex-1 sm:flex-initial justify-center inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[44px] sm:min-h-[32px] text-xs font-medium text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-[#1F2631] hover:bg-slate-200 dark:hover:bg-[#2E384A] disabled:opacity-50 rounded-lg transition-colors whitespace-normal sm:whitespace-nowrap shrink-0"
+                          className={`flex-1 sm:flex-initial justify-center inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[44px] sm:min-h-[32px] text-xs font-medium disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-normal sm:whitespace-nowrap shrink-0 border ${
+                            showRedo
+                              ? 'bg-indigo-50 dark:bg-indigo-500/20 text-indigo-700 dark:text-indigo-200 border-indigo-300 dark:border-indigo-500/50'
+                              : 'text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-[#1F2631] hover:bg-slate-200 dark:hover:bg-[#2E384A] border-transparent'
+                          }`}
                         >
                           <RefreshCw className="w-3.5 h-3.5 shrink-0" />
                           <span>Làm lại kèm ghi chú</span>
@@ -880,7 +959,15 @@ export function PipelineView({
                         isRunning={isRunning}
                         disabled={!lockCheck.allowed}
                         progress={processingProgress}
-                        onClick={() => onRunAgent(agentId, redoNotes)}
+                        onClick={() =>
+                          onRunAgent(
+                            agentId,
+                            effectiveRunNotes,
+                            effectiveRunNotes && displayedOutput
+                              ? { baseVersion: displayedOutput.version }
+                              : undefined
+                          )
+                        }
                         ariaLabel={`Chạy ${cfg.name}`}
                         testId={`run-button-${agentId}`}
                         idleLabel={versions.length > 0 ? 'Chạy phiên bản mới' : 'Chạy Agent'}
@@ -936,7 +1023,15 @@ export function PipelineView({
                     isRunning={isRunning}
                     disabled={!lockCheck.allowed}
                     progress={processingProgress}
-                    onClick={() => onRunAgent(agentId, redoNotes)}
+                    onClick={() =>
+                      onRunAgent(
+                        agentId,
+                        effectiveRunNotes,
+                        effectiveRunNotes && displayedOutput
+                          ? { baseVersion: displayedOutput.version }
+                          : undefined
+                      )
+                    }
                     testId={`stale-run-button-${agentId}`}
                     idleLabel="Chạy cập nhật ngay"
                     idleIcon="refresh"
@@ -956,40 +1051,110 @@ export function PipelineView({
               )}
 
               {/* Ô nhập ghi chú khi chạy hoặc Làm lại kèm ghi chú */}
-              {(showRedo || versions.length === 0) && lockCheck.allowed && (
-                <div className="p-3.5 bg-slate-50 dark:bg-[#1C222D] border border-slate-200 dark:border-[#2A3240] rounded-lg space-y-2">
-                  <label
-                    htmlFor={`notes-${agentId}`}
-                    className="block text-xs font-medium text-slate-700 dark:text-slate-300"
-                  >
-                    Ghi chú / Yêu cầu bổ sung cho lần chạy này (sẽ được đưa vào thẻ &lt;task&gt; trong ngữ cảnh):
-                  </label>
-                  <div className="flex flex-col sm:flex-row gap-2">
-                    <input
-                      id={`notes-${agentId}`}
-                      type="text"
-                      disabled={isRunning}
-                      placeholder="Ví dụ: Tập trung vào phân khúc người mới bắt đầu, ưu tiên định dạng ngắn..."
-                      value={redoNotes}
-                      onChange={(e) =>
-                        setRedoNotesMap((prev) => ({ ...prev, [agentId]: e.target.value }))
+              {(showRedo || versions.length === 0) && (lockCheck.allowed || Boolean(redoNotes.trim())) && (
+                <div
+                  data-testid={`redo-note-panel-${agentId}`}
+                  className="p-3.5 bg-slate-50 dark:bg-[#1C222D] border border-slate-200 dark:border-[#2A3240] rounded-lg space-y-2.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label
+                      htmlFor={`notes-${agentId}`}
+                      className="text-xs font-medium text-slate-700 dark:text-slate-300"
+                    >
+                      {versions.length > 0
+                        ? `Ghi chú chỉnh sửa cho ${cfg.name} (ưu tiên thực hiện dựa trên v${displayedOutput?.version ?? latestVersion?.version}):`
+                        : 'Ghi chú / Yêu cầu bổ sung cho lần chạy đầu tiên (đưa vào thẻ <task>):'}
+                    </label>
+                    <div className="flex items-center gap-2 text-[11px]">
+                      {versions.length > 0 && displayedOutput && (
+                        <span className="px-2 py-0.5 rounded bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-200/80 dark:border-indigo-500/35 font-mono tabular-nums">
+                          Bản gốc v{displayedOutput.version} → v{nextVersionNum}
+                        </span>
+                      )}
+                      {redoNotes.trim() && (
+                        <button
+                          type="button"
+                          disabled={isRunning}
+                          onClick={() =>
+                            setRedoNotesMap((prev) => ({ ...prev, [noteKey]: '' }))
+                          }
+                          className="text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 underline disabled:opacity-50"
+                        >
+                          Xóa ghi chú
+                        </button>
+                      )}
+                      {versions.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setShowRedoInputMap((prev) => ({ ...prev, [noteKey]: false }))
+                          }
+                          className="text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
+                        >
+                          Đóng
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {!lockCheck.allowed && (
+                    <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                      Ghi chú sửa đã được nạp sẵn. Hãy duyệt các bước phụ thuộc phía trước để mở khóa nút Chạy lại.
+                    </p>
+                  )}
+                  <textarea
+                    id={`notes-${agentId}`}
+                    rows={2}
+                    disabled={isRunning || !lockCheck.allowed}
+                    placeholder={
+                      versions.length > 0
+                        ? 'Ví dụ: Giữ lại các phần đã ổn ở bản trước, thay đối thủ #2 bằng kênh thực tế hơn, nhấn mạnh góc tiếp cận cho người mới... (Ctrl+Enter để chạy)'
+                        : 'Ví dụ: Tập trung vào phân khúc người mới bắt đầu, ưu tiên định dạng ngắn...'
+                    }
+                    value={redoNotes}
+                    onChange={(e) =>
+                      setRedoNotesMap((prev) => ({ ...prev, [noteKey]: e.target.value }))
+                    }
+                    onKeyDown={(e) => {
+                      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && redoControlState.canSubmitRedo) {
+                        e.preventDefault();
+                        void onRunAgent(
+                          agentId,
+                          redoNotes.trim(),
+                          displayedOutput ? { baseVersion: displayedOutput.version } : undefined
+                        );
                       }
-                      className="flex-1 px-3 py-2 text-xs bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] disabled:bg-slate-100 dark:disabled:bg-[#1B212C] disabled:text-slate-500 dark:disabled:text-slate-500 rounded-lg"
-                    />
-                    {versions.length > 0 && (
+                    }}
+                    className="w-full px-3 py-2 text-xs bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] disabled:bg-slate-100 dark:disabled:bg-[#1B212C] disabled:text-slate-500 dark:disabled:text-slate-500 rounded-lg resize-y leading-relaxed"
+                  />
+                  {versions.length > 0 && (
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => openContextPreview(agentId, displayedOutput, true)}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 dark:text-slate-400 hover:text-indigo-700 dark:hover:text-indigo-300"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                        <span>Kiểm tra ngữ cảnh &amp; bản gốc v{displayedOutput?.version ?? latestVersion?.version} sẽ gửi</span>
+                      </button>
                       <AgentExecutionButton
                         agentId={agentId}
                         isRunning={isRunning}
-                        disabled={!lockCheck.allowed}
+                        disabled={!redoControlState.canSubmitRedo}
                         progress={processingProgress}
-                        onClick={() => onRunAgent(agentId, redoNotes)}
+                        onClick={() =>
+                          onRunAgent(
+                            agentId,
+                            redoNotes.trim(),
+                            displayedOutput ? { baseVersion: displayedOutput.version } : undefined
+                          )
+                        }
                         testId={`redo-run-button-${agentId}`}
-                        idleLabel={`Xác nhận Làm lại (Tạo v${(latestVersion?.version || 0) + 1})`}
+                        idleLabel={`Xác nhận Làm lại (Tạo v${nextVersionNum})`}
                         idleIcon="refresh"
                         variant="redo"
                       />
-                    )}
-                  </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1011,7 +1176,15 @@ export function PipelineView({
                     isRunning={isRunning}
                     disabled={!lockCheck.allowed}
                     progress={processingProgress}
-                    onClick={() => onRunAgent(agentId, redoNotes)}
+                    onClick={() =>
+                      onRunAgent(
+                        agentId,
+                        effectiveRunNotes,
+                        effectiveRunNotes && displayedOutput
+                          ? { baseVersion: displayedOutput.version }
+                          : undefined
+                      )
+                    }
                     testId={`retry-run-button-${agentId}`}
                     idleLabel="Thử lại"
                     idleIcon="refresh"

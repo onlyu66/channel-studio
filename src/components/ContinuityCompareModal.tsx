@@ -10,6 +10,7 @@ export interface ContinuityCompareModalProps {
   anchorImageUrl: string | null;
   characters: ChannelCharacter[];
   characterSheetUrls: Record<string, string>;
+  characterPortraitUrls?: Record<string, string>;
   onClose: () => void;
 }
 
@@ -20,13 +21,16 @@ export const ContinuityCompareModal: React.FC<ContinuityCompareModalProps> = ({
   anchorImageUrl,
   characters,
   characterSheetUrls,
+  characterPortraitUrls = {},
   onClose
 }) => {
   const presentCodes = new Set(
     (frame.charactersPresent || []).map((c) => c.trim().toUpperCase())
   );
   const relevantChars = characters.filter((c) =>
-    presentCodes.size > 0 ? presentCodes.has(c.code.toUpperCase()) : Boolean(characterSheetUrls[c.id])
+    presentCodes.size > 0
+      ? presentCodes.has(c.code.toUpperCase())
+      : Boolean(characterPortraitUrls[c.id] || characterSheetUrls[c.id])
   );
 
   return (
@@ -60,7 +64,7 @@ export const ContinuityCompareModal: React.FC<ContinuityCompareModalProps> = ({
         </div>
 
         <div className="p-4 overflow-y-auto grid grid-cols-1 md:grid-cols-3 gap-4">
-          {/* Column 1: Character Reference Sheets */}
+          {/* Column 1: Character Reference Sheets (Portrait + Body) */}
           <div className="space-y-2">
             <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
               1. Ảnh Chuẩn Nhân vật ({relevantChars.length})
@@ -80,16 +84,35 @@ export const ContinuityCompareModal: React.FC<ContinuityCompareModalProps> = ({
                       <span className="font-mono">{ch.code}</span>
                       <span className="truncate">{ch.name}</span>
                     </div>
-                    <div className="h-[150px] bg-slate-950 flex items-center justify-center">
-                      {characterSheetUrls[ch.id] ? (
-                        <img
-                          src={characterSheetUrls[ch.id]}
-                          alt={`${ch.code} ${ch.name}`}
-                          className="max-h-full max-w-full object-contain"
-                        />
-                      ) : (
-                        <span className="text-[11px] text-slate-400">Chưa có ảnh chuẩn</span>
-                      )}
+                    <div className="grid grid-cols-2 divide-x divide-slate-800 bg-slate-950">
+                      <div className="relative h-[126px] flex items-center justify-center">
+                        <span className="absolute top-1 left-1 px-1.5 py-0.5 rounded bg-slate-900/85 text-[9px] font-semibold text-slate-200">
+                          Chân dung
+                        </span>
+                        {characterPortraitUrls[ch.id] ? (
+                          <img
+                            src={characterPortraitUrls[ch.id]}
+                            alt={`Chân dung ${ch.code} ${ch.name}`}
+                            className="max-h-full max-w-full object-contain"
+                          />
+                        ) : (
+                          <span className="text-[10px] text-slate-400 px-2 text-center">Chưa có</span>
+                        )}
+                      </div>
+                      <div className="relative h-[126px] flex items-center justify-center">
+                        <span className="absolute top-1 left-1 px-1.5 py-0.5 rounded bg-slate-900/85 text-[9px] font-semibold text-slate-200">
+                          Cơ thể
+                        </span>
+                        {characterSheetUrls[ch.id] ? (
+                          <img
+                            src={characterSheetUrls[ch.id]}
+                            alt={`Cơ thể ${ch.code} ${ch.name}`}
+                            className="max-h-full max-w-full object-contain"
+                          />
+                        ) : (
+                          <span className="text-[10px] text-slate-400 px-2 text-center">Chưa có</span>
+                        )}
+                      </div>
                     </div>
                   </div>
                 ))}

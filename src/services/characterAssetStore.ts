@@ -10,6 +10,8 @@ const DB_NAME = 'channel_studio_character_sheets_v1';
 const DB_VERSION = 1;
 const STORE_NAME = 'character_sheets';
 const LOCAL_META_STORAGE_KEY = 'channel_studio_character_bible_v1';
+const LOCAL_LOCATIONS_STORAGE_KEY = 'channel_studio_location_bible_v1';
+const LOCAL_STYLE_LOCK_STORAGE_KEY = 'channel_studio_style_lock_v1';
 
 const objectUrlCache = new Map<string, string>();
 
@@ -33,6 +35,18 @@ function openCharacterDb(): Promise<IDBDatabase> {
 
 export function buildCharacterSheetLocalKey(channelId: string, characterId: string): string {
   return `char_sheet::${channelId}::${characterId}`;
+}
+
+export function buildCharacterPortraitLocalKey(channelId: string, characterId: string): string {
+  return `char_portrait::${channelId}::${characterId}`;
+}
+
+export function buildLocationPlateLocalKey(channelId: string, locationId: string): string {
+  return `loc_plate::${channelId}::${locationId}`;
+}
+
+export function buildStyleAnchorLocalKey(channelId: string): string {
+  return `style_anchor::${channelId}`;
 }
 
 export async function saveCharacterSheetBlob(localKey: string, blob: Blob): Promise<string> {
@@ -234,6 +248,59 @@ export function saveLocalChannelCharactersCache<T>(channelId: string, list: T[])
     const parsed = raw ? (JSON.parse(raw) as Record<string, T[]>) : {};
     parsed[channelId] = list;
     localStorage.setItem(LOCAL_META_STORAGE_KEY, JSON.stringify(parsed));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function loadLocalChannelLocationsCache<T>(channelId: string): T[] {
+  if (typeof window === 'undefined' || !channelId) return [];
+  try {
+    const raw = localStorage.getItem(LOCAL_LOCATIONS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as Record<string, T[]>;
+    const list = parsed[channelId];
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveLocalChannelLocationsCache<T>(channelId: string, list: T[]): void {
+  if (typeof window === 'undefined' || !channelId) return;
+  try {
+    const raw = localStorage.getItem(LOCAL_LOCATIONS_STORAGE_KEY);
+    const parsed = raw ? (JSON.parse(raw) as Record<string, T[]>) : {};
+    parsed[channelId] = list;
+    localStorage.setItem(LOCAL_LOCATIONS_STORAGE_KEY, JSON.stringify(parsed));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function loadLocalChannelStyleLockCache<T>(channelId: string): T | null {
+  if (typeof window === 'undefined' || !channelId) return null;
+  try {
+    const raw = localStorage.getItem(LOCAL_STYLE_LOCK_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Record<string, T | null>;
+    return parsed[channelId] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveLocalChannelStyleLockCache<T>(channelId: string, styleLock: T | null): void {
+  if (typeof window === 'undefined' || !channelId) return;
+  try {
+    const raw = localStorage.getItem(LOCAL_STYLE_LOCK_STORAGE_KEY);
+    const parsed = raw ? (JSON.parse(raw) as Record<string, T | null>) : {};
+    if (styleLock) {
+      parsed[channelId] = styleLock;
+    } else {
+      delete parsed[channelId];
+    }
+    localStorage.setItem(LOCAL_STYLE_LOCK_STORAGE_KEY, JSON.stringify(parsed));
   } catch {
     // ignore storage quota errors
   }

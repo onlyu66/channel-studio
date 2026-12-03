@@ -9,15 +9,23 @@ import {
   Columns2,
   Copy,
   Download,
+  Edit3,
+  Eye,
+  FileText,
   Film,
   Image as ImageIcon,
   Layers,
+  Link2,
   Loader2,
   Lock,
+  MapPin,
   Maximize2,
+  Mic,
+  Palette,
   Plus,
   RefreshCw,
   ShieldCheck,
+  Sparkles,
   Type,
   Upload,
   UserPlus,
@@ -32,44 +40,94 @@ import {
   CastSheetProposal,
   Channel,
   ChannelCharacter,
+  ChannelLocation,
+  ChannelStyleLock,
   DiscoveredGeminiModel,
   DriveMediaAsset,
   GeminiModelsDiscoveryResponse,
   ImageReferencePayload,
-  SCHEMA_VERSION
+  SCHEMA_VERSION,
+  VisionContinuityAuditResult
 } from '../types/domain';
 import {
   buildCleanFrameJsonFromChannelOutputs,
   CleanFrameEngineProvider,
   CleanFrameImageSize,
   CleanSceneFrame,
+  ClipSpeechMode,
+  extractScriptDialogueLines,
   formatAllCleanPromptsForCopy,
-  formatAllVideoPromptsForCopy,
   mapCleanFrameToChannelSlotKey,
+  MotionAudioExportMode,
   SupportedAspectRatio,
   syncImageAndVideoStoryboards
 } from '../utils/cleanFrameStoryboard';
 import {
+  buildEffectiveCharacterPoolForStoryboard,
+  buildExternalCharacterPromptEn,
   buildShotContinuityPlan,
   CAMERA_ANGLE_LIST,
   CAMERA_ANGLE_PRESETS,
   createCustomAngleShotForScene,
+  ExternalImagePromptFormat,
+  extractAutoSyncCharactersFromOutputs,
   extractCastProposalsFromImageOutput,
+  findCrossSceneLocationAnchor,
   groupFramesBySceneWithAnchors,
   isChildShotStaleAgainstAnchor,
+  isGenericPlaceholderCharacterDna,
   MAX_IMAGE_CONDITIONING_REFS,
-  normalizeCameraAngleId
+  normalizeCameraAngleId,
+  resolveDisplayedStoryboardCast
 } from '../utils/characterContinuity';
 import {
+  applyVisionFixPatchToPromptEn,
+  buildEmptyLocationPlatePromptEn,
+  buildMultiPlatformExternalRenderPack,
+  buildSyncedMotionPromptEn,
+  ClipSpeechOverride,
+  extractAutoSyncLocationsFromOutputs,
+  mergeChannelLocationsWithSceneBible,
+  MultiPlatformExportFormat,
+  resolveEffectiveClipSpeech,
+  resolvePreviousShotAnchor
+} from '../utils/sceneConsistencyEngine';
+import {
+  buildStyleAnchorLocalKey,
   compressBlobToReferenceBase64,
   imageUrlOrDataUrlToCompressedBase64,
   loadCharacterSheetBlob,
-  loadCharacterSheetObjectUrl
+  loadCharacterSheetObjectUrl,
+  saveCharacterSheetBlob
 } from '../services/characterAssetStore';
-import { fetchWithFirebaseAuth } from '../firebase';
+import {
+  buildStudioItemKey,
+  isCleanFrameRealOutputUpgrade,
+  loadCleanFrameStudioState,
+  saveCleanFrameStudioState
+} from '../services/studioUiStateStore';
+import { auth, fetchWithFirebaseAuth, getFirebaseAuthHeaders } from '../firebase';
 import { readResponseJsonSafe } from '../utils/safeHttpJson';
+import {
+  auditImagePrompt,
+  autoFixImagePrompt,
+  PromptAuditContext,
+  PromptAuditReport,
+  PromptTargetProfile,
+  summarizeBatchPromptAudit
+} from '../utils/imagePromptQuality';
 import { ChannelCharacterBiblePanel } from './ChannelCharacterBiblePanel';
+import { ChannelLocationBiblePanel } from './ChannelLocationBiblePanel';
 import { ContinuityCompareModal } from './ContinuityCompareModal';
+import {
+  PromptAuditFilter,
+  PromptQualityCardSection,
+  PromptQualityHealthBar
+} from './PromptQualityInspector';
+import {
+  VisionAuditAssetPreview,
+  VisionContinuityAuditPanel
+} from './VisionContinuityAuditPanel';
 
 interface CleanFrameGenerationState {
   status: 'idle' | 'loading' | 'success' | 'error';
@@ -87,8 +145,14 @@ export interface CleanFrameStudioPanelProps {
   channelCharacters?: ChannelCharacter[];
   onSaveCharacter?: (character: ChannelCharacter) => Promise<void>;
   onDeleteCharacter?: (characterId: string) => Promise<void>;
+  channelLocations?: ChannelLocation[];
+  onSaveLocation?: (location: ChannelLocation) => Promise<void>;
+  onDeleteLocation?: (locationId: string) => Promise<void>;
+  styleLock?: ChannelStyleLock | null;
+  onSaveStyleLock?: (styleLock: ChannelStyleLock) => Promise<void>;
   imageOutput: AgentOutput | null;
   videoOutput: AgentOutput | null;
+  scriptOutput?: AgentOutput | null;
   assets: DriveMediaAsset[];
   allowVideoRender?: boolean;
   allowGeminiImageApi: boolean;
@@ -142,8 +206,14 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
   channelCharacters = [],
   onSaveCharacter,
   onDeleteCharacter,
+  channelLocations = [],
+  onSaveLocation,
+  onDeleteLocation,
+  styleLock = null,
+  onSaveStyleLock,
   imageOutput,
   videoOutput,
+  scriptOutput = null,
   assets,
   allowVideoRender = true,
   allowGeminiImageApi,
@@ -159,12 +229,35 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
     [imageOutput, videoOutput]
   );
 
-  const [rawImageJson, setRawImageJson] = useState<string>(autoSynced.rawImageJson);
-  const [rawVideoJson, setRawVideoJson] = useState<string>(autoSynced.rawVideoJson);
-  const [hasManualEdit, setHasManualEdit] = useState<boolean>(false);
+  const currentItemStorageKey = buildStudioItemKey(channel.id, item.id);
+  const initialUiState = useMemo(
+    () =>
+      loadCleanFrameStudioState({
+        channelId: channel.id,
+        itemId: item.id,
+        allowGeminiImageApi
+      }),
+    // Hydrated synchronously on mount; switching items is handled explicitly below
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
+
+  const [hasManualEdit, setHasManualEdit] = useState<boolean>(initialUiState.hasManualEdit);
+  const [rawImageJson, setRawImageJson] = useState<string>(() =>
+    initialUiState.hasManualEdit && typeof initialUiState.rawImageJson === 'string'
+      ? initialUiState.rawImageJson
+      : autoSynced.rawImageJson
+  );
+  const [rawVideoJson, setRawVideoJson] = useState<string>(() =>
+    initialUiState.hasManualEdit && typeof initialUiState.rawVideoJson === 'string'
+      ? initialUiState.rawVideoJson
+      : autoSynced.rawVideoJson
+  );
 
   // User-added multi-angle shots per calendar item (e.g. + Thêm góc quay 1B, 1C)
-  const [customAngleFrames, setCustomAngleFrames] = useState<CleanSceneFrame[]>([]);
+  const [customAngleFrames, setCustomAngleFrames] = useState<CleanSceneFrame[]>(
+    initialUiState.customAngleFrames
+  );
   const [addAngleForScene, setAddAngleForScene] = useState<number | null>(null);
   const [newAngleType, setNewAngleType] = useState<CameraAngleId>('over_the_shoulder');
   const [newAngleChars, setNewAngleChars] = useState<string[]>([]);
@@ -172,28 +265,92 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
   const [newAngleActionEn, setNewAngleActionEn] = useState<string>('');
 
   // Per-frame disabled reference IDs (user can toggle individual ref chips on/off)
-  const [disabledRefsByFrame, setDisabledRefsByFrame] = useState<Record<string, string[]>>({});
+  const [disabledRefsByFrame, setDisabledRefsByFrame] = useState<Record<string, string[]>>(
+    initialUiState.disabledRefsByFrame
+  );
+  const [charPortraitUrls, setCharPortraitUrls] = useState<Record<string, string>>({});
   const [charSheetUrls, setCharSheetUrls] = useState<Record<string, string>>({});
+  const [locPlateUrls, setLocPlateUrls] = useState<Record<string, string>>({});
+  const [styleAnchorUrl, setStyleAnchorUrl] = useState<string | null>(null);
   const [showBibleModal, setShowBibleModal] = useState<boolean>(false);
+  const [editingBibleCharId, setEditingBibleCharId] = useState<string | null>(null);
+  const [showLocationModal, setShowLocationModal] = useState<boolean>(false);
+  const [editingLocationId, setEditingLocationId] = useState<string | null>(null);
+  const [showExternalPackModal, setShowExternalPackModal] = useState<boolean>(false);
+  const [externalPromptFormat, setExternalPromptFormat] = useState<ExternalImagePromptFormat>(
+    initialUiState.externalPromptFormat
+  );
+  const [externalExportMode, setExternalExportMode] = useState<MultiPlatformExportFormat>(
+    initialUiState.externalExportMode
+  );
+  const [motionAudioMode, setMotionAudioMode] = useState<MotionAudioExportMode>(
+    initialUiState.motionAudioMode
+  );
+  const [clipSpeechOverrides, setClipSpeechOverrides] = useState<
+    Record<string, ClipSpeechOverride>
+  >(initialUiState.clipSpeechOverrides);
+  const [chainPreviousShot, setChainPreviousShot] = useState<boolean>(
+    initialUiState.chainPreviousShot
+  );
+  const [frameChainOverrides, setFrameChainOverrides] = useState<Record<string, boolean>>(
+    initialUiState.frameChainOverrides
+  );
+  const [frameContinuityNotes, setFrameContinuityNotes] = useState<Record<string, string>>(
+    initialUiState.frameContinuityNotes
+  );
+  const [visionAuditBySlotKey, setVisionAuditBySlotKey] = useState<
+    Record<string, VisionContinuityAuditResult>
+  >({});
+  const [visionFixPatchBySlotKey, setVisionFixPatchBySlotKey] = useState<Record<string, string>>(
+    initialUiState.visionFixPatchBySlotKey
+  );
+  const [auditingSlotKey, setAuditingSlotKey] = useState<string | null>(null);
+  const [auditingBatchProgress, setAuditingBatchProgress] = useState<{
+    done: number;
+    total: number;
+  } | null>(null);
   const [compareFrameId, setCompareFrameId] = useState<string | null>(null);
 
-  const [viewMode, setViewMode] = useState<'storyboard' | 'audit'>('storyboard');
-  const [showJsonEditor, setShowJsonEditor] = useState<boolean>(false);
-  const [activeJsonTab, setActiveJsonTab] = useState<'image' | 'video'>('image');
-  const [provider, setProvider] = useState<CleanFrameEngineProvider>(
-    allowGeminiImageApi ? 'gemini' : 'free-horde'
+  const [viewMode, setViewMode] = useState<'storyboard' | 'audit'>(initialUiState.viewMode);
+  const [showJsonEditor, setShowJsonEditor] = useState<boolean>(initialUiState.showJsonEditor);
+  const [activeJsonTab, setActiveJsonTab] = useState<'image' | 'video'>(
+    initialUiState.activeJsonTab
   );
-  const [imageSize, setImageSize] = useState<CleanFrameImageSize>('1K');
+  const [provider, setProvider] = useState<CleanFrameEngineProvider>(initialUiState.provider);
+  const [userPickedEngine, setUserPickedEngine] = useState<boolean>(
+    initialUiState.userPickedEngine
+  );
+  const [imageSize, setImageSize] = useState<CleanFrameImageSize>(initialUiState.imageSize);
   const [aspectRatioOverride, setAspectRatioOverride] = useState<'auto' | SupportedAspectRatio>(
-    'auto'
+    initialUiState.aspectRatioOverride
   );
   const [availableImageModels, setAvailableImageModels] = useState<DiscoveredGeminiModel[]>([]);
   const [serverImageModel, setServerImageModel] = useState<string>('gemini-nano-banana-2.1');
-  const [selectedImageModel, setSelectedImageModel] = useState<string>('');
+  const [selectedImageModel, setSelectedImageModel] = useState<string>(
+    initialUiState.selectedImageModel
+  );
   const [frameStates, setFrameStates] = useState<Record<string, CleanFrameGenerationState>>({});
   const [isGeneratingAll, setIsGeneratingAll] = useState<boolean>(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [autoSyncedCount, setAutoSyncedCount] = useState<number>(0);
+  const [expandedPromptFrames, setExpandedPromptFrames] = useState<Record<string, boolean>>(
+    initialUiState.expandedPromptFrames
+  );
+  const [auditTargetProfile, setAuditTargetProfile] = useState<PromptTargetProfile>(
+    initialUiState.auditTargetProfile
+  );
+  const [promptFilter, setPromptFilter] = useState<PromptAuditFilter>(initialUiState.promptFilter);
+  const [promptOverrides, setPromptOverrides] = useState<Record<string, string>>(
+    initialUiState.promptOverrides
+  );
+  const [promptFixHistory, setPromptFixHistory] = useState<
+    Record<string, { originalPrompt: string; changesSummaryVi: string[]; scoreBefore: number }>
+  >(initialUiState.promptFixHistory);
   const isMountedRef = useRef(true);
+  const userPickedEngineRef = useRef(initialUiState.userPickedEngine);
+  const activeItemStorageKeyRef = useRef<string>(currentItemStorageKey);
+  const autoSyncedSigRef = useRef<string>('');
+  const autoSyncedLocSigRef = useRef<string>('');
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -202,25 +359,246 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
     };
   }, []);
 
-  // Load IndexedDB preview URLs for channel characters
+  // Tự động đồng bộ Engine sang Gemini nếu cấu hình chế độ sản xuất cho phép và người dùng chưa chọn thủ công
+  useEffect(() => {
+    if (!userPickedEngineRef.current) {
+      setProvider(allowGeminiImageApi ? 'gemini' : 'free-horde');
+    }
+  }, [allowGeminiImageApi]);
+
+  const imageOutputUpdatedAt = imageOutput?.createdAt || null;
+
+  // Chữ ký nội dung nhân vật + bối cảnh + khóa phong cách + bám cảnh liền trước:
+  // mỗi khi người dùng chỉnh sửa bất kỳ thông số đồng nhất nào, tự động xóa prompt override cũ để Prompt từng cảnh cập nhật ngay.
+  const channelCharactersContentSig = useMemo(() => {
+    const charSig = channelCharacters
+      .map((c) =>
+        [
+          c.id,
+          c.code,
+          c.name,
+          c.roleVi,
+          c.visualDnaVi,
+          c.visualDnaEn,
+          c.defaultOutfitEn,
+          c.signaturePropsEn || '',
+          c.negativeTraitsEn || '',
+          c.portraitSheetLocalKey || '',
+          c.referenceSheetLocalKey || '',
+          c.isLocked ? '1' : '0'
+        ].join('~')
+      )
+      .join('||');
+    const locSig = channelLocations
+      .map((l) =>
+        [
+          l.id,
+          l.code,
+          l.nameVi,
+          l.settingDnaEn,
+          l.lightingTimeEn,
+          l.colorPaletteEn || '',
+          l.keyPropsEn || '',
+          l.referencePlateLocalKey || '',
+          l.isLocked ? '1' : '0'
+        ].join('~')
+      )
+      .join('||');
+    const styleSig = styleLock
+      ? [
+          styleLock.enabled ? '1' : '0',
+          styleLock.styleNameVi,
+          styleLock.visualStyleEn,
+          styleLock.cameraLensEn,
+          styleLock.lightingColorGradeEn,
+          styleLock.negativeStyleEn,
+          styleLock.styleAnchorLocalKey || ''
+        ].join('~')
+      : 'no-style';
+    const chainSig = `${chainPreviousShot ? '1' : '0'}|${JSON.stringify(frameChainOverrides)}|${JSON.stringify(frameContinuityNotes)}|${JSON.stringify(visionFixPatchBySlotKey)}`;
+    return `${charSig}###${locSig}###${styleSig}###${chainSig}`;
+  }, [
+    chainPreviousShot,
+    channelCharacters,
+    channelLocations,
+    frameChainOverrides,
+    frameContinuityNotes,
+    styleLock,
+    visionFixPatchBySlotKey
+  ]);
+  const prevCharactersContentSigRef = useRef<string>(channelCharactersContentSig);
+  useEffect(() => {
+    if (prevCharactersContentSigRef.current !== channelCharactersContentSig) {
+      const prevSig = prevCharactersContentSigRef.current;
+      prevCharactersContentSigRef.current = channelCharactersContentSig;
+      // Không xóa promptOverrides đã khôi phục khi dữ liệu kênh từ Firestore vừa tải lần đầu sau reload
+      const prevParts = prevSig.split('###');
+      const nextParts = channelCharactersContentSig.split('###');
+      const isInitialAsyncHydration =
+        prevParts[0] === '' &&
+        prevParts[1] === '' &&
+        prevParts[2] === 'no-style' &&
+        prevParts[3] === nextParts[3];
+      if (!isInitialAsyncHydration) {
+        setPromptOverrides({});
+        setPromptFixHistory({});
+      }
+    }
+  }, [channelCharactersContentSig]);
+
+  // Tự động trích xuất & đồng bộ nhân vật từ Agent 6a (cast_sheet / character_consistency_notes) và Agent 4 (dialogue_lines) vào "Dàn nhân vật khóa đồng nhất"
+  useEffect(() => {
+    if (!onSaveCharacter) return;
+    if (!imageOutput?.result && !scriptOutput?.result) return;
+
+    const placeholderCharSig = channelCharacters
+      .filter(
+        (c) =>
+          isGenericPlaceholderCharacterDna(c.visualDnaEn, c.name) || !c.defaultOutfitEn?.trim()
+      )
+      .map((c) => `${c.id}:${c.updatedAt}`)
+      .join(',');
+
+    const sig = [
+      channel.id,
+      item.id,
+      imageOutput?.id || 'none',
+      imageOutput?.version ?? 0,
+      scriptOutput?.id || 'none',
+      scriptOutput?.version ?? 0,
+      placeholderCharSig
+    ].join('|');
+    if (autoSyncedSigRef.current === sig) return;
+    autoSyncedSigRef.current = sig;
+
+    const syncRes = extractAutoSyncCharactersFromOutputs({
+      imageResult: (imageOutput?.result as unknown as Record<string, unknown>) || null,
+      scriptResult: (scriptOutput?.result as unknown as Record<string, unknown>) || null,
+      existingCharacters: channelCharacters,
+      channelId: channel.id,
+      ownerId,
+      imageOutputUpdatedAt
+    });
+
+    if (syncRes.toUpsert.length === 0) return;
+
+    if (syncRes.newlyAddedCount > 0) {
+      setAutoSyncedCount(syncRes.newlyAddedCount);
+    }
+
+    for (const ch of syncRes.toUpsert) {
+      void onSaveCharacter(ch).catch(() => undefined);
+    }
+  }, [
+    channel.id,
+    channelCharacters,
+    imageOutput?.id,
+    imageOutput?.result,
+    imageOutput?.version,
+    imageOutputUpdatedAt,
+    item.id,
+    onSaveCharacter,
+    ownerId,
+    scriptOutput?.id,
+    scriptOutput?.result,
+    scriptOutput?.version
+  ]);
+
+  // Tự động đồng bộ Bối cảnh khóa ảnh (Location Bible) từ Agent 6a scene_bible
+  useEffect(() => {
+    if (!onSaveLocation) return;
+    if (!imageOutput?.result) return;
+    const sig = [
+      channel.id,
+      item.id,
+      imageOutput?.id || 'none',
+      imageOutput?.version ?? 0
+    ].join('|');
+    if (autoSyncedLocSigRef.current === sig) return;
+    autoSyncedLocSigRef.current = sig;
+
+    const syncRes = extractAutoSyncLocationsFromOutputs({
+      imageResult: imageOutput.result as unknown as Record<string, unknown>,
+      existingLocations: channelLocations,
+      channelId: channel.id,
+      ownerId,
+      imageOutputUpdatedAt
+    });
+    if (syncRes.toUpsert.length === 0) return;
+    for (const loc of syncRes.toUpsert) {
+      void onSaveLocation(loc).catch(() => undefined);
+    }
+  }, [
+    channel.id,
+    channelLocations,
+    imageOutput?.id,
+    imageOutput?.result,
+    imageOutput?.version,
+    imageOutputUpdatedAt,
+    item.id,
+    onSaveLocation,
+    ownerId
+  ]);
+
+  // Load IndexedDB preview URLs for Location Plates & Master Style Anchor
   useEffect(() => {
     let cancelled = false;
     void (async () => {
-      const next: Record<string, string> = {};
+      const nextPlates: Record<string, string> = {};
+      for (const loc of channelLocations) {
+        if (loc.referencePlateLocalKey) {
+          const url = await loadCharacterSheetObjectUrl(loc.referencePlateLocalKey);
+          if (url) nextPlates[loc.id] = url;
+        }
+      }
+      const nextStyleUrl = styleLock?.styleAnchorLocalKey
+        ? await loadCharacterSheetObjectUrl(styleLock.styleAnchorLocalKey)
+        : null;
+      if (!cancelled) {
+        setLocPlateUrls(nextPlates);
+        setStyleAnchorUrl(nextStyleUrl);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [channelLocations, styleLock?.styleAnchorLocalKey]);
+
+  const availableLocationPlateIds = useMemo(
+    () => new Set(Object.keys(locPlateUrls)),
+    [locPlateUrls]
+  );
+
+  // Load IndexedDB preview URLs for both Portrait & Full-Body sheets
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const nextPortraits: Record<string, string> = {};
+      const nextBodies: Record<string, string> = {};
       for (const ch of channelCharacters) {
+        if (ch.portraitSheetLocalKey) {
+          const pUrl = await loadCharacterSheetObjectUrl(ch.portraitSheetLocalKey);
+          if (pUrl) nextPortraits[ch.id] = pUrl;
+        }
         if (ch.referenceSheetLocalKey) {
-          const url = await loadCharacterSheetObjectUrl(ch.referenceSheetLocalKey);
-          if (url) next[ch.id] = url;
+          const bUrl = await loadCharacterSheetObjectUrl(ch.referenceSheetLocalKey);
+          if (bUrl) nextBodies[ch.id] = bUrl;
         }
       }
       if (!cancelled) {
-        setCharSheetUrls(next);
+        setCharPortraitUrls(nextPortraits);
+        setCharSheetUrls(nextBodies);
       }
     })();
     return () => {
       cancelled = true;
     };
   }, [channelCharacters]);
+
+  const availablePortraitSheetIds = useMemo(
+    () => new Set(Object.keys(charPortraitUrls)),
+    [charPortraitUrls]
+  );
 
   const availableCharSheetIds = useMemo(
     () => new Set(Object.keys(charSheetUrls)),
@@ -250,24 +628,181 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
     };
   }, []);
 
+  const imageOutputSyncKey = `${imageOutput?.id ?? 'none'}:${imageOutput?.version ?? 0}:${imageOutput?.createdAt ?? ''}`;
+  const videoOutputSyncKey = `${videoOutput?.id ?? 'none'}:${videoOutput?.version ?? 0}:${videoOutput?.createdAt ?? ''}`;
+  const prevImageOutputSyncKeyRef = useRef<string>(imageOutputSyncKey);
+  const prevVideoOutputSyncKeyRef = useRef<string>(videoOutputSyncKey);
+
+  // Tự động làm mới JSON + xóa override cũ CHỈ khi Agent 6a thực sự có phiên bản mới (v1 <-> v2),
+  // không xóa trạng thái đã lưu khi dữ liệu Agent tải chậm sau lúc reload trang (none -> loaded).
   useEffect(() => {
-    if (!hasManualEdit) {
+    const prevImageKey = prevImageOutputSyncKeyRef.current;
+    const prevVideoKey = prevVideoOutputSyncKeyRef.current;
+    const imageUpgraded = isCleanFrameRealOutputUpgrade(prevImageKey, imageOutputSyncKey);
+    const videoUpgraded = isCleanFrameRealOutputUpgrade(prevVideoKey, videoOutputSyncKey);
+
+    if (prevImageKey !== imageOutputSyncKey) {
+      prevImageOutputSyncKeyRef.current = imageOutputSyncKey;
+    }
+    if (prevVideoKey !== videoOutputSyncKey) {
+      prevVideoOutputSyncKeyRef.current = videoOutputSyncKey;
+    }
+
+    if (imageUpgraded) {
+      setHasManualEdit(false);
       setRawImageJson(autoSynced.rawImageJson);
+      setPromptOverrides({});
+      setPromptFixHistory({});
+      setCustomAngleFrames([]);
+      setDisabledRefsByFrame({});
+    } else if (!hasManualEdit) {
+      setRawImageJson(autoSynced.rawImageJson);
+    }
+
+    if (videoUpgraded) {
+      setRawVideoJson(autoSynced.rawVideoJson);
+    } else if (!hasManualEdit) {
       setRawVideoJson(autoSynced.rawVideoJson);
     }
-  }, [autoSynced.rawImageJson, autoSynced.rawVideoJson, hasManualEdit]);
+  }, [
+    autoSynced.rawImageJson,
+    autoSynced.rawVideoJson,
+    hasManualEdit,
+    imageOutputSyncKey,
+    videoOutputSyncKey
+  ]);
 
-  // Reset per-item state when switching calendar item
+  // Nạp lại đúng trạng thái UI đã lưu khi chuyển sang mục lịch khác (không reset trắng khi mới mount)
   useEffect(() => {
-    setHasManualEdit(false);
-    setRawImageJson(autoSynced.rawImageJson);
-    setRawVideoJson(autoSynced.rawVideoJson);
+    if (activeItemStorageKeyRef.current === currentItemStorageKey) {
+      return;
+    }
+    activeItemStorageKeyRef.current = currentItemStorageKey;
+    const restored = loadCleanFrameStudioState({
+      channelId: channel.id,
+      itemId: item.id,
+      allowGeminiImageApi
+    });
+    prevImageOutputSyncKeyRef.current = imageOutputSyncKey;
+    prevVideoOutputSyncKeyRef.current = videoOutputSyncKey;
+    userPickedEngineRef.current = restored.userPickedEngine;
+    setUserPickedEngine(restored.userPickedEngine);
+    setProvider(restored.provider);
+    setSelectedImageModel(restored.selectedImageModel);
+    setImageSize(restored.imageSize);
+    setAspectRatioOverride(restored.aspectRatioOverride);
+    setChainPreviousShot(restored.chainPreviousShot);
+    setMotionAudioMode(restored.motionAudioMode);
+    setExternalExportMode(restored.externalExportMode);
+    setExternalPromptFormat(restored.externalPromptFormat);
+    setViewMode(restored.viewMode);
+    setShowJsonEditor(restored.showJsonEditor);
+    setActiveJsonTab(restored.activeJsonTab);
+    setAuditTargetProfile(restored.auditTargetProfile);
+    setPromptFilter(restored.promptFilter);
+    setHasManualEdit(restored.hasManualEdit);
+    setRawImageJson(
+      restored.hasManualEdit && typeof restored.rawImageJson === 'string'
+        ? restored.rawImageJson
+        : autoSynced.rawImageJson
+    );
+    setRawVideoJson(
+      restored.hasManualEdit && typeof restored.rawVideoJson === 'string'
+        ? restored.rawVideoJson
+        : autoSynced.rawVideoJson
+    );
     setFrameStates({});
-    setCustomAngleFrames([]);
+    setCustomAngleFrames(restored.customAngleFrames);
     setAddAngleForScene(null);
-    setDisabledRefsByFrame({});
+    setDisabledRefsByFrame(restored.disabledRefsByFrame);
     setCompareFrameId(null);
-  }, [item.id]);
+    setAutoSyncedCount(0);
+    setExpandedPromptFrames(restored.expandedPromptFrames);
+    setPromptOverrides(restored.promptOverrides);
+    setPromptFixHistory(restored.promptFixHistory);
+    setFrameChainOverrides(restored.frameChainOverrides);
+    setFrameContinuityNotes(restored.frameContinuityNotes);
+    setClipSpeechOverrides(restored.clipSpeechOverrides);
+    setVisionAuditBySlotKey({});
+    setVisionFixPatchBySlotKey(restored.visionFixPatchBySlotKey);
+    autoSyncedSigRef.current = '';
+    autoSyncedLocSigRef.current = '';
+  }, [
+    allowGeminiImageApi,
+    autoSynced.rawImageJson,
+    autoSynced.rawVideoJson,
+    channel.id,
+    currentItemStorageKey,
+    imageOutputSyncKey,
+    item.id,
+    videoOutputSyncKey
+  ]);
+
+  // Tự động lưu tức thì mọi lựa chọn nút bấm, checkbox, bộ lọc và thiết lập từng cảnh vào localStorage
+  useEffect(() => {
+    if (activeItemStorageKeyRef.current !== currentItemStorageKey) return;
+    saveCleanFrameStudioState({
+      channelId: channel.id,
+      itemId: item.id,
+      state: {
+        provider,
+        userPickedEngine,
+        selectedImageModel,
+        imageSize,
+        aspectRatioOverride,
+        chainPreviousShot,
+        motionAudioMode,
+        externalExportMode,
+        externalPromptFormat,
+        viewMode,
+        showJsonEditor,
+        activeJsonTab,
+        auditTargetProfile,
+        promptFilter,
+        disabledRefsByFrame,
+        frameChainOverrides,
+        frameContinuityNotes,
+        clipSpeechOverrides,
+        customAngleFrames,
+        expandedPromptFrames,
+        promptOverrides,
+        promptFixHistory,
+        visionFixPatchBySlotKey,
+        hasManualEdit,
+        ...(hasManualEdit ? { rawImageJson, rawVideoJson } : {})
+      }
+    });
+  }, [
+    activeJsonTab,
+    aspectRatioOverride,
+    auditTargetProfile,
+    chainPreviousShot,
+    channel.id,
+    clipSpeechOverrides,
+    currentItemStorageKey,
+    customAngleFrames,
+    disabledRefsByFrame,
+    expandedPromptFrames,
+    externalExportMode,
+    externalPromptFormat,
+    frameChainOverrides,
+    frameContinuityNotes,
+    hasManualEdit,
+    imageSize,
+    item.id,
+    motionAudioMode,
+    promptFilter,
+    promptFixHistory,
+    promptOverrides,
+    provider,
+    rawImageJson,
+    rawVideoJson,
+    selectedImageModel,
+    showJsonEditor,
+    userPickedEngine,
+    viewMode,
+    visionFixPatchBySlotKey
+  ]);
 
   const synced = useMemo(
     () => syncImageAndVideoStoryboards(rawImageJson, rawVideoJson),
@@ -288,19 +823,300 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
     [allFrames]
   );
 
+  const visualStyleGuide = synced.imageStatus.ok ? synced.imageStatus.visualStyleGuide : '';
+  const characterConsistencyNotes = synced.imageStatus.ok
+    ? synced.imageStatus.characterConsistencyNotes
+    : '';
+
+  const castSheetFallback = useMemo(
+    () => (synced.imageStatus.ok ? synced.imageStatus.castSheet ?? [] : []),
+    [synced.imageStatus]
+  );
+
+  const hasAuthoritativeCastSheet = useMemo(
+    () => (synced.imageStatus.ok ? Boolean(synced.imageStatus.hasAuthoritativeCastSheet) : false),
+    [synced.imageStatus]
+  );
+
+  // Synchronously merge saved Bible + Agent 6a (cast_sheet / consistency notes) + Agent 4 (dialogue_lines)
+  // so every prompt ALWAYS embeds full Character Visual DNA & outfit immediately (no async lag).
+  const effectiveCharacters = useMemo(
+    () =>
+      extractAutoSyncCharactersFromOutputs({
+        imageResult: (imageOutput?.result as unknown as Record<string, unknown>) || null,
+        scriptResult: (scriptOutput?.result as unknown as Record<string, unknown>) || null,
+        existingCharacters: channelCharacters,
+        channelId: channel.id,
+        ownerId,
+        imageOutputUpdatedAt
+      }).mergedCharacters,
+    [
+      channel.id,
+      channelCharacters,
+      imageOutput?.result,
+      imageOutputUpdatedAt,
+      ownerId,
+      scriptOutput?.result
+    ]
+  );
+
+  // Resolved character pool for THIS storyboard (prioritizing user edits after 6a render, and Agent 6a cast_sheet when a code conflicts with an older unrelated channel character)
+  const storyboardCharacterPool = useMemo(
+    () =>
+      buildEffectiveCharacterPoolForStoryboard({
+        characters: effectiveCharacters,
+        castSheetFallback,
+        hasAuthoritativeCastSheet,
+        imageOutputUpdatedAt
+      }).pool,
+    [castSheetFallback, effectiveCharacters, hasAuthoritativeCastSheet, imageOutputUpdatedAt]
+  );
+
+  // Dàn nhân vật hiển thị ngay thanh CleanFrame khớp 100% với bản Agent 6a hiện tại & mọi chỉnh sửa thủ công của người dùng
+  // (hỗ trợ cả bản mới có cast_sheet lẫn bản cũ chỉ có character_consistency_notes / characters_present).
+  const displayedCastCharacters = useMemo(
+    () =>
+      resolveDisplayedStoryboardCast({
+        storyboardCharacterPool,
+        castSheetFallback,
+        hasAuthoritativeCastSheet,
+        characterConsistencyNotes,
+        frames: allFrames,
+        imageOutputUpdatedAt
+      }),
+    [
+      allFrames,
+      castSheetFallback,
+      characterConsistencyNotes,
+      hasAuthoritativeCastSheet,
+      imageOutputUpdatedAt,
+      storyboardCharacterPool
+    ]
+  );
+
+  // Hợp nhất Thư viện Bối cảnh kênh (Location Bible) + Agent 6a scene_bible (ưu tiên bản người dùng sửa sau khi 6a render)
+  const mergedLocationsData = useMemo(
+    () =>
+      mergeChannelLocationsWithSceneBible({
+        channelLocations,
+        sceneBibleFallback: synced.imageStatus.ok ? synced.imageStatus.sceneBible ?? [] : [],
+        frames: allFrames,
+        visualStyleGuide,
+        imageOutputUpdatedAt
+      }),
+    [
+      allFrames,
+      channelLocations,
+      imageOutputUpdatedAt,
+      synced.imageStatus,
+      visualStyleGuide
+    ]
+  );
+
+  const sceneBible = mergedLocationsData.effectiveSceneBible;
+  const displayedLocations = mergedLocationsData.displayedLocations;
+
+  const scriptDialogueLines = useMemo(
+    () =>
+      extractScriptDialogueLines(
+        (scriptOutput?.result as unknown as Record<string, unknown>) || null
+      ),
+    [scriptOutput?.result]
+  );
+
+  // 3-Mode External Render Pack (Google Flow & Whisk / Standard / Midjourney & Video AI)
+  const multiPlatformPack = useMemo(
+    () =>
+      buildMultiPlatformExternalRenderPack({
+        format: externalExportMode,
+        motionAudioMode,
+        clipSpeechOverrides,
+        scriptDialogueLines,
+        contentLanguage: channel.profile.contentLanguage,
+        contentGenre: item.contentGenre || channel.profile.contentGenre,
+        topicTitle: item.topic,
+        frames: allFrames,
+        characters: effectiveCharacters,
+        castSheetFallback,
+        hasAuthoritativeCastSheet,
+        imageOutputUpdatedAt,
+        channelLocations: displayedLocations,
+        sceneBible,
+        styleLock,
+        aspectRatio: effectiveAspectRatio,
+        visualStyleGuide,
+        chainPreviousShot,
+        frameChainOverrides,
+        frameContinuityNotes,
+        mapSlotKey: mapCleanFrameToChannelSlotKey
+      }),
+    [
+      allFrames,
+      castSheetFallback,
+      chainPreviousShot,
+      channel.profile.contentGenre,
+      channel.profile.contentLanguage,
+      clipSpeechOverrides,
+      displayedLocations,
+      effectiveAspectRatio,
+      effectiveCharacters,
+      externalExportMode,
+      frameChainOverrides,
+      frameContinuityNotes,
+      hasAuthoritativeCastSheet,
+      imageOutputUpdatedAt,
+      item.contentGenre,
+      item.topic,
+      motionAudioMode,
+      sceneBible,
+      scriptDialogueLines,
+      styleLock,
+      visualStyleGuide
+    ]
+  );
+
+  const multiPlatformShotByFrameId = useMemo(
+    () => new Map(multiPlatformPack.shots.map((s) => [s.frameId, s])),
+    [multiPlatformPack.shots]
+  );
+
+  const externalRenderPack = useMemo(
+    () =>
+      buildMultiPlatformExternalRenderPack({
+        format: externalPromptFormat === 'midjourney' ? 'midjourney_video' : 'standard',
+        motionAudioMode,
+        clipSpeechOverrides,
+        scriptDialogueLines,
+        contentLanguage: channel.profile.contentLanguage,
+        contentGenre: item.contentGenre || channel.profile.contentGenre,
+        topicTitle: item.topic,
+        frames: allFrames,
+        characters: effectiveCharacters,
+        castSheetFallback,
+        hasAuthoritativeCastSheet,
+        imageOutputUpdatedAt,
+        channelLocations: displayedLocations,
+        sceneBible,
+        styleLock,
+        aspectRatio: effectiveAspectRatio,
+        visualStyleGuide,
+        chainPreviousShot,
+        frameChainOverrides,
+        frameContinuityNotes,
+        mapSlotKey: mapCleanFrameToChannelSlotKey
+      }),
+    [
+      allFrames,
+      castSheetFallback,
+      chainPreviousShot,
+      channel.profile.contentGenre,
+      channel.profile.contentLanguage,
+      clipSpeechOverrides,
+      displayedLocations,
+      effectiveAspectRatio,
+      effectiveCharacters,
+      externalPromptFormat,
+      frameChainOverrides,
+      frameContinuityNotes,
+      hasAuthoritativeCastSheet,
+      imageOutputUpdatedAt,
+      item.contentGenre,
+      item.topic,
+      motionAudioMode,
+      sceneBible,
+      scriptDialogueLines,
+      styleLock,
+      visualStyleGuide
+    ]
+  );
+
+  const externalMidjourneyPack = useMemo(
+    () =>
+      buildMultiPlatformExternalRenderPack({
+        format: 'midjourney_video',
+        motionAudioMode,
+        clipSpeechOverrides,
+        scriptDialogueLines,
+        contentLanguage: channel.profile.contentLanguage,
+        contentGenre: item.contentGenre || channel.profile.contentGenre,
+        topicTitle: item.topic,
+        frames: allFrames,
+        characters: effectiveCharacters,
+        castSheetFallback,
+        hasAuthoritativeCastSheet,
+        imageOutputUpdatedAt,
+        channelLocations: displayedLocations,
+        sceneBible,
+        styleLock,
+        aspectRatio: effectiveAspectRatio,
+        visualStyleGuide,
+        chainPreviousShot,
+        frameChainOverrides,
+        frameContinuityNotes,
+        mapSlotKey: mapCleanFrameToChannelSlotKey
+      }),
+    [
+      allFrames,
+      castSheetFallback,
+      chainPreviousShot,
+      channel.profile.contentGenre,
+      channel.profile.contentLanguage,
+      clipSpeechOverrides,
+      displayedLocations,
+      effectiveAspectRatio,
+      effectiveCharacters,
+      frameChainOverrides,
+      frameContinuityNotes,
+      hasAuthoritativeCastSheet,
+      imageOutputUpdatedAt,
+      item.contentGenre,
+      item.topic,
+      motionAudioMode,
+      sceneBible,
+      scriptDialogueLines,
+      styleLock,
+      visualStyleGuide
+    ]
+  );
+
+  const externalShotPromptByFrameId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const shot of externalRenderPack.shots) {
+      map.set(shot.frameId, shot.imagePromptEn);
+    }
+    return map;
+  }, [externalRenderPack.shots]);
+
+  const midjourneyShotPromptByFrameId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const shot of externalMidjourneyPack.shots) {
+      map.set(shot.frameId, shot.imagePromptEn);
+    }
+    return map;
+  }, [externalMidjourneyPack.shots]);
+
   // Extract cast_sheet proposals from Agent 6a output
   const castProposals = useMemo(
     () =>
       extractCastProposalsFromImageOutput(
         imageOutput?.result as Record<string, unknown> | undefined,
-        channelCharacters
+        channelCharacters,
+        imageOutputUpdatedAt
       ),
-    [imageOutput?.result, channelCharacters]
+    [imageOutput?.result, channelCharacters, imageOutputUpdatedAt]
+  );
+
+  const displayedCastCodeSet = useMemo(
+    () => new Set(displayedCastCharacters.map((c) => c.code.trim().toUpperCase())),
+    [displayedCastCharacters]
   );
 
   const newCastProposals = useMemo(
-    () => castProposals.filter((p) => p.isNewProposal),
-    [castProposals]
+    () =>
+      castProposals.filter(
+        (p) => p.isNewProposal && !displayedCastCodeSet.has(p.code.trim().toUpperCase())
+      ),
+    [castProposals, displayedCastCodeSet]
   );
 
   const markCopied = useCallback((key: string) => {
@@ -472,7 +1288,12 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
   );
 
   const getContinuityPlanForFrame = useCallback(
-    (frame: CleanSceneFrame, overrideAnchorUrl?: string | null) => {
+    (
+      frame: CleanSceneFrame,
+      overrideAnchorUrl?: string | null,
+      overrideLocationAnchorUrl?: string | null
+    ) => {
+      const slotKey = mapCleanFrameToChannelSlotKey(frame);
       const anchorFrame = findAnchorForFrame(frame);
       const anchorSlotKey = anchorFrame ? mapCleanFrameToChannelSlotKey(anchorFrame) : null;
       const anchorAsset = anchorSlotKey
@@ -483,46 +1304,381 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
         (anchorFrame ? frameStates[anchorFrame.id]?.imageUrl : null) ||
         resolveAssetPreviewUrl(anchorAsset);
 
+      const locationAnchorFrame = findCrossSceneLocationAnchor(frame, allFrames);
+      const locationAnchorSlotKey = locationAnchorFrame
+        ? mapCleanFrameToChannelSlotKey(locationAnchorFrame)
+        : null;
+      const locationAnchorAsset = locationAnchorSlotKey
+        ? assets.find((a) => a.slotKey === locationAnchorSlotKey && a.kind === 'image') || null
+        : null;
+      const locationAnchorPreviewUrl =
+        overrideLocationAnchorUrl ||
+        (locationAnchorFrame ? frameStates[locationAnchorFrame.id]?.imageUrl : null) ||
+        resolveAssetPreviewUrl(locationAnchorAsset);
+
+      const isPrevChainEnabled =
+        frameChainOverrides[slotKey] !== undefined
+          ? frameChainOverrides[slotKey]
+          : chainPreviousShot;
+      const previousShotFrame = isPrevChainEnabled
+        ? resolvePreviousShotAnchor(frame, allFrames)
+        : null;
+      const previousShotSlotKey = previousShotFrame
+        ? mapCleanFrameToChannelSlotKey(previousShotFrame)
+        : null;
+      const previousShotAsset = previousShotSlotKey
+        ? assets.find((a) => a.slotKey === previousShotSlotKey && a.kind === 'image') || null
+        : null;
+      const prevShotPreviewUrl = previousShotFrame
+        ? frameStates[previousShotFrame.id]?.imageUrl || resolveAssetPreviewUrl(previousShotAsset)
+        : null;
+
+      const syncedShot = multiPlatformShotByFrameId.get(frame.id) || null;
+      const syncedSpeech = syncedShot?.speechSpec || null;
+      const extraRequiredCharacterCodes =
+        syncedShot && syncedShot.matchedCharacterCodes.length > 0
+          ? syncedShot.matchedCharacterCodes
+          : syncedSpeech?.speechMode === 'on_camera_lipsync' && syncedSpeech.speakerCode
+            ? [syncedSpeech.speakerCode]
+            : undefined;
+
       return {
         anchorFrame,
         anchorAsset,
         anchorPreviewUrl,
+        locationAnchorFrame,
+        locationAnchorPreviewUrl,
+        previousShotFrame,
+        prevShotPreviewUrl,
         plan: buildShotContinuityPlan({
           frame,
           anchorFrame,
           anchorSlotKey,
           anchorAssetAvailable: Boolean(anchorPreviewUrl),
-          characters: channelCharacters,
+          locationAnchorFrame,
+          locationAnchorSlotKey,
+          locationAnchorAssetAvailable: Boolean(locationAnchorPreviewUrl),
+          characters: effectiveCharacters,
+          castSheetFallback,
+          hasAuthoritativeCastSheet,
+          imageOutputUpdatedAt,
+          sceneBible,
+          channelLocations: displayedLocations,
+          availableLocationPlateIds,
+          styleLock,
+          styleAnchorAvailable: Boolean(styleAnchorUrl),
+          previousShotFrame,
+          previousShotSlotKey,
+          previousShotAssetAvailable: Boolean(prevShotPreviewUrl),
+          continuityNoteEn: frameContinuityNotes[slotKey] || undefined,
+          visionFixPatchEn: visionFixPatchBySlotKey[slotKey] || undefined,
           availableCharacterSheetIds: availableCharSheetIds,
+          availablePortraitSheetIds,
           disabledRefIds: new Set(disabledRefsByFrame[frame.id] || []),
           provider,
-          visualStyleGuide: synced.imageStatus.ok ? synced.imageStatus.visualStyleGuide : undefined
+          visualStyleGuide: synced.imageStatus.ok ? synced.imageStatus.visualStyleGuide : undefined,
+          extraRequiredCharacterCodes
         })
       };
     },
     [
+      allFrames,
       assets,
       availableCharSheetIds,
-      channelCharacters,
+      availableLocationPlateIds,
+      availablePortraitSheetIds,
+      castSheetFallback,
+      chainPreviousShot,
       disabledRefsByFrame,
+      displayedLocations,
+      effectiveCharacters,
       findAnchorForFrame,
+      frameChainOverrides,
+      frameContinuityNotes,
       frameStates,
+      hasAuthoritativeCastSheet,
+      imageOutputUpdatedAt,
+      multiPlatformShotByFrameId,
       provider,
       resolveAssetPreviewUrl,
-      synced.imageStatus
+      sceneBible,
+      styleAnchorUrl,
+      styleLock,
+      synced.imageStatus,
+      visionFixPatchBySlotKey
     ]
+  );
+
+  const getFramePromptBundle = useCallback(
+    (frame: CleanSceneFrame, target: PromptTargetProfile = auditTargetProfile) => {
+      const continuity = getContinuityPlanForFrame(frame);
+      const { plan } = continuity;
+      const key = `${frame.id}::${target}`;
+
+      let basePrompt = plan.finalPromptEn;
+      if (target === 'in_app_horde') {
+        basePrompt = plan.textDnaFallbackPromptEn;
+      } else if (target === 'external_midjourney') {
+        basePrompt = midjourneyShotPromptByFrameId.get(frame.id) || plan.textDnaFallbackPromptEn;
+      } else if (target === 'external_standard') {
+        basePrompt = externalShotPromptByFrameId.get(frame.id) || plan.textDnaFallbackPromptEn;
+      } else {
+        basePrompt = plan.finalPromptEn;
+      }
+
+      const effectivePrompt = promptOverrides[key] ?? basePrompt;
+      const matchedChars = plan.matchedCharacterCodes
+        .map((code) => {
+          const found = storyboardCharacterPool.find(
+            (c) => c.code.toUpperCase() === code.toUpperCase()
+          );
+          if (found) return found;
+          const fallback = castSheetFallback.find(
+            (c) => String(c.code || '').trim().toUpperCase() === code.toUpperCase()
+          );
+          if (!fallback) return null;
+          return {
+            code,
+            name: String(fallback.name || code),
+            roleVi: String(fallback.role_vi || ''),
+            visualDnaVi: String(fallback.visual_dna_vi || ''),
+            visualDnaEn: String(fallback.visual_dna_en || fallback.visual_dna_vi || ''),
+            defaultOutfitEn: String(fallback.default_outfit_en || ''),
+            signaturePropsEn: fallback.signature_props_en ? String(fallback.signature_props_en) : undefined
+          };
+        })
+        .filter((c): c is NonNullable<typeof c> => Boolean(c));
+
+      const context: PromptAuditContext = {
+        target,
+        kind: frame.kind === 'cover' ? 'cover' : 'shot',
+        aspectRatio: effectiveAspectRatio,
+        cameraAngle: frame.cameraAngle,
+        isChildShot: plan.isChildShot,
+        shotCode: plan.shotCode,
+        spatialBlocking: frame.spatialBlocking,
+        characters: matchedChars,
+        matchedLocation: plan.matchedLocation,
+        visualStyleGuide,
+        hasReferenceImages: target === 'in_app_gemini' && plan.activeReferences.length > 0
+      };
+
+      const report: PromptAuditReport = auditImagePrompt(effectivePrompt, context);
+      const fixMeta = promptFixHistory[key] || null;
+
+      return {
+        key,
+        continuity,
+        basePrompt,
+        effectivePrompt,
+        context,
+        report,
+        fixMeta
+      };
+    },
+    [
+      auditTargetProfile,
+      castSheetFallback,
+      effectiveAspectRatio,
+      externalShotPromptByFrameId,
+      getContinuityPlanForFrame,
+      midjourneyShotPromptByFrameId,
+      promptFixHistory,
+      promptOverrides,
+      storyboardCharacterPool,
+      visualStyleGuide
+    ]
+  );
+
+  const handleTargetProfileChange = (next: PromptTargetProfile) => {
+    setAuditTargetProfile(next);
+    if (next === 'external_midjourney') {
+      setExternalPromptFormat('midjourney');
+    } else if (next === 'external_standard') {
+      setExternalPromptFormat('standard');
+    } else if (next === 'in_app_horde') {
+      userPickedEngineRef.current = true;
+      setUserPickedEngine(true);
+      setProvider('free-horde');
+    } else if (next === 'in_app_gemini' && allowGeminiImageApi) {
+      userPickedEngineRef.current = true;
+      setUserPickedEngine(true);
+      setProvider('gemini');
+    }
+  };
+
+  const handleAutoFixFrame = useCallback(
+    (frame: CleanSceneFrame, targetOverride?: PromptTargetProfile): string => {
+      const target = targetOverride || auditTargetProfile;
+      const bundle = getFramePromptBundle(frame, target);
+      const fixed = autoFixImagePrompt(bundle.effectivePrompt, bundle.context);
+      setPromptOverrides((prev) => ({ ...prev, [bundle.key]: fixed.fixedPrompt }));
+      setPromptFixHistory((prev) => ({
+        ...prev,
+        [bundle.key]: {
+          originalPrompt: prev[bundle.key]?.originalPrompt || bundle.effectivePrompt,
+          changesSummaryVi: fixed.changesSummaryVi,
+          scoreBefore: prev[bundle.key]?.scoreBefore ?? fixed.reportBefore.totalScore
+        }
+      }));
+      onStatusBanner({
+        type: 'success',
+        text: `Đã tối ưu Prompt "${frame.label}" (${fixed.reportBefore.totalScore} → ${fixed.reportAfter.totalScore}/100).`
+      });
+      return fixed.fixedPrompt;
+    },
+    [auditTargetProfile, getFramePromptBundle, onStatusBanner]
+  );
+
+  const handleUndoFixFrame = useCallback(
+    (frame: CleanSceneFrame, targetOverride?: PromptTargetProfile) => {
+      const target = targetOverride || auditTargetProfile;
+      const key = `${frame.id}::${target}`;
+      setPromptOverrides((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      setPromptFixHistory((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    },
+    [auditTargetProfile]
+  );
+
+  const handleManualEditFramePrompt = useCallback(
+    (frame: CleanSceneFrame, nextPrompt: string, targetOverride?: PromptTargetProfile) => {
+      const target = targetOverride || auditTargetProfile;
+      const bundle = getFramePromptBundle(frame, target);
+      setPromptOverrides((prev) => ({ ...prev, [bundle.key]: nextPrompt }));
+      setPromptFixHistory((prev) => {
+        if (prev[bundle.key]) return prev;
+        return {
+          ...prev,
+          [bundle.key]: {
+            originalPrompt: bundle.basePrompt,
+            changesSummaryVi: ['Đã chỉnh sửa thủ công prompt'],
+            scoreBefore: bundle.report.totalScore
+          }
+        };
+      });
+    },
+    [auditTargetProfile, getFramePromptBundle]
+  );
+
+  const handleAutoFixAllFrames = () => {
+    const nextOverrides: Record<string, string> = {};
+    const nextHistory: Record<
+      string,
+      { originalPrompt: string; changesSummaryVi: string[]; scoreBefore: number }
+    > = {};
+    let fixedCount = 0;
+    let totalGain = 0;
+
+    for (const frame of allFrames) {
+      const bundle = getFramePromptBundle(frame, auditTargetProfile);
+      if (bundle.report.autoFixableCount === 0 && bundle.report.totalScore >= 95) continue;
+      const fixed = autoFixImagePrompt(bundle.effectivePrompt, bundle.context);
+      if (!fixed.changed) continue;
+      nextOverrides[bundle.key] = fixed.fixedPrompt;
+      nextHistory[bundle.key] = {
+        originalPrompt: promptFixHistory[bundle.key]?.originalPrompt || bundle.effectivePrompt,
+        changesSummaryVi: fixed.changesSummaryVi,
+        scoreBefore: promptFixHistory[bundle.key]?.scoreBefore ?? fixed.reportBefore.totalScore
+      };
+      fixedCount += 1;
+      totalGain += Math.max(0, fixed.scoreDelta);
+    }
+
+    if (fixedCount > 0) {
+      setPromptOverrides((prev) => ({ ...prev, ...nextOverrides }));
+      setPromptFixHistory((prev) => ({ ...prev, ...nextHistory }));
+      onStatusBanner({
+        type: 'success',
+        text: `Đã tự sửa và tối ưu ${fixedCount} khung hình (tăng trung bình +${Math.round(totalGain / fixedCount)} điểm).`
+      });
+    } else {
+      onStatusBanner({
+        type: 'info',
+        text: 'Tất cả khung hình đã đạt chất lượng tối ưu cho đích đang chọn.'
+      });
+    }
+  };
+
+  const handleUndoAllFixes = () => {
+    const suffix = `::${auditTargetProfile}`;
+    setPromptOverrides((prev) => {
+      const next: Record<string, string> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (!k.endsWith(suffix)) next[k] = v;
+      }
+      return next;
+    });
+    setPromptFixHistory((prev) => {
+      const next: Record<
+        string,
+        { originalPrompt: string; changesSummaryVi: string[]; scoreBefore: number }
+      > = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (!k.endsWith(suffix)) next[k] = v;
+      }
+      return next;
+    });
+    onStatusBanner({
+      type: 'info',
+      text: 'Đã khôi phục toàn bộ prompt về bản gốc.'
+    });
+  };
+
+  const frameAuditReports = useMemo(() => {
+    const map = new Map<string, PromptAuditReport>();
+    for (const frame of allFrames) {
+      map.set(frame.id, getFramePromptBundle(frame, auditTargetProfile).report);
+    }
+    return map;
+  }, [allFrames, auditTargetProfile, getFramePromptBundle]);
+
+  const batchAuditSummary = useMemo(
+    () => summarizeBatchPromptAudit(Array.from(frameAuditReports.values())),
+    [frameAuditReports]
+  );
+
+  const activeTargetFixedCount = useMemo(() => {
+    const suffix = `::${auditTargetProfile}`;
+    return Object.keys(promptFixHistory).filter((k) => k.endsWith(suffix)).length;
+  }, [auditTargetProfile, promptFixHistory]);
+
+  const frameMatchesFilter = useCallback(
+    (frame: CleanSceneFrame): boolean => {
+      if (promptFilter === 'all') return true;
+      const report = frameAuditReports.get(frame.id);
+      if (!report) return true;
+      if (promptFilter === 'pass') return report.grade === 'pass';
+      return report.grade !== 'pass';
+    },
+    [frameAuditReports, promptFilter]
   );
 
   const handleGenerateSingleFrame = useCallback(
     async (
       frame: CleanSceneFrame,
-      overrideAnchorDataUrl?: string | null
+      overrideAnchorDataUrl?: string | null,
+      overrideLocationAnchorDataUrl?: string | null,
+      autoFixBeforeRender = false
     ): Promise<string | null> => {
       const slotKey = mapCleanFrameToChannelSlotKey(frame);
       const targetRatio =
         aspectRatioOverride === 'auto' ? frame.aspectRatio : aspectRatioOverride;
 
-      const { anchorPreviewUrl, plan } = getContinuityPlanForFrame(frame, overrideAnchorDataUrl);
+      const { anchorPreviewUrl, locationAnchorPreviewUrl, prevShotPreviewUrl, plan } =
+        getContinuityPlanForFrame(frame, overrideAnchorDataUrl, overrideLocationAnchorDataUrl);
+      const renderTarget: PromptTargetProfile =
+        provider === 'free-horde' ? 'in_app_horde' : 'in_app_gemini';
+      const renderPromptToUse = autoFixBeforeRender
+        ? handleAutoFixFrame(frame, renderTarget)
+        : getFramePromptBundle(frame, renderTarget).effectivePrompt;
 
       setFrameStates((prev) => ({
         ...prev,
@@ -542,20 +1698,68 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
         const referenceImages: ImageReferencePayload[] = [];
         if (provider === 'gemini' && plan.activeReferences.length > 0) {
           for (const ref of plan.activeReferences.slice(0, MAX_IMAGE_CONDITIONING_REFS)) {
-            if (ref.role === 'scene_anchor' && anchorPreviewUrl) {
-              const encoded = await imageUrlOrDataUrlToCompressedBase64(anchorPreviewUrl, 1024);
-              if (encoded) {
-                referenceImages.push({
-                  role: 'scene_anchor',
-                  label: ref.labelEn,
-                  mimeType: encoded.mimeType,
-                  base64Data: encoded.base64Data
-                });
+            if (ref.role === 'scene_anchor') {
+              const sourceUrl = ref.isLocationAnchor
+                ? locationAnchorPreviewUrl
+                : anchorPreviewUrl;
+              if (sourceUrl) {
+                const encoded = await imageUrlOrDataUrlToCompressedBase64(sourceUrl, 1024);
+                if (encoded) {
+                  referenceImages.push({
+                    role: 'scene_anchor',
+                    label: ref.labelEn,
+                    mimeType: encoded.mimeType,
+                    base64Data: encoded.base64Data
+                  });
+                }
+              }
+            } else if (ref.role === 'location_plate' && ref.locationId) {
+              const loc = displayedLocations.find((l) => l.id === ref.locationId);
+              if (loc?.referencePlateLocalKey) {
+                const blob = await loadCharacterSheetBlob(loc.referencePlateLocalKey);
+                if (blob) {
+                  const encoded = await compressBlobToReferenceBase64(blob, 1024);
+                  referenceImages.push({
+                    role: 'location_plate',
+                    label: ref.labelEn,
+                    mimeType: encoded.mimeType,
+                    base64Data: encoded.base64Data
+                  });
+                }
+              }
+            } else if (ref.role === 'prev_shot') {
+              if (prevShotPreviewUrl) {
+                const encoded = await imageUrlOrDataUrlToCompressedBase64(prevShotPreviewUrl, 1024);
+                if (encoded) {
+                  referenceImages.push({
+                    role: 'prev_shot',
+                    label: ref.labelEn,
+                    mimeType: encoded.mimeType,
+                    base64Data: encoded.base64Data
+                  });
+                }
+              }
+            } else if (ref.role === 'style_ref') {
+              if (styleLock?.styleAnchorLocalKey) {
+                const blob = await loadCharacterSheetBlob(styleLock.styleAnchorLocalKey);
+                if (blob) {
+                  const encoded = await compressBlobToReferenceBase64(blob, 1024);
+                  referenceImages.push({
+                    role: 'style_ref',
+                    label: ref.labelEn,
+                    mimeType: encoded.mimeType,
+                    base64Data: encoded.base64Data
+                  });
+                }
               }
             } else if (ref.role === 'character_sheet' && ref.characterId) {
               const ch = channelCharacters.find((c) => c.id === ref.characterId);
-              if (ch?.referenceSheetLocalKey) {
-                const blob = await loadCharacterSheetBlob(ch.referenceSheetLocalKey);
+              const localKey =
+                ref.sheetKind === 'portrait'
+                  ? ch?.portraitSheetLocalKey || ch?.referenceSheetLocalKey
+                  : ch?.referenceSheetLocalKey || ch?.portraitSheetLocalKey;
+              if (localKey) {
+                const blob = await loadCharacterSheetBlob(localKey);
                 if (blob) {
                   const encoded = await compressBlobToReferenceBase64(blob, 1024);
                   referenceImages.push({
@@ -581,7 +1785,7 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
             imageSize,
             provider,
             ...(provider === 'gemini' && selectedImageModel ? { model: selectedImageModel } : {}),
-            promptEn: plan.finalPromptEn,
+            promptEn: renderPromptToUse,
             ...(referenceImages.length > 0 ? { referenceImages } : {})
           })
         });
@@ -637,7 +1841,7 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
           fileName: `${slotKey}_cleanframe.${ext}`,
           mimeType: finalMime,
           blob,
-          promptUsed: plan.finalPromptEn,
+          promptUsed: renderPromptToUse,
           modelUsed: finalModel,
           estimatedCostUsd: data.estimatedCostUsd ?? 0
         });
@@ -685,6 +1889,8 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
       channel.id,
       channelCharacters,
       getContinuityPlanForFrame,
+      getFramePromptBundle,
+      handleAutoFixFrame,
       imageSize,
       item.id,
       onLedgerSpendUpdate,
@@ -697,18 +1903,28 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
     ]
   );
 
-  // Batch generate 2-stage: Cover -> Master Anchor (1A) -> Child Angles (1B, 1C...) per scene
+  // Batch generate 2-stage: Cover -> Master Anchor (1A) -> Child Angles (1B, 1C...) per scene (carrying Location Master Anchor across scenes sharing LOC_XX)
   const handleGenerateAllFrames = async () => {
     if (isGeneratingAll || allFrames.length === 0) return;
     setIsGeneratingAll(true);
     try {
+      const generatedDataUrlByLocationId = new Map<string, string>();
       if (groupedStoryboard.coverFrame) {
         await handleGenerateSingleFrame(groupedStoryboard.coverFrame);
       }
       for (const sceneGroup of groupedStoryboard.scenes) {
-        const anchorDataUrl = await handleGenerateSingleFrame(sceneGroup.anchorFrame);
+        const locId = sceneGroup.anchorFrame.locationId;
+        const locAnchorUrl = locId ? generatedDataUrlByLocationId.get(locId) || null : null;
+        const anchorDataUrl = await handleGenerateSingleFrame(
+          sceneGroup.anchorFrame,
+          null,
+          locAnchorUrl
+        );
+        if (locId && anchorDataUrl && !generatedDataUrlByLocationId.has(locId)) {
+          generatedDataUrlByLocationId.set(locId, anchorDataUrl);
+        }
         for (const childFrame of sceneGroup.childFrames) {
-          await handleGenerateSingleFrame(childFrame, anchorDataUrl);
+          await handleGenerateSingleFrame(childFrame, anchorDataUrl, locAnchorUrl);
         }
       }
     } finally {
@@ -744,18 +1960,378 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
     }
   };
 
-  const handleCopyAllImagePrompts = async () => {
-    const text = formatAllCleanPromptsForCopy(allFrames, effectiveAspectRatio);
-    if (await copyToClipboardSafe(text)) {
-      markCopied('all-images');
+  const handleSetFrameAsStyleAnchor = async (frame: CleanSceneFrame, imageUrl: string) => {
+    if (!onSaveStyleLock) return;
+    try {
+      const resp = await fetch(imageUrl);
+      const blob = await resp.blob();
+      const localKey = buildStyleAnchorLocalKey(channel.id);
+      const objUrl = await saveCharacterSheetBlob(localKey, blob);
+      setStyleAnchorUrl(objUrl);
+      const nowIso = new Date().toISOString();
+      const nextLock: ChannelStyleLock = {
+        enabled: true,
+        styleNameVi: styleLock?.styleNameVi || `Neo phong cách từ ${frame.label}`,
+        visualStyleEn:
+          styleLock?.visualStyleEn ||
+          visualStyleGuide ||
+          'Photorealistic cinematic storytelling, consistent color grading and lens optics',
+        cameraLensEn: styleLock?.cameraLensEn || '35mm prime film lens, natural depth of field',
+        lightingColorGradeEn:
+          styleLock?.lightingColorGradeEn || 'Matched lighting and color grading from Style Anchor',
+        negativeStyleEn:
+          styleLock?.negativeStyleEn || 'cartoon, anime, 3D CGI plastic skin, oversaturated neon',
+        styleAnchorLocalKey: localKey,
+        styleAnchorDriveFileId: styleLock?.styleAnchorDriveFileId ?? null,
+        styleAnchorDriveUrl: styleLock?.styleAnchorDriveUrl ?? null,
+        updatedAt: nowIso
+      };
+      await onSaveStyleLock(nextLock);
+      onStatusBanner({
+        type: 'success',
+        text: `Đã đặt ảnh "${frame.label}" làm Ảnh Neo Phong cách & Tông màu cho toàn kênh.`
+      });
+    } catch (err) {
+      onStatusBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Không thể đặt làm Ảnh Neo Phong cách.'
+      });
     }
   };
 
+  const assetsBySlotKeyForVision = useMemo(() => {
+    const map: Record<string, VisionAuditAssetPreview | undefined> = {};
+    for (const frame of allFrames) {
+      const slotKey = mapCleanFrameToChannelSlotKey(frame);
+      const matched = assets.find((a) => a.slotKey === slotKey && a.kind === 'image') || null;
+      const url = frameStates[frame.id]?.imageUrl || resolveAssetPreviewUrl(matched);
+      if (url) {
+        map[slotKey] = {
+          dataUrl: url,
+          slotKey,
+          updatedAt: matched?.updatedAt
+        };
+      }
+    }
+    return map;
+  }, [allFrames, assets, frameStates, resolveAssetPreviewUrl]);
+
+  const handleRunSingleVisionAudit = useCallback(
+    async (frame: CleanSceneFrame) => {
+      const slotKey = mapCleanFrameToChannelSlotKey(frame);
+      const assetPreview = assetsBySlotKeyForVision[slotKey];
+      if (!assetPreview?.dataUrl) {
+        onStatusBanner({
+          type: 'info',
+          text: `Khung hình "${frame.label}" chưa có ảnh để AI Vision kiểm tra. Hãy tạo ảnh hoặc tải ảnh từ Google Flow / AI ngoài lên.`
+        });
+        return;
+      }
+
+      setAuditingSlotKey(slotKey);
+      try {
+        const encodedFrame = await imageUrlOrDataUrlToCompressedBase64(assetPreview.dataUrl, 768);
+        if (!encodedFrame) {
+          throw new Error('Không thể đọc dữ liệu ảnh khung hình để gửi AI Vision.');
+        }
+
+        const { anchorPreviewUrl, locationAnchorPreviewUrl, prevShotPreviewUrl, plan } =
+          getContinuityPlanForFrame(frame);
+
+        const referenceImages: Array<{
+          role: string;
+          label: string;
+          mimeType: string;
+          base64Data: string;
+        }> = [];
+
+        for (const ref of plan.activeReferences.slice(0, MAX_IMAGE_CONDITIONING_REFS)) {
+          if (ref.role === 'character_sheet' && ref.characterId) {
+            const ch = channelCharacters.find((c) => c.id === ref.characterId);
+            const localKey =
+              ref.sheetKind === 'portrait'
+                ? ch?.portraitSheetLocalKey || ch?.referenceSheetLocalKey
+                : ch?.referenceSheetLocalKey || ch?.portraitSheetLocalKey;
+            if (localKey) {
+              const blob = await loadCharacterSheetBlob(localKey);
+              if (blob) {
+                const enc = await compressBlobToReferenceBase64(blob, 768);
+                referenceImages.push({
+                  role: 'character_sheet',
+                  label: ref.labelEn,
+                  mimeType: enc.mimeType,
+                  base64Data: enc.base64Data
+                });
+              }
+            }
+          } else if (ref.role === 'location_plate' && ref.locationId) {
+            const loc = displayedLocations.find((l) => l.id === ref.locationId);
+            if (loc?.referencePlateLocalKey) {
+              const blob = await loadCharacterSheetBlob(loc.referencePlateLocalKey);
+              if (blob) {
+                const enc = await compressBlobToReferenceBase64(blob, 768);
+                referenceImages.push({
+                  role: 'location_plate',
+                  label: ref.labelEn,
+                  mimeType: enc.mimeType,
+                  base64Data: enc.base64Data
+                });
+              }
+            }
+          } else if (ref.role === 'scene_anchor') {
+            const url = ref.isLocationAnchor ? locationAnchorPreviewUrl : anchorPreviewUrl;
+            if (url) {
+              const enc = await imageUrlOrDataUrlToCompressedBase64(url, 768);
+              if (enc) {
+                referenceImages.push({
+                  role: 'scene_anchor',
+                  label: ref.labelEn,
+                  mimeType: enc.mimeType,
+                  base64Data: enc.base64Data
+                });
+              }
+            }
+          } else if (ref.role === 'prev_shot' && prevShotPreviewUrl) {
+            const enc = await imageUrlOrDataUrlToCompressedBase64(prevShotPreviewUrl, 768);
+            if (enc) {
+              referenceImages.push({
+                role: 'prev_shot',
+                label: ref.labelEn,
+                mimeType: enc.mimeType,
+                base64Data: enc.base64Data
+              });
+            }
+          } else if (ref.role === 'style_ref' && styleLock?.styleAnchorLocalKey) {
+            const blob = await loadCharacterSheetBlob(styleLock.styleAnchorLocalKey);
+            if (blob) {
+              const enc = await compressBlobToReferenceBase64(blob, 768);
+              referenceImages.push({
+                role: 'style_ref',
+                label: ref.labelEn,
+                mimeType: enc.mimeType,
+                base64Data: enc.base64Data
+              });
+            }
+          }
+        }
+
+        const expectedCharactersText = plan.matchedCharacterCodes
+          .map((code) => {
+            const ch = storyboardCharacterPool.find(
+              (c) => c.code.toUpperCase() === code.toUpperCase()
+            );
+            return ch
+              ? `${ch.code} (${ch.name}): ${ch.visualDnaEn}; Outfit: ${ch.defaultOutfitEn}`
+              : code;
+          })
+          .join(' | ');
+
+        const expectedLocationText = plan.matchedLocation
+          ? `${plan.matchedLocation.id} (${plan.matchedLocation.nameVi}): ${plan.matchedLocation.settingDnaEn} · ${plan.matchedLocation.lightingTimeEn}`
+          : '';
+
+        const expectedStyleText = styleLock?.enabled
+          ? `${styleLock.visualStyleEn}; ${styleLock.cameraLensEn}; ${styleLock.lightingColorGradeEn}`
+          : visualStyleGuide;
+
+        const res = await fetchWithFirebaseAuth('/api/media/continuity-audit', {
+          method: 'POST',
+          body: JSON.stringify({
+            slotKey,
+            sceneNumber: frame.sceneNumber,
+            shotCode: frame.shotCode,
+            targetImage: {
+              mimeType: encodedFrame.mimeType,
+              base64Data: encodedFrame.base64Data
+            },
+            references: referenceImages,
+            expectedSummary: {
+              charactersEn: expectedCharactersText,
+              locationEn: expectedLocationText,
+              styleEn: expectedStyleText,
+              actionEn: frame.basePromptEn,
+              continuityNoteEn: frameContinuityNotes[slotKey] || ''
+            }
+          })
+        });
+
+        const parsed = await readResponseJsonSafe<{
+          ok?: boolean;
+          audit?: VisionContinuityAuditResult;
+          error?: string;
+        }>(res, 'AI Vision Continuity QA');
+
+        if (!parsed.ok || !res.ok || !parsed.data?.audit) {
+          throw new Error(
+            (!parsed.ok ? parsed.error : parsed.data?.error) ||
+              `Kiểm tra AI Vision thất bại (HTTP ${res.status}).`
+          );
+        }
+
+        const audit = parsed.data.audit;
+        setVisionAuditBySlotKey((prev) => ({
+          ...prev,
+          [slotKey]: audit
+        }));
+        onStatusBanner({
+          type: audit.status === 'pass' ? 'success' : 'info',
+          text: `AI Vision "${frame.label}": ${audit.overallScore}/100 (${audit.status === 'pass' ? 'Khớp chuẩn' : audit.status === 'warn' ? 'Lệch nhẹ' : 'Lệch mạnh'}).`
+        });
+      } catch (err) {
+        onStatusBanner({
+          type: 'error',
+          text: err instanceof Error ? err.message : 'Lỗi kiểm tra AI Vision.'
+        });
+      } finally {
+        setAuditingSlotKey(null);
+      }
+    },
+    [
+      assetsBySlotKeyForVision,
+      channel.id,
+      channelCharacters,
+      displayedLocations,
+      getContinuityPlanForFrame,
+      item.id,
+      onStatusBanner,
+      storyboardCharacterPool,
+      styleLock,
+      visualStyleGuide
+    ]
+  );
+
+  const handleRunFullVisionAudit = useCallback(async () => {
+    const eligible = allFrames.filter((f) => {
+      const sk = mapCleanFrameToChannelSlotKey(f);
+      return Boolean(assetsBySlotKeyForVision[sk]?.dataUrl);
+    });
+    if (eligible.length === 0) {
+      onStatusBanner({
+        type: 'info',
+        text: 'Chưa có khung hình nào có ảnh để quét AI Vision. Hãy tạo ảnh hoặc tải ảnh từ Google Flow lên trước.'
+      });
+      return;
+    }
+    setAuditingBatchProgress({ done: 0, total: eligible.length });
+    try {
+      for (let i = 0; i < eligible.length; i++) {
+        if (!isMountedRef.current) break;
+        await handleRunSingleVisionAudit(eligible[i]);
+        setAuditingBatchProgress({ done: i + 1, total: eligible.length });
+      }
+    } finally {
+      setAuditingBatchProgress(null);
+    }
+  }, [allFrames, assetsBySlotKeyForVision, handleRunSingleVisionAudit, onStatusBanner]);
+
+  const handleRegenerateWithVisionFix = useCallback(
+    async (frame: CleanSceneFrame, fixPatchEn: string) => {
+      const slotKey = mapCleanFrameToChannelSlotKey(frame);
+      if (fixPatchEn.trim()) {
+        setVisionFixPatchBySlotKey((prev) => ({ ...prev, [slotKey]: fixPatchEn.trim() }));
+        const renderTarget: PromptTargetProfile =
+          provider === 'free-horde' ? 'in_app_horde' : 'in_app_gemini';
+        const bundle = getFramePromptBundle(frame, renderTarget);
+        const patched = applyVisionFixPatchToPromptEn(bundle.effectivePrompt, fixPatchEn.trim());
+        setPromptOverrides((prev) => ({ ...prev, [bundle.key]: patched }));
+      }
+      await handleGenerateSingleFrame(frame);
+    },
+    [getFramePromptBundle, handleGenerateSingleFrame, provider]
+  );
+
+  const handleCopyPatchedPrompt = useCallback(
+    async (frame: CleanSceneFrame, fixPatchEn: string) => {
+      const bundle = getFramePromptBundle(frame, auditTargetProfile);
+      const patched = applyVisionFixPatchToPromptEn(bundle.effectivePrompt, fixPatchEn);
+      if (await copyToClipboardSafe(patched)) {
+        markCopied(`vision-patch-${frame.id}`);
+        onStatusBanner({
+          type: 'success',
+          text: `Đã sao chép Prompt đã vá lỗi AI Vision cho "${frame.label}" — sẵn sàng dán vào Google Flow / Whisk / AI ngoài.`
+        });
+      }
+    },
+    [auditTargetProfile, getFramePromptBundle, markCopied, onStatusBanner]
+  );
+
+  const activeExternalTarget: PromptTargetProfile =
+    externalExportMode === 'midjourney_video' ? 'external_midjourney' : 'external_standard';
+
+  const effectiveExternalPack = useMemo(() => {
+    let fullText = multiPlatformPack.fullText;
+    const shots = multiPlatformPack.shots.map((shot) => {
+      const override = promptOverrides[`${shot.frameId}::${activeExternalTarget}`];
+      if (!override || override === shot.imagePromptEn) return shot;
+      fullText = fullText.replace(shot.imagePromptEn, override);
+      return { ...shot, imagePromptEn: override };
+    });
+    return {
+      ...multiPlatformPack,
+      shots,
+      fullText
+    };
+  }, [activeExternalTarget, multiPlatformPack, promptOverrides]);
+
+  const handleCopyAllImagePrompts = async () => {
+    const text =
+      effectiveExternalPack.fullText ||
+      formatAllCleanPromptsForCopy(allFrames, effectiveAspectRatio);
+    if (await copyToClipboardSafe(text)) {
+      markCopied('all-images');
+      onStatusBanner({
+        type: 'success',
+        text: `Đã sao chép trọn bộ Prompt (${effectiveExternalPack.characters.length} NV · ${effectiveExternalPack.locations.length} bối cảnh · ${effectiveExternalPack.shots.length} khung hình) chế độ ${externalExportMode === 'google_flow' ? 'Google Flow & Whisk' : externalExportMode === 'midjourney_video' ? 'Midjourney & Video AI' : 'Đa nền tảng'}.`
+      });
+    }
+  };
+
+  const packShotByFrameId = useMemo(
+    () => new Map(effectiveExternalPack.shots.map((s) => [s.frameId, s])),
+    [effectiveExternalPack.shots]
+  );
+
+  const updateClipSpeechOverride = useCallback(
+    (slotKey: string, patch: Partial<ClipSpeechOverride>) => {
+      setClipSpeechOverrides((prev) => ({
+        ...prev,
+        [slotKey]: {
+          ...(prev[slotKey] || {}),
+          ...patch
+        }
+      }));
+    },
+    []
+  );
+
   const handleCopyAllVideoPrompts = async () => {
-    const text = formatAllVideoPromptsForCopy(allFrames, effectiveAspectRatio);
-    if (!text) return;
+    const motionShots = effectiveExternalPack.shots.filter((s) => Boolean(s.motionPromptEn));
+    if (motionShots.length === 0) return;
+    const modeTitle =
+      motionAudioMode === 'veo3_native_lipsync'
+        ? 'Veo 3 / Google Flow — Nói trực tiếp (Native Audio Lip-Sync)'
+        : 'Lồng tiếng ngoài (Kling Lip Sync / Runway / Voiceover)';
+    const lines: string[] = [
+      `=== TRỌN BỘ PROMPT MOTION & LIP-SYNC · ${modeTitle} (${effectiveAspectRatio}) ===`,
+      ''
+    ];
+    for (const shot of motionShots) {
+      const dur = shot.speechSpec?.durationSec ?? 5;
+      lines.push(`--- ${shot.label} (${shot.shotCode} · ${dur}s) ---`);
+      lines.push(shot.motionPromptEn);
+      if (motionAudioMode === 'external_dubbing' && shot.dialogueCue) {
+        lines.push('[PHIẾU THOẠI & LIP-SYNC NGOÀI]');
+        lines.push(shot.dialogueCue.cueTextVi);
+      }
+      lines.push('');
+    }
+    const text = lines.join('\n').trim();
     if (await copyToClipboardSafe(text)) {
       markCopied('all-videos');
+      onStatusBanner({
+        type: 'success',
+        text: `Đã sao chép ${motionShots.length} Prompt Motion (${motionAudioMode === 'veo3_native_lipsync' ? 'Veo 3 Nói trực tiếp' : 'Lồng tiếng ngoài'}).`
+      });
     }
   };
 
@@ -794,7 +2370,13 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
     const displayImageUrl = genState.imageUrl || channelPreviewUrl;
     const isLoading = genState.status === 'loading';
 
-    const { anchorAsset, plan } = getContinuityPlanForFrame(frame);
+    const { anchorAsset, prevShotPreviewUrl, plan } = getContinuityPlanForFrame(frame);
+    const prevCandidate = resolvePreviousShotAnchor(frame, allFrames);
+    const isPrevChainEnabled =
+      frameChainOverrides[slotKey] !== undefined
+        ? frameChainOverrides[slotKey]
+        : chainPreviousShot;
+    const visionAudit = visionAuditBySlotKey[slotKey];
     const isStaleAgainstAnchor =
       plan.isChildShot &&
       isChildShotStaleAgainstAnchor(anchorAsset?.updatedAt, matchedAsset?.updatedAt);
@@ -822,6 +2404,35 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
                     Neo Master
                   </span>
                 )}
+                {(plan.matchedLocation || frame.locationId) && (
+                  <span
+                    data-testid={`cleanframe-loc-tag-${slotKey}`}
+                    className="inline-flex items-center gap-0.5 font-mono text-[10px] font-semibold text-teal-800 dark:text-teal-300 bg-teal-50 dark:bg-teal-500/15 px-1.5 py-0.5 rounded"
+                    title={
+                      plan.matchedLocation
+                        ? `${plan.matchedLocation.id} · ${plan.matchedLocation.nameVi}: ${plan.matchedLocation.settingDnaEn}`
+                        : frame.locationId
+                    }
+                  >
+                    <MapPin className="w-2.5 h-2.5" />
+                    <span>{plan.matchedLocation?.id || frame.locationId}</span>
+                  </span>
+                )}
+                {visionAudit && (
+                  <span
+                    data-testid={`cleanframe-vision-badge-${slotKey}`}
+                    className={`inline-flex items-center gap-0.5 font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded tabular-nums ${
+                      visionAudit.status === 'pass'
+                        ? 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                        : visionAudit.status === 'warn'
+                          ? 'bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                          : 'bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                    }`}
+                  >
+                    <Eye className="w-2.5 h-2.5" />
+                    <span>Vision {visionAudit.overallScore}/100</span>
+                  </span>
+                )}
                 {angleLabel &&
                   frame.isSceneAnchor === false &&
                   !frame.label.includes(angleLabel) && (
@@ -834,6 +2445,11 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
                 <span>{effectiveAspectRatio}</span>
                 {allowVideoRender && frame.videoPrompt?.durationSec && (
                   <span>· {frame.videoPrompt.durationSec}s</span>
+                )}
+                {plan.styleLockApplied && (
+                  <span className="text-violet-700 dark:text-violet-300 font-semibold">
+                    · Khóa Style
+                  </span>
                 )}
                 {plan.references.length > 0 && provider === 'gemini' && (
                   <span className="text-emerald-700 dark:text-emerald-300 font-semibold">
@@ -869,7 +2485,7 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
             </div>
           </div>
 
-          {/* Reference Chips (Toggleable Scene Anchor + Character Sheets) */}
+          {/* Reference Chips (Toggleable Location Plate + Prev Shot + Scene Anchor + Character Sheets + Style Anchor) */}
           {plan.references.length > 0 && (
             <div
               data-testid={`cleanframe-refs-${slotKey}`}
@@ -880,8 +2496,28 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
                 const isActive = ref.available && !isDisabled;
                 const thumbUrl =
                   ref.role === 'character_sheet' && ref.characterId
-                    ? charSheetUrls[ref.characterId]
-                    : null;
+                    ? ref.sheetKind === 'portrait'
+                      ? charPortraitUrls[ref.characterId] || charSheetUrls[ref.characterId]
+                      : charSheetUrls[ref.characterId] || charPortraitUrls[ref.characterId]
+                    : ref.role === 'location_plate' && ref.locationId
+                      ? locPlateUrls[ref.locationId] || null
+                      : ref.role === 'style_ref'
+                        ? styleAnchorUrl
+                        : ref.role === 'prev_shot'
+                          ? prevShotPreviewUrl
+                          : null;
+                const sheetTag =
+                  ref.role === 'character_sheet' && ref.sheetKind
+                    ? ref.sheetKind === 'portrait'
+                      ? 'CD'
+                      : 'CT'
+                    : ref.role === 'location_plate'
+                      ? 'Plate'
+                      : ref.role === 'prev_shot'
+                        ? 'N-1'
+                        : ref.role === 'style_ref'
+                          ? 'Style'
+                          : null;
                 return (
                   <button
                     key={ref.id}
@@ -910,7 +2546,10 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
                         className="w-3.5 h-3.5 rounded-xs object-cover shrink-0"
                       />
                     )}
-                    <span className="font-mono">{ref.code}</span>
+                    <span className="font-mono">
+                      {ref.code}
+                      {sheetTag ? `·${sheetTag}` : ''}
+                    </span>
                     {!ref.available && <span>(chưa có ảnh)</span>}
                   </button>
                 );
@@ -983,97 +2622,413 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
             </p>
           )}
 
-          {/* Clean Sanitized Image Prompt */}
-          <div className="space-y-1">
-            <div className="flex items-center justify-between text-[11px]">
-              <span className="font-semibold text-slate-700 dark:text-slate-300">
-                Prompt Ảnh sạch (Zero-Text)
-              </span>
-              <span className="text-emerald-700 dark:text-emerald-300 font-medium tabular-nums">
-                Đã lọc {frame.excludedFields.length} trường chữ
-              </span>
-            </div>
-            <div className="bg-slate-50 dark:bg-[#1C222D] border border-slate-200 dark:border-[#2A3240] rounded-md p-2">
-              <p
-                className="text-[11px] font-mono leading-relaxed text-slate-700 dark:text-slate-300 line-clamp-3"
-                title={plan.finalPromptEn}
-              >
-                {plan.finalPromptEn}
-              </p>
-            </div>
-          </div>
-
-          {/* Paired Video Motion Prompt */}
-          {allowVideoRender && frame.videoPrompt && (
-            <div className="space-y-1 pt-1 border-t border-slate-100 dark:border-[#212836]">
-              <div className="flex items-center justify-between text-[11px]">
-                <span className="font-semibold text-violet-800 dark:text-violet-300 flex items-center gap-1">
-                  <Film className="w-3 h-3" />
-                  <span>Prompt Chuyển động Video (6b)</span>
-                </span>
-                {frame.videoPrompt.durationSec && (
-                  <span className="font-mono text-slate-500 dark:text-[#8B98AB] tabular-nums">
-                    {frame.videoPrompt.durationSec}s
+          {/* Previous-Shot Continuity Chaining & Continuity Note */}
+          {prevCandidate && (
+            <div className="rounded-md border border-slate-200 dark:border-[#2A3240] bg-slate-50/70 dark:bg-[#1C222D]/60 px-2.5 py-1.5 space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    data-testid={`toggle-chain-shot-${slotKey}`}
+                    checked={isPrevChainEnabled}
+                    onChange={(e) =>
+                      setFrameChainOverrides((prev) => ({
+                        ...prev,
+                        [slotKey]: e.target.checked
+                      }))
+                    }
+                    className="rounded border-slate-300 dark:border-[#394457] text-blue-600 focus:ring-blue-500"
+                  />
+                  <Link2 className="w-3 h-3 text-blue-600 dark:text-blue-400" />
+                  <span>
+                    Bám cảnh liền trước ({prevCandidate.shotCode || prevCandidate.label})
+                  </span>
+                </label>
+                {isPrevChainEnabled && (
+                  <span className="text-[10px] font-medium text-blue-700 dark:text-blue-300">
+                    Đang khóa tiếp nối N-1
                   </span>
                 )}
               </div>
-              <div className="bg-violet-50/40 dark:bg-violet-500/15 border border-violet-200/80 dark:border-violet-500/35 rounded-md p-2">
-                <p
-                  className="text-[11px] font-mono leading-relaxed text-slate-700 dark:text-slate-300 line-clamp-2"
-                  title={frame.videoPrompt.cleanMotionPrompt}
-                >
-                  {frame.videoPrompt.cleanMotionPrompt}
-                </p>
-              </div>
+              {isPrevChainEnabled && (
+                <input
+                  type="text"
+                  data-testid={`continuity-note-${slotKey}`}
+                  value={frameContinuityNotes[slotKey] || ''}
+                  onChange={(e) =>
+                    setFrameContinuityNotes((prev) => ({
+                      ...prev,
+                      [slotKey]: e.target.value
+                    }))
+                  }
+                  placeholder="Ghi chú tiếp nối (EN, VD: Same coffee cup on left hand, camera zooms closer)..."
+                  className="w-full px-2 py-1 rounded border border-slate-300 dark:border-[#394457] bg-white dark:bg-[#161B22] text-[11px] font-mono text-slate-800 dark:text-slate-200 placeholder:text-slate-400"
+                />
+              )}
             </div>
           )}
+
+          {/* Clean Sanitized Image Prompt + Quality Audit & 1-Click Auto-Fix */}
+          {(() => {
+            const activeBundle = getFramePromptBundle(frame, auditTargetProfile);
+            const activePrompt = activeBundle.effectivePrompt;
+            const isExpanded = Boolean(expandedPromptFrames[frame.id]);
+            const embeddedCharLabels = plan.matchedCharacterCodes.map((code) => {
+              const found = storyboardCharacterPool.find(
+                (c) => c.code.toUpperCase() === code.toUpperCase()
+              );
+              const cleanName = found && typeof found.name === 'string' && found.name.trim() ? found.name.trim() : '';
+              return cleanName ? `${code} (${cleanName})` : code;
+            });
+            return (
+              <div className="space-y-1.5">
+                <PromptQualityCardSection
+                  slotKey={slotKey}
+                  report={activeBundle.report}
+                  currentPrompt={activePrompt}
+                  originalPromptBeforeFix={activeBundle.fixMeta?.originalPrompt || null}
+                  changesSummaryVi={activeBundle.fixMeta?.changesSummaryVi || []}
+                  scoreBeforeFix={activeBundle.fixMeta?.scoreBefore ?? null}
+                  onAutoFix={() => handleAutoFixFrame(frame)}
+                  onUndoFix={() => handleUndoFixFrame(frame)}
+                  onManualEditPrompt={(nextVal) => handleManualEditFramePrompt(frame, nextVal)}
+                />
+
+                <div className="flex flex-wrap items-center justify-between gap-1 text-[11px]">
+                  <span className="font-semibold text-slate-700 dark:text-slate-300">
+                    Prompt Ảnh sạch (Đầy đủ Nhân vật &amp; Bối cảnh)
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <span className="text-emerald-700 dark:text-emerald-300 font-medium tabular-nums">
+                      Đã lọc {frame.excludedFields.length} trường chữ
+                    </span>
+                    <button
+                      type="button"
+                      data-testid={`cleanframe-toggle-prompt-${slotKey}`}
+                      onClick={() =>
+                        setExpandedPromptFrames((prev) => ({
+                          ...prev,
+                          [frame.id]: !prev[frame.id]
+                        }))
+                      }
+                      className="text-[11px] font-semibold text-indigo-700 dark:text-indigo-300 hover:underline"
+                    >
+                      {isExpanded ? 'Thu gọn khung' : 'Mở rộng khung'}
+                    </button>
+                  </div>
+                </div>
+                {(embeddedCharLabels.length > 0 || plan.matchedLocation) && (
+                  <p
+                    data-testid={`cleanframe-embedded-summary-${slotKey}`}
+                    className="text-[10px] font-medium text-indigo-700 dark:text-indigo-300 leading-snug"
+                  >
+                    {embeddedCharLabels.length > 0
+                      ? `Đã nhúng NV: ${embeddedCharLabels.join(', ')}`
+                      : 'Khung cảnh không nhân vật'}
+                    {plan.matchedLocation
+                      ? ` · Bối cảnh: ${plan.matchedLocation.id} (${plan.matchedLocation.nameVi})`
+                      : ''}
+                  </p>
+                )}
+                <div className="bg-slate-50 dark:bg-[#1C222D] border border-slate-200 dark:border-[#2A3240] rounded-md p-2">
+                  <pre
+                    data-testid={`cleanframe-full-prompt-${slotKey}`}
+                    className={`text-[11px] font-mono leading-relaxed text-slate-700 dark:text-slate-300 whitespace-pre-wrap select-all overflow-y-auto ${
+                      isExpanded ? 'max-h-[420px]' : 'max-h-[184px]'
+                    }`}
+                    title={activePrompt}
+                  >
+                    {activePrompt}
+                  </pre>
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* Paired Video Motion Prompt + Inline Lip-Sync Controls (ONLY when Step 6b output exists) */}
+          {allowVideoRender && frame.videoPrompt && (() => {
+            const packShot = packShotByFrameId.get(frame.id);
+            const speechOverride = clipSpeechOverrides[slotKey] || null;
+            const matchedCodeSet = new Set(
+              plan.matchedCharacterCodes.map((code) => code.toUpperCase())
+            );
+            const matchedCharObjs = storyboardCharacterPool.filter((ch) =>
+              matchedCodeSet.has(ch.code.toUpperCase())
+            );
+            const speech =
+              packShot?.speechSpec ||
+              resolveEffectiveClipSpeech({
+                frame,
+                matchedCharacters: matchedCharObjs,
+                allCharacters: storyboardCharacterPool,
+                scriptDialogueLines,
+                speechOverride,
+                contentLanguage: channel.profile.contentLanguage,
+                contentGenre: item.contentGenre || channel.profile.contentGenre
+              });
+            const liveMotionPrompt =
+              packShot?.motionPromptEn ||
+              buildSyncedMotionPromptEn({
+                frame,
+                matchedCharacters: matchedCharObjs,
+                allCharacters: storyboardCharacterPool,
+                scriptDialogueLines,
+                matchedLocation: plan.matchedLocation,
+                styleLock,
+                continuityNote: frameContinuityNotes[slotKey] || '',
+                audioMode: motionAudioMode,
+                speechOverride,
+                contentLanguage: channel.profile.contentLanguage,
+                contentGenre: item.contentGenre || channel.profile.contentGenre
+              });
+            // Đưa các nhân vật có mặt trong cảnh lên đầu, kèm các nhân vật khác trong dàn diễn viên tập để luôn khớp chọn được đúng người nói
+            const otherPoolChars = storyboardCharacterPool.filter(
+              (ch) => !matchedCodeSet.has(ch.code.toUpperCase())
+            );
+            const speakerPool: ChannelCharacter[] = [...matchedCharObjs, ...otherPoolChars];
+            const pacingColorClass =
+              speech?.pacing.status === 'overflow'
+                ? 'text-rose-700 dark:text-rose-400 font-semibold'
+                : speech?.pacing.status === 'tight'
+                  ? 'text-amber-700 dark:text-amber-400 font-semibold'
+                  : speech?.pacing.status === 'ok'
+                    ? 'text-emerald-700 dark:text-emerald-400 font-medium'
+                    : 'text-slate-500 dark:text-[#8B98AB]';
+            const durationOptions = Array.from(
+              new Set([4, 5, 6, 8, ...(speech?.durationSec ? [speech.durationSec] : [])])
+            ).sort((a, b) => a - b);
+
+            return (
+              <div
+                data-testid={`card-lipsync-section-${slotKey}`}
+                className="space-y-2 pt-2 border-t border-slate-200 dark:border-[#2A3240]"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px]">
+                  <span className="font-semibold text-violet-800 dark:text-violet-300 flex items-center gap-1">
+                    <Film className="w-3 h-3 shrink-0" />
+                    <span>Prompt Chuyển động Video (6b)</span>
+                  </span>
+                  {speech && (
+                    <span
+                      data-testid={`speech-pacing-${slotKey}`}
+                      className={`font-mono text-[10px] tabular-nums ${pacingColorClass}`}
+                    >
+                      {speech.speechMode === 'silent'
+                        ? `${speech.durationSec}s · Im lặng`
+                        : speech.pacing.wordCount > 0
+                          ? `${speech.durationSec}s · ${speech.pacing.wordCount} từ · ~${speech.pacing.estimatedSec}s · ${speech.pacing.messageVi}`
+                          : `${speech.durationSec}s · Chưa có thoại`}
+                    </span>
+                  )}
+                </div>
+
+                {/* Inline Per-Scene Lip-Sync Controls */}
+                {speech && (
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <div
+                        role="group"
+                        aria-label={`Chế độ thoại ${frame.label}`}
+                        className="inline-flex rounded-md border border-slate-200 dark:border-[#2A3240] bg-slate-50 dark:bg-[#1C222D] p-0.5"
+                      >
+                        {(
+                          [
+                            { id: 'on_camera_lipsync', label: 'Lip-Sync' },
+                            { id: 'off_camera_voiceover', label: 'Voiceover' },
+                            { id: 'silent', label: 'Im lặng' }
+                          ] as { id: ClipSpeechMode; label: string }[]
+                        ).map((opt) => {
+                          const active = speech.speechMode === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              aria-pressed={active}
+                              data-testid={`speech-mode-${slotKey}-${opt.id}`}
+                              onClick={() =>
+                                updateClipSpeechOverride(slotKey, { speechMode: opt.id })
+                              }
+                              className={`px-2 py-0.5 rounded text-[10px] font-semibold transition-colors whitespace-nowrap ${
+                                active
+                                  ? 'bg-violet-600 text-white'
+                                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-[#252E3D]'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <select
+                        aria-label={`Nhân vật nói ${frame.label}`}
+                        data-testid={`speech-speaker-${slotKey}`}
+                        disabled={speech.speechMode !== 'on_camera_lipsync' || speakerPool.length === 0}
+                        value={speech.speakerCode || ''}
+                        onChange={(e) =>
+                          updateClipSpeechOverride(slotKey, {
+                            speakerCode: e.target.value || null
+                          })
+                        }
+                        className="h-6 px-1.5 rounded border border-slate-200 dark:border-[#2A3240] bg-white dark:bg-[#161B22] disabled:opacity-50 text-[10px] font-medium text-slate-800 dark:text-slate-200 max-w-[175px]"
+                      >
+                        {speakerPool.length === 0 ? (
+                          <option value="">Không có NV</option>
+                        ) : (
+                          speakerPool.map((ch) => {
+                            const isInScene = matchedCodeSet.has(ch.code.toUpperCase());
+                            return (
+                              <option key={`spk-${slotKey}-${ch.code}`} value={ch.code.toUpperCase()}>
+                                {ch.code} · {ch.name}{isInScene ? '' : ' (+thêm vào cảnh)'}
+                              </option>
+                            );
+                          })
+                        )}
+                      </select>
+
+                      <select
+                        aria-label={`Thời lượng clip ${frame.label}`}
+                        data-testid={`speech-duration-${slotKey}`}
+                        value={speech.durationSec}
+                        onChange={(e) =>
+                          updateClipSpeechOverride(slotKey, {
+                            durationSec: Number(e.target.value)
+                          })
+                        }
+                        className="h-6 px-1.5 rounded border border-slate-200 dark:border-[#2A3240] bg-white dark:bg-[#161B22] text-[10px] font-mono tabular-nums text-slate-700 dark:text-slate-200"
+                      >
+                        {durationOptions.map((sec) => (
+                          <option key={`dur-${slotKey}-${sec}`} value={sec}>
+                            {sec}s
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    {speech.speechMode === 'on_camera_lipsync' &&
+                      (speech.speakerAutoSyncedToScene ||
+                        speech.speakerSource === 'script_dialogue' ||
+                        speech.speakerSource === 'line_prefix') && (
+                        <p
+                          data-testid={`speech-sync-note-${slotKey}`}
+                          className="text-[10px] text-emerald-700 dark:text-emerald-400 leading-snug"
+                        >
+                          {speech.speakerAutoSyncedToScene
+                            ? `Đã tự khớp ${speech.speakerCode}${speech.speakerName ? ` (${speech.speakerName})` : ''} vào cảnh & thoại`
+                            : speech.speakerSource === 'script_dialogue'
+                              ? `Khớp người nói ${speech.speakerCode}${speech.speakerName ? ` (${speech.speakerName})` : ''} theo Kịch bản (Bước 4)`
+                              : `Tự tách tên người nói ${speech.speakerCode}${speech.speakerName ? ` (${speech.speakerName})` : ''} từ câu thoại`}
+                        </p>
+                      )}
+
+                    {speech.speechMode !== 'silent' && (
+                      <input
+                        type="text"
+                        aria-label={`Lời thoại ${frame.label}`}
+                        data-testid={`speech-line-${slotKey}`}
+                        value={speech.spokenLineVi}
+                        onChange={(e) =>
+                          updateClipSpeechOverride(slotKey, { spokenLineVi: e.target.value })
+                        }
+                        placeholder={
+                          speech.speechMode === 'on_camera_lipsync'
+                            ? 'Nhập câu thoại nhân vật nói trên hình (khuyến nghị 10–16 từ cho 5s)...'
+                            : 'Nhập lời dẫn Voiceover ngoài hình (nhân vật trên hình sẽ giữ miệng khép)...'
+                        }
+                        className="w-full px-2 py-1 rounded-md border border-slate-200 dark:border-[#2A3240] bg-white dark:bg-[#161B22] text-[11px] text-slate-800 dark:text-slate-200 placeholder:text-slate-400 focus:outline-none focus:border-violet-500"
+                      />
+                    )}
+                  </div>
+                )}
+
+                <div className="bg-violet-50/40 dark:bg-violet-500/10 border border-violet-200/80 dark:border-violet-500/35 rounded-md p-2">
+                  <pre
+                    data-testid={`card-motion-prompt-${slotKey}`}
+                    className="text-[11px] font-mono leading-relaxed text-slate-700 dark:text-slate-300 whitespace-pre-wrap select-all max-h-[112px] overflow-y-auto"
+                    title={liveMotionPrompt}
+                  >
+                    {liveMotionPrompt}
+                  </pre>
+                </div>
+              </div>
+            );
+          })()}
         </div>
 
         {/* Card Actions */}
-        <div className="px-3 py-2.5 bg-slate-50 dark:bg-[#1C222D] border-t border-slate-100 dark:border-[#212836] grid grid-cols-2 gap-1.5">
-          <button
-            type="button"
-            disabled={isLoading}
-            data-testid={`cleanframe-gen-btn-${slotKey}`}
-            onClick={() => void handleGenerateSingleFrame(frame)}
-            className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 min-h-[40px] sm:min-h-[32px] rounded-md bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-[11px] font-semibold whitespace-nowrap"
-          >
-            {isLoading ? (
-              <Loader2 className="w-3 h-3 animate-spin" />
-            ) : (
-              <Wand2 className="w-3 h-3" />
-            )}
-            <span>
-              {provider === 'free-horde'
-                ? 'Tạo ($0)'
-                : plan.activeReferences.length > 0
-                  ? `Tạo (${plan.activeReferences.length} neo)`
-                  : 'Tạo Gemini'}
-            </span>
-          </button>
+        {(() => {
+          const renderTarget: PromptTargetProfile =
+            provider === 'free-horde' ? 'in_app_horde' : 'in_app_gemini';
+          const renderAudit = getFramePromptBundle(frame, renderTarget).report;
+          const needsAutoFixBeforeRender =
+            renderAudit.totalScore < 80 && renderAudit.autoFixableCount > 0;
+          return (
+            <div className="px-3 py-2.5 bg-slate-50 dark:bg-[#1C222D] border-t border-slate-100 dark:border-[#212836] grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                disabled={isLoading}
+                data-testid={`cleanframe-gen-btn-${slotKey}`}
+                onClick={() => void handleGenerateSingleFrame(frame)}
+                className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 min-h-[40px] sm:min-h-[32px] rounded-md bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-[11px] font-semibold whitespace-nowrap"
+              >
+                {isLoading ? (
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                ) : (
+                  <Wand2 className="w-3 h-3" />
+                )}
+                <span>
+                  {provider === 'free-horde'
+                    ? 'Tạo ($0)'
+                    : plan.activeReferences.length > 0
+                      ? `Tạo (${plan.activeReferences.length} neo)`
+                      : 'Tạo Gemini'}
+                </span>
+              </button>
 
-          <button
-            type="button"
-            onClick={async () => {
-              if (await copyToClipboardSafe(plan.finalPromptEn)) {
-                markCopied(`img-${frame.id}`);
-              }
-            }}
-            className="inline-flex items-center justify-center gap-1 px-2 py-1.5 min-h-[32px] rounded-md border border-slate-300 dark:border-[#394457] bg-white dark:bg-[#161B22] hover:bg-slate-100 dark:hover:bg-[#252E3D] text-[11px] font-semibold text-slate-700 dark:text-slate-300 whitespace-nowrap"
-          >
-            {copiedId === `img-${frame.id}` ? (
-              <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
-            ) : (
-              <Copy className="w-3 h-3" />
-            )}
-            <span>{copiedId === `img-${frame.id}` ? 'Đã chép' : 'Prompt Ảnh'}</span>
-          </button>
+              <button
+                type="button"
+                data-testid={`cleanframe-copy-prompt-${slotKey}`}
+                onClick={async () => {
+                  const promptToCopy = getFramePromptBundle(frame, auditTargetProfile).effectivePrompt;
+                  if (await copyToClipboardSafe(promptToCopy)) {
+                    markCopied(`img-${frame.id}`);
+                  }
+                }}
+                className="inline-flex items-center justify-center gap-1 px-2 py-1.5 min-h-[32px] rounded-md border border-slate-300 dark:border-[#394457] bg-white dark:bg-[#161B22] hover:bg-slate-100 dark:hover:bg-[#252E3D] text-[11px] font-semibold text-slate-700 dark:text-slate-300 whitespace-nowrap"
+                title="Chép prompt đã kiểm định & tối ưu theo đích đang chọn"
+              >
+                {copiedId === `img-${frame.id}` ? (
+                  <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                ) : (
+                  <Copy className="w-3 h-3" />
+                )}
+                <span>{copiedId === `img-${frame.id}` ? 'Đã chép' : 'Chép Prompt'}</span>
+              </button>
+
+              {needsAutoFixBeforeRender && (
+                <button
+                  type="button"
+                  disabled={isLoading}
+                  data-testid={`cleanframe-fix-and-gen-btn-${slotKey}`}
+                  onClick={() => void handleGenerateSingleFrame(frame, null, null, true)}
+                  className="col-span-2 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 min-h-[32px] rounded-md border border-indigo-300 dark:border-indigo-500/45 bg-indigo-50 dark:bg-indigo-500/15 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 text-indigo-800 dark:text-indigo-200 text-[11px] font-semibold whitespace-nowrap transition-colors"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <span>
+                    Tự sửa &amp; Tạo ảnh ngay ({renderAudit.totalScore}/100)
+                  </span>
+                </button>
+              )}
 
           {allowVideoRender && frame.videoPrompt && (
             <button
               type="button"
+              data-testid={`cleanframe-copy-motion-${slotKey}`}
               onClick={async () => {
-                if (await copyToClipboardSafe(frame.videoPrompt!.cleanMotionPrompt)) {
+                const liveMotion =
+                  packShotByFrameId.get(frame.id)?.motionPromptEn ||
+                  frame.videoPrompt!.cleanMotionPrompt;
+                if (await copyToClipboardSafe(liveMotion)) {
                   markCopied(`vid-${frame.id}`);
                 }
               }}
@@ -1103,6 +3058,18 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
             />
           </label>
 
+          {displayImageUrl && onSaveStyleLock && (
+            <button
+              type="button"
+              data-testid={`set-style-anchor-${slotKey}`}
+              onClick={() => void handleSetFrameAsStyleAnchor(frame, displayImageUrl)}
+              className="col-span-2 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 min-h-[32px] rounded-md border border-violet-300 dark:border-violet-500/45 bg-violet-50/70 dark:bg-violet-500/15 hover:bg-violet-100 dark:hover:bg-violet-500/25 text-violet-800 dark:text-violet-200 text-[11px] font-semibold whitespace-nowrap transition-colors"
+            >
+              <Palette className="w-3.5 h-3.5" />
+              <span>Đặt làm Ảnh Neo Phong cách &amp; Tông màu</span>
+            </button>
+          )}
+
           {matchedAsset && (
             <>
               <button
@@ -1126,7 +3093,9 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
               )}
             </>
           )}
-        </div>
+            </div>
+          );
+        })()}
       </article>
     );
   };
@@ -1141,15 +3110,15 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
       <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 dark:border-[#212836] pb-3">
         <div className="space-y-1 min-w-0">
           <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100 tracking-tight">
-            {allowVideoRender
+            {allowVideoRender && framesWithVideoCount > 0
               ? 'CleanFrame Studio — Ảnh đa góc quay đồng nhất & Motion Prompt'
-              : 'CleanFrame Studio — Ảnh đa góc quay đồng nhất nhân vật'}
+              : 'CleanFrame Studio — Ảnh đa góc quay đồng nhất nhân vật & bối cảnh'}
           </h4>
           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-[#8B98AB] tabular-nums">
             <span>{allFrames.length} khung hình</span>
             <span aria-hidden="true">·</span>
             <span>{filledChannelSlotsCount}/{allFrames.length} đã nạp vào Kênh</span>
-            {allowVideoRender && (
+            {allowVideoRender && framesWithVideoCount > 0 && (
               <>
                 <span aria-hidden="true">·</span>
                 <span>{framesWithVideoCount} prompt chuyển động video</span>
@@ -1188,13 +3157,15 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
               aria-selected={viewMode === 'audit'}
               data-testid="cleanframe-tab-audit"
               onClick={() => setViewMode('audit')}
-              className={`px-2.5 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+              className={`px-2.5 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition-colors tabular-nums ${
                 viewMode === 'audit'
                   ? 'bg-white dark:bg-[#262F3F] text-slate-900 dark:text-slate-100 shadow-xs'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
               }`}
             >
-              Kiểm tra Prompt ({totalExcludedFields})
+              {allFrames.length > 0
+                ? `Kiểm duyệt & AI Vision (${batchAuditSummary.averageScore}/100)`
+                : 'Kiểm duyệt & AI Vision'}
             </button>
           </div>
 
@@ -1220,17 +3191,25 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
         </div>
       </div>
 
-      {/* Compact Cast Bar (Channel Character Bible + Agent 6a Proposals) */}
+      {/* Compact Cast Bar (Channel Character Bible + Auto-Synced Cast + Scene Bible) */}
       <div
         data-testid="cleanframe-cast-bar"
         className="rounded-lg border border-slate-200 dark:border-[#2A3240] bg-slate-50/70 dark:bg-[#1C222D]/70 px-3 py-2.5 space-y-2"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
             <Users className="w-3.5 h-3.5 text-slate-600 dark:text-slate-400" />
             <span className="font-semibold text-slate-900 dark:text-slate-100">
-              Dàn nhân vật khóa đồng nhất ({channelCharacters.length})
+              Dàn nhân vật khóa đồng nhất ({displayedCastCharacters.length})
             </span>
+            {autoSyncedCount > 0 && (
+              <span
+                data-testid="cleanframe-autosync-badge"
+                className="text-[11px] font-medium text-emerald-700 dark:text-emerald-300"
+              >
+                · Đã tự động đồng bộ +{autoSyncedCount} nhân vật từ kịch bản/6a
+              </span>
+            )}
             <span className="text-[11px] text-slate-500 dark:text-[#8B98AB] hidden sm:inline">
               · Góc phụ (1B, 1C) tự đính kèm Neo 1A + Ảnh Nhân vật (tối đa {MAX_IMAGE_CONDITIONING_REFS} ảnh)
             </span>
@@ -1249,23 +3228,37 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {channelCharacters.length === 0 && newCastProposals.length === 0 ? (
+          {displayedCastCharacters.length === 0 && newCastProposals.length === 0 ? (
             <span className="text-xs text-slate-500 dark:text-[#8B98AB]">
-              Chưa có nhân vật nào trong Thư viện Kênh. Bấm &quot;Quản lý Thư viện Nhân vật&quot; để thêm CHAR_01 kèm ảnh chuẩn 3 góc.
+              {hasAuthoritativeCastSheet && castSheetFallback.length === 0
+                ? 'Bản Agent 6a này không sử dụng nhân vật (cast_sheet rỗng) — CleanFrame đang khóa đúng bối cảnh & vật thể của Agent 6a.'
+                : 'Chưa có nhân vật nào trong Thư viện Kênh. Khi chạy bước 4 (Script) hoặc 6a (Ảnh), nhân vật sẽ tự động đồng bộ vào đây, hoặc bấm "Quản lý Thư viện Nhân vật" để thêm thủ công.'}
             </span>
           ) : (
             <>
-              {channelCharacters.map((ch) => {
-                const hasSheet = Boolean(charSheetUrls[ch.id]);
+              {displayedCastCharacters.map((ch) => {
+                const portraitThumb = charPortraitUrls[ch.id] || null;
+                const bodyThumb = charSheetUrls[ch.id] || null;
+                const bestThumb = portraitThumb || bodyThumb;
+                const hasPortrait = Boolean(portraitThumb || ch.portraitSheetLocalKey);
+                const hasBody = Boolean(bodyThumb || ch.referenceSheetLocalKey);
+                const isVirtualFrom6a = ch.id.startsWith('virtual_cast_');
+                const tooltipParts = [
+                  `${ch.code} · ${ch.name}`,
+                  ch.roleVi && ch.roleVi !== 'Nhân vật trong kịch bản' ? `Vai: ${ch.roleVi}` : '',
+                  ch.visualDnaVi || ch.visualDnaEn,
+                  ch.defaultOutfitEn ? `Trang phục: ${ch.defaultOutfitEn}` : ''
+                ].filter(Boolean);
                 return (
                   <div
-                    key={ch.id}
+                    key={`${ch.code}-${ch.id}`}
                     data-testid={`cast-bar-item-${ch.code}`}
-                    className="inline-flex items-center gap-2 px-2 py-1 rounded-md border border-slate-200 dark:border-[#2A3240] bg-white dark:bg-[#161B22] text-xs"
+                    className="inline-flex flex-wrap items-center gap-1.5 px-2 py-1 rounded-md border border-slate-200 dark:border-[#2A3240] bg-white dark:bg-[#161B22] text-xs"
+                    title={tooltipParts.join(' | ')}
                   >
-                    {charSheetUrls[ch.id] ? (
+                    {bestThumb ? (
                       <img
-                        src={charSheetUrls[ch.id]}
+                        src={bestThumb}
                         alt={ch.name}
                         className="w-5 h-5 rounded-xs object-cover border border-slate-200 dark:border-[#2A3240]"
                       />
@@ -1278,16 +3271,143 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
                       {ch.code}
                     </span>
                     <span className="text-slate-700 dark:text-slate-300">{ch.name}</span>
+
+                    {/* Dual sheet availability indicator (CD = Chân dung, CT = Cơ thể) */}
                     <span
-                      className={`w-1.5 h-1.5 rounded-full ${
-                        ch.isLocked && hasSheet ? 'bg-emerald-500' : 'bg-amber-500'
+                      className={`inline-flex items-center gap-0.5 text-[10px] font-mono font-semibold ${
+                        hasPortrait
+                          ? 'text-emerald-700 dark:text-emerald-300'
+                          : 'text-amber-600 dark:text-amber-400'
                       }`}
-                      title={
-                        ch.isLocked && hasSheet
-                          ? 'Đã khóa Ảnh Chuẩn'
-                          : 'Chưa có Ảnh Chuẩn 3 góc'
-                      }
-                    />
+                      title={hasPortrait ? 'Đã có Ảnh Chân dung' : 'Chưa có Ảnh Chân dung'}
+                    >
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          hasPortrait ? 'bg-emerald-500' : 'bg-amber-400'
+                        }`}
+                      />
+                      <span>CD</span>
+                    </span>
+                    <span
+                      className={`inline-flex items-center gap-0.5 text-[10px] font-mono font-semibold ${
+                        hasBody
+                          ? 'text-emerald-700 dark:text-emerald-300'
+                          : 'text-amber-600 dark:text-amber-400'
+                      }`}
+                      title={hasBody ? 'Đã có Ảnh Cơ thể' : 'Chưa có Ảnh Cơ thể'}
+                    >
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          hasBody ? 'bg-emerald-500' : 'bg-amber-400'
+                        }`}
+                      />
+                      <span>CT</span>
+                    </span>
+
+                    <button
+                      type="button"
+                      data-testid={`copy-char-portrait-prompt-${ch.code}`}
+                      onClick={async () => {
+                        const promptText = buildExternalCharacterPromptEn(ch, {
+                          format: externalPromptFormat,
+                          visualStyleGuide,
+                          part: 'portrait'
+                        });
+                        if (await copyToClipboardSafe(promptText)) {
+                          markCopied(`char-portrait-${ch.code}`);
+                        }
+                      }}
+                      title={`Chép Prompt Ảnh Chân dung (3 góc cận mặt) của ${ch.code} (${ch.name})`}
+                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-500/15 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 text-[10px] font-semibold text-indigo-800 dark:text-indigo-200"
+                    >
+                      {copiedId === `char-portrait-${ch.code}` ? (
+                        <Check className="w-2.5 h-2.5 text-emerald-600 dark:text-emerald-400" />
+                      ) : (
+                        <Copy className="w-2.5 h-2.5" />
+                      )}
+                      <span>{copiedId === `char-portrait-${ch.code}` ? 'Đã chép' : 'Prompt CD'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid={`copy-char-body-prompt-${ch.code}`}
+                      onClick={async () => {
+                        const promptText = buildExternalCharacterPromptEn(ch, {
+                          format: externalPromptFormat,
+                          visualStyleGuide,
+                          part: 'body'
+                        });
+                        if (await copyToClipboardSafe(promptText)) {
+                          markCopied(`char-body-${ch.code}`);
+                        }
+                      }}
+                      title={`Chép Prompt Ảnh Cơ thể / Toàn thân (3 góc) của ${ch.code} (${ch.name})`}
+                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-slate-100 dark:bg-[#1F2631] hover:bg-slate-200 dark:hover:bg-[#2A3240] text-[10px] font-semibold text-slate-700 dark:text-slate-200"
+                    >
+                      {copiedId === `char-body-${ch.code}` ? (
+                        <Check className="w-2.5 h-2.5 text-emerald-600 dark:text-emerald-400" />
+                      ) : (
+                        <Copy className="w-2.5 h-2.5" />
+                      )}
+                      <span>{copiedId === `char-body-${ch.code}` ? 'Đã chép' : 'Prompt CT'}</span>
+                    </button>
+
+                    {isVirtualFrom6a && onSaveCharacter ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleSaveCastProposalToBible({
+                            code: ch.code,
+                            name: ch.name,
+                            roleVi: ch.roleVi || 'Nhân vật trong kịch bản',
+                            visualDnaVi: ch.visualDnaVi || '',
+                            visualDnaEn: ch.visualDnaEn || ch.name,
+                            defaultOutfitEn: ch.defaultOutfitEn || '',
+                            signaturePropsEn: ch.signaturePropsEn,
+                            matchedCharacterId: null,
+                            isNewProposal: true
+                          })
+                        }
+                        className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-semibold"
+                        title="Lưu nhân vật này từ bản Agent 6a vào Thư viện Nhân vật của kênh"
+                      >
+                        <UserPlus className="w-2.5 h-2.5" />
+                        <span>Lưu kênh</span>
+                      </button>
+                    ) : (
+                      onSaveCharacter &&
+                      onDeleteCharacter && (
+                        <>
+                          <button
+                            type="button"
+                            data-testid={`edit-cast-char-${ch.code}`}
+                            onClick={() => {
+                              setEditingBibleCharId(ch.id);
+                              setShowBibleModal(true);
+                            }}
+                            aria-label={`Chỉnh sửa nhân vật ${ch.code} (${ch.name})`}
+                            title={`Chỉnh sửa hồ sơ ${ch.code} (${ch.name})`}
+                            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-slate-100 dark:bg-[#1F2631] hover:bg-slate-200 dark:hover:bg-[#2A3240] text-[10px] font-semibold text-slate-700 dark:text-slate-200"
+                          >
+                            <Edit3 className="w-2.5 h-2.5" />
+                            <span>Sửa</span>
+                          </button>
+                          {(!hasPortrait || !hasBody) && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingBibleCharId(ch.id);
+                                setShowBibleModal(true);
+                              }}
+                              className="text-[10px] font-semibold text-indigo-700 dark:text-indigo-300 hover:underline"
+                              title="Mở Thư viện Nhân vật để bổ sung Ảnh Chân dung & Ảnh Cơ thể"
+                            >
+                              + Ảnh
+                            </button>
+                          )}
+                        </>
+                      )
+                    )}
                   </div>
                 );
               })}
@@ -1316,6 +3436,146 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
             </>
           )}
         </div>
+
+        {/* Bối cảnh khóa ảnh (Location Bible) & Khóa Phong cách toàn tập */}
+        <div
+          data-testid="cleanframe-scene-bible-bar"
+          className="pt-2 border-t border-slate-200/80 dark:border-[#2A3240] space-y-2"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <MapPin className="w-3.5 h-3.5 text-teal-700 dark:text-teal-300" />
+              <span className="font-semibold text-teal-900 dark:text-teal-200">
+                Bối cảnh khóa ảnh ({displayedLocations.length})
+              </span>
+              <span className="text-slate-300 dark:text-[#394457]" aria-hidden="true">
+                |
+              </span>
+              <span
+                data-testid="cleanframe-style-lock-status"
+                className={`inline-flex items-center gap-1 text-[11px] font-semibold ${
+                  styleLock?.enabled
+                    ? 'text-violet-700 dark:text-violet-300'
+                    : 'text-slate-500 dark:text-[#8B98AB]'
+                }`}
+              >
+                <Palette className="w-3 h-3" />
+                <span>
+                  {styleLock?.enabled
+                    ? `Đang khóa phong cách: ${styleLock.styleNameVi}${styleAnchorUrl ? ' (+Ảnh Neo)' : ''}`
+                    : 'Khóa phong cách toàn tập: Chưa bật'}
+                </span>
+              </span>
+            </div>
+
+            {onSaveLocation && onDeleteLocation && onSaveStyleLock && (
+              <button
+                type="button"
+                data-testid="cleanframe-open-location-modal-btn"
+                onClick={() => {
+                  setEditingLocationId(null);
+                  setShowLocationModal(true);
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-teal-300 dark:border-teal-500/45 bg-white dark:bg-[#161B22] hover:bg-teal-50 dark:hover:bg-teal-500/15 text-[11px] font-semibold text-teal-800 dark:text-teal-200 whitespace-nowrap"
+              >
+                <Lock className="w-3 h-3" />
+                <span>Quản lý Bối cảnh &amp; Phong cách</span>
+              </button>
+            )}
+          </div>
+
+          {displayedLocations.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2">
+              {displayedLocations.map((loc) => {
+                const plateThumb = locPlateUrls[loc.id] || null;
+                const hasPlate = Boolean(plateThumb || loc.referencePlateLocalKey);
+                const isVirtualLoc = loc.id.startsWith('virtual_loc_');
+                return (
+                  <div
+                    key={`${loc.code}-${loc.id}`}
+                    data-testid={`scene-bible-item-${loc.code}`}
+                    title={`${loc.code} · ${loc.nameVi}: ${loc.settingDnaEn}${loc.lightingTimeEn ? ` | Lighting: ${loc.lightingTimeEn}` : ''}`}
+                    className="inline-flex flex-wrap items-center gap-1.5 px-2 py-1 rounded-md border border-teal-200 dark:border-teal-500/35 bg-white dark:bg-[#161B22] text-[11px]"
+                  >
+                    {plateThumb ? (
+                      <img
+                        src={plateThumb}
+                        alt={loc.nameVi}
+                        className="w-5 h-5 rounded-xs object-cover border border-teal-200 dark:border-teal-500/35"
+                      />
+                    ) : (
+                      <span
+                        className={`w-2 h-2 rounded-full ${
+                          hasPlate ? 'bg-emerald-500' : 'bg-amber-400'
+                        }`}
+                        title={hasPlate ? 'Đã có Ảnh Bối cảnh Trống' : 'Chưa có Ảnh Bối cảnh Trống'}
+                      />
+                    )}
+                    <span className="font-mono font-bold text-teal-800 dark:text-teal-300">
+                      {loc.code}
+                    </span>
+                    <span className="text-slate-700 dark:text-slate-300">{loc.nameVi}</span>
+
+                    <button
+                      type="button"
+                      data-testid={`copy-loc-empty-prompt-${loc.code}`}
+                      onClick={async () => {
+                        const p = buildEmptyLocationPlatePromptEn(loc, {
+                          styleLock: styleLock?.enabled ? styleLock : null,
+                          visualStyleGuide,
+                          aspectRatio: effectiveAspectRatio,
+                          format: externalExportMode
+                        });
+                        if (await copyToClipboardSafe(p)) {
+                          markCopied(`loc-empty-${loc.code}`);
+                        }
+                      }}
+                      title={`Chép Prompt Ảnh Bối cảnh Trống (không nhân vật) cho ${loc.code}`}
+                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-teal-50 dark:bg-teal-500/15 hover:bg-teal-100 dark:hover:bg-teal-500/25 text-[10px] font-semibold text-teal-800 dark:text-teal-200"
+                    >
+                      {copiedId === `loc-empty-${loc.code}` ? (
+                        <Check className="w-2.5 h-2.5 text-emerald-600" />
+                      ) : (
+                        <Copy className="w-2.5 h-2.5" />
+                      )}
+                      <span>
+                        {copiedId === `loc-empty-${loc.code}` ? 'Đã chép' : 'Prompt Trống'}
+                      </span>
+                    </button>
+
+                    {onSaveLocation && onDeleteLocation && onSaveStyleLock && (
+                      <button
+                        type="button"
+                        data-testid={`edit-loc-${loc.code}`}
+                        onClick={async () => {
+                          if (isVirtualLoc) {
+                            const persisted: ChannelLocation = {
+                              ...loc,
+                              id: `loc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+                              ownerId,
+                              channelId: channel.id,
+                              updatedAt: new Date().toISOString()
+                            };
+                            await onSaveLocation(persisted);
+                            setEditingLocationId(persisted.id);
+                          } else {
+                            setEditingLocationId(loc.id);
+                          }
+                          setShowLocationModal(true);
+                        }}
+                        title={`Chỉnh sửa bối cảnh ${loc.code} (${loc.nameVi})`}
+                        className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-slate-200 dark:border-[#2A3240] hover:bg-slate-100 dark:hover:bg-[#1F2631] text-[10px] font-semibold text-slate-700 dark:text-slate-300"
+                      >
+                        <Edit3 className="w-2.5 h-2.5" />
+                        <span>Sửa</span>
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Toolbar: Engine, Resolution, Ratio & Batch Actions */}
@@ -1327,7 +3587,12 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
               <button
                 type="button"
                 data-testid="cleanframe-engine-free"
-                onClick={() => setProvider('free-horde')}
+                aria-pressed={provider === 'free-horde'}
+                onClick={() => {
+                  userPickedEngineRef.current = true;
+                  setUserPickedEngine(true);
+                  setProvider('free-horde');
+                }}
                 className={`px-2.5 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors ${
                   provider === 'free-horde'
                     ? 'bg-emerald-600 text-white'
@@ -1339,7 +3604,12 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
               <button
                 type="button"
                 data-testid="cleanframe-engine-gemini"
-                onClick={() => setProvider('gemini')}
+                aria-pressed={provider === 'gemini'}
+                onClick={() => {
+                  userPickedEngineRef.current = true;
+                  setUserPickedEngine(true);
+                  setProvider('gemini');
+                }}
                 className={`px-2.5 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors ${
                   provider === 'gemini'
                     ? 'bg-blue-600 text-white shadow-2xs'
@@ -1383,6 +3653,8 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
                     <button
                       key={sz}
                       type="button"
+                      data-testid={`cleanframe-size-${sz}`}
+                      aria-pressed={imageSize === sz}
                       onClick={() => setImageSize(sz)}
                       className={`px-2 py-1 rounded-md font-mono text-[11px] font-semibold tabular-nums whitespace-nowrap shrink-0 ${
                         imageSize === sz
@@ -1418,9 +3690,38 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
               <option value="1:1">1:1 (Vuông)</option>
             </select>
           </div>
+
+          <button
+            type="button"
+            data-testid="toggle-chain-prev-shot"
+            aria-pressed={chainPreviousShot}
+            onClick={() => setChainPreviousShot((v) => !v)}
+            title="Khi bật, mọi cảnh (từ cảnh 2 trở đi) sẽ tự đính kèm ảnh cảnh liền trước (N-1) làm neo nối tiếp và chèn hướng dẫn Frames-to-Video vào bộ Prompt Google Flow."
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-semibold whitespace-nowrap transition-colors ${
+              chainPreviousShot
+                ? 'border-blue-500 bg-blue-600 text-white'
+                : 'border-slate-300 dark:border-[#394457] bg-white dark:bg-[#161B22] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#252E3D]'
+            }`}
+          >
+            <Link2 className="w-3 h-3" />
+            <span>
+              {chainPreviousShot ? 'Đang bám sát cảnh liền trước' : 'Bám sát cảnh liền trước'}
+            </span>
+          </button>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            disabled={allFrames.length === 0 && externalRenderPack.characters.length === 0}
+            data-testid="cleanframe-open-external-pack-btn"
+            onClick={() => setShowExternalPackModal(true)}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-[34px] rounded-lg border border-indigo-300 dark:border-indigo-500/45 bg-indigo-50/70 dark:bg-indigo-500/15 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 disabled:opacity-50 text-xs font-semibold text-indigo-900 dark:text-indigo-200 whitespace-nowrap shrink-0"
+          >
+            <FileText className="w-3.5 h-3.5" />
+            <span>Gói Prompt AI ngoài</span>
+          </button>
+
           <button
             type="button"
             disabled={allFrames.length === 0}
@@ -1433,23 +3734,61 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
             ) : (
               <Copy className="w-3.5 h-3.5" />
             )}
-            <span>{copiedId === 'all-images' ? 'Đã chép Ảnh' : 'Chép tất cả Prompt Ảnh'}</span>
+            <span>
+              {copiedId === 'all-images' ? 'Đã chép trọn bộ' : 'Chép trọn bộ (NV + Cảnh)'}
+            </span>
           </button>
 
           {allowVideoRender && framesWithVideoCount > 0 && (
-            <button
-              type="button"
-              data-testid="cleanframe-copy-all-videos-btn"
-              onClick={() => void handleCopyAllVideoPrompts()}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-[34px] rounded-lg border border-slate-300 dark:border-[#394457] bg-white dark:bg-[#161B22] hover:bg-slate-100 dark:hover:bg-[#252E3D] text-xs font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap shrink-0"
-            >
-              {copiedId === 'all-videos' ? (
-                <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-              ) : (
-                <Film className="w-3.5 h-3.5" />
-              )}
-              <span>{copiedId === 'all-videos' ? 'Đã chép Motion' : 'Chép tất cả Prompt Motion'}</span>
-            </button>
+            <>
+              <div
+                role="group"
+                aria-label="Chế độ âm thanh & nhép miệng"
+                className="inline-flex items-center rounded-lg border border-violet-200 dark:border-violet-500/40 bg-violet-50/50 dark:bg-violet-500/10 p-0.5 shrink-0"
+              >
+                <button
+                  type="button"
+                  aria-pressed={motionAudioMode === 'veo3_native_lipsync'}
+                  data-testid="toolbar-audio-mode-veo3"
+                  onClick={() => setMotionAudioMode('veo3_native_lipsync')}
+                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap transition-colors ${
+                    motionAudioMode === 'veo3_native_lipsync'
+                      ? 'bg-violet-600 text-white'
+                      : 'text-violet-900 dark:text-violet-200 hover:bg-violet-100/80 dark:hover:bg-violet-500/20'
+                  }`}
+                >
+                  <Mic className="w-3 h-3" />
+                  <span>Veo 3 Nói trực tiếp</span>
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={motionAudioMode === 'external_dubbing'}
+                  data-testid="toolbar-audio-mode-dubbing"
+                  onClick={() => setMotionAudioMode('external_dubbing')}
+                  className={`px-2 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap transition-colors ${
+                    motionAudioMode === 'external_dubbing'
+                      ? 'bg-violet-600 text-white'
+                      : 'text-violet-900 dark:text-violet-200 hover:bg-violet-100/80 dark:hover:bg-violet-500/20'
+                  }`}
+                >
+                  Lồng tiếng ngoài
+                </button>
+              </div>
+
+              <button
+                type="button"
+                data-testid="cleanframe-copy-all-videos-btn"
+                onClick={() => void handleCopyAllVideoPrompts()}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-[34px] rounded-lg border border-slate-300 dark:border-[#394457] bg-white dark:bg-[#161B22] hover:bg-slate-100 dark:hover:bg-[#252E3D] text-xs font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap shrink-0"
+              >
+                {copiedId === 'all-videos' ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                ) : (
+                  <Film className="w-3.5 h-3.5" />
+                )}
+                <span>{copiedId === 'all-videos' ? 'Đã chép Motion' : 'Chép tất cả Prompt Motion'}</span>
+              </button>
+            </>
           )}
 
           <button
@@ -1555,6 +3894,20 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
         </div>
       )}
 
+      {/* Prompt Quality Health Summary Bar */}
+      {allFrames.length > 0 && (
+        <PromptQualityHealthBar
+          summary={batchAuditSummary}
+          targetProfile={auditTargetProfile}
+          onTargetProfileChange={handleTargetProfileChange}
+          filter={promptFilter}
+          onFilterChange={setPromptFilter}
+          fixedCount={activeTargetFixedCount}
+          onAutoFixAll={handleAutoFixAllFrames}
+          onUndoAllFixes={handleUndoAllFixes}
+        />
+      )}
+
       {/* Empty State */}
       {allFrames.length === 0 ? (
         <div className="rounded-lg border border-dashed border-slate-300 dark:border-[#394457] bg-slate-50/70 dark:bg-[#1C222D]/70 p-6 text-center space-y-2">
@@ -1571,7 +3924,25 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
       ) : viewMode === 'storyboard' ? (
         /* Grouped Scene -> Master Anchor (1A) + Child Angles (1B, 1C) Board */
         <div className="space-y-4">
-          {groupedStoryboard.coverFrame && (
+          {promptFilter !== 'all' &&
+            allFrames.filter((f) => frameMatchesFilter(f)).length === 0 && (
+              <div className="rounded-lg border border-slate-200 dark:border-[#2A3240] bg-slate-50/70 dark:bg-[#1C222D]/70 px-4 py-5 text-center space-y-2">
+                <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  {promptFilter === 'issues'
+                    ? 'Không có khung hình nào đang bị lỗi cho đích kiểm định này.'
+                    : 'Chưa có khung hình nào đạt mức Đạt chuẩn (≥ 85 điểm).'}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setPromptFilter('all')}
+                  className="px-3 py-1 rounded-md border border-slate-300 dark:border-[#394457] bg-white dark:bg-[#161B22] text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#252E3D]"
+                >
+                  Xem tất cả khung hình
+                </button>
+              </div>
+            )}
+
+          {groupedStoryboard.coverFrame && frameMatchesFilter(groupedStoryboard.coverFrame) && (
             <div className="space-y-2">
               <div className="text-xs font-semibold text-slate-700 dark:text-slate-300">
                 Ảnh bìa (Cover)
@@ -1582,7 +3953,10 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
             </div>
           )}
 
-          {groupedStoryboard.scenes.map((sceneGroup) => (
+          {groupedStoryboard.scenes.map((sceneGroup) => {
+            const visibleFrames = sceneGroup.allFrames.filter((f) => frameMatchesFilter(f));
+            if (visibleFrames.length === 0) return null;
+            return (
             <div
               key={`scene-group-${sceneGroup.sceneNumber}`}
               data-testid={`cleanframe-scene-group-${sceneGroup.sceneNumber}`}
@@ -1752,63 +4126,119 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
 
               {/* Scene Shots Grid */}
               <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
-                {sceneGroup.allFrames.map((frame) => renderShotCard(frame, sceneGroup.anchorFrame))}
+                {visibleFrames.map((frame) => renderShotCard(frame, sceneGroup.anchorFrame))}
               </div>
             </div>
-          ))}
+            );
+          })}
         </div>
       ) : (
-        /* Prompt Audit View */
-        <div data-testid="cleanframe-audit-view" className="space-y-3">
-          <div className="rounded-lg border border-emerald-200 dark:border-emerald-500/35 bg-emerald-50/60 dark:bg-emerald-500/15 px-3 py-2.5 flex items-start gap-2.5 text-xs text-emerald-950 dark:text-emerald-200">
-            <ShieldCheck className="w-4 h-4 text-emerald-700 dark:text-emerald-300 shrink-0 mt-0.5" />
+        /* AI Vision Continuity QA + Prompt Audit View */
+        <div data-testid="cleanframe-audit-view" className="space-y-4">
+          <VisionContinuityAuditPanel
+            frames={allFrames}
+            mapSlotKey={mapCleanFrameToChannelSlotKey}
+            assetsBySlotKey={assetsBySlotKeyForVision}
+            getPlanForFrame={(frame) => getContinuityPlanForFrame(frame).plan}
+            visionAuditBySlotKey={visionAuditBySlotKey}
+            auditingSlotKey={auditingSlotKey}
+            auditingBatchProgress={auditingBatchProgress}
+            onRunFullAudit={handleRunFullVisionAudit}
+            onRunSingleAudit={handleRunSingleVisionAudit}
+            onRegenerateWithFix={handleRegenerateWithVisionFix}
+            onCopyPatchedPrompt={handleCopyPatchedPrompt}
+            onUploadExternalFrame={handleManualFrameUpload}
+            isAuthenticated={Boolean(auth.currentUser)}
+            allowInAppRegenerate={allowGeminiImageApi || provider === 'free-horde'}
+          />
+
+          <div className="rounded-lg border border-slate-200 dark:border-[#2A3240] bg-slate-50/70 dark:bg-[#1C222D]/70 px-3 py-2.5 flex items-start gap-2.5 text-xs text-slate-700 dark:text-slate-300">
+            <ShieldCheck className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0 mt-0.5" />
             <p>
-              Mọi trường chữ tiếng Việt (<code>overlay_text_vi</code>, <code>spoken_line_vi</code>,{' '}
-              <code>on_screen_caption_vi</code>) đều được tách sạch, đồng thời chỉ dẫn neo góc máy &amp; Visual DNA nhân vật được ghép tự động trước khi gửi tới mô hình ảnh.
+              Kiểm định Prompt 5 tiêu chí (Nhân vật &amp; Trang phục · Sạch tiếng Việt &amp; Không chữ · Bối cảnh &amp; Trục 180° · Chống trùng lặp · Độ dài mục tiêu) đồng thời đối chiếu các trường chữ TV đã tách bỏ (<code>overlay_text_vi</code>, <code>spoken_line_vi</code>).
             </p>
           </div>
 
           <div className="divide-y divide-slate-200 dark:divide-[#2A3240] rounded-lg border border-slate-200 dark:border-[#2A3240] bg-white dark:bg-[#161B22]">
-            {allFrames.map((frame) => {
-              const { plan } = getContinuityPlanForFrame(frame);
-              const allExcluded = [
-                ...frame.excludedFields,
-                ...(frame.videoPrompt?.excludedFields ?? [])
-              ];
-              return (
-                <div key={frame.id} className="p-3 grid grid-cols-1 lg:grid-cols-12 gap-3">
-                  <div className="lg:col-span-7 space-y-1.5">
-                    <div className="flex items-center gap-2 text-xs font-bold text-slate-900 dark:text-slate-100">
-                      <Layers className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
-                      <span>{frame.label} — Prompt gửi đi ({plan.activeReferences.length} ảnh neo)</span>
+            {allFrames
+              .filter((f) => frameMatchesFilter(f))
+              .map((frame) => {
+                const slotKey = mapCleanFrameToChannelSlotKey(frame);
+                const bundle = getFramePromptBundle(frame, auditTargetProfile);
+                const { plan } = bundle.continuity;
+                const allExcluded = [
+                  ...frame.excludedFields,
+                  ...(frame.videoPrompt?.excludedFields ?? [])
+                ];
+                return (
+                  <div key={frame.id} className="p-3 grid grid-cols-1 lg:grid-cols-12 gap-3">
+                    <div className="lg:col-span-8 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold text-slate-900 dark:text-slate-100">
+                        <span className="inline-flex items-center gap-1.5">
+                          <Layers className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                          <span>{frame.label}</span>
+                          <span className="font-mono text-[11px] font-normal text-slate-500">
+                            ({plan.activeReferences.length} ảnh neo)
+                          </span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            if (await copyToClipboardSafe(bundle.effectivePrompt)) {
+                              markCopied(`audit-${frame.id}`);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-300 dark:border-[#394457] bg-white dark:bg-[#161B22] hover:bg-slate-100 dark:hover:bg-[#252E3D] text-[11px] font-semibold text-slate-700 dark:text-slate-300"
+                        >
+                          {copiedId === `audit-${frame.id}` ? (
+                            <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                          ) : (
+                            <Copy className="w-3 h-3" />
+                          )}
+                          <span>{copiedId === `audit-${frame.id}` ? 'Đã chép' : 'Chép Prompt'}</span>
+                        </button>
+                      </div>
+
+                      <PromptQualityCardSection
+                        slotKey={`audit-${slotKey}`}
+                        report={bundle.report}
+                        currentPrompt={bundle.effectivePrompt}
+                        originalPromptBeforeFix={bundle.fixMeta?.originalPrompt || null}
+                        changesSummaryVi={bundle.fixMeta?.changesSummaryVi || []}
+                        scoreBeforeFix={bundle.fixMeta?.scoreBefore ?? null}
+                        onAutoFix={() => handleAutoFixFrame(frame)}
+                        onUndoFix={() => handleUndoFixFrame(frame)}
+                        onManualEditPrompt={(nextVal) => handleManualEditFramePrompt(frame, nextVal)}
+                        defaultOpen
+                      />
+
+                      <pre className="whitespace-pre-wrap font-mono text-[11px] text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-[#1C222D] border border-slate-200 dark:border-[#2A3240] rounded-md p-2.5 max-h-[220px] overflow-y-auto">
+                        {bundle.effectivePrompt}
+                      </pre>
                     </div>
-                    <pre className="whitespace-pre-wrap font-mono text-[11px] text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-[#1C222D] border border-slate-200 dark:border-[#2A3240] rounded-md p-2.5">
-                      {plan.finalPromptEn}
-                    </pre>
+                    <div className="lg:col-span-4 space-y-1.5">
+                      <span className="text-xs font-bold text-slate-700 dark:text-slate-300">
+                        Trường chữ TV đã tách bỏ ({allExcluded.length})
+                      </span>
+                      {allExcluded.length === 0 ? (
+                        <p className="text-xs text-slate-500 dark:text-[#8B98AB]">Không có trường chữ thừa cần tách.</p>
+                      ) : (
+                        <ul className="space-y-1.5">
+                          {allExcluded.map((ex, i) => (
+                            <li
+                              key={`${frame.id}-${ex.key}-${i}`}
+                              className="rounded-md border border-slate-200 dark:border-[#2A3240] bg-slate-50 dark:bg-[#1C222D] px-2.5 py-1.5 text-[11px]"
+                            >
+                              <span className="font-mono font-semibold text-rose-700 dark:text-rose-300">{ex.key}:</span>{' '}
+                              <span className="text-slate-700 dark:text-slate-300">{ex.value}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
                   </div>
-                  <div className="lg:col-span-5 space-y-1.5">
-                    <span className="text-xs font-bold text-slate-700 dark:text-slate-300">
-                      Trường đã tách bỏ ({allExcluded.length})
-                    </span>
-                    {allExcluded.length === 0 ? (
-                      <p className="text-xs text-slate-500 dark:text-[#8B98AB]">Không có trường chữ thừa cần tách.</p>
-                    ) : (
-                      <ul className="space-y-1.5">
-                        {allExcluded.map((ex, i) => (
-                          <li
-                            key={`${frame.id}-${ex.key}-${i}`}
-                            className="rounded-md border border-slate-200 dark:border-[#2A3240] bg-slate-50 dark:bg-[#1C222D] px-2.5 py-1.5 text-[11px]"
-                          >
-                            <span className="font-mono font-semibold text-rose-700 dark:text-rose-300">{ex.key}:</span>{' '}
-                            <span className="text-slate-700 dark:text-slate-300">{ex.value}</span>
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
+                );
+              })}
           </div>
         </div>
       )}
@@ -1825,12 +4255,634 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
             frameImageUrl={frameUrl}
             anchorFrame={anchorFrame}
             anchorImageUrl={anchorPreviewUrl}
-            characters={channelCharacters}
+            characters={storyboardCharacterPool}
             characterSheetUrls={charSheetUrls}
+            characterPortraitUrls={charPortraitUrls}
             onClose={() => setCompareFrameId(null)}
           />
         );
       })()}
+
+      {/* External AI Render Prompt Pack Modal (3 Modes: Google Flow & Whisk / Multi-Platform / Midjourney & Video AI) */}
+      {showExternalPackModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Gói Prompt chuẩn Google Flow & Đa nền tảng"
+          data-testid="cleanframe-external-pack-modal"
+          className="fixed inset-0 z-50 bg-slate-950/75 flex items-center justify-center p-4"
+          onClick={() => setShowExternalPackModal(false)}
+        >
+          <div
+            className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl max-w-5xl w-full max-h-[90vh] flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-[#2A3240] flex items-start justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                  Xuất bộ Prompt đồng nhất cho Google Flow &amp; Công cụ AI bên ngoài
+                </h4>
+                <p className="text-[11px] text-slate-500 dark:text-[#8B98AB] mt-0.5">
+                  {effectiveExternalPack.hasMotionPrompts
+                    ? 'Đóng gói 4 phần chuẩn sản xuất: (1) Nhân vật CD+CT · (2) Bối cảnh Trống (Empty Plates) · (3) Khóa Phong cách & Tông màu · (4) Khung hình kèm công thức đính kèm Ingredient & Motion Prompt (6b).'
+                    : 'Đóng gói 4 phần chuẩn sản xuất ảnh (Bước 6a): (1) Nhân vật CD+CT · (2) Bối cảnh Trống (Empty Plates) · (3) Khóa Phong cách & Tông màu · (4) Prompt Keyframe từng khung hình kèm công thức đính kèm Ingredient.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                data-testid="close-external-pack-modal"
+                onClick={() => setShowExternalPackModal(false)}
+                aria-label="Đóng gói Prompt AI ngoài"
+                className="shrink-0 p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-[#252E3D] hover:text-slate-900 dark:hover:text-slate-100 transition-colors"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="px-4 py-2.5 bg-slate-50 dark:bg-[#1C222D] border-b border-slate-200 dark:border-[#2A3240] space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div
+                  role="tablist"
+                  aria-label="Chọn định dạng AI đích"
+                  className="inline-flex flex-wrap rounded-lg bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] p-0.5 gap-0.5"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={externalExportMode === 'google_flow'}
+                    data-testid="export-mode-google_flow"
+                    onClick={() => {
+                      setExternalExportMode('google_flow');
+                      setExternalPromptFormat('standard');
+                    }}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap transition-colors ${
+                      externalExportMode === 'google_flow'
+                        ? 'bg-blue-600 text-white'
+                        : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#252E3D]'
+                    }`}
+                  >
+                    Google Flow &amp; Whisk
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={externalExportMode === 'standard'}
+                    data-testid="export-mode-standard"
+                    onClick={() => {
+                      setExternalExportMode('standard');
+                      setExternalPromptFormat('standard');
+                    }}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap transition-colors ${
+                      externalExportMode === 'standard'
+                        ? 'bg-blue-600 text-white'
+                        : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#252E3D]'
+                    }`}
+                  >
+                    Đa nền tảng (Gemini / GPT / Flux)
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={externalExportMode === 'midjourney_video'}
+                    data-testid="export-mode-midjourney_video"
+                    onClick={() => {
+                      setExternalExportMode('midjourney_video');
+                      setExternalPromptFormat('midjourney');
+                    }}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap transition-colors ${
+                      externalExportMode === 'midjourney_video'
+                        ? 'bg-blue-600 text-white'
+                        : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#252E3D]'
+                    }`}
+                  >
+                    Midjourney &amp; Video AI (Kling / Runway)
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  data-testid="external-pack-copy-all-btn"
+                  onClick={async () => {
+                    if (await copyToClipboardSafe(effectiveExternalPack.fullText)) {
+                      markCopied('modal-all');
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold whitespace-nowrap shrink-0"
+                >
+                  {copiedId === 'modal-all' ? (
+                    <Check className="w-3.5 h-3.5" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {copiedId === 'modal-all'
+                      ? 'Đã chép trọn bộ!'
+                      : `Chép toàn bộ (${effectiveExternalPack.characters.length} NV · ${effectiveExternalPack.locations.length} BC · ${effectiveExternalPack.shots.length} cảnh)`}
+                  </span>
+                </button>
+              </div>
+
+              {effectiveExternalPack.hasMotionPrompts && (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/80 dark:border-[#2A3240]">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                      Chế độ Thoại &amp; Nhép miệng (Bước 6b):
+                    </span>
+                    <div
+                      role="group"
+                      aria-label="Chế độ âm thanh & Lip-Sync xuất Video"
+                      className="inline-flex items-center rounded-lg border border-violet-200 dark:border-violet-500/40 bg-white dark:bg-[#161B22] p-0.5 gap-0.5"
+                    >
+                      <button
+                        type="button"
+                        aria-pressed={motionAudioMode === 'veo3_native_lipsync'}
+                        data-testid="modal-audio-mode-veo3_native_lipsync"
+                        onClick={() => setMotionAudioMode('veo3_native_lipsync')}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap transition-colors ${
+                          motionAudioMode === 'veo3_native_lipsync'
+                            ? 'bg-violet-600 text-white'
+                            : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#252E3D]'
+                        }`}
+                      >
+                        <Mic className="w-3 h-3" />
+                        <span>Veo 3 Nói trực tiếp</span>
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={motionAudioMode === 'external_dubbing'}
+                        data-testid="modal-audio-mode-external_dubbing"
+                        onClick={() => setMotionAudioMode('external_dubbing')}
+                        className={`px-2.5 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap transition-colors ${
+                          motionAudioMode === 'external_dubbing'
+                            ? 'bg-violet-600 text-white'
+                            : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#252E3D]'
+                        }`}
+                      >
+                        Lồng tiếng ngoài
+                      </button>
+                    </div>
+                  </div>
+                  <span className="text-[11px] text-slate-500 dark:text-[#8B98AB]">
+                    {motionAudioMode === 'veo3_native_lipsync'
+                      ? 'Nhúng thẳng lời thoại + khóa miệng người nghe & cấm phụ đề cho Veo 3'
+                      : 'Tách riêng Phiếu Thoại (TTS / Kling Lip Sync) + khóa miệng khi đọc Voiceover'}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <div className="p-4 overflow-y-auto space-y-5">
+              {/* Workflow Hint Banner for selected mode */}
+              <div className="rounded-lg border border-blue-200 dark:border-blue-500/35 bg-blue-50/70 dark:bg-blue-500/10 px-3 py-2 text-[11px] text-blue-900 dark:text-blue-200 flex items-start gap-2">
+                <Sparkles className="w-3.5 h-3.5 shrink-0 mt-0.5 text-blue-600 dark:text-blue-400" />
+                <span>
+                  {externalExportMode === 'google_flow'
+                    ? effectiveExternalPack.hasMotionPrompts
+                      ? 'Quy trình Google Flow & Whisk: Tạo trước ảnh Nhân vật (Phần 1) + Ảnh Bối cảnh Trống (Phần 2) + Ảnh Neo Phong cách (Phần 3) làm Ingredients → sang Phần 4 đính kèm đúng các Ingredient theo công thức từng cảnh rồi dán Keyframe & Motion Prompt.'
+                      : 'Quy trình Google Flow & Whisk (Bước 6a Tạo ảnh): Tạo trước ảnh Nhân vật (Phần 1) + Ảnh Bối cảnh Trống (Phần 2) + Ảnh Neo Phong cách (Phần 3) làm Ingredients → sang Phần 4 đính kèm đúng các Ingredient rồi dán Keyframe Prompt. (Chưa chạy Bước 6b Video nên chưa sinh Motion Prompt.)'
+                    : externalExportMode === 'midjourney_video'
+                      ? effectiveExternalPack.hasMotionPrompts
+                        ? 'Quy trình Midjourney & Video AI: Render nhân vật & style anchor trước để lấy URL cho --cref / --sref → dán Keyframe Prompt vào Midjourney → nạp ảnh vừa tạo vào Kling / Runway / Veo cùng Motion Prompt tách riêng.'
+                        : 'Quy trình Midjourney (Bước 6a Tạo ảnh): Render nhân vật & style anchor trước để lấy URL cho --cref / --sref → dán Keyframe Prompt vào Midjourney để tạo ảnh đồng nhất. (Motion Prompt cho Kling / Runway sẽ tự xuất hiện sau khi chạy Bước 6b Video.)'
+                      : 'Quy trình Đa nền tảng (Gemini Web / ChatGPT / Flux / ImageFX): Mỗi prompt cảnh đã tự nhúng trọn vẹn ngoại hình nhân vật, trang phục, bối cảnh khóa và phong cách toàn tập để dán trực tiếp không cần cài đặt thêm.'}
+                </span>
+              </div>
+
+              {/* PART 1: Characters — 2-Part Split (CD + CT) */}
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h5 className="text-xs font-bold uppercase tracking-wider text-slate-800 dark:text-slate-200">
+                    Phần 1 · Bộ Ảnh Chuẩn Nhân vật — Ingredients CD &amp; CT ({effectiveExternalPack.characters.length})
+                  </h5>
+                  {effectiveExternalPack.characters.length > 0 && (
+                    <button
+                      type="button"
+                      data-testid="copy-pack-part-1"
+                      onClick={async () => {
+                        if (await copyToClipboardSafe(effectiveExternalPack.sectionTexts.part1Characters)) {
+                          markCopied('part-1');
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-300 dark:border-[#394457] bg-white dark:bg-[#161B22] hover:bg-slate-100 dark:hover:bg-[#252E3D] text-[11px] font-semibold text-slate-700 dark:text-slate-300"
+                    >
+                      {copiedId === 'part-1' ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                      <span>{copiedId === 'part-1' ? 'Đã chép Phần 1' : 'Chép Phần 1'}</span>
+                    </button>
+                  )}
+                </div>
+                {effectiveExternalPack.characters.length === 0 ? (
+                  <p className="text-xs text-slate-500 dark:text-[#8B98AB]">
+                    Chưa có nhân vật cố định trong tập này.
+                  </p>
+                ) : (
+                  <div className="space-y-3">
+                    {effectiveExternalPack.characters.map((ch) => (
+                      <div
+                        key={`ext-char-${ch.id}`}
+                        data-testid={`external-pack-char-${ch.code}`}
+                        className="rounded-lg border border-slate-200 dark:border-[#2A3240] bg-slate-50/70 dark:bg-[#1C222D]/70 p-3 space-y-2.5"
+                      >
+                        <div className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                          <span className="font-mono text-indigo-700 dark:text-indigo-300">
+                            {ch.code}
+                          </span>{' '}
+                          · {ch.name}{' '}
+                          <span className="font-normal text-slate-500 dark:text-[#8B98AB]">
+                            ({ch.roleVi})
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                          <div className="rounded-md border border-indigo-200/80 dark:border-indigo-500/30 bg-white dark:bg-[#161B22] p-2.5 space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <span className="text-[11px] font-bold text-indigo-800 dark:text-indigo-300">
+                                1. Ảnh Chân dung (CD · 3 góc cận mặt)
+                              </span>
+                              <button
+                                type="button"
+                                data-testid={`external-pack-copy-char-portrait-${ch.code}`}
+                                onClick={async () => {
+                                  if (await copyToClipboardSafe(ch.portraitPromptEn)) {
+                                    markCopied(`ext-char-portrait-${ch.code}`);
+                                  }
+                                }}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-indigo-300 dark:border-indigo-500/45 bg-indigo-50/70 dark:bg-indigo-500/15 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 text-[10px] font-semibold text-indigo-900 dark:text-indigo-200"
+                              >
+                                {copiedId === `ext-char-portrait-${ch.code}` ? (
+                                  <Check className="w-3 h-3 text-emerald-600" />
+                                ) : (
+                                  <Copy className="w-3 h-3" />
+                                )}
+                                <span>
+                                  {copiedId === `ext-char-portrait-${ch.code}` ? 'Đã chép' : 'Chép CD'}
+                                </span>
+                              </button>
+                            </div>
+                            <pre className="whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-slate-700 dark:text-slate-300 bg-slate-50/80 dark:bg-[#1C222D] border border-slate-200 dark:border-[#2A3240] rounded p-2 select-all">
+                              {ch.portraitPromptEn}
+                            </pre>
+                          </div>
+
+                          <div className="rounded-md border border-slate-200 dark:border-[#2A3240] bg-white dark:bg-[#161B22] p-2.5 space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <span className="text-[11px] font-bold text-slate-800 dark:text-slate-200">
+                                2. Ảnh Toàn thân (CT · 3 góc cơ thể)
+                              </span>
+                              <button
+                                type="button"
+                                data-testid={`external-pack-copy-char-body-${ch.code}`}
+                                onClick={async () => {
+                                  if (await copyToClipboardSafe(ch.bodyPromptEn)) {
+                                    markCopied(`ext-char-body-${ch.code}`);
+                                  }
+                                }}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-300 dark:border-[#394457] bg-white dark:bg-[#1C222D] hover:bg-slate-100 dark:hover:bg-[#252E3D] text-[10px] font-semibold text-slate-800 dark:text-slate-200"
+                              >
+                                {copiedId === `ext-char-body-${ch.code}` ? (
+                                  <Check className="w-3 h-3 text-emerald-600" />
+                                ) : (
+                                  <Copy className="w-3 h-3" />
+                                )}
+                                <span>
+                                  {copiedId === `ext-char-body-${ch.code}` ? 'Đã chép' : 'Chép CT'}
+                                </span>
+                              </button>
+                            </div>
+                            <pre className="whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-slate-700 dark:text-slate-300 bg-slate-50/80 dark:bg-[#1C222D] border border-slate-200 dark:border-[#2A3240] rounded p-2 select-all">
+                              {ch.bodyPromptEn}
+                            </pre>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* PART 2: Empty Location Establishing Plates */}
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h5 className="text-xs font-bold uppercase tracking-wider text-teal-800 dark:text-teal-300">
+                    Phần 2 · Ảnh Bối cảnh Trống — Empty Establishing Plates ({effectiveExternalPack.locations.length})
+                  </h5>
+                  {effectiveExternalPack.locations.length > 0 && (
+                    <button
+                      type="button"
+                      data-testid="copy-pack-part-2"
+                      onClick={async () => {
+                        if (await copyToClipboardSafe(effectiveExternalPack.sectionTexts.part2Locations)) {
+                          markCopied('part-2');
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-teal-300 dark:border-teal-500/45 bg-white dark:bg-[#161B22] hover:bg-teal-50 dark:hover:bg-teal-500/15 text-[11px] font-semibold text-teal-800 dark:text-teal-200"
+                    >
+                      {copiedId === 'part-2' ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                      <span>{copiedId === 'part-2' ? 'Đã chép Phần 2' : 'Chép Phần 2'}</span>
+                    </button>
+                  )}
+                </div>
+                {effectiveExternalPack.locations.length === 0 ? (
+                  <p className="text-xs text-slate-500 dark:text-[#8B98AB]">
+                    Chưa có bối cảnh nào. Mở &ldquo;Quản lý Bối cảnh &amp; Phong cách&rdquo; để khai báo LOC_01.
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                    {effectiveExternalPack.locations.map((loc) => (
+                      <div
+                        key={`ext-loc-${loc.code}`}
+                        data-testid={`external-pack-loc-${loc.code}`}
+                        className="rounded-lg border border-teal-200 dark:border-teal-500/35 bg-teal-50/40 dark:bg-teal-500/10 p-3 space-y-2"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="text-xs font-bold text-teal-900 dark:text-teal-200">
+                            <span className="font-mono">{loc.code}</span> · {loc.nameVi}
+                          </div>
+                          <button
+                            type="button"
+                            data-testid={`external-pack-copy-loc-${loc.code}`}
+                            onClick={async () => {
+                              if (await copyToClipboardSafe(loc.emptyPlatePromptEn)) {
+                                markCopied(`ext-loc-${loc.code}`);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-teal-300 dark:border-teal-500/45 bg-white dark:bg-[#161B22] hover:bg-teal-50 dark:hover:bg-teal-500/15 text-[10px] font-semibold text-teal-800 dark:text-teal-200"
+                          >
+                            {copiedId === `ext-loc-${loc.code}` ? (
+                              <Check className="w-3 h-3 text-emerald-600" />
+                            ) : (
+                              <Copy className="w-3 h-3" />
+                            )}
+                            <span>
+                              {copiedId === `ext-loc-${loc.code}` ? 'Đã chép' : 'Chép Prompt Trống'}
+                            </span>
+                          </button>
+                        </div>
+                        <pre className="whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-slate-700 dark:text-slate-300 bg-white dark:bg-[#161B22] border border-teal-200/80 dark:border-teal-500/30 rounded p-2 select-all">
+                          {loc.emptyPlatePromptEn}
+                        </pre>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* PART 3: Master Style & Color Lock */}
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h5 className="text-xs font-bold uppercase tracking-wider text-violet-800 dark:text-violet-300">
+                    Phần 3 · Khóa Phong cách &amp; Tông màu toàn tập (Style Anchor)
+                  </h5>
+                  <button
+                    type="button"
+                    data-testid="copy-pack-part-3"
+                    onClick={async () => {
+                      if (await copyToClipboardSafe(effectiveExternalPack.sectionTexts.part3StyleLock)) {
+                        markCopied('part-3');
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded border border-violet-300 dark:border-violet-500/45 bg-white dark:bg-[#161B22] hover:bg-violet-50 dark:hover:bg-violet-500/15 text-[11px] font-semibold text-violet-800 dark:text-violet-200"
+                  >
+                    {copiedId === 'part-3' ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                    <span>{copiedId === 'part-3' ? 'Đã chép Phần 3' : 'Chép Phần 3'}</span>
+                  </button>
+                </div>
+                <div className="rounded-lg border border-violet-200 dark:border-violet-500/35 bg-violet-50/40 dark:bg-violet-500/10 p-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-bold text-violet-900 dark:text-violet-200">
+                      {effectiveExternalPack.styleLockSummary.enabled
+                        ? `Đang bật: ${effectiveExternalPack.styleLockSummary.styleNameVi}`
+                        : `Dùng Visual Style mặc định (${effectiveExternalPack.styleLockSummary.styleNameVi})`}
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="external-pack-copy-style-anchor"
+                      onClick={async () => {
+                        const stylePrompt =
+                          effectiveExternalPack.styleLockSummary.styleAnchorPromptEn ||
+                          effectiveExternalPack.sectionTexts.part3StyleLock;
+                        if (await copyToClipboardSafe(stylePrompt)) {
+                          markCopied('ext-style-anchor');
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-violet-300 dark:border-violet-500/45 bg-white dark:bg-[#161B22] hover:bg-violet-50 dark:hover:bg-violet-500/15 text-[10px] font-semibold text-violet-800 dark:text-violet-200"
+                    >
+                      {copiedId === 'ext-style-anchor' ? (
+                        <Check className="w-3 h-3 text-emerald-600" />
+                      ) : (
+                        <Copy className="w-3 h-3" />
+                      )}
+                      <span>
+                        {copiedId === 'ext-style-anchor' ? 'Đã chép' : 'Chép Prompt Style Anchor'}
+                      </span>
+                    </button>
+                  </div>
+                  <pre className="whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-slate-700 dark:text-slate-300 bg-white dark:bg-[#161B22] border border-violet-200/80 dark:border-violet-500/30 rounded p-2 select-all">
+                    {effectiveExternalPack.styleLockSummary.styleAnchorPromptEn ||
+                      effectiveExternalPack.styleLockSummary.styleLockBlockEn ||
+                      effectiveExternalPack.sectionTexts.part3StyleLock}
+                  </pre>
+                </div>
+              </div>
+
+              {/* PART 4: Per-Shot Prompts + Google Flow Ingredient Recipe + Motion Prompt */}
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h5 className="text-xs font-bold uppercase tracking-wider text-slate-800 dark:text-slate-200">
+                    {effectiveExternalPack.hasMotionPrompts
+                      ? `Phần 4 · Prompt từng khung hình & Chuyển động (${effectiveExternalPack.shots.length})`
+                      : `Phần 4 · Prompt tạo ảnh từng khung hình (${effectiveExternalPack.shots.length})`}
+                  </h5>
+                  <button
+                    type="button"
+                    data-testid="copy-pack-part-4"
+                    onClick={async () => {
+                      if (await copyToClipboardSafe(effectiveExternalPack.sectionTexts.part4Shots)) {
+                        markCopied('part-4');
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-300 dark:border-[#394457] bg-white dark:bg-[#161B22] hover:bg-slate-100 dark:hover:bg-[#252E3D] text-[11px] font-semibold text-slate-700 dark:text-slate-300"
+                  >
+                    {copiedId === 'part-4' ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                    <span>{copiedId === 'part-4' ? 'Đã chép Phần 4' : 'Chép Phần 4'}</span>
+                  </button>
+                </div>
+
+                <div className="space-y-2.5">
+                  {effectiveExternalPack.shots.map((shot, idx) => (
+                    <div
+                      key={`ext-shot-${shot.frameId}`}
+                      data-testid={`external-pack-shot-${shot.shotCode}`}
+                      className="rounded-lg border border-slate-200 dark:border-[#2A3240] bg-slate-50/70 dark:bg-[#1C222D]/70 p-3 space-y-2"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-slate-100">
+                          <span>
+                            {idx + 1}. {shot.label}
+                          </span>
+                          <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-200/80 dark:bg-[#2A3240] text-slate-700 dark:text-slate-300">
+                            {effectiveExternalPack.aspectRatio}
+                          </span>
+                          {shot.matchedCharacterCodes.map((code) => (
+                            <span
+                              key={`${shot.frameId}-${code}`}
+                              className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-500/20 text-indigo-800 dark:text-indigo-200"
+                            >
+                              {code}
+                            </span>
+                          ))}
+                          {shot.matchedLocation && (
+                            <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded bg-teal-50 dark:bg-teal-500/20 text-teal-800 dark:text-teal-200">
+                              {shot.matchedLocation.id}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            data-testid={`external-pack-copy-shot-${shot.shotCode}`}
+                            onClick={async () => {
+                              if (await copyToClipboardSafe(shot.imagePromptEn)) {
+                                markCopied(`ext-shot-${shot.frameId}`);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-300 dark:border-[#394457] bg-white dark:bg-[#161B22] hover:bg-slate-100 dark:hover:bg-[#252E3D] text-[11px] font-semibold text-slate-800 dark:text-slate-200"
+                          >
+                            {copiedId === `ext-shot-${shot.frameId}` ? (
+                              <Check className="w-3 h-3 text-emerald-600" />
+                            ) : (
+                              <Copy className="w-3 h-3" />
+                            )}
+                            <span>
+                              {copiedId === `ext-shot-${shot.frameId}`
+                                ? 'Đã chép'
+                                : 'Chép Keyframe'}
+                            </span>
+                          </button>
+
+                          {shot.motionPromptEn && (
+                            <button
+                              type="button"
+                              data-testid={`external-pack-copy-motion-${shot.shotCode}`}
+                              onClick={async () => {
+                                if (await copyToClipboardSafe(shot.motionPromptEn)) {
+                                  markCopied(`ext-motion-${shot.frameId}`);
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-violet-300 dark:border-violet-500/45 bg-violet-50/70 dark:bg-violet-500/15 hover:bg-violet-100 dark:hover:bg-violet-500/25 text-[11px] font-semibold text-violet-800 dark:text-violet-200"
+                            >
+                              {copiedId === `ext-motion-${shot.frameId}` ? (
+                                <Check className="w-3 h-3 text-emerald-600" />
+                              ) : (
+                                <Film className="w-3 h-3" />
+                              )}
+                              <span>
+                                {copiedId === `ext-motion-${shot.frameId}`
+                                  ? 'Đã chép Motion'
+                                  : 'Chép Motion'}
+                              </span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Google Flow Ingredient Attachment Recipe */}
+                      {externalExportMode === 'google_flow' && (
+                        <div
+                          data-testid={`flow-recipe-${shot.shotCode}`}
+                          className="rounded-md border border-blue-200/80 dark:border-blue-500/35 bg-blue-50/60 dark:bg-blue-500/10 px-2.5 py-1.5 text-[11px] text-blue-900 dark:text-blue-200 space-y-1"
+                        >
+                          <div className="font-semibold">
+                            Công thức đính kèm Google Flow ({shot.flowRecipe.ingredients.length} Ingredients):
+                          </div>
+                          <p className="leading-snug">{shot.flowRecipe.instructionVi}</p>
+                        </div>
+                      )}
+
+                      <pre className="whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-slate-700 dark:text-slate-300 bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-md p-2.5 select-all">
+                        {shot.imagePromptEn}
+                      </pre>
+
+                      {shot.motionPromptEn && (
+                        <div className="rounded-md border border-violet-200/80 dark:border-violet-500/35 bg-violet-50/40 dark:bg-violet-500/10 p-2.5 space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="text-[10px] font-bold uppercase tracking-wider text-violet-800 dark:text-violet-300">
+                              {motionAudioMode === 'veo3_native_lipsync'
+                                ? 'Motion + Lip-Sync Prompt (Google Flow / Veo 3 Native Audio)'
+                                : 'Motion Prompt — Lồng tiếng ngoài (Kling / Runway / Voiceover)'}
+                            </div>
+                            {shot.speechSpec && (
+                              <span
+                                className={`font-mono text-[10px] tabular-nums ${
+                                  shot.speechSpec.pacing.status === 'overflow'
+                                    ? 'text-rose-700 dark:text-rose-400 font-semibold'
+                                    : shot.speechSpec.pacing.status === 'tight'
+                                      ? 'text-amber-700 dark:text-amber-400 font-semibold'
+                                      : 'text-slate-600 dark:text-slate-400'
+                                }`}
+                              >
+                                {shot.speechSpec.speechMode === 'on_camera_lipsync'
+                                  ? `${shot.speechSpec.speakerCode || 'NV'} nói trực tiếp · ${shot.speechSpec.durationSec}s · ${shot.speechSpec.pacing.wordCount} từ (~${shot.speechSpec.pacing.estimatedSec}s)`
+                                  : shot.speechSpec.speechMode === 'off_camera_voiceover'
+                                    ? `Voiceover (khóa miệng nhân vật) · ${shot.speechSpec.durationSec}s`
+                                    : `Im lặng · ${shot.speechSpec.durationSec}s`}
+                              </span>
+                            )}
+                          </div>
+                          <pre
+                            data-testid={`external-pack-motion-text-${shot.shotCode}`}
+                            className="whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-slate-700 dark:text-slate-300 select-all"
+                          >
+                            {shot.motionPromptEn}
+                          </pre>
+
+                          {motionAudioMode === 'external_dubbing' && shot.dialogueCue && (
+                            <div
+                              data-testid={`external-pack-dialogue-cue-${shot.shotCode}`}
+                              className="pt-2 border-t border-violet-200/80 dark:border-violet-500/30 flex flex-wrap items-start justify-between gap-2"
+                            >
+                              <div className="space-y-0.5 min-w-0 flex-1">
+                                <div className="text-[10px] font-semibold text-slate-700 dark:text-slate-300">
+                                  Phiếu Thoại &amp; Lip-Sync (TTS / Kling Lip Sync / HeyGen) ·{' '}
+                                  <span className="font-mono tabular-nums text-slate-600 dark:text-slate-400">
+                                    {shot.dialogueCue.speakerLabelVi} · {shot.dialogueCue.durationSec}s ·{' '}
+                                    {shot.dialogueCue.pacing.wordCount} từ (~{shot.dialogueCue.pacing.estimatedSec}s)
+                                  </span>
+                                </div>
+                                <p className="text-xs text-slate-900 dark:text-slate-100 leading-snug">
+                                  &ldquo;{shot.dialogueCue.spokenLineVi}&rdquo;
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                data-testid={`external-pack-copy-dialogue-${shot.shotCode}`}
+                                onClick={async () => {
+                                  if (await copyToClipboardSafe(shot.dialogueCue!.cueTextVi)) {
+                                    markCopied(`ext-cue-${shot.frameId}`);
+                                  }
+                                }}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-violet-300 dark:border-violet-500/45 bg-white dark:bg-[#161B22] hover:bg-violet-50 dark:hover:bg-violet-500/15 text-[10px] font-semibold text-violet-800 dark:text-violet-200 whitespace-nowrap shrink-0"
+                              >
+                                {copiedId === `ext-cue-${shot.frameId}` ? (
+                                  <Check className="w-3 h-3 text-emerald-600" />
+                                ) : (
+                                  <Copy className="w-3 h-3" />
+                                )}
+                                <span>
+                                  {copiedId === `ext-cue-${shot.frameId}` ? 'Đã chép thoại' : 'Chép thoại'}
+                                </span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Quick Character Bible Drawer Modal */}
       {showBibleModal && onSaveCharacter && onDeleteCharacter && (
@@ -1839,7 +4891,10 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
           aria-modal="true"
           aria-label="Quản lý Thư viện Nhân vật của Kênh"
           className="fixed inset-0 z-50 bg-slate-950/75 flex items-center justify-center p-4"
-          onClick={() => setShowBibleModal(false)}
+          onClick={() => {
+            setShowBibleModal(false);
+            setEditingBibleCharId(null);
+          }}
         >
           <div
             className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl max-w-4xl w-full max-h-[88vh] overflow-y-auto p-2"
@@ -1848,7 +4903,10 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
             <div className="flex justify-end px-2 pt-1">
               <button
                 type="button"
-                onClick={() => setShowBibleModal(false)}
+                onClick={() => {
+                  setShowBibleModal(false);
+                  setEditingBibleCharId(null);
+                }}
                 aria-label="Đóng Thư viện Nhân vật"
                 className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-slate-100"
               >
@@ -1861,7 +4919,73 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
               characters={channelCharacters}
               onSaveCharacter={onSaveCharacter}
               onDeleteCharacter={onDeleteCharacter}
+              initialEditCharacterId={editingBibleCharId}
+              onConsumedInitialEdit={() => setEditingBibleCharId(null)}
               compact
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Quick Location Bible & Master Style Lock Drawer Modal */}
+      {showLocationModal && onSaveLocation && onDeleteLocation && onSaveStyleLock && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Quản lý Thư viện Bối cảnh & Khóa Phong cách"
+          data-testid="cleanframe-location-bible-modal"
+          className="fixed inset-0 z-50 bg-slate-950/75 flex items-center justify-center p-4"
+          onClick={() => {
+            setShowLocationModal(false);
+            setEditingLocationId(null);
+          }}
+        >
+          <div
+            className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl max-w-4xl w-full max-h-[88vh] overflow-y-auto p-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between pb-3 mb-3 border-b border-slate-200 dark:border-[#2A3240]">
+              <div>
+                <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                  Thư viện Bối cảnh khóa ảnh &amp; Khóa Phong cách toàn tập
+                </h4>
+                <p className="text-[11px] text-slate-500 dark:text-[#8B98AB]">
+                  Mọi chỉnh sửa tại đây sẽ tự động cập nhật ngay vào toàn bộ Prompt từng cảnh và bộ xuất Google Flow.
+                </p>
+              </div>
+              <button
+                type="button"
+                data-testid="close-location-bible-modal"
+                onClick={() => {
+                  setShowLocationModal(false);
+                  setEditingLocationId(null);
+                }}
+                aria-label="Đóng Thư viện Bối cảnh"
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-[#252E3D] hover:text-slate-900 dark:hover:text-slate-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <ChannelLocationBiblePanel
+              channelId={channel.id}
+              ownerId={ownerId}
+              locations={displayedLocations.filter((l) => !l.id.startsWith('virtual_loc_'))}
+              onSaveLocation={onSaveLocation}
+              onDeleteLocation={onDeleteLocation}
+              styleLock={styleLock}
+              onSaveStyleLock={onSaveStyleLock}
+              visualStyleGuideFallback={visualStyleGuide}
+              aspectRatio={effectiveAspectRatio}
+              allowGeminiImageApi={allowGeminiImageApi}
+              getAuthHeaders={getFirebaseAuthHeaders}
+              initialEditLocationId={editingLocationId}
+              onConsumedInitialEdit={() => setEditingLocationId(null)}
+              onToast={(msg, type) =>
+                onStatusBanner({
+                  type: type || 'info',
+                  text: msg
+                })
+              }
             />
           </div>
         </div>

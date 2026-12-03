@@ -37,7 +37,7 @@ export const UPSTREAM_DEPENDENCIES_BY_AGENT: Record<AgentId, AgentId[]> = {
   qa: ['research', 'strategy', 'planner', 'script', 'packaging', 'production', 'image_gen', 'video_gen', 'video_edit'],
   post_publisher: ['research', 'strategy', 'planner', 'script', 'packaging', 'production', 'image_gen', 'video_gen', 'video_edit', 'qa'],
   analytics: ['research', 'strategy', 'planner'],
-  adapter: ['research', 'strategy']
+  adapter: ['research', 'strategy', 'script']
 };
 
 /**

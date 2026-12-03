@@ -37,12 +37,16 @@ import {
   SAFE_ZONES
 } from '../config/productionModes.config';
 import {
+  AgentId,
   AgentOutput,
   CalendarItem,
   Channel,
   ChannelBudgetConfig,
   ChannelCharacter,
+  ChannelLocation,
+  ChannelStyleLock,
   DriveMediaAsset,
+  ImageReferencePayload,
   PlatformProfile
 } from '../types/domain';
 import {
@@ -66,6 +70,34 @@ import {
   resolveActiveTimelineSegment,
   resolveSceneMediaAssetForTimeline
 } from '../utils/manifestAndSrtBuilder';
+import {
+  buildCleanFrameJsonFromChannelOutputs,
+  extractScriptDialogueLines,
+  mapCleanFrameToChannelSlotKey,
+  resolveLatestOrActiveAgentOutput,
+  syncImageAndVideoStoryboards
+} from '../utils/cleanFrameStoryboard';
+import {
+  resolveEffectiveClipSpeech,
+  resolveScriptOnCameraSpeakerCodesForFrame
+} from '../utils/sceneConsistencyEngine';
+import {
+  buildEffectiveCharacterPoolForStoryboard,
+  buildExternalRenderPromptForFrame,
+  buildFullExternalRenderPack,
+  buildShotContinuityPlan,
+  extractAutoSyncCharactersFromOutputs,
+  findCrossSceneLocationAnchor,
+  groupFramesBySceneWithAnchors,
+  MAX_IMAGE_CONDITIONING_REFS,
+  resolveEffectiveSceneBible
+} from '../utils/characterContinuity';
+import { auditImagePrompt } from '../utils/imagePromptQuality';
+import {
+  compressBlobToReferenceBase64,
+  imageUrlOrDataUrlToCompressedBase64,
+  loadCharacterSheetBlob
+} from '../services/characterAssetStore';
 import {
   GoogleSessionStatusSnapshot,
   buildDriveAssetHierarchyPreview,
@@ -109,6 +141,14 @@ import { PhonicStudioPanel } from './PhonicStudioPanel';
 import { VideoContinuityStudioSection } from './VideoContinuityStudioSection';
 import { VideoEditorStudioSection } from './VideoEditorStudioSection';
 import {
+  buildStudioItemKey,
+  loadChannelProductionPref,
+  loadMediaWorkspaceState,
+  MediaStudioAgentId,
+  saveChannelProductionPref,
+  saveMediaWorkspaceState
+} from '../services/studioUiStateStore';
+import {
   auth,
   fetchWithFirebaseAuth,
   loadChannelBudgetConfigDoc,
@@ -116,6 +156,7 @@ import {
   saveChannelBudgetConfigDoc
 } from '../firebase';
 import { readResponseJsonSafe } from '../utils/safeHttpJson';
+import { computeItemScriptSyncStatus } from '../utils/pipelineConsistencyAuditor';
 
 export interface MediaStudioWorkspaceProps {
   uid: string;
@@ -128,6 +169,12 @@ export interface MediaStudioWorkspaceProps {
   channelCharacters?: ChannelCharacter[];
   onSaveCharacter?: (character: ChannelCharacter) => Promise<void>;
   onDeleteCharacter?: (characterId: string) => Promise<void>;
+  channelLocations?: ChannelLocation[];
+  onSaveLocation?: (location: ChannelLocation) => Promise<void>;
+  onDeleteLocation?: (locationId: string) => Promise<void>;
+  styleLock?: ChannelStyleLock | null;
+  onSaveStyleLock?: (styleLock: ChannelStyleLock) => Promise<void>;
+  onRequestResyncStep?: (stepId: AgentId, suggestedFixNoteVi: string) => void;
 }
 
 export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
@@ -140,10 +187,32 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
   platformProfile,
   channelCharacters = [],
   onSaveCharacter,
-  onDeleteCharacter
+  onDeleteCharacter,
+  channelLocations = [],
+  onSaveLocation,
+  onDeleteLocation,
+  styleLock = null,
+  onSaveStyleLock,
+  onRequestResyncStep
 }) => {
-  const [productionMode, setProductionMode] = useState<ProductionModeId>(DEFAULT_PRODUCTION_MODE);
-  const [monthlyCapUsd, setMonthlyCapUsd] = useState<number>(15);
+  const currentWorkspaceItemKey = buildStudioItemKey(channel.id, item.id);
+  const initialChannelProdPref = useMemo(
+    () => loadChannelProductionPref(channel.id),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
+  const initialWorkspaceUi = useMemo(
+    () => loadMediaWorkspaceState({ channelId: channel.id, itemId: item.id }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
+
+  const [productionMode, setProductionMode] = useState<ProductionModeId>(
+    initialChannelProdPref?.productionMode ?? DEFAULT_PRODUCTION_MODE
+  );
+  const [monthlyCapUsd, setMonthlyCapUsd] = useState<number>(
+    initialChannelProdPref?.monthlyCapUsd ?? 15
+  );
   const [spentThisMonthUsd, setSpentThisMonthUsd] = useState<number>(0);
   const [assets, setAssets] = useState<DriveMediaAsset[]>(() =>
     getItemMediaAssets(channel.id, item.id)
@@ -173,53 +242,110 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
     text: string;
   } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [expandedPackPromptKeys, setExpandedPackPromptKeys] = useState<Record<string, boolean>>({});
   const [busySlotKey, setBusySlotKey] = useState<string | null>(null);
   const [lightboxAssetId, setLightboxAssetId] = useState<string | null>(null);
   const [isLoadingLightboxPreview, setIsLoadingLightboxPreview] = useState<boolean>(false);
   const [lightboxPreviewError, setLightboxPreviewError] = useState<string | null>(null);
 
   // Canvas Vietnamese Text Overlay & Fit Mode state
-  const [selectedSlotKey, setSelectedSlotKey] = useState<string>('cover_image');
-  const [overlayTextVi, setOverlayTextVi] = useState<string>('');
-  const [textPosition, setTextPosition] = useState<'top_safe' | 'center' | 'bottom_safe'>(
-    'top_safe'
+  const [selectedSlotKey, setSelectedSlotKey] = useState<string>(initialWorkspaceUi.selectedSlotKey);
+  const [overlayTextBySlot, setOverlayTextBySlot] = useState<Record<string, string>>(
+    initialWorkspaceUi.overlayTextBySlot
   );
-  const [fitMode, setFitMode] = useState<'blurred_pad' | 'center_crop'>('blurred_pad');
-  const [showSafeZoneGuide, setShowSafeZoneGuide] = useState<boolean>(true);
+  const [overlayTextVi, setOverlayTextVi] = useState<string>(
+    initialWorkspaceUi.overlayTextBySlot[initialWorkspaceUi.selectedSlotKey] ?? ''
+  );
+  const [textPosition, setTextPosition] = useState<'top_safe' | 'center' | 'bottom_safe'>(
+    initialWorkspaceUi.textPosition
+  );
+  const [fitMode, setFitMode] = useState<'blurred_pad' | 'center_crop'>(initialWorkspaceUi.fitMode);
+  const [showSafeZoneGuide, setShowSafeZoneGuide] = useState<boolean>(
+    initialWorkspaceUi.showSafeZoneGuide
+  );
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   // Multi-Track Timeline Previewer state
   const [isPlayingTimeline, setIsPlayingTimeline] = useState<boolean>(false);
   const [timelineCursorSec, setTimelineCursorSec] = useState<number>(0);
-  const [selectedTimelineScene, setSelectedTimelineScene] = useState<number | null>(1);
-  const [autoDuckingGain, setAutoDuckingGain] = useState<number>(0.18);
+  const [selectedTimelineScene, setSelectedTimelineScene] = useState<number | null>(
+    initialWorkspaceUi.selectedTimelineScene
+  );
+  const [autoDuckingGain, setAutoDuckingGain] = useState<number>(
+    initialWorkspaceUi.autoDuckingGain
+  );
   const voiceAudioRef = useRef<HTMLAudioElement | null>(null);
   const musicAudioRef = useRef<HTMLAudioElement | null>(null);
+  const activeWorkspaceItemKeyRef = useRef<string>(currentWorkspaceItemKey);
+  const prevSelectedSlotKeyRef = useRef<string>(initialWorkspaceUi.selectedSlotKey);
+  const hasSavedTextPositionRef = useRef<boolean>(Boolean(initialWorkspaceUi.updatedAt));
 
   const imageOutput = useMemo(
     () =>
-      allItemOutputs.find((o) => o.agentId === 'image_gen') ||
-      (activeAgentId === 'image_gen' ? activeOutput : null),
+      resolveLatestOrActiveAgentOutput({
+        allItemOutputs,
+        agentId: 'image_gen',
+        activeAgentId,
+        activeOutput
+      }),
     [allItemOutputs, activeAgentId, activeOutput]
   );
 
   const videoOutput = useMemo(
     () =>
-      allItemOutputs.find((o) => o.agentId === 'video_gen') ||
-      (activeAgentId === 'video_gen' ? activeOutput : null),
+      resolveLatestOrActiveAgentOutput({
+        allItemOutputs,
+        agentId: 'video_gen',
+        activeAgentId,
+        activeOutput
+      }),
     [allItemOutputs, activeAgentId, activeOutput]
   );
 
   const videoEditOutput = useMemo(
     () =>
-      allItemOutputs.find((o) => o.agentId === 'video_edit') ||
-      (activeAgentId === 'video_edit' ? activeOutput : null),
+      resolveLatestOrActiveAgentOutput({
+        allItemOutputs,
+        agentId: 'video_edit',
+        activeAgentId,
+        activeOutput
+      }),
     [allItemOutputs, activeAgentId, activeOutput]
   );
 
   const scriptOutput = useMemo(
-    () => allItemOutputs.find((o) => o.agentId === 'script') || null,
-    [allItemOutputs]
+    () =>
+      resolveLatestOrActiveAgentOutput({
+        allItemOutputs,
+        agentId: 'script',
+        activeAgentId,
+        activeOutput
+      }),
+    [allItemOutputs, activeAgentId, activeOutput]
+  );
+
+  const imageOutputUpdatedAt = imageOutput?.createdAt || null;
+
+  // Synchronously merge Channel Character Bible + Agent 6a (cast_sheet / notes) + Agent 4 (dialogue_lines)
+  // so Prompt Pack 1-Click and 1-Click API render ALWAYS embed complete Character DNA immediately.
+  const effectiveCharacters = useMemo(
+    () =>
+      extractAutoSyncCharactersFromOutputs({
+        imageResult: (imageOutput?.result as unknown as Record<string, unknown>) || null,
+        scriptResult: (scriptOutput?.result as unknown as Record<string, unknown>) || null,
+        existingCharacters: channelCharacters,
+        channelId: channel.id,
+        ownerId: uid,
+        imageOutputUpdatedAt
+      }).mergedCharacters,
+    [
+      channel.id,
+      channelCharacters,
+      imageOutput?.result,
+      imageOutputUpdatedAt,
+      scriptOutput?.result,
+      uid
+    ]
   );
 
   const promptPack = useMemo(
@@ -448,7 +574,8 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
           }>(res, 'Ngân sách Media');
           if (parsed.ok) {
             const data = parsed.data;
-            if (!cancelled && data.config?.productionMode) {
+            const localPref = loadChannelProductionPref(channel.id);
+            if (!cancelled && data.config?.productionMode && (!localPref || isCloudUid)) {
               setProductionMode(data.config.productionMode);
             }
             if (!cancelled && typeof data.channelLedger?.spentUsd === 'number') {
@@ -466,17 +593,29 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
     };
   }, [uid, channel.id, item.id, activeOutput?.id, itemOutputIdsKey]);
 
-  // Sync overlayTextVi when selectedSlotKey changes
+  // Sync overlayTextVi when selectedSlotKey changes (giữ nguyên giá trị người dùng đã tùy chỉnh khi reload)
   useEffect(() => {
+    const slotChanged = prevSelectedSlotKeyRef.current !== selectedSlotKey;
+    prevSelectedSlotKeyRef.current = selectedSlotKey;
     const found = promptPack.items.find((it) => it.slotKey === selectedSlotKey);
-    if (found) {
+    const savedText = overlayTextBySlot[selectedSlotKey];
+    if (savedText !== undefined) {
+      setOverlayTextVi(savedText);
+    } else if (found && (slotChanged || !overlayTextVi.trim())) {
       setOverlayTextVi(found.overlayTextVi || item.topic);
+    }
+    if (found && (slotChanged || !hasSavedTextPositionRef.current)) {
       setTextPosition(found.textPosition || 'top_safe');
     }
-  }, [selectedSlotKey, promptPack.items, item.topic]);
+  }, [selectedSlotKey, promptPack.items, item.topic, overlayTextBySlot, overlayTextVi]);
 
   const handleModeChange = async (newMode: ProductionModeId) => {
     setProductionMode(newMode);
+    saveChannelProductionPref({
+      channelId: channel.id,
+      productionMode: newMode,
+      monthlyCapUsd
+    });
     const nowIso = new Date().toISOString();
     const docData: ChannelBudgetConfig = {
       id: 'current',
@@ -801,6 +940,159 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
   const handleGenerateImageViaApi = async (packItem: ScenePromptPackItem) => {
     setBusySlotKey(packItem.slotKey);
     try {
+      // Tự động khóa đồng nhất Nhân vật (Character Bible / cast_sheet) + Bối cảnh (scene_bible / Neo 1A / LOC_XX) cho cả tab Prompt Pack
+      let finalPromptEn = packItem.basePromptEn;
+      const referenceImages: ImageReferencePayload[] = [];
+      try {
+        const autoJson = buildCleanFrameJsonFromChannelOutputs(imageOutput, allowVideoRender ? videoOutput : null);
+        const syncedBoard = syncImageAndVideoStoryboards(autoJson.rawImageJson, autoJson.rawVideoJson);
+        const matchedFrame = syncedBoard.frames.find(
+          (f) => mapCleanFrameToChannelSlotKey(f) === packItem.slotKey
+        );
+        if (matchedFrame) {
+          const grouped = groupFramesBySceneWithAnchors(syncedBoard.frames);
+          const sceneGroup =
+            matchedFrame.sceneNumber !== null
+              ? grouped.scenes.find((s) => s.sceneNumber === matchedFrame.sceneNumber) || null
+              : null;
+          const anchorFrame = sceneGroup?.anchorFrame || null;
+          const anchorSlotKey = anchorFrame ? mapCleanFrameToChannelSlotKey(anchorFrame) : null;
+          const anchorAsset = anchorSlotKey
+            ? assets.find((a) => a.slotKey === anchorSlotKey && a.kind === 'image') || null
+            : null;
+          const anchorPreviewUrl = resolveAssetPreviewUrl(anchorAsset);
+
+          const locationAnchorFrame = findCrossSceneLocationAnchor(matchedFrame, syncedBoard.frames);
+          const locationAnchorSlotKey = locationAnchorFrame
+            ? mapCleanFrameToChannelSlotKey(locationAnchorFrame)
+            : null;
+          const locationAnchorAsset = locationAnchorSlotKey
+            ? assets.find((a) => a.slotKey === locationAnchorSlotKey && a.kind === 'image') || null
+            : null;
+          const locationAnchorPreviewUrl = resolveAssetPreviewUrl(locationAnchorAsset);
+
+          const availableSheetIds = new Set(
+            channelCharacters.filter((c) => Boolean(c.referenceSheetLocalKey)).map((c) => c.id)
+          );
+          const availablePortraitIds = new Set(
+            channelCharacters.filter((c) => Boolean(c.portraitSheetLocalKey)).map((c) => c.id)
+          );
+          const effectiveBibleForApi = resolveEffectiveSceneBible({
+            sceneBible: syncedBoard.imageStatus.ok ? syncedBoard.imageStatus.sceneBible ?? [] : [],
+            frames: syncedBoard.frames,
+            visualStyleGuide: syncedBoard.imageStatus.ok
+              ? syncedBoard.imageStatus.visualStyleGuide
+              : undefined,
+            characterConsistencyNotes: syncedBoard.imageStatus.ok
+              ? syncedBoard.imageStatus.characterConsistencyNotes
+              : undefined
+          });
+          const scriptDialogueLinesForApi = extractScriptDialogueLines(
+            scriptOutput?.result as unknown as Record<string, unknown> | undefined
+          );
+          const apiPool = buildEffectiveCharacterPoolForStoryboard({
+            characters: effectiveCharacters,
+            castSheetFallback: syncedBoard.imageStatus.ok ? syncedBoard.imageStatus.castSheet : [],
+            hasAuthoritativeCastSheet: syncedBoard.imageStatus.ok
+              ? Boolean(syncedBoard.imageStatus.hasAuthoritativeCastSheet)
+              : false,
+            imageOutputUpdatedAt
+          }).pool;
+          const sceneFramesBeforeCurrentApi = syncedBoard.frames.filter(
+            (f) => f.kind === 'scene' && f.sceneNumber === matchedFrame.sceneNumber
+          );
+          const shotIdxInSceneApi = Math.max(
+            0,
+            sceneFramesBeforeCurrentApi.findIndex((f) => f.id === matchedFrame.id)
+          );
+          const apiSpeech = resolveEffectiveClipSpeech({
+            frame: matchedFrame,
+            matchedCharacters: apiPool.filter((ch) =>
+              (matchedFrame.charactersPresent || []).some(
+                (tok) => tok.trim().toUpperCase() === ch.code.trim().toUpperCase()
+              )
+            ),
+            allCharacters: apiPool,
+            scriptDialogueLines: scriptDialogueLinesForApi,
+            shotIndexInScene: shotIdxInSceneApi
+          });
+          const apiExtraSpeakerCodes =
+            apiSpeech && apiSpeech.speechMode === 'on_camera_lipsync' && apiSpeech.speakerCode
+              ? [apiSpeech.speakerCode]
+              : !apiSpeech
+                ? resolveScriptOnCameraSpeakerCodesForFrame({
+                    frame: matchedFrame,
+                    allCharacters: apiPool,
+                    scriptDialogueLines: scriptDialogueLinesForApi,
+                    shotIndexInScene: shotIdxInSceneApi
+                  })
+                : undefined;
+          const continuityPlan = buildShotContinuityPlan({
+            frame: matchedFrame,
+            anchorFrame,
+            anchorSlotKey,
+            anchorAssetAvailable: Boolean(anchorPreviewUrl),
+            locationAnchorFrame,
+            locationAnchorSlotKey,
+            locationAnchorAssetAvailable: Boolean(locationAnchorPreviewUrl),
+            characters: effectiveCharacters,
+            castSheetFallback: syncedBoard.imageStatus.ok ? syncedBoard.imageStatus.castSheet : [],
+            hasAuthoritativeCastSheet: syncedBoard.imageStatus.ok
+              ? Boolean(syncedBoard.imageStatus.hasAuthoritativeCastSheet)
+              : false,
+            imageOutputUpdatedAt,
+            sceneBible: effectiveBibleForApi,
+            availableCharacterSheetIds: availableSheetIds,
+            availablePortraitSheetIds: availablePortraitIds,
+            provider: 'gemini',
+            visualStyleGuide: syncedBoard.imageStatus.ok
+              ? syncedBoard.imageStatus.visualStyleGuide
+              : undefined,
+            extraRequiredCharacterCodes: apiExtraSpeakerCodes
+          });
+          finalPromptEn = continuityPlan.finalPromptEn;
+
+          for (const ref of continuityPlan.activeReferences.slice(0, MAX_IMAGE_CONDITIONING_REFS)) {
+            if (ref.role === 'scene_anchor') {
+              const sourceUrl = ref.isLocationAnchor
+                ? locationAnchorPreviewUrl
+                : anchorPreviewUrl;
+              if (sourceUrl) {
+                const encoded = await imageUrlOrDataUrlToCompressedBase64(sourceUrl, 1024);
+                if (encoded) {
+                  referenceImages.push({
+                    role: 'scene_anchor',
+                    label: ref.labelEn,
+                    mimeType: encoded.mimeType,
+                    base64Data: encoded.base64Data
+                  });
+                }
+              }
+            } else if (ref.role === 'character_sheet' && ref.characterId) {
+              const ch = channelCharacters.find((c) => c.id === ref.characterId);
+              const localKey =
+                ref.sheetKind === 'portrait'
+                  ? ch?.portraitSheetLocalKey || ch?.referenceSheetLocalKey
+                  : ch?.referenceSheetLocalKey || ch?.portraitSheetLocalKey;
+              if (localKey) {
+                const blob = await loadCharacterSheetBlob(localKey);
+                if (blob) {
+                  const encoded = await compressBlobToReferenceBase64(blob, 1024);
+                  referenceImages.push({
+                    role: 'character_sheet',
+                    label: ref.labelEn,
+                    mimeType: encoded.mimeType,
+                    base64Data: encoded.base64Data
+                  });
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        // Fallback an toàn về prompt gốc nếu dữ liệu JSON chưa hoàn chỉnh
+      }
+
       const res = await fetchWithFirebaseAuth('/api/media/image', {
         method: 'POST',
         body: JSON.stringify({
@@ -809,7 +1101,8 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
           slotKey: packItem.slotKey,
           sceneNumber: packItem.sceneNumber,
           aspectRatio: packItem.aspectRatio,
-          promptEn: packItem.basePromptEn
+          promptEn: finalPromptEn,
+          ...(referenceImages.length > 0 ? { referenceImages } : {})
         })
       });
       const parsed = await readResponseJsonSafe<{
@@ -837,7 +1130,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
         fileName: `${packItem.slotKey}.png`,
         mimeType: data.mimeType || 'image/png',
         blob,
-        promptUsed: data.promptUsed,
+        promptUsed: data.promptUsed || finalPromptEn,
         modelUsed: data.modelUsed,
         estimatedCostUsd: data.estimatedCostUsd
       });
@@ -845,11 +1138,13 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
         setSpentThisMonthUsd(data.channelLedger.spentUsd);
       }
       setSelectedSlotKey(packItem.slotKey);
+      const refSuffix =
+        referenceImages.length > 0 ? ` · đã khóa ${referenceImages.length} ảnh neo đồng nhất` : '';
       setStatusBanner({
         type: 'success',
         text: `Đã tạo ảnh nền "${packItem.labelVi}" qua API ($${(
           data.estimatedCostUsd || 0.0336
-        ).toFixed(4)}).`
+        ).toFixed(4)}${refSuffix}).`
       });
     } catch (err) {
       setStatusBanner({
@@ -1733,27 +2028,121 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
     });
   }, [assets, activeTimelineSegment?.scene]);
 
-  const [activeSubTab, setActiveSubTab] = useState<MediaStudioSubTabId>(
-    activeAgentId === 'video_edit' ? 'studio_canvas_timeline' : 'compact_all'
+  const defaultSubTabForAgent = (agentId: MediaStudioAgentId): MediaStudioSubTabId =>
+    agentId === 'video_edit' ? 'studio_canvas_timeline' : 'compact_all';
+
+  const [activeSubTabByAgent, setActiveSubTabByAgent] = useState<
+    Partial<Record<MediaStudioAgentId, MediaStudioSubTabId>>
+  >(initialWorkspaceUi.activeSubTabByAgent);
+  const [activeSubTab, setActiveSubTabState] = useState<MediaStudioSubTabId>(
+    () => initialWorkspaceUi.activeSubTabByAgent[activeAgentId] ?? defaultSubTabForAgent(activeAgentId)
   );
-  const [showDriveDetails, setShowDriveDetails] = useState<boolean>(false);
-  const [isAdvancedSettingsOpen, setIsAdvancedSettingsOpen] = useState<boolean>(() =>
-    resolveMediaAdvancedPanelDefaultOpen({
-      activeSubTab: activeAgentId === 'video_edit' ? 'studio_canvas_timeline' : 'compact_all',
+  const setActiveSubTab = useCallback(
+    (next: MediaStudioSubTabId) => {
+      setActiveSubTabState(next);
+      setActiveSubTabByAgent((prev) => ({
+        ...prev,
+        [activeAgentId]: next
+      }));
+    },
+    [activeAgentId]
+  );
+
+  const [showDriveDetails, setShowDriveDetails] = useState<boolean>(
+    initialWorkspaceUi.showDriveDetails
+  );
+  const [userAdvancedSettingsPref, setUserAdvancedSettingsPref] = useState<boolean | null>(
+    initialWorkspaceUi.isAdvancedSettingsOpen
+  );
+  const [isAdvancedSettingsOpen, setIsAdvancedSettingsOpen] = useState<boolean>(() => {
+    if (initialWorkspaceUi.isAdvancedSettingsOpen !== null) {
+      return initialWorkspaceUi.isAdvancedSettingsOpen;
+    }
+    return resolveMediaAdvancedPanelDefaultOpen({
+      activeSubTab:
+        initialWorkspaceUi.activeSubTabByAgent[activeAgentId] ??
+        defaultSubTabForAgent(activeAgentId),
       failedSyncCount: driveSyncSummary.failedCount,
       isSessionExpiringOrExpired: Boolean(
         driveSessionStatus.expiringSoon || driveSessionStatus.expiredAfterConnect
       )
-    })
-  );
+    });
+  });
 
+  const prevAgentIdRef = useRef<MediaStudioAgentId>(activeAgentId);
   useEffect(() => {
-    if (activeAgentId === 'video_edit') {
-      setActiveSubTab('studio_canvas_timeline');
-    } else {
-      setActiveSubTab('compact_all');
+    if (prevAgentIdRef.current === activeAgentId) return;
+    prevAgentIdRef.current = activeAgentId;
+    setActiveSubTabState(
+      activeSubTabByAgent[activeAgentId] ?? defaultSubTabForAgent(activeAgentId)
+    );
+  }, [activeAgentId, activeSubTabByAgent]);
+
+  // Nạp lại trạng thái UI khi đổi sang mục lịch khác
+  useEffect(() => {
+    if (activeWorkspaceItemKeyRef.current === currentWorkspaceItemKey) return;
+    activeWorkspaceItemKeyRef.current = currentWorkspaceItemKey;
+    const restored = loadMediaWorkspaceState({ channelId: channel.id, itemId: item.id });
+    const prodPref = loadChannelProductionPref(channel.id);
+    if (prodPref) {
+      setProductionMode(prodPref.productionMode);
+      setMonthlyCapUsd(prodPref.monthlyCapUsd);
     }
-  }, [activeAgentId]);
+    setActiveSubTabByAgent(restored.activeSubTabByAgent);
+    setActiveSubTabState(
+      restored.activeSubTabByAgent[activeAgentId] ?? defaultSubTabForAgent(activeAgentId)
+    );
+    setShowDriveDetails(restored.showDriveDetails);
+    setUserAdvancedSettingsPref(restored.isAdvancedSettingsOpen);
+    if (restored.isAdvancedSettingsOpen !== null) {
+      setIsAdvancedSettingsOpen(restored.isAdvancedSettingsOpen);
+    }
+    prevSelectedSlotKeyRef.current = restored.selectedSlotKey;
+    hasSavedTextPositionRef.current = Boolean(restored.updatedAt);
+    setSelectedSlotKey(restored.selectedSlotKey);
+    setOverlayTextBySlot(restored.overlayTextBySlot);
+    setOverlayTextVi(restored.overlayTextBySlot[restored.selectedSlotKey] ?? '');
+    setFitMode(restored.fitMode);
+    setTextPosition(restored.textPosition);
+    setShowSafeZoneGuide(restored.showSafeZoneGuide);
+    setAutoDuckingGain(restored.autoDuckingGain);
+    setSelectedTimelineScene(restored.selectedTimelineScene);
+  }, [activeAgentId, channel.id, currentWorkspaceItemKey, item.id]);
+
+  // Tự động lưu các nút/checkbox/tab của Media Studio vào localStorage
+  useEffect(() => {
+    if (activeWorkspaceItemKeyRef.current !== currentWorkspaceItemKey) return;
+    saveMediaWorkspaceState({
+      channelId: channel.id,
+      itemId: item.id,
+      state: {
+        activeSubTabByAgent,
+        showDriveDetails,
+        isAdvancedSettingsOpen: userAdvancedSettingsPref,
+        selectedSlotKey,
+        fitMode,
+        textPosition,
+        showSafeZoneGuide,
+        overlayTextBySlot,
+        autoDuckingGain,
+        selectedTimelineScene
+      }
+    });
+  }, [
+    activeSubTabByAgent,
+    autoDuckingGain,
+    channel.id,
+    currentWorkspaceItemKey,
+    fitMode,
+    item.id,
+    overlayTextBySlot,
+    selectedSlotKey,
+    selectedTimelineScene,
+    showDriveDetails,
+    showSafeZoneGuide,
+    textPosition,
+    userAdvancedSettingsPref
+  ]);
 
   useEffect(() => {
     const shouldAutoOpen = resolveMediaAdvancedPanelDefaultOpen({
@@ -1765,14 +2154,15 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
     });
     if (shouldAutoOpen) {
       setIsAdvancedSettingsOpen(true);
-    } else if (activeSubTab !== 'drive_storage') {
+    } else if (userAdvancedSettingsPref === null && activeSubTab !== 'drive_storage') {
       setIsAdvancedSettingsOpen(false);
     }
   }, [
     activeSubTab,
     driveSyncSummary.failedCount,
     driveSessionStatus.expiringSoon,
-    driveSessionStatus.expiredAfterConnect
+    driveSessionStatus.expiredAfterConnect,
+    userAdvancedSettingsPref
   ]);
 
   const subTabStripRef = useRef<HTMLDivElement | null>(null);
@@ -1811,11 +2201,92 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
   const showAdvancedSettingsBody =
     activeSubTab === 'drive_storage' || isAdvancedSettingsOpen;
 
+  const studioScriptSyncStatus = useMemo(
+    () =>
+      computeItemScriptSyncStatus({
+        item,
+        outputs: allItemOutputs,
+        mediaAssets: assets
+      }),
+    [item, allItemOutputs, assets]
+  );
+
+  const isCurrentStudioAffectedByScriptEdit = useMemo(() => {
+    if (!studioScriptSyncStatus.needsSync) return false;
+    if (studioScriptSyncStatus.outdatedSteps.includes(activeAgentId)) return true;
+    const kinds = studioScriptSyncStatus.outdatedMediaKinds;
+    if (activeAgentId === 'image_gen') return kinds.includes('image');
+    if (activeAgentId === 'video_gen') {
+      return kinds.includes('voice') || kinds.includes('music') || kinds.includes('video');
+    }
+    if (activeAgentId === 'video_edit') return kinds.includes('edit');
+    if (activeAgentId === 'post_publisher') {
+      return studioScriptSyncStatus.outdatedMediaAssetsCount > 0;
+    }
+    return false;
+  }, [studioScriptSyncStatus, activeAgentId]);
+
+  const studioSpecificSyncDetailVi = useMemo(() => {
+    switch (activeAgentId) {
+      case 'image_gen':
+        return 'Cảnh quay, mã nhân vật (CHAR_XX) hoặc chữ ảnh bìa ở CleanFrame Studio có thể đã lệch so với Kịch bản mới. Hãy chạy lại 6a và tạo lại các khung ảnh bị ảnh hưởng.';
+      case 'video_gen':
+        return 'Lời thoại Phonic TTS, nhạc nền hoặc clip cảnh ở 6b có thể đang đọc theo bản Kịch bản cũ. Hãy đồng bộ lại 6b và tạo lại giọng đọc/video tương ứng.';
+      case 'video_edit':
+        return 'Bảng cắt dựng, phụ đề .SRT và khung giờ timeline 6c có thể đã lệch nhịp với Kịch bản mới. Hãy đồng bộ lại 6c trước khi xuất bản dựng cuối.';
+      case 'post_publisher':
+        return 'Nội dung bài đăng 7b có thể chưa phản ánh thông điệp hoặc lời thoại mới sửa trong Kịch bản. Hãy chạy đồng bộ lại 7b trước khi đăng tải.';
+      default:
+        return 'Hãy đồng bộ lại bước này theo phiên bản Kịch bản mới nhất.';
+    }
+  }, [activeAgentId]);
+
   return (
     <div
       data-testid={`media-studio-workspace-${activeAgentId}`}
       className="mt-4 border-t border-slate-200/90 dark:border-[#2A3240]/90 pt-4 space-y-4 min-w-0 @container"
     >
+      {isCurrentStudioAffectedByScriptEdit && (
+        <div
+          data-testid={`media-studio-script-sync-banner-${activeAgentId}`}
+          className="rounded-xl border border-amber-200/90 dark:border-amber-500/35 bg-amber-50/85 dark:bg-amber-950/25 px-3.5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-amber-950 dark:text-amber-200">
+                {studioScriptSyncStatus.scriptEditMeta
+                  ? `Kịch bản vừa chỉnh sửa lên v${studioScriptSyncStatus.latestScriptVersion} — Yêu cầu đồng bộ lại Xưởng Media`
+                  : `Kịch bản đã cập nhật lên v${studioScriptSyncStatus.latestScriptVersion} — Cần đồng bộ lại Xưởng Media`}
+              </div>
+              <p className="text-[11px] text-amber-900/90 dark:text-amber-300/85 mt-0.5 leading-relaxed">
+                {studioScriptSyncStatus.scriptEditMeta?.summaryVi
+                  ? `${studioScriptSyncStatus.scriptEditMeta.summaryVi} `
+                  : ''}
+                {studioSpecificSyncDetailVi}
+              </p>
+            </div>
+          </div>
+
+          {onRequestResyncStep && (
+            <button
+              type="button"
+              data-testid={`media-studio-resync-btn-${activeAgentId}`}
+              onClick={() =>
+                onRequestResyncStep(
+                  activeAgentId,
+                  studioScriptSyncStatus.suggestedSyncNoteVi
+                )
+              }
+              className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-xs font-medium text-white transition-colors"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Đồng bộ lại bước này</span>
+            </button>
+          )}
+        </div>
+      )}
+
       {/* THANH PHÂN ĐOẠN MEDIA STUDIO CHUẨN LINEAR (1 TẦNG DUY NHẤT, CHẠM THOẢI MÁI 42PX TRÊN MOBILE) */}
       <div
         ref={subTabStripRef}
@@ -1979,10 +2450,16 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
           item={item}
           imageOutput={imageOutput}
           videoOutput={allowVideoRender ? videoOutput : null}
+          scriptOutput={scriptOutput}
           assets={assets}
           channelCharacters={channelCharacters}
           onSaveCharacter={onSaveCharacter}
           onDeleteCharacter={onDeleteCharacter}
+          channelLocations={channelLocations}
+          onSaveLocation={onSaveLocation}
+          onDeleteLocation={onDeleteLocation}
+          styleLock={styleLock}
+          onSaveStyleLock={onSaveStyleLock}
           allowVideoRender={allowVideoRender}
           allowGeminiImageApi={modeRules.paths.image === 'api'}
           resolveAssetPreviewUrl={resolveAssetPreviewUrl}
@@ -2023,6 +2500,9 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
           item={item}
           videoOutput={videoOutput}
           scriptOutput={scriptOutput}
+          imageOutput={imageOutput}
+          channelCharacters={channelCharacters}
+          onSaveCharacter={onSaveCharacter}
           assets={assets}
           allowVideoRender={allowVideoRender}
           allowGeminiVoiceApi={modeRules.paths.voice === 'api'}
@@ -2041,7 +2521,13 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
               type="button"
               data-testid="media-advanced-settings-toggle"
               aria-expanded={isAdvancedSettingsOpen}
-              onClick={() => setIsAdvancedSettingsOpen((prev) => !prev)}
+              onClick={() =>
+                setIsAdvancedSettingsOpen((prev) => {
+                  const next = !prev;
+                  setUserAdvancedSettingsPref(next);
+                  return next;
+                })
+              }
               className="flex items-center gap-2 text-left min-w-0 flex-1 group"
             >
               <SlidersHorizontal className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 group-hover:text-blue-600 shrink-0 transition-colors" />
@@ -2074,7 +2560,13 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                 )}
               <button
                 type="button"
-                onClick={() => setIsAdvancedSettingsOpen((prev) => !prev)}
+                onClick={() =>
+                  setIsAdvancedSettingsOpen((prev) => {
+                    const next = !prev;
+                    setUserAdvancedSettingsPref(next);
+                    return next;
+                  })
+                }
                 className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-white dark:hover:bg-[#1F2631] border border-transparent hover:border-slate-200 transition-colors whitespace-nowrap"
               >
                 <span>{isAdvancedSettingsOpen ? 'Thu gọn' : 'Mở rộng'}</span>
@@ -2954,111 +3446,378 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
       )}
 
       {/* 2. BẢNG PROMPT PACK 1-CLICK & Ô KÉO THẢ TÀI SẢN TỪ GOOGLE AI PRO (GEMINI WEB / FLOW / WHISK) */}
-      {subTabVis.showPromptPackSection && (activeAgentId === 'image_gen' || activeAgentId === 'video_gen') && (
-        <div
-          id="output-field-media_prompt_pack"
-          data-output-field="media_prompt_pack"
-          data-output-card="media_prompt_pack"
-          className="rounded-xl border border-slate-200 dark:border-[#2A3240] bg-white dark:bg-[#161B22] p-2.5 space-y-2 transition-all duration-300"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h5 className="text-[11px] font-bold uppercase tracking-wider text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
-                <Layers className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
-                Prompt Pack 1-Click & Nhập File từ Gói Google AI Pro
-              </h5>
-              <p className="text-[10px] text-slate-500 dark:text-[#8B98AB]">
-                Tự động gắn hậu tố <code className="text-indigo-700 dark:text-indigo-300">no text, no typography</code>.{' '}
-                {allowVideoRender
-                  ? 'Sao chép sang Gemini Web / Flow / Whisk rồi chọn tệp vào đúng cảnh.'
-                  : 'Sao chép sang Gemini Web / Whisk rồi chọn tệp ảnh vào đúng vị trí.'}
-              </p>
-            </div>
-            <button
-              type="button"
-              disabled={isSyncingAllToDrive || driveSyncSummary.totalCount === 0}
-              onClick={() => void handleSyncAllItemAssetsToDrive()}
-              className="w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[40px] sm:min-h-[32px] rounded-lg bg-blue-600 hover:bg-blue-700 disabled:bg-slate-200 dark:disabled:bg-[#232B39] disabled:text-slate-500 dark:disabled:text-slate-500 text-white text-xs font-semibold transition-colors"
+      {subTabVis.showPromptPackSection &&
+        (activeAgentId === 'image_gen' || activeAgentId === 'video_gen') &&
+        (() => {
+          const autoJson = buildCleanFrameJsonFromChannelOutputs(
+            imageOutput,
+            allowVideoRender ? videoOutput : null
+          );
+          const syncedBoard = syncImageAndVideoStoryboards(
+            autoJson.rawImageJson,
+            autoJson.rawVideoJson
+          );
+          const visualStyleGuideForPack = syncedBoard.imageStatus.ok
+            ? syncedBoard.imageStatus.visualStyleGuide
+            : undefined;
+          const consistencyNotesForPack = syncedBoard.imageStatus.ok
+            ? syncedBoard.imageStatus.characterConsistencyNotes
+            : undefined;
+          const castSheetForPack = syncedBoard.imageStatus.ok
+            ? syncedBoard.imageStatus.castSheet ?? []
+            : [];
+          const hasAuthoritativeCastSheetForPack = syncedBoard.imageStatus.ok
+            ? Boolean(syncedBoard.imageStatus.hasAuthoritativeCastSheet)
+            : false;
+          const packCharPool = buildEffectiveCharacterPoolForStoryboard({
+            characters: effectiveCharacters,
+            castSheetFallback: castSheetForPack,
+            hasAuthoritativeCastSheet: hasAuthoritativeCastSheetForPack,
+            imageOutputUpdatedAt
+          }).pool;
+          const effectiveSceneBibleForPack = resolveEffectiveSceneBible({
+            sceneBible: syncedBoard.imageStatus.ok ? syncedBoard.imageStatus.sceneBible ?? [] : [],
+            frames: syncedBoard.frames,
+            visualStyleGuide: visualStyleGuideForPack,
+            characterConsistencyNotes: consistencyNotesForPack
+          });
+          const scriptDialogueLinesForPack = extractScriptDialogueLines(
+            scriptOutput?.result as unknown as Record<string, unknown> | undefined
+          );
+          const extraRequiredCharacterCodesByFrameId: Record<string, string[]> = {};
+          const packSceneShotCounter = new Map<number, number>();
+          for (const fr of syncedBoard.frames) {
+            const shotIdx =
+              fr.kind === 'scene' && fr.sceneNumber !== null
+                ? packSceneShotCounter.get(fr.sceneNumber) ?? 0
+                : 0;
+            if (fr.kind === 'scene' && fr.sceneNumber !== null) {
+              packSceneShotCounter.set(fr.sceneNumber, shotIdx + 1);
+            }
+            const resolvedSpeech = resolveEffectiveClipSpeech({
+              frame: fr,
+              matchedCharacters: packCharPool.filter((ch) =>
+                (fr.charactersPresent || []).some(
+                  (tok) => tok.trim().toUpperCase() === ch.code.trim().toUpperCase()
+                )
+              ),
+              allCharacters: packCharPool,
+              scriptDialogueLines: scriptDialogueLinesForPack,
+              shotIndexInScene: shotIdx
+            });
+            if (
+              resolvedSpeech &&
+              resolvedSpeech.speechMode === 'on_camera_lipsync' &&
+              resolvedSpeech.speakerCode
+            ) {
+              extraRequiredCharacterCodesByFrameId[fr.id] = [resolvedSpeech.speakerCode];
+            } else if (!resolvedSpeech) {
+              const fromScript = resolveScriptOnCameraSpeakerCodesForFrame({
+                frame: fr,
+                allCharacters: packCharPool,
+                scriptDialogueLines: scriptDialogueLinesForPack,
+                shotIndexInScene: shotIdx
+              });
+              if (fromScript.length > 0) {
+                extraRequiredCharacterCodesByFrameId[fr.id] = fromScript;
+              }
+            }
+          }
+          const externalPack = buildFullExternalRenderPack({
+            topicTitle: item.topic,
+            frames: syncedBoard.frames,
+            characters: effectiveCharacters,
+            castSheetFallback: castSheetForPack,
+            hasAuthoritativeCastSheet: hasAuthoritativeCastSheetForPack,
+            imageOutputUpdatedAt,
+            sceneBible: effectiveSceneBibleForPack,
+            aspectRatio: syncedBoard.aspectRatio,
+            visualStyleGuide: visualStyleGuideForPack,
+            format: 'standard',
+            extraRequiredCharacterCodesByFrameId
+          });
+          const externalShotBySlotKey = new Map<
+            string,
+            {
+              promptEn: string;
+              matchedCharacterCodes: string[];
+              locationId?: string;
+              locationNameVi?: string;
+              score: number;
+            }
+          >();
+          syncedBoard.frames.forEach((frame) => {
+            const slotKey = mapCleanFrameToChannelSlotKey(frame);
+            const matchedShot = externalPack.shots.find((s) => s.frameId === frame.id);
+            if (matchedShot) {
+              const matchedCharsForAudit = matchedShot.matchedCharacterCodes
+                .map((code) =>
+                  packCharPool.find((c) => c.code.toUpperCase() === code.toUpperCase())
+                )
+                .filter((c): c is NonNullable<typeof c> => Boolean(c));
+              const report = auditImagePrompt(matchedShot.promptEn, {
+                target: 'external_standard',
+                kind: frame.kind === 'cover' ? 'cover' : 'shot',
+                aspectRatio: syncedBoard.aspectRatio,
+                cameraAngle: frame.cameraAngle,
+                isChildShot: frame.isSceneAnchor === false,
+                shotCode: matchedShot.shotCode,
+                spatialBlocking: frame.spatialBlocking,
+                characters: matchedCharsForAudit,
+                matchedLocation: matchedShot.matchedLocation,
+                visualStyleGuide: visualStyleGuideForPack
+              });
+              externalShotBySlotKey.set(slotKey, {
+                promptEn: matchedShot.promptEn,
+                matchedCharacterCodes: matchedShot.matchedCharacterCodes,
+                locationId: matchedShot.matchedLocation?.id,
+                locationNameVi: matchedShot.matchedLocation?.nameVi,
+                score: report.totalScore
+              });
+            }
+          });
+
+          return (
+            <div
+              id="output-field-media_prompt_pack"
+              data-output-field="media_prompt_pack"
+              data-output-card="media_prompt_pack"
+              className="rounded-xl border border-slate-200 dark:border-[#2A3240] bg-white dark:bg-[#161B22] p-2.5 space-y-2 transition-all duration-300"
             >
-              {isSyncingAllToDrive ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <FolderSync className="w-3.5 h-3.5" />
-              )}
-              <span>Đồng bộ tất cả lên Google Drive</span>
-            </button>
-          </div>
-
-          <div className="grid grid-cols-1 xl:grid-cols-2 gap-2.5">
-            {promptPack.items
-              .filter((it) =>
-                activeAgentId === 'image_gen' || !allowVideoRender
-                  ? it.kind === 'image'
-                  : true
-              )
-              .map((packItem) => {
-                const matchedAsset = assets.find((a) => a.slotKey === packItem.slotKey);
-                const slotPreviewUrl = resolveAssetPreviewUrl(matchedAsset);
-                const promptToCopy =
-                  packItem.kind === 'video' && packItem.motionPromptEn
-                    ? `${packItem.basePromptEn} | Motion: ${packItem.motionPromptEn}`
-                    : packItem.basePromptEn;
-                const canCallApi =
-                  packItem.kind === 'image' && modeRules.paths.image === 'api';
-
-                return (
-                  <div
-                    key={packItem.slotKey}
-                    data-output-field={packItem.slotKey}
-                    data-output-card={packItem.slotKey}
-                    className={`rounded-lg border p-2 space-y-1.5 transition-colors ${
-                      selectedSlotKey === packItem.slotKey
-                        ? 'border-indigo-500 bg-indigo-50/20 dark:bg-indigo-500/15'
-                        : 'border-slate-200 dark:border-[#2A3240] bg-slate-50/60 dark:bg-[#1C222D]/60'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        {packItem.kind === 'image' ? (
-                          <ImageIcon className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
-                        ) : (
-                          <Film className="w-3.5 h-3.5 text-violet-600 dark:text-violet-400 shrink-0" />
-                        )}
-                        <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
-                          {packItem.labelVi}
-                        </span>
-                      </div>
-                      <span className="text-[10px] font-mono text-slate-500 dark:text-[#8B98AB] shrink-0">
-                        {packItem.aspectRatio}
-                      </span>
-                    </div>
-
-                    <p
-                      className="text-[11px] text-slate-700 dark:text-slate-300 font-mono bg-slate-50/70 dark:bg-[#1C222D]/70 px-2.5 py-1.5 rounded-md border border-slate-200/80 dark:border-[#2A3240]/80 truncate"
-                      title={promptToCopy}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h5 className="text-[11px] font-bold uppercase tracking-wider text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                    <Layers className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                    Prompt Pack 1-Click & Nhập File từ Gói Google AI Pro
+                  </h5>
+                  <p className="text-[10px] text-slate-500 dark:text-[#8B98AB]">
+                    Mỗi prompt ảnh tự nhúng đầy đủ <strong>Visual DNA nhân vật</strong>, <strong>bối cảnh khóa (LOC_XX)</strong> &amp; luật <code className="text-indigo-700 dark:text-indigo-300">no text, no typography</code> để dán thẳng sang Gemini Web / Whisk / Midjourney / ChatGPT.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {externalPack.shots.length > 0 && (
+                    <button
+                      type="button"
+                      data-testid="prompt-pack-copy-full-btn"
+                      onClick={() =>
+                        void handleCopyPrompt('__full_external_pack__', externalPack.fullText)
+                      }
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-[32px] rounded-lg border border-indigo-300 dark:border-indigo-500/45 bg-indigo-50/70 dark:bg-indigo-500/15 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 text-indigo-900 dark:text-indigo-200 text-xs font-semibold transition-colors"
                     >
-                      {promptToCopy}
-                    </p>
-
-                    {packItem.overlayTextVi && (
-                      <div className="text-[10px] text-slate-600 dark:text-slate-400 flex items-center gap-1 truncate">
-                        <Type className="w-3 h-3 text-slate-400 dark:text-slate-500 shrink-0" />
-                        <span>Chữ phủ:</span>
-                        <strong className="text-slate-900 dark:text-slate-100 truncate">{packItem.overlayTextVi}</strong>
-                      </div>
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>
+                        {copiedKey === '__full_external_pack__'
+                          ? 'Đã chép trọn bộ!'
+                          : `Chép trọn bộ (${externalPack.characters.length} NV + ${externalPack.shots.length} cảnh)`}
+                      </span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={isSyncingAllToDrive || driveSyncSummary.totalCount === 0}
+                    onClick={() => void handleSyncAllItemAssetsToDrive()}
+                    className="w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[40px] sm:min-h-[32px] rounded-lg bg-blue-600 hover:bg-blue-700 disabled:bg-slate-200 dark:disabled:bg-[#232B39] disabled:text-slate-500 dark:disabled:text-slate-500 text-white text-xs font-semibold transition-colors"
+                  >
+                    {isSyncingAllToDrive ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <FolderSync className="w-3.5 h-3.5" />
                     )}
+                    <span>Đồng bộ tất cả lên Google Drive</span>
+                  </button>
+                </div>
+              </div>
 
-                    <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-1.5">
-                      <button
-                        type="button"
-                        data-copy-btn="true"
-                        data-testid={`copy-prompt-${packItem.slotKey}`}
-                        onClick={() => void handleCopyPrompt(packItem.slotKey, promptToCopy)}
-                        className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[40px] sm:min-h-[30px] rounded-md bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] hover:bg-slate-100 dark:hover:bg-[#252E3D] text-[11px] font-semibold text-slate-800 dark:text-slate-200 transition-all"
+              <div className="grid grid-cols-1 xl:grid-cols-2 gap-2.5">
+                {promptPack.items
+                  .filter((it) =>
+                    activeAgentId === 'image_gen' || !allowVideoRender
+                      ? it.kind === 'image'
+                      : true
+                  )
+                  .map((packItem) => {
+                    const matchedAsset = assets.find((a) => a.slotKey === packItem.slotKey);
+                    const slotPreviewUrl = resolveAssetPreviewUrl(matchedAsset);
+                    let enrichedExternal =
+                      packItem.kind === 'image'
+                        ? externalShotBySlotKey.get(packItem.slotKey)
+                        : undefined;
+                    // Fallback enrichment for slots without a parsed 6a frame so NO image card lacks Character + Scene DNA
+                    if (packItem.kind === 'image' && !enrichedExternal) {
+                      const ratioFallback =
+                        packItem.aspectRatio === '4:5' ? '3:4' : packItem.aspectRatio;
+                      const syntheticShot = buildExternalRenderPromptForFrame({
+                        frame: {
+                          id: packItem.slotKey,
+                          kind: packItem.slotKey === 'cover_image' ? 'cover' : 'scene',
+                          label: packItem.labelVi,
+                          sceneNumber:
+                            packItem.sceneNumber !== null && packItem.sceneNumber > 0
+                              ? packItem.sceneNumber
+                              : null,
+                          ...(packItem.shotCode ? { shotCode: packItem.shotCode } : {}),
+                          ...(typeof packItem.isSceneAnchor === 'boolean'
+                            ? { isSceneAnchor: packItem.isSceneAnchor }
+                            : {}),
+                          aspectRatio: ratioFallback,
+                          basePromptEn: packItem.basePromptEn,
+                          cleanPrompt: packItem.basePromptEn,
+                          overlayTextVi: packItem.overlayTextVi || undefined,
+                          excludedFields: [],
+                          videoPrompt: null
+                        },
+                        characters: effectiveCharacters,
+                        castSheetFallback: castSheetForPack,
+                        hasAuthoritativeCastSheet: hasAuthoritativeCastSheetForPack,
+                        imageOutputUpdatedAt,
+                        sceneBible: effectiveSceneBibleForPack,
+                        aspectRatio: ratioFallback,
+                        visualStyleGuide: visualStyleGuideForPack,
+                        format: 'standard'
+                      });
+                      const matchedCharsForAudit = syntheticShot.matchedCharacterCodes
+                        .map((code) =>
+                          packCharPool.find(
+                            (c) => c.code.toUpperCase() === code.toUpperCase()
+                          )
+                        )
+                        .filter((c): c is NonNullable<typeof c> => Boolean(c));
+                      const synthReport = auditImagePrompt(syntheticShot.promptEn, {
+                        target: 'external_standard',
+                        kind: packItem.slotKey === 'cover_image' ? 'cover' : 'shot',
+                        aspectRatio: ratioFallback,
+                        characters: matchedCharsForAudit,
+                        matchedLocation: syntheticShot.matchedLocation,
+                        visualStyleGuide: visualStyleGuideForPack
+                      });
+                      enrichedExternal = {
+                        promptEn: syntheticShot.promptEn,
+                        matchedCharacterCodes: syntheticShot.matchedCharacterCodes,
+                        locationId: syntheticShot.matchedLocation?.id,
+                        locationNameVi: syntheticShot.matchedLocation?.nameVi,
+                        score: synthReport.totalScore
+                      };
+                    }
+                    const promptToCopy =
+                      packItem.kind === 'video' && packItem.motionPromptEn
+                        ? `${packItem.basePromptEn} | Motion: ${packItem.motionPromptEn}`
+                        : enrichedExternal?.promptEn || packItem.basePromptEn;
+                    const canCallApi =
+                      packItem.kind === 'image' && modeRules.paths.image === 'api';
+
+                    return (
+                      <div
+                        key={packItem.slotKey}
+                        data-output-field={packItem.slotKey}
+                        data-output-card={packItem.slotKey}
+                        className={`rounded-lg border p-2 space-y-1.5 transition-colors ${
+                          selectedSlotKey === packItem.slotKey
+                            ? 'border-indigo-500 bg-indigo-50/20 dark:bg-indigo-500/15'
+                            : 'border-slate-200 dark:border-[#2A3240] bg-slate-50/60 dark:bg-[#1C222D]/60'
+                        }`}
                       >
-                        <Copy className="w-3 h-3 shrink-0" />
-                        <span>{copiedKey === packItem.slotKey ? 'Đã chép!' : 'Chép Prompt'}</span>
-                      </button>
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                            {packItem.kind === 'image' ? (
+                              <ImageIcon className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                            ) : (
+                              <Film className="w-3.5 h-3.5 text-violet-600 dark:text-violet-400 shrink-0" />
+                            )}
+                            <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                              {packItem.labelVi}
+                            </span>
+                            {enrichedExternal &&
+                              enrichedExternal.matchedCharacterCodes.length > 0 && (
+                                <span className="font-mono text-[10px] font-semibold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-500/15 px-1.5 py-0.5 rounded">
+                                  {enrichedExternal.matchedCharacterCodes.join(', ')}
+                                </span>
+                              )}
+                            {enrichedExternal?.locationId && (
+                              <span
+                                className="font-mono text-[10px] font-semibold text-teal-800 dark:text-teal-300 bg-teal-50 dark:bg-teal-500/15 px-1.5 py-0.5 rounded"
+                                title={enrichedExternal.locationNameVi}
+                              >
+                                {enrichedExternal.locationId}
+                              </span>
+                            )}
+                            {enrichedExternal && (
+                              <span
+                                className={`font-mono text-[10px] font-bold px-1.5 py-0.5 rounded tabular-nums ${
+                                  enrichedExternal.score >= 85
+                                    ? 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                    : enrichedExternal.score >= 65
+                                      ? 'bg-amber-50 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                                      : 'bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                }`}
+                              >
+                                {enrichedExternal.score}/100
+                              </span>
+                            )}
+                          </div>
+                          <span className="text-[10px] font-mono text-slate-500 dark:text-[#8B98AB] shrink-0">
+                            {packItem.aspectRatio}
+                          </span>
+                        </div>
+
+                        <div className="space-y-1">
+                          <pre
+                            data-testid={`prompt-pack-text-${packItem.slotKey}`}
+                            className={`text-[11px] text-slate-700 dark:text-slate-300 font-mono bg-slate-50/70 dark:bg-[#1C222D]/70 px-2.5 py-1.5 rounded-md border border-slate-200/80 dark:border-[#2A3240]/80 whitespace-pre-wrap select-all overflow-y-auto ${
+                              expandedPackPromptKeys[packItem.slotKey]
+                                ? 'max-h-[380px]'
+                                : 'max-h-[168px]'
+                            }`}
+                            title={promptToCopy}
+                          >
+                            {promptToCopy}
+                          </pre>
+                          <div className="flex justify-end">
+                            <button
+                              type="button"
+                              data-testid={`prompt-pack-toggle-${packItem.slotKey}`}
+                              onClick={() =>
+                                setExpandedPackPromptKeys((prev) => ({
+                                  ...prev,
+                                  [packItem.slotKey]: !prev[packItem.slotKey]
+                                }))
+                              }
+                              className="text-[10px] font-semibold text-indigo-700 dark:text-indigo-300 hover:underline"
+                            >
+                              {expandedPackPromptKeys[packItem.slotKey]
+                                ? 'Thu gọn khung'
+                                : 'Mở rộng toàn bộ prompt'}
+                            </button>
+                          </div>
+                        </div>
+
+                        {packItem.overlayTextVi && (
+                          <div className="text-[10px] text-slate-600 dark:text-slate-400 flex items-center gap-1 truncate">
+                            <Type className="w-3 h-3 text-slate-400 dark:text-slate-500 shrink-0" />
+                            <span>Chữ phủ:</span>
+                            <strong className="text-slate-900 dark:text-slate-100 truncate">
+                              {packItem.overlayTextVi}
+                            </strong>
+                          </div>
+                        )}
+
+                        <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            data-copy-btn="true"
+                            data-testid={`copy-prompt-${packItem.slotKey}`}
+                            onClick={() => void handleCopyPrompt(packItem.slotKey, promptToCopy)}
+                            className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[40px] sm:min-h-[30px] rounded-md bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] hover:bg-slate-100 dark:hover:bg-[#252E3D] text-[11px] font-semibold text-slate-800 dark:text-slate-200 transition-all"
+                          >
+                            <Copy className="w-3 h-3 shrink-0" />
+                            <span>
+                              {copiedKey === packItem.slotKey
+                                ? 'Đã chép!'
+                                : enrichedExternal &&
+                                    enrichedExternal.matchedCharacterCodes.length > 0
+                                  ? 'Chép Prompt (+NV)'
+                                  : 'Chép Prompt'}
+                            </span>
+                          </button>
 
                       <label className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[40px] sm:min-h-[30px] rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold cursor-pointer">
                         <Upload className="w-3 h-3 shrink-0" />
@@ -3214,9 +3973,10 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                   </div>
                 );
               })}
-          </div>
-        </div>
-      )}
+              </div>
+            </div>
+          );
+        })()}
 
       {/* 3. STUDIO CANVAS CHÈN CHỮ TIẾNG VIỆT (BE VIETNAM PRO) + SAFE ZONE & BLURRED PAD */}
       {subTabVis.showCanvasOrTimelineSection && activeAgentId === 'image_gen' && (
@@ -3306,7 +4066,14 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
               <textarea
                 rows={2}
                 value={overlayTextVi}
-                onChange={(e) => setOverlayTextVi(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setOverlayTextVi(val);
+                  setOverlayTextBySlot((prev) => ({
+                    ...prev,
+                    [selectedSlotKey]: val
+                  }));
+                }}
                 placeholder="Nhập tiêu đề / hook tiếng Việt có dấu..."
                 className="w-full px-2.5 py-1.5 text-xs border border-slate-300 dark:border-[#394457] rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
               />
@@ -3316,11 +4083,12 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
               <div className="flex flex-wrap items-center gap-2 min-w-0 w-full sm:w-auto">
                 <select
                   value={textPosition}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    hasSavedTextPositionRef.current = true;
                     setTextPosition(
                       e.target.value as 'top_safe' | 'center' | 'bottom_safe'
-                    )
-                  }
+                    );
+                  }}
                   className="w-full sm:w-auto min-h-[42px] sm:min-h-[36px] min-w-0 max-w-full px-2.5 py-1 text-xs bg-slate-50 dark:bg-[#1C222D] border border-slate-300 dark:border-[#394457] rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500 truncate"
                 >
                   <option value="top_safe">Vùng an toàn trên (Top Safe)</option>

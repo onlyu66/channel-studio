@@ -96,6 +96,7 @@ import {
   CalendarItem,
   Channel,
   ChannelCharacter,
+  ChannelLocation,
   MetricEntry,
   PlatformProfile,
   SCHEMA_VERSION,
@@ -2103,6 +2104,86 @@ export async function deleteFirestoreChannelCharacter(
   const effectiveUid = resolveUidForFirestoreRequest(uid);
   if (!isValidFirestoreUid(effectiveUid)) return;
   const path = `users/${effectiveUid}/channels/${channelId}/characters/${characterId}`;
+  const logId = recordFirestoreWriteAttempt('deleteDoc', path, null);
+  try {
+    await executeWithPermissionBackoff(
+      async () => {
+        await deleteDoc(doc(db, path));
+        recordFirestoreDelete(1);
+      },
+      3,
+      400,
+      logId
+    );
+    finalizeFirestoreWriteAttempt(logId, 'success');
+  } catch (err) {
+    finalizeFirestoreWriteAttempt(logId, 'error', err instanceof Error ? err.message : String(err));
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+export async function loadFirestoreChannelLocations(
+  uid: string,
+  channelId: string
+): Promise<ChannelLocation[]> {
+  if (!channelId) return [];
+  const effectiveUid = resolveUidForFirestoreRequest(uid);
+  if (!isValidFirestoreUid(effectiveUid)) return [];
+  const path = `users/${effectiveUid}/channels/${channelId}/locations`;
+  try {
+    const snap = await getDocs(
+      query(collection(db, path), limit(FIREBASE_BUDGET_CONSTANTS.DEFAULT_LIST_LIMIT))
+    );
+    recordFirestoreRead(Math.max(1, snap.docs.length), {
+      fromCache: snap.metadata?.fromCache
+    });
+    return snap.docs
+      .map((d) => d.data() as ChannelLocation)
+      .sort((a, b) => a.code.localeCompare(b.code));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+    return [];
+  }
+}
+
+export async function saveFirestoreChannelLocation(
+  uid: string,
+  location: ChannelLocation
+): Promise<void> {
+  const effectiveUid = resolveUidForFirestoreRequest(uid);
+  if (!isValidFirestoreUid(effectiveUid)) return;
+  const path = `users/${effectiveUid}/channels/${location.channelId}/locations/${location.id}`;
+  const payload = stripUndefined({
+    ...location,
+    ownerId: effectiveUid,
+    schemaVersion: SCHEMA_VERSION
+  });
+  const logId = recordFirestoreWriteAttempt('setDoc', path, payload);
+  try {
+    await executeWithPermissionBackoff(
+      async () => {
+        await setDoc(doc(db, path), payload);
+        recordFirestoreWrite(1);
+      },
+      3,
+      400,
+      logId
+    );
+    finalizeFirestoreWriteAttempt(logId, 'success');
+  } catch (err) {
+    finalizeFirestoreWriteAttempt(logId, 'error', err instanceof Error ? err.message : String(err));
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteFirestoreChannelLocation(
+  uid: string,
+  channelId: string,
+  locationId: string
+): Promise<void> {
+  const effectiveUid = resolveUidForFirestoreRequest(uid);
+  if (!isValidFirestoreUid(effectiveUid)) return;
+  const path = `users/${effectiveUid}/channels/${channelId}/locations/${locationId}`;
   const logId = recordFirestoreWriteAttempt('deleteDoc', path, null);
   try {
     await executeWithPermissionBackoff(

@@ -26,6 +26,7 @@ import {
   Minimize2,
   PanelLeftClose,
   PanelLeftOpen,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
@@ -58,11 +59,15 @@ import { getRechartsThemeTokens } from '../utils/theme';
 import {
   AgentId,
   AgentOutput,
+  AgentResultPayload,
   CalendarItem,
   CalendarItemStatus,
   Channel,
   ChannelCharacter,
+  ChannelLocation,
+  ChannelStyleLock,
   ContentGenreId,
+  DriveMediaAsset,
   MetricEntry,
   PlatformProfile,
   WinningItem
@@ -112,7 +117,27 @@ import { ChannelDriveStructureBanner } from './ChannelDriveStructureBanner';
 import { fetchWithFirebaseAuth } from '../firebase';
 import { readResponseJsonSafe } from '../utils/safeHttpJson';
 import { hasValidDriveToken } from '../services/googleDriveService';
-import { reconcileChannelDriveAssets } from '../services/driveUploadQueue';
+import {
+  getItemMediaAssets,
+  reconcileChannelDriveAssets,
+  subscribeItemMediaAssets
+} from '../services/driveUploadQueue';
+import {
+  auditItemProductionConsistency,
+  computeItemScriptSyncStatus
+} from '../utils/pipelineConsistencyAuditor';
+import {
+  extractScriptManualEditMeta,
+  ScriptManualEditMeta
+} from '../utils/scriptManualEditor';
+import { PipelineConsistencyBanner } from './PipelineConsistencyBanner';
+import { ScriptManualEditorPanel } from './ScriptManualEditorPanel';
+import {
+  buildChannelScopedNoteKey,
+  evaluateRedoNoteControlState,
+  resolveContextPreviewDecision,
+  resolveEffectiveRunNotes
+} from '../utils/agentRevisionHelper';
 
 const ITEM_PIPELINE_AGENTS: AgentId[] = [
   'script',
@@ -165,6 +190,11 @@ export interface CalendarAndProductionViewProps {
   channelCharacters?: ChannelCharacter[];
   onSaveCharacter?: (character: ChannelCharacter) => Promise<void>;
   onDeleteCharacter?: (characterId: string) => Promise<void>;
+  channelLocations?: ChannelLocation[];
+  onSaveLocation?: (location: ChannelLocation) => Promise<void>;
+  onDeleteLocation?: (locationId: string) => Promise<void>;
+  styleLock?: ChannelStyleLock | null;
+  onSaveStyleLock?: (styleLock: ChannelStyleLock) => Promise<void>;
   runningAgents: Record<string, boolean>;
   agentErrors: Record<string, { message: string; retryable: boolean } | null>;
   onSaveCalendarItem: (item: CalendarItem) => Promise<void>;
@@ -176,10 +206,18 @@ export interface CalendarAndProductionViewProps {
     item: CalendarItem,
     agentId: AgentId,
     notes: string,
-    options?: { forceSearch?: boolean }
+    options?: { forceSearch?: boolean; forceFresh?: boolean; baseVersion?: number }
   ) => Promise<void>;
   onCancelAgent?: (agentId: AgentId, itemId?: string | null) => void;
   onApproveOutput: (output: AgentOutput) => Promise<void>;
+  onSaveManualScriptEdit?: (params: {
+    item: CalendarItem;
+    baseOutput: AgentOutput;
+    nextResult: AgentResultPayload;
+    meta: ScriptManualEditMeta;
+    summaryVi: string;
+    suggestedSyncNoteVi: string;
+  }) => Promise<void>;
   onSaveWinningItem: (win: WinningItem) => Promise<void>;
   onNavigateTab: (tab: string) => void;
 }
@@ -194,6 +232,11 @@ export function CalendarAndProductionView({
   channelCharacters = [],
   onSaveCharacter,
   onDeleteCharacter,
+  channelLocations = [],
+  onSaveLocation,
+  onDeleteLocation,
+  styleLock = null,
+  onSaveStyleLock,
   runningAgents,
   agentErrors,
   onSaveCalendarItem,
@@ -204,6 +247,7 @@ export function CalendarAndProductionView({
   onRunItemAgent,
   onCancelAgent,
   onApproveOutput,
+  onSaveManualScriptEdit,
   onSaveWinningItem,
   onNavigateTab
 }: CalendarAndProductionViewProps) {
@@ -260,6 +304,9 @@ export function CalendarAndProductionView({
   const [redoNotesMap, setRedoNotesMap] = useState<Record<string, string>>({});
   const [showRedoInputMap, setShowRedoInputMap] = useState<Record<string, boolean>>({});
   const [showJsonMap, setShowJsonMap] = useState<Record<string, boolean>>({});
+  const [editingScriptStepKey, setEditingScriptStepKey] = useState<string | null>(null);
+  const [savingManualScript, setSavingManualScript] = useState<boolean>(false);
+  const [activeItemMediaAssets, setActiveItemMediaAssets] = useState<DriveMediaAsset[]>([]);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [contextModalData, setContextModalData] = useState<{
     title: string;
@@ -448,6 +495,52 @@ export function CalendarAndProductionView({
     }
     return map;
   }, [channelOutputsMemo]);
+
+  // Tự động dọn ghi chú làm lại & thu gọn hộp nhập khi một bước sinh xong phiên bản mới (giữ nguyên nếu lỗi để người dùng bấm Thử lại)
+  const itemCompletedVersionRef = useRef<Record<string, number>>({});
+  useEffect(() => {
+    if (!channelIdSafe) return;
+    const latestMap: Record<string, number> = {};
+    for (const out of channelOutputsMemo) {
+      if (!out.itemId) continue;
+      const nKey = buildChannelScopedNoteKey(channelIdSafe, out.agentId, out.itemId);
+      if ((latestMap[nKey] ?? 0) < out.version) {
+        latestMap[nKey] = out.version;
+      }
+    }
+    const keysToReset: string[] = [];
+    for (const [nKey, curVer] of Object.entries(latestMap)) {
+      const prevVer = itemCompletedVersionRef.current[nKey];
+      if (prevVer !== undefined && curVer > prevVer) {
+        keysToReset.push(nKey);
+      }
+      itemCompletedVersionRef.current[nKey] = curVer;
+    }
+    if (keysToReset.length > 0) {
+      setRedoNotesMap((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const k of keysToReset) {
+          if (next[k]) {
+            delete next[k];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+      setShowRedoInputMap((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const k of keysToReset) {
+          if (next[k]) {
+            next[k] = false;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
+  }, [channelIdSafe, channelOutputsMemo]);
 
   if (!channel || !platformProfile) {
     return (
@@ -661,6 +754,52 @@ export function CalendarAndProductionView({
       setActiveProductionStep(drawerStepAccess.effectiveStep);
     }
   }, [activeItem, drawerStepAccess.effectiveStep, activeProductionStep]);
+
+  useEffect(() => {
+    if (!channel || !activeItem) {
+      setActiveItemMediaAssets([]);
+      return;
+    }
+    setActiveItemMediaAssets(getItemMediaAssets(channel.id, activeItem.id));
+    const unsub = subscribeItemMediaAssets(channel.id, activeItem.id, (nextAssets) => {
+      setActiveItemMediaAssets(nextAssets);
+    });
+    return () => unsub();
+  }, [channel, activeItem]);
+
+  useEffect(() => {
+    setEditingScriptStepKey(null);
+  }, [activeItem?.id]);
+
+  const activeItemConsistencyReport = useMemo(() => {
+    if (!channel || !platformProfile || !activeItem) return null;
+    return auditItemProductionConsistency({
+      channel,
+      platformProfile,
+      item: activeItem,
+      outputs: activeItemOutputsForMedia,
+      channelCharacters,
+      channelLocations,
+      mediaAssets: activeItemMediaAssets
+    });
+  }, [
+    channel,
+    platformProfile,
+    activeItem,
+    activeItemOutputsForMedia,
+    channelCharacters,
+    channelLocations,
+    activeItemMediaAssets
+  ]);
+
+  const activeItemScriptSyncStatus = useMemo(() => {
+    if (!activeItem) return null;
+    return computeItemScriptSyncStatus({
+      item: activeItem,
+      outputs: activeItemOutputsForMedia,
+      mediaAssets: activeItemMediaAssets
+    });
+  }, [activeItem, activeItemOutputsForMedia, activeItemMediaAssets]);
 
   const drawerTransition = computeDrawerTransitionClasses({
     isEntered: isDrawerEntered,
@@ -995,10 +1134,28 @@ export function CalendarAndProductionView({
   const openItemContextPreview = (
     item: CalendarItem,
     agentId: AgentId,
-    displayedOutput?: AgentOutput
+    displayedOutput?: AgentOutput,
+    forceLive = false
   ) => {
-    const key = `${item.id}:${agentId}`;
-    const notes = redoNotesMap[key] || displayedOutput?.notes || '';
+    const noteKey = buildChannelScopedNoteKey(channel.id, agentId, item.id);
+    const hasVersions = channelOutputs.some(
+      (o) => o.agentId === agentId && o.itemId === item.id
+    );
+    const decision = resolveContextPreviewDecision({
+      isRedoBoxVisible: Boolean(showRedoInputMap[noteKey]),
+      isInitialRun: !hasVersions,
+      draftNotes: redoNotesMap[noteKey] || '',
+      displayedOutput
+    });
+    const useLive = forceLive || decision.mode === 'live_next_run';
+    if (!useLive && displayedOutput?.contextSent) {
+      setContextModalData({
+        title: `Ngữ cảnh đã gửi (v${displayedOutput.version}) — ${DEFAULT_AGENTS_CONFIG[agentId].name} · Ngày ${item.day}`,
+        contextXml: displayedOutput.contextSent
+      });
+      return;
+    }
+    const effectiveNotes = useLive ? decision.effectiveNotes : '';
     const built = buildAgentContextXml({
       agentId,
       channel,
@@ -1007,11 +1164,15 @@ export function CalendarAndProductionView({
       itemId: item.id,
       calendarItem: item,
       winningItems: winning.filter((w) => w.channelId === channel.id),
-      notes
+      channelCharacters,
+      channelLocations,
+      styleLock,
+      notes: effectiveNotes,
+      previousOutput: effectiveNotes ? displayedOutput || null : null
     });
     setContextModalData({
-      title: `Ngữ cảnh gửi cho ${DEFAULT_AGENTS_CONFIG[agentId].name} — Ngày ${item.day}: ${item.topic}`,
-      contextXml: displayedOutput?.contextSent || built.contextXml
+      title: `Ngữ cảnh sẽ gửi cho lần chạy kế tiếp — ${DEFAULT_AGENTS_CONFIG[agentId].name} · Ngày ${item.day}`,
+      contextXml: built.contextXml
     });
   };
 
@@ -2150,6 +2311,11 @@ export function CalendarAndProductionView({
                   item.formatId;
                 const originMeta = resolveCalendarItemOriginMeta(item);
                 const conflictWarning = conflictMap.get(item.id);
+                const itemScriptSync = computeItemScriptSyncStatus({
+                  item,
+                  outputs: itemOuts,
+                  mediaAssets: getItemMediaAssets(channel.id, item.id)
+                });
                 const dayMeta =
                   originMeta.kind === 'planner' ? resolvePlannerMetaForItem(item) : undefined;
 
@@ -2197,6 +2363,19 @@ export function CalendarAndProductionView({
                     <div className="font-semibold text-sm text-slate-900 dark:text-slate-100 leading-snug [overflow-wrap:anywhere]">
                       {item.topic}
                     </div>
+
+                    {itemScriptSync.needsSync && (
+                      <div
+                        data-testid={`calendar-sync-required-mobile-${item.id}`}
+                        title={itemScriptSync.summaryVi}
+                        className="px-2.5 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200/90 dark:border-amber-500/35 text-[11px] text-amber-900 dark:text-amber-200 flex items-center gap-1.5"
+                      >
+                        <RefreshCw className="w-3 h-3 text-amber-600 dark:text-amber-400 shrink-0" />
+                        <span className="font-medium truncate">
+                          Cần đồng bộ lại (Kịch bản v{itemScriptSync.latestScriptVersion} vừa đổi)
+                        </span>
+                      </div>
+                    )}
 
                     {conflictWarning && (
                       <div
@@ -2369,6 +2548,11 @@ export function CalendarAndProductionView({
                       item.formatId;
                     const originMeta = resolveCalendarItemOriginMeta(item);
                     const conflictWarning = conflictMap.get(item.id);
+                    const itemScriptSync = computeItemScriptSyncStatus({
+                      item,
+                      outputs: itemOuts,
+                      mediaAssets: getItemMediaAssets(channel.id, item.id)
+                    });
                     const dayMeta =
                       originMeta.kind === 'planner' ? resolvePlannerMetaForItem(item) : undefined;
                     const isBeingDragged = draggedItemId === item.id;
@@ -2452,6 +2636,16 @@ export function CalendarAndProductionView({
                               )}
                               <span>{originMeta.label}</span>
                             </span>
+                            {itemScriptSync.needsSync && (
+                              <span
+                                data-testid={`calendar-sync-required-${item.id}`}
+                                title={itemScriptSync.summaryVi}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium bg-amber-50 dark:bg-amber-950/35 text-amber-800 dark:text-amber-300 border border-amber-200/90 dark:border-amber-500/40 rounded-md whitespace-nowrap shrink-0"
+                              >
+                                <RefreshCw className="w-3 h-3 text-amber-600 dark:text-amber-400 shrink-0" />
+                                <span>Cần đồng bộ lại</span>
+                              </span>
+                            )}
                             {conflictWarning && (
                               <span
                                 data-testid={`calendar-conflict-warning-${item.id}`}
@@ -3084,6 +3278,21 @@ export function CalendarAndProductionView({
                     };
                     const meta = stepMetaMap[agId] || { code: String(idx + 4), label: agId };
 
+                    const stepFindings =
+                      activeItemConsistencyReport?.findingsByTargetStep[agId] || [];
+                    const hasStepError = stepFindings.some((f) => f.severity === 'error');
+                    const hasStepWarning = stepFindings.length > 0;
+                    const needsStepScriptSync = Boolean(
+                      activeItemScriptSyncStatus?.outdatedSteps.includes(agId)
+                    );
+                    const stepTooltip = isVideoStepDisabled
+                      ? `Không hỗ trợ video: ${activeItemFormatMediaReq.skipReasonForVideoVi}`
+                      : needsStepScriptSync
+                        ? `${meta.code}. ${meta.label} — Kịch bản đã đổi, cần đồng bộ lại`
+                        : hasStepWarning
+                          ? `${meta.code}. ${meta.label} — ${stepFindings[0].titleVi}`
+                          : `${meta.code}. ${meta.label}`;
+
                     return (
                       <button
                         key={agId}
@@ -3092,11 +3301,7 @@ export function CalendarAndProductionView({
                         aria-disabled={isVideoStepDisabled}
                         data-step-active={isTabActive ? 'true' : 'false'}
                         data-testid={`production-step-tab-${agId}`}
-                        title={
-                          isVideoStepDisabled
-                            ? `Không hỗ trợ video: ${activeItemFormatMediaReq.skipReasonForVideoVi}`
-                            : `${meta.code}. ${meta.label}`
-                        }
+                        title={stepTooltip}
                         onClick={() => {
                           if (isVideoStepDisabled) return;
                           setActiveProductionStep(agId as typeof activeProductionStep);
@@ -3129,16 +3334,20 @@ export function CalendarAndProductionView({
                             }`}
                           >
                             <span className="truncate">{meta.label}</span>
-                            {isVideoStepDisabled && (
+                            {isVideoStepDisabled ? (
                               <span className="hidden lg:inline text-[10px] font-normal text-amber-700 dark:text-amber-300">
                                 Không hỗ trợ video
                               </span>
-                            )}
+                            ) : needsStepScriptSync ? (
+                              <span className="hidden lg:inline text-[10px] font-normal text-amber-700 dark:text-amber-300">
+                                Cần đồng bộ lại
+                              </span>
+                            ) : null}
                           </span>
                         </span>
 
-                        {(isVideoStepDisabled || isApproved || hasAny) && (
-                          <span className="shrink-0 flex items-center justify-center">
+                        {(isVideoStepDisabled || hasStepWarning || isApproved || hasAny) && (
+                          <span className="shrink-0 flex items-center justify-center gap-1">
                             {isVideoStepDisabled ? (
                               <Lock
                                 className={`${
@@ -3146,6 +3355,14 @@ export function CalendarAndProductionView({
                                     ? 'w-3 h-3 lg:w-2.5 lg:h-2.5'
                                     : 'w-3 h-3 lg:w-3.5 lg:h-3.5'
                                 } text-amber-600 dark:text-amber-400 shrink-0`}
+                              />
+                            ) : hasStepWarning ? (
+                              <span
+                                data-testid={`step-rail-warning-${agId}`}
+                                title={stepFindings[0]?.titleVi || 'Cần kiểm tra đồng bộ'}
+                                className={`w-2 h-2 rounded-full shrink-0 ${
+                                  hasStepError ? 'bg-rose-500' : 'bg-amber-500'
+                                }`}
                               />
                             ) : isApproved ? (
                               <CheckCircle2
@@ -3219,6 +3436,29 @@ export function CalendarAndProductionView({
                     </div>
                   )}
 
+                  {activeItemConsistencyReport && activeItemOutputsForMedia.length > 0 && (
+                    <PipelineConsistencyBanner
+                      report={activeItemConsistencyReport}
+                      onJumpToStep={(stepId) => {
+                        if (!drawerStepAccess.isStepDisabled(stepId)) {
+                          setActiveProductionStep(stepId as typeof activeProductionStep);
+                        }
+                      }}
+                      onApplyFixNote={(stepId, fixNoteVi) => {
+                        if (!drawerStepAccess.isStepDisabled(stepId)) {
+                          setActiveProductionStep(stepId as typeof activeProductionStep);
+                        }
+                        const targetNoteKey = buildChannelScopedNoteKey(
+                          channel.id,
+                          stepId,
+                          activeItem.id
+                        );
+                        setRedoNotesMap((prev) => ({ ...prev, [targetNoteKey]: fixNoteVi }));
+                        setShowRedoInputMap((prev) => ({ ...prev, [targetNoteKey]: true }));
+                      }}
+                    />
+                  )}
+
                   <div
                     className={
                       drawerStepAccess.effectiveStep === 'all'
@@ -3229,6 +3469,7 @@ export function CalendarAndProductionView({
                     {drawerStepAccess.visibleSteps.map((agentId) => {
                     const cfg = DEFAULT_AGENTS_CONFIG[agentId];
                     const stepKey = `${activeItem.id}:${agentId}`;
+                    const noteKey = buildChannelScopedNoteKey(channel.id, agentId, activeItem.id);
                     const versions = channelOutputs
                       .filter((o) => o.agentId === agentId && o.itemId === activeItem.id)
                       .sort((a, b) => b.version - a.version);
@@ -3256,8 +3497,24 @@ export function CalendarAndProductionView({
                     const lockCheck = canRunAgentStep(agentId, channelOutputs, activeItem.id);
                     const statusMeta = getAgentStatusMeta(displayedOutput?.status, isRunning);
                     const errObj = agentErrors[stepKey] || agentErrors[agentId];
-                    const redoNotes = redoNotesMap[stepKey] || '';
-                    const showRedo = Boolean(showRedoInputMap[stepKey]);
+                    const redoNotes = redoNotesMap[noteKey] || '';
+                    const showRedo = Boolean(showRedoInputMap[noteKey]);
+                    const effectiveRunNotes = resolveEffectiveRunNotes({
+                      isRedoBoxVisible: showRedo,
+                      isInitialRun: versions.length === 0,
+                      draftNotes: redoNotes
+                    });
+                    const stepVideoBlocked =
+                      (agentId === 'video_gen' || agentId === 'video_edit') &&
+                      !activeItemFormatMediaReq.needsVideoGen;
+                    const redoControlState = evaluateRedoNoteControlState({
+                      hasVersions: versions.length > 0,
+                      lockAllowed: lockCheck.allowed,
+                      lockReason: lockCheck.reason,
+                      isRunning,
+                      isVideoBlocked: stepVideoBlocked,
+                      videoBlockedReason: activeItemFormatMediaReq.skipReasonForVideoVi
+                    });
                     const showRawJson = Boolean(showJsonMap[stepKey]);
 
                     const qaPass =
@@ -3332,16 +3589,48 @@ export function CalendarAndProductionView({
                               <span>Xem ngữ cảnh</span>
                             </button>
 
+                            {agentId === 'script' && displayedOutput && onSaveManualScriptEdit && (
+                              <button
+                                type="button"
+                                data-testid="edit-script-button"
+                                onClick={() =>
+                                  setEditingScriptStepKey((prev) =>
+                                    prev === stepKey ? null : stepKey
+                                  )
+                                }
+                                className={`justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[32px] text-xs font-medium border rounded-lg whitespace-normal sm:whitespace-nowrap shrink-0 transition-colors ${
+                                  editingScriptStepKey === stepKey
+                                    ? 'bg-sky-600 text-white border-sky-600'
+                                    : 'text-slate-800 dark:text-slate-100 bg-white dark:bg-[#161B22] border-slate-300 dark:border-[#394457] hover:bg-slate-100 dark:hover:bg-[#252E3D]'
+                                }`}
+                              >
+                                <Pencil className="w-3.5 h-3.5 shrink-0" />
+                                <span>
+                                  {editingScriptStepKey === stepKey
+                                    ? 'Đang chỉnh sửa'
+                                    : 'Chỉnh sửa kịch bản'}
+                                </span>
+                              </button>
+                            )}
+
                             {versions.length > 0 && (
                               <button
                                 type="button"
+                                data-testid={`toggle-item-redo-note-${agentId}`}
+                                disabled={!redoControlState.canToggleRedo}
+                                title={redoControlState.disabledReasonVi}
+                                aria-expanded={showRedo}
                                 onClick={() =>
                                   setShowRedoInputMap((prev) => ({
                                     ...prev,
-                                    [stepKey]: !prev[stepKey]
+                                    [noteKey]: !prev[noteKey]
                                   }))
                                 }
-                                className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[32px] text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] hover:bg-slate-100 dark:hover:bg-[#252E3D] rounded-lg whitespace-normal sm:whitespace-nowrap shrink-0"
+                                className={`justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[32px] text-xs font-medium border disabled:opacity-50 disabled:cursor-not-allowed rounded-lg whitespace-normal sm:whitespace-nowrap shrink-0 transition-colors ${
+                                  showRedo
+                                    ? 'bg-indigo-50 dark:bg-indigo-500/20 text-indigo-700 dark:text-indigo-200 border-indigo-300 dark:border-indigo-500/50'
+                                    : 'text-slate-700 dark:text-slate-300 bg-white dark:bg-[#161B22] border-slate-300 dark:border-[#394457] hover:bg-slate-100 dark:hover:bg-[#252E3D]'
+                                }`}
                               >
                                 <RefreshCw className="w-3.5 h-3.5 shrink-0" />
                                 <span>Làm lại kèm ghi chú</span>
@@ -3354,8 +3643,11 @@ export function CalendarAndProductionView({
                                 data-testid="qa-deep-search-button"
                                 disabled={!lockCheck.allowed || isRunning}
                                 onClick={() =>
-                                  void onRunItemAgent(activeItem, 'qa', redoNotes, {
-                                    forceSearch: true
+                                  void onRunItemAgent(activeItem, 'qa', effectiveRunNotes, {
+                                    forceSearch: true,
+                                    ...(effectiveRunNotes && displayedOutput
+                                      ? { baseVersion: displayedOutput.version }
+                                      : {})
                                   })
                                 }
                                 className="col-span-2 sm:col-span-1 w-full sm:w-auto justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[32px] text-xs font-semibold text-blue-800 dark:text-blue-300 bg-blue-50 dark:bg-blue-500/15 hover:bg-blue-100 dark:hover:bg-blue-500/25 disabled:opacity-50 border border-blue-200 dark:border-blue-500/35 rounded-lg whitespace-normal sm:whitespace-nowrap shrink-0"
@@ -3378,17 +3670,7 @@ export function CalendarAndProductionView({
                             )}
 
                             {(() => {
-                              const itemOutputsForMedia = channelOutputs.filter(
-                                (o) => o.itemId === activeItem.id
-                              );
-                              const formatMediaReq = resolveItemContentMediaKind({
-                                item: activeItem,
-                                itemOutputs: itemOutputsForMedia,
-                                platformProfile
-                              });
-                              const isVideoBlocked =
-                                (agentId === 'video_gen' || agentId === 'video_edit') &&
-                                !formatMediaReq.needsVideoGen;
+                              const isVideoBlocked = stepVideoBlocked;
                               return (
                                 <>
                                   {isVideoBlocked && (
@@ -3406,10 +3688,19 @@ export function CalendarAndProductionView({
                                     disabled={!lockCheck.allowed || isRunning || isVideoBlocked}
                                     title={
                                       isVideoBlocked
-                                        ? formatMediaReq.skipReasonForVideoVi
+                                        ? activeItemFormatMediaReq.skipReasonForVideoVi
                                         : undefined
                                     }
-                                    onClick={() => void onRunItemAgent(activeItem, agentId, redoNotes)}
+                                    onClick={() =>
+                                      void onRunItemAgent(
+                                        activeItem,
+                                        agentId,
+                                        effectiveRunNotes,
+                                        effectiveRunNotes && displayedOutput
+                                          ? { baseVersion: displayedOutput.version }
+                                          : undefined
+                                      )
+                                    }
                                     className="col-span-2 sm:col-span-1 w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3.5 py-1.5 min-h-[38px] sm:min-h-[34px] text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:bg-slate-200 dark:disabled:bg-[#232B39] disabled:text-slate-500 dark:disabled:text-slate-500 disabled:cursor-not-allowed rounded-lg whitespace-nowrap shrink-0 transition-colors"
                                   >
                                     {!lockCheck.allowed || isVideoBlocked ? (
@@ -3447,6 +3738,105 @@ export function CalendarAndProductionView({
                             )
                           }
                         />
+
+                        {/* Cảnh báo đồng bộ ngay trong bước 5 -> 7b khi Kịch bản (Bước 4) vừa thay đổi (tránh trùng khi Xưởng Media đang hiển thị banner riêng) */}
+                        {agentId !== 'script' &&
+                          displayedOutput &&
+                          !(hasMediaStudio && stepViewMode !== 'output_only') &&
+                          (activeItemScriptSyncStatus?.outdatedSteps.includes(agentId) ||
+                            displayedOutput.status === 'stale') && (
+                            <div
+                              data-testid={`step-script-sync-banner-${agentId}`}
+                              className="p-3 rounded-xl border border-amber-200/90 dark:border-amber-500/35 bg-amber-50/85 dark:bg-amber-950/25 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs"
+                            >
+                              <div className="flex items-start gap-2 min-w-0">
+                                <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                                <div className="min-w-0">
+                                  <div className="font-semibold text-amber-950 dark:text-amber-200">
+                                    {activeItemScriptSyncStatus?.scriptEditMeta
+                                      ? `Kịch bản đã sửa đổi (v${activeItemScriptSyncStatus.latestScriptVersion}) — Yêu cầu đồng bộ lại`
+                                      : 'Bước trước đã cập nhật — Dữ liệu bước này có thể đã lỗi thời'}
+                                  </div>
+                                  <p className="text-[11px] text-amber-900/90 dark:text-amber-300/85 mt-0.5 leading-relaxed">
+                                    {activeItemScriptSyncStatus?.scriptEditMeta?.summaryVi ||
+                                      activeItemScriptSyncStatus?.summaryVi ||
+                                      'Hãy chạy cập nhật lại bước này để đảm bảo dữ liệu khớp hoàn toàn với Kịch bản và các bước trước.'}
+                                  </p>
+                                </div>
+                              </div>
+                              {lockCheck.allowed && (
+                                <button
+                                  type="button"
+                                  data-testid={`step-script-resync-btn-${agentId}`}
+                                  disabled={isRunning}
+                                  onClick={() => {
+                                    const syncNote =
+                                      activeItemScriptSyncStatus?.suggestedSyncNoteVi ||
+                                      'Đồng bộ lại nội dung bám sát phiên bản Kịch bản (Bước 4) mới nhất.';
+                                    setRedoNotesMap((prev) => ({
+                                      ...prev,
+                                      [noteKey]: syncNote
+                                    }));
+                                    setShowRedoInputMap((prev) => ({
+                                      ...prev,
+                                      [noteKey]: true
+                                    }));
+                                  }}
+                                  className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-xs font-medium text-white transition-colors"
+                                >
+                                  <RefreshCw className="w-3.5 h-3.5" />
+                                  <span>Đồng bộ lại theo kịch bản mới</span>
+                                </button>
+                              )}
+                            </div>
+                          )}
+
+                        {/* Trình chỉnh sửa kịch bản thủ công trực tiếp ngay tại Bước 4 */}
+                        {agentId === 'script' &&
+                          editingScriptStepKey === stepKey &&
+                          displayedOutput &&
+                          onSaveManualScriptEdit && (
+                            <ScriptManualEditorPanel
+                              baseOutput={displayedOutput}
+                              fallbackGenreId={activeItemEffectiveGenre.genreId}
+                              fallbackFormatId={activeItem.formatId}
+                              channelCharacters={channelCharacters}
+                              affectedDownstreamSteps={ITEM_PIPELINE_AGENTS.filter(
+                                (stepId) =>
+                                  stepId !== 'script' &&
+                                  activeItemOutputsForMedia.some((o) => o.agentId === stepId)
+                              )}
+                              existingMediaAssetsCount={activeItemMediaAssets.length}
+                              isSaving={savingManualScript}
+                              onCancel={() => setEditingScriptStepKey(null)}
+                              onSave={async ({
+                                nextResult,
+                                meta,
+                                summaryVi,
+                                suggestedSyncNoteVi
+                              }) => {
+                                setSavingManualScript(true);
+                                try {
+                                  await onSaveManualScriptEdit({
+                                    item: activeItem,
+                                    baseOutput: displayedOutput,
+                                    nextResult,
+                                    meta,
+                                    summaryVi,
+                                    suggestedSyncNoteVi
+                                  });
+                                  setEditingScriptStepKey(null);
+                                  setSelectedVersionMap((prev) => {
+                                    const next = { ...prev };
+                                    delete next[stepKey];
+                                    return next;
+                                  });
+                                } finally {
+                                  setSavingManualScript(false);
+                                }
+                              }}
+                            />
+                          )}
 
                         {(() => {
                           const formatMediaReq = classifyCalendarItemFormatMediaRequirement(
@@ -3494,8 +3884,11 @@ export function CalendarAndProductionView({
                               type="button"
                               disabled={isRunning}
                               onClick={() =>
-                                void onRunItemAgent(activeItem, 'qa', redoNotes, {
-                                  forceSearch: true
+                                void onRunItemAgent(activeItem, 'qa', effectiveRunNotes, {
+                                  forceSearch: true,
+                                  ...(effectiveRunNotes && displayedOutput
+                                    ? { baseVersion: displayedOutput.version }
+                                    : {})
                                 })
                               }
                               className="px-2.5 py-1 font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded shrink-0"
@@ -3512,39 +3905,132 @@ export function CalendarAndProductionView({
                           </div>
                         )}
 
-                        {(showRedo || versions.length === 0) && lockCheck.allowed && (
-                          <div className="p-2 bg-slate-50 dark:bg-[#1C222D] border border-slate-200 dark:border-[#2A3240] rounded-lg space-y-1.5">
-                            <label
-                              htmlFor={`item-notes-${stepKey}`}
-                              className="block text-[11px] font-medium text-slate-700 dark:text-slate-300"
-                            >
-                              Ghi chú hướng dẫn cho {cfg.name} (Mục Ngày {activeItem.day}):
-                            </label>
-                            <div className="flex flex-col sm:flex-row gap-2">
-                              <input
-                                id={`item-notes-${stepKey}`}
-                                type="text"
-                                placeholder="Nhập yêu cầu cụ thể cho kịch bản / đóng gói / sản xuất..."
-                                value={redoNotes}
-                                onChange={(e) =>
-                                  setRedoNotesMap((prev) => ({
-                                    ...prev,
-                                    [stepKey]: e.target.value
-                                  }))
+                        {(showRedo || versions.length === 0) &&
+                          (lockCheck.allowed || Boolean(redoNotes.trim())) &&
+                          !stepVideoBlocked && (
+                          <div
+                            data-testid={`item-redo-note-panel-${agentId}`}
+                            className="p-3 bg-slate-50 dark:bg-[#1C222D] border border-slate-200 dark:border-[#2A3240] rounded-lg space-y-2"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <label
+                                htmlFor={`item-notes-${stepKey}`}
+                                className="text-[11px] font-medium text-slate-700 dark:text-slate-300"
+                              >
+                                {versions.length > 0
+                                  ? `Ghi chú chỉnh sửa cho ${cfg.name} (Ngày ${activeItem.day} · ưu tiên thực hiện dựa trên v${displayedOutput?.version ?? latestVersion?.version}):`
+                                  : `Ghi chú hướng dẫn cho ${cfg.name} (Mục Ngày ${activeItem.day}):`}
+                              </label>
+                              <div className="flex items-center gap-2 text-[11px]">
+                                {versions.length > 0 && displayedOutput && (
+                                  <span className="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-200/80 dark:border-indigo-500/35 font-mono tabular-nums">
+                                    v{displayedOutput.version} → v{(latestVersion?.version || 0) + 1}
+                                  </span>
+                                )}
+                                {redoNotes.trim() && (
+                                  <button
+                                    type="button"
+                                    disabled={isRunning}
+                                    onClick={() =>
+                                      setRedoNotesMap((prev) => ({ ...prev, [noteKey]: '' }))
+                                    }
+                                    className="text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 underline disabled:opacity-50"
+                                  >
+                                    Xóa ghi chú
+                                  </button>
+                                )}
+                                {versions.length > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setShowRedoInputMap((prev) => ({ ...prev, [noteKey]: false }))
+                                    }
+                                    className="text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
+                                  >
+                                    Đóng
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            {!lockCheck.allowed && (
+                              <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                                Ghi chú sửa đã được nạp sẵn — hãy duyệt bước phụ thuộc phía trước để mở khóa chạy lại.
+                              </p>
+                            )}
+                            <textarea
+                              id={`item-notes-${stepKey}`}
+                              rows={2}
+                              disabled={isRunning || !lockCheck.allowed}
+                              placeholder={
+                                versions.length > 0
+                                  ? 'Nhập rõ phần cần sửa (ví dụ: Giữ nguyên cấu trúc, sửa Hook ngắn hơn và thêm cảnh cận mặt)... (Ctrl+Enter để chạy)'
+                                  : 'Nhập yêu cầu cụ thể cho kịch bản / đóng gói / sản xuất...'
+                              }
+                              value={redoNotes}
+                              onChange={(e) =>
+                                setRedoNotesMap((prev) => ({
+                                  ...prev,
+                                  [noteKey]: e.target.value
+                                }))
+                              }
+                              onKeyDown={(e) => {
+                                if (
+                                  (e.ctrlKey || e.metaKey) &&
+                                  e.key === 'Enter' &&
+                                  redoControlState.canSubmitRedo
+                                ) {
+                                  e.preventDefault();
+                                  void onRunItemAgent(
+                                    activeItem,
+                                    agentId,
+                                    redoNotes.trim(),
+                                    displayedOutput
+                                      ? { baseVersion: displayedOutput.version }
+                                      : undefined
+                                  );
                                 }
-                                className="flex-1 px-3 py-1.5 text-xs bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg"
-                              />
-                              {versions.length > 0 && (
+                              }}
+                              className="w-full px-3 py-1.5 text-xs bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] disabled:bg-slate-100 dark:disabled:bg-[#1B212C] disabled:text-slate-500 rounded-lg resize-y leading-relaxed"
+                            />
+                            {versions.length > 0 && (
+                              <div className="flex flex-wrap items-center justify-between gap-2">
                                 <button
                                   type="button"
-                                  disabled={isRunning}
-                                  onClick={() => void onRunItemAgent(activeItem, agentId, redoNotes)}
-                                  className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg whitespace-nowrap shrink-0"
+                                  onClick={() =>
+                                    openItemContextPreview(activeItem, agentId, displayedOutput, true)
+                                  }
+                                  className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 dark:text-slate-400 hover:text-indigo-700 dark:hover:text-indigo-300"
                                 >
-                                  Chạy lại (v{(latestVersion?.version || 0) + 1})
+                                  <Eye className="w-3.5 h-3.5" />
+                                  <span>
+                                    Xem ngữ cảnh &amp; bản gốc v{displayedOutput?.version ?? latestVersion?.version} sẽ gửi
+                                  </span>
                                 </button>
-                              )}
-                            </div>
+                                <button
+                                  type="button"
+                                  data-testid={`item-redo-run-btn-${agentId}`}
+                                  disabled={!redoControlState.canSubmitRedo}
+                                  onClick={() =>
+                                    void onRunItemAgent(
+                                      activeItem,
+                                      agentId,
+                                      redoNotes.trim(),
+                                      displayedOutput
+                                        ? { baseVersion: displayedOutput.version }
+                                        : undefined
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 dark:disabled:bg-[#232B39] disabled:text-slate-500 disabled:cursor-not-allowed rounded-lg whitespace-nowrap shrink-0 transition-colors"
+                                >
+                                  <RefreshCw className={`w-3.5 h-3.5 ${isRunning ? 'animate-spin' : ''}`} />
+                                  <span>
+                                    {isRunning
+                                      ? 'Đang chạy lại...'
+                                      : `Chạy lại (v${(latestVersion?.version || 0) + 1})`}
+                                  </span>
+                                </button>
+                              </div>
+                            )}
                           </div>
                         )}
 
@@ -3556,9 +4042,18 @@ export function CalendarAndProductionView({
                             </div>
                             <button
                               type="button"
-                              disabled={isRunning}
-                              onClick={() => void onRunItemAgent(activeItem, agentId, redoNotes)}
-                              className="px-3 py-1 font-semibold text-white bg-red-600 rounded"
+                              disabled={isRunning || !lockCheck.allowed}
+                              onClick={() =>
+                                void onRunItemAgent(
+                                  activeItem,
+                                  agentId,
+                                  effectiveRunNotes,
+                                  effectiveRunNotes && displayedOutput
+                                    ? { baseVersion: displayedOutput.version }
+                                    : undefined
+                                )
+                              }
+                              className="px-3 py-1 font-semibold text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded"
                             >
                               Thử lại
                             </button>
@@ -3657,6 +4152,19 @@ export function CalendarAndProductionView({
                                     {ver.status === 'approved' ? ' ✓' : ''}
                                   </button>
                                 ))}
+                                {agentId === 'script' &&
+                                  extractScriptManualEditMeta(displayedOutput) && (
+                                    <span
+                                      data-testid="script-manual-edit-tag"
+                                      title={
+                                        extractScriptManualEditMeta(displayedOutput)?.summaryVi
+                                      }
+                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 border border-sky-200/80 dark:border-sky-500/35"
+                                    >
+                                      <Pencil className="w-3 h-3 shrink-0" />
+                                      <span>Đã tự chỉnh sửa</span>
+                                    </span>
+                                  )}
                                 {(() => {
                                   const outSupport = inspectAgentOutputVideoSupport({
                                     output: displayedOutput,
@@ -3738,6 +4246,16 @@ export function CalendarAndProductionView({
                               </div>
                             </div>
 
+                            {displayedOutput.notes && (
+                              <div
+                                data-testid={`item-saved-note-badge-${agentId}`}
+                                className="px-3 py-2 rounded-lg bg-indigo-50/60 dark:bg-indigo-950/25 border border-indigo-200/70 dark:border-indigo-500/30 text-[11px] text-indigo-950 dark:text-indigo-200 leading-relaxed"
+                              >
+                                <span className="font-semibold">Ghi chú đã gửi (v{displayedOutput.version}):</span>{' '}
+                                <span className="italic">"{displayedOutput.notes}"</span>
+                              </div>
+                            )}
+
                             {/* Thanh hành động thông minh từ QA Agent */}
                             {agentId === 'qa' && (
                               <div
@@ -3768,22 +4286,65 @@ export function CalendarAndProductionView({
                                       'production',
                                       'image_gen',
                                       'video_gen',
-                                      'video_edit'
-                                    ] as AgentId[]).includes(qaAgentToRedo) && (
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          void onRunItemAgent(
-                                            activeItem,
-                                            qaAgentToRedo,
-                                            `Khắc phục theo QA: ${qaFixes.join('; ')}`
-                                          )
-                                        }
-                                        className="px-3 py-1 font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded"
-                                      >
-                                        Chạy lại {qaAgentToRedo.toUpperCase()} kèm yêu cầu sửa của QA
-                                      </button>
-                                    )}
+                                      'video_edit',
+                                      'post_publisher'
+                                    ] as AgentId[]).includes(qaAgentToRedo) && (() => {
+                                      const qaTargetLock = canRunAgentStep(
+                                        qaAgentToRedo,
+                                        channelOutputs,
+                                        activeItem.id
+                                      );
+                                      const qaTargetKey = `${activeItem.id}:${qaAgentToRedo}`;
+                                      const qaTargetRunning = Boolean(
+                                        runningAgents[qaTargetKey] || runningAgents[qaAgentToRedo]
+                                      );
+                                      return (
+                                        <button
+                                          type="button"
+                                          data-testid={`qa-redo-target-btn-${qaAgentToRedo}`}
+                                          disabled={!qaTargetLock.allowed || qaTargetRunning}
+                                          title={!qaTargetLock.allowed ? qaTargetLock.reason : undefined}
+                                          onClick={() => {
+                                            const fixNote =
+                                              qaFixes.length > 0
+                                                ? `Khắc phục theo QA: ${qaFixes.join('; ')}`
+                                                : `Khắc phục các điểm chưa đạt theo kết luận QA (v${displayedOutput.version}).`;
+                                            const targetNoteKey = buildChannelScopedNoteKey(
+                                              channel.id,
+                                              qaAgentToRedo,
+                                              activeItem.id
+                                            );
+                                            setActiveProductionStep(
+                                              qaAgentToRedo as typeof activeProductionStep
+                                            );
+                                            setRedoNotesMap((prev) => ({
+                                              ...prev,
+                                              [targetNoteKey]: fixNote
+                                            }));
+                                            setShowRedoInputMap((prev) => ({
+                                              ...prev,
+                                              [targetNoteKey]: true
+                                            }));
+                                            const targetLatest = getLatestOutputForAgent(
+                                              channelOutputs,
+                                              qaAgentToRedo,
+                                              activeItem.id
+                                            );
+                                            void onRunItemAgent(
+                                              activeItem,
+                                              qaAgentToRedo,
+                                              fixNote,
+                                              targetLatest
+                                                ? { baseVersion: targetLatest.version }
+                                                : undefined
+                                            );
+                                          }}
+                                          className="px-3 py-1 font-semibold text-white bg-amber-700 hover:bg-amber-800 disabled:opacity-50 disabled:cursor-not-allowed rounded"
+                                        >
+                                          Chạy lại {qaAgentToRedo.toUpperCase()} kèm yêu cầu sửa của QA
+                                        </button>
+                                      );
+                                    })()}
                                   {qaPass && activeItem.status !== 'ready' && activeItem.status !== 'published' && (
                                     <button
                                       type="button"
@@ -3823,6 +4384,35 @@ export function CalendarAndProductionView({
                             channelCharacters={channelCharacters}
                             onSaveCharacter={onSaveCharacter}
                             onDeleteCharacter={onDeleteCharacter}
+                            channelLocations={channelLocations}
+                            onSaveLocation={onSaveLocation}
+                            onDeleteLocation={onDeleteLocation}
+                            styleLock={styleLock}
+                            onSaveStyleLock={onSaveStyleLock}
+                            onRequestResyncStep={
+                              lockCheck.allowed
+                                ? (targetStepId, syncNoteVi) => {
+                                    const targetKey = `${activeItem.id}:${targetStepId}`;
+                                    const targetNoteKey = buildChannelScopedNoteKey(
+                                      channel.id,
+                                      targetStepId,
+                                      activeItem.id
+                                    );
+                                    setRedoNotesMap((prev) => ({
+                                      ...prev,
+                                      [targetNoteKey]: syncNoteVi
+                                    }));
+                                    setShowRedoInputMap((prev) => ({
+                                      ...prev,
+                                      [targetNoteKey]: true
+                                    }));
+                                    setStepViewModeMap((prev) => ({
+                                      ...prev,
+                                      [targetKey]: 'compact_both'
+                                    }));
+                                  }
+                                : undefined
+                            }
                           />
                         )}
                       </article>
@@ -4183,7 +4773,10 @@ export interface AnalyticsViewProps {
   agentErrors: Record<string, { message: string; retryable: boolean } | null>;
   onSaveMetricEntry: (entry: MetricEntry) => Promise<void>;
   onDeleteMetricEntry: (metricId: string) => Promise<void>;
-  onRunAnalyticsAgent: (notes: string) => Promise<void>;
+  onRunAnalyticsAgent: (
+    notes: string,
+    options?: { forceFresh?: boolean; baseVersion?: number }
+  ) => Promise<void>;
   onCancelAgent?: (agentId: AgentId, itemId?: string | null) => void;
   onApproveOutput: (output: AgentOutput) => Promise<void>;
   onSaveWinningItem: (win: WinningItem) => Promise<void>;
@@ -4214,8 +4807,18 @@ export function AnalyticsView({
   const [agentNotes, setAgentNotes] = useState('');
   const [selectedVer, setSelectedVer] = useState<number | null>(null);
   const [showRawJson, setShowRawJson] = useState(false);
+  const [contextModalData, setContextModalData] = useState<{
+    title: string;
+    contextXml: string;
+  } | null>(null);
   const analyticsRunningBaseVerRef = useRef<number | null>(null);
   const analyticsPrevLatestVerRef = useRef<number>(0);
+
+  useEffect(() => {
+    setAgentNotes('');
+    setSelectedVer(null);
+    analyticsPrevLatestVerRef.current = 0;
+  }, [channel?.id]);
 
   if (!channel || !platformProfile) {
     return (
@@ -4743,7 +5346,36 @@ export function AnalyticsView({
               {DEFAULT_AGENTS_CONFIG.analytics.shortDescription}
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                const trimmed = agentNotes.trim();
+                const built = buildAgentContextXml({
+                  agentId: 'analytics',
+                  channel,
+                  platformProfile,
+                  approvedOutputs: outputs.filter(
+                    (o) => o.channelId === channel.id && o.status === 'approved'
+                  ),
+                  metricEntries: channelMetrics,
+                  winningItems: winning.filter((w) => w.channelId === channel.id),
+                  notes: trimmed,
+                  previousOutput: trimmed ? displayedOutput || null : null
+                });
+                setContextModalData({
+                  title: 'Ngữ cảnh sẽ gửi cho 8. Analytics Agent',
+                  contextXml:
+                    !trimmed && displayedOutput?.contextSent
+                      ? displayedOutput.contextSent
+                      : built.contextXml
+                });
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-[#1F2631] hover:bg-slate-200 dark:hover:bg-[#2E384A] rounded-lg whitespace-nowrap shrink-0"
+            >
+              <Eye className="w-3.5 h-3.5" />
+              <span>Xem ngữ cảnh</span>
+            </button>
             {isRunning && onCancelAgent && (
               <button
                 type="button"
@@ -4758,7 +5390,14 @@ export function AnalyticsView({
             <button
               type="button"
               disabled={isRunning}
-              onClick={() => void onRunAnalyticsAgent(agentNotes)}
+              onClick={() =>
+                void onRunAnalyticsAgent(
+                  agentNotes.trim(),
+                  agentNotes.trim() && displayedOutput
+                    ? { baseVersion: displayedOutput.version }
+                    : undefined
+                )
+              }
               className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg shadow-2xs transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/35"
             >
               {isRunning ? (
@@ -4766,7 +5405,13 @@ export function AnalyticsView({
               ) : (
                 <Play className="w-3.5 h-3.5" />
               )}
-              <span>{isRunning ? 'Đang phân tích...' : 'Chạy Analytics Agent'}</span>
+              <span>
+                {isRunning
+                  ? 'Đang phân tích...'
+                  : analyticsVersions.length > 0 && agentNotes.trim()
+                  ? `Chạy lại kèm ghi chú (v${curAnalyticsVer + 1})`
+                  : 'Chạy Analytics Agent'}
+              </span>
             </button>
           </div>
         </div>
@@ -4778,17 +5423,41 @@ export function AnalyticsView({
           onEnsureVisualView={() => setShowRawJson(false)}
         />
 
-        <div>
-          <label htmlFor="analytics-run-notes" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-            Câu hỏi hoặc trọng tâm cần Analytics Agent phân tích thêm:
-          </label>
-          <input
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <label htmlFor="analytics-run-notes" className="text-xs font-medium text-slate-700 dark:text-slate-300">
+              Câu hỏi hoặc ghi chú điều chỉnh cho Analytics Agent{displayedOutput ? ` (dựa trên v${displayedOutput.version})` : ''}:
+            </label>
+            {agentNotes.trim() && (
+              <button
+                type="button"
+                disabled={isRunning}
+                onClick={() => setAgentNotes('')}
+                className="text-[11px] text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 underline"
+              >
+                Xóa ghi chú
+              </button>
+            )}
+          </div>
+          <textarea
             id="analytics-run-notes"
-            type="text"
-            placeholder="Ví dụ: Hãy đánh giá xem kênh đã đủ điều kiện tăng tần suất đăng lên 5 bài/tuần chưa..."
+            rows={2}
+            disabled={isRunning}
+            placeholder="Ví dụ: Hãy đánh giá xem kênh đã đủ điều kiện tăng tần suất đăng lên 5 bài/tuần chưa... (Ctrl+Enter để chạy)"
             value={agentNotes}
             onChange={(e) => setAgentNotes(e.target.value)}
-            className="w-full px-3 py-2 text-xs bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg"
+            onKeyDown={(e) => {
+              if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !isRunning) {
+                e.preventDefault();
+                void onRunAnalyticsAgent(
+                  agentNotes.trim(),
+                  agentNotes.trim() && displayedOutput
+                    ? { baseVersion: displayedOutput.version }
+                    : undefined
+                );
+              }
+            }}
+            className="w-full px-3 py-2 text-xs bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg resize-y leading-relaxed"
           />
         </div>
 
@@ -4797,7 +5466,14 @@ export function AnalyticsView({
             <span className="whitespace-pre-line break-words leading-relaxed flex-1 min-w-0">{errObj.message}</span>
             <button
               type="button"
-              onClick={() => void onRunAnalyticsAgent(agentNotes)}
+              onClick={() =>
+                void onRunAnalyticsAgent(
+                  agentNotes.trim(),
+                  agentNotes.trim() && displayedOutput
+                    ? { baseVersion: displayedOutput.version }
+                    : undefined
+                )
+              }
               className="px-3 py-1 font-semibold text-white bg-red-600 rounded"
             >
               Thử lại
@@ -4845,6 +5521,16 @@ export function AnalyticsView({
               </div>
             </div>
 
+            {displayedOutput.notes && (
+              <div
+                data-testid="analytics-saved-note-badge"
+                className="px-3 py-2 rounded-lg bg-indigo-50/60 dark:bg-indigo-950/25 border border-indigo-200/70 dark:border-indigo-500/30 text-[11px] text-indigo-950 dark:text-indigo-200 leading-relaxed"
+              >
+                <span className="font-semibold">Ghi chú đã gửi (v{displayedOutput.version}):</span>{' '}
+                <span className="italic">"{displayedOutput.notes}"</span>
+              </div>
+            )}
+
             {showRawJson ? (
               <pre className="p-4 bg-slate-900 dark:bg-[#090C11] border border-slate-800 dark:border-[#2A3240] text-slate-100 text-xs rounded-lg overflow-x-auto max-h-96 font-mono">
                 {JSON.stringify(displayedOutput.result, null, 2)}
@@ -4858,6 +5544,34 @@ export function AnalyticsView({
           </div>
         )}
       </section>
+
+      {contextModalData && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={contextModalData.title}
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl shadow-xl w-full max-w-3xl max-h-[85vh] flex flex-col overflow-hidden">
+            <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200 dark:border-[#2A3240]">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                {contextModalData.title}
+              </h3>
+              <button
+                type="button"
+                aria-label="Đóng"
+                onClick={() => setContextModalData(null)}
+                className="p-1 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 rounded"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <pre className="p-4 text-[11px] font-mono text-slate-800 dark:text-slate-200 bg-slate-50 dark:bg-[#0E1117] overflow-auto flex-1 whitespace-pre-wrap break-words">
+              {contextModalData.contextXml}
+            </pre>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -4877,6 +5591,7 @@ export interface ConvertAdapterViewProps {
     targetPlatformId: string;
     sourceItemId?: string | null;
     notes: string;
+    baseVersion?: number;
   }) => Promise<void>;
   onCancelAgent?: (agentId: AgentId, itemId?: string | null) => void;
   onApproveOutput: (output: AgentOutput) => Promise<void>;
@@ -4894,6 +5609,7 @@ export function ConvertAdapterView({
   channels,
   items,
   outputs,
+  winning,
   runningAgents,
   agentErrors,
   onRunAdapterAgent,
@@ -4911,8 +5627,19 @@ export function ConvertAdapterView({
   const [selectedVer, setSelectedVer] = useState<number | null>(null);
   const [showRawJson, setShowRawJson] = useState(false);
   const [actionBanner, setActionBanner] = useState<string | null>(null);
+  const [contextModalData, setContextModalData] = useState<{
+    title: string;
+    contextXml: string;
+  } | null>(null);
   const adapterRunningBaseVerRef = useRef<number | null>(null);
   const adapterPrevLatestVerRef = useRef<number>(0);
+
+  useEffect(() => {
+    setNotes('');
+    setSourceItemId('');
+    setSelectedVer(null);
+    adapterPrevLatestVerRef.current = 0;
+  }, [channel?.id]);
 
   const channelItems = useMemo(
     () => (channel ? items.filter((i) => i.channelId === channel.id) : []),
@@ -5053,12 +5780,25 @@ export function ConvertAdapterView({
           )}
 
           <div className={adapterMode === 'REPURPOSE' ? 'md:col-span-4' : 'md:col-span-8'}>
-            <label htmlFor="adapter-notes" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-              Ghi chú / Nội dung gốc bổ sung cho Adapter Agent
-            </label>
-            <input
+            <div className="flex items-center justify-between gap-2 mb-1">
+              <label htmlFor="adapter-notes" className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                Ghi chú / Yêu cầu chỉnh sửa cho Adapter Agent
+              </label>
+              {notes.trim() && (
+                <button
+                  type="button"
+                  disabled={isRunning}
+                  onClick={() => setNotes('')}
+                  className="text-[11px] text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 underline"
+                >
+                  Xóa ghi chú
+                </button>
+              )}
+            </div>
+            <textarea
               id="adapter-notes"
-              type="text"
+              rows={2}
+              disabled={isRunning}
               placeholder={
                 adapterMode === 'REPURPOSE'
                   ? 'Dán nội dung/kịch bản gốc hoặc yêu cầu định dạng cụ thể trên nền tảng đích...'
@@ -5066,17 +5806,124 @@ export function ConvertAdapterView({
               }
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
-              className="w-full px-3 py-2 text-xs bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg"
+              className="w-full px-3 py-2 text-xs bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg resize-y leading-relaxed"
             />
           </div>
         </div>
+
+        {adapterMode === 'REPURPOSE' &&
+          sourceItemId &&
+          (() => {
+            const selectedSrcItem = channelItems.find((i) => i.id === sourceItemId);
+            if (!selectedSrcItem) return null;
+            const srcItemOutputs = outputs.filter(
+              (o) => o.channelId === channel.id && o.itemId === selectedSrcItem.id
+            );
+            const latestSrcScript = getLatestApprovedOutputForAgent(
+              srcItemOutputs,
+              'script',
+              selectedSrcItem.id
+            );
+            const latestItemAdapter = adapterVersions.find(
+              (o) => o.itemId === selectedSrcItem.id
+            );
+            if (!latestSrcScript) return null;
+            const scriptEditMeta = extractScriptManualEditMeta(latestSrcScript);
+            const isAdapterOutdated = Boolean(
+              latestItemAdapter &&
+                (latestItemAdapter.status === 'stale' ||
+                  (typeof latestItemAdapter.basedOn?.script === 'number' &&
+                    latestSrcScript.version > latestItemAdapter.basedOn.script) ||
+                  (latestSrcScript.approvedAt &&
+                    latestItemAdapter.createdAt &&
+                    Date.parse(latestSrcScript.approvedAt) >
+                      Date.parse(latestItemAdapter.createdAt)))
+            );
+            if (!isAdapterOutdated && !scriptEditMeta) return null;
+            return (
+              <div
+                data-testid="adapter-script-sync-banner"
+                className="rounded-xl border border-amber-200/90 dark:border-amber-500/35 bg-amber-50/85 dark:bg-amber-950/25 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs"
+              >
+                <div className="flex items-start gap-2 min-w-0">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <div className="font-semibold text-amber-950 dark:text-amber-200">
+                      {isAdapterOutdated
+                        ? `Kịch bản nguồn đã cập nhật lên v${latestSrcScript.version} — Cần chạy lại Adapter để đồng bộ`
+                        : `Kịch bản nguồn v${latestSrcScript.version} vừa được chỉnh sửa thủ công`}
+                    </div>
+                    <p className="text-[11px] text-amber-900/90 dark:text-amber-300/85 mt-0.5">
+                      {scriptEditMeta?.summaryVi ||
+                        'Bản chuyển đổi đa nền tảng trước đó có thể chưa phản ánh nội dung kịch bản mới nhất.'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setNotes(
+                      scriptEditMeta?.suggestedSyncNoteVi ||
+                        `Chuyển đổi đồng bộ theo Kịch bản Bước 4 phiên bản v${latestSrcScript.version} mới nhất.`
+                    )
+                  }
+                  className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-xs font-medium text-white transition-colors"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Điền ghi chú đồng bộ</span>
+                </button>
+              </div>
+            );
+          })()}
 
         <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
           <div className="text-xs text-slate-500 dark:text-[#8B98AB]">
             Nguồn: <strong className="text-slate-800 dark:text-slate-200">{platformProfile.name}</strong> → Đích:{' '}
             <strong className="text-blue-700 dark:text-blue-300">{targetPlatform?.name}</strong>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {targetPlatform && (
+              <button
+                type="button"
+                onClick={() => {
+                  const trimmed = notes.trim();
+                  const srcItem =
+                    adapterMode === 'REPURPOSE' && sourceItemId
+                      ? channelItems.find((i) => i.id === sourceItemId)
+                      : undefined;
+                  const built = buildAgentContextXml({
+                    agentId: 'adapter',
+                    mode: adapterMode,
+                    channel,
+                    platformProfile,
+                    targetPlatformProfile: targetPlatform,
+                    approvedOutputs: outputs.filter(
+                      (o) => o.channelId === channel.id && o.status === 'approved'
+                    ),
+                    itemId: srcItem?.id || null,
+                    calendarItem: srcItem,
+                    winningItems: winning.filter((w) => w.channelId === channel.id),
+                    notes: trimmed,
+                    previousOutput: trimmed ? displayedOutput || null : null,
+                    taskInput: {
+                      targetPlatformId: targetPlatform.id,
+                      targetPlatformName: targetPlatform.name
+                    }
+                  });
+                  setContextModalData({
+                    title: `Ngữ cảnh sẽ gửi cho 9. Adapter Agent (${adapterMode})`,
+                    contextXml:
+                      !trimmed && displayedOutput?.contextSent
+                        ? displayedOutput.contextSent
+                        : built.contextXml
+                  });
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-[#1F2631] hover:bg-slate-200 dark:hover:bg-[#2E384A] rounded-lg whitespace-nowrap shrink-0"
+              >
+                <Eye className="w-3.5 h-3.5" />
+                <span>Xem ngữ cảnh</span>
+              </button>
+            )}
             {isRunning && onCancelAgent && (
               <button
                 type="button"
@@ -5102,7 +5949,10 @@ export function ConvertAdapterView({
                   mode: adapterMode,
                   targetPlatformId: targetPlatform.id,
                   sourceItemId: adapterMode === 'REPURPOSE' ? sourceItemId || null : null,
-                  notes
+                  notes: notes.trim(),
+                  ...(notes.trim() && displayedOutput
+                    ? { baseVersion: displayedOutput.version }
+                    : {})
                 })
               }
               className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg shadow-2xs transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/35"
@@ -5115,6 +5965,8 @@ export function ConvertAdapterView({
               <span>
                 {isRunning
                   ? 'Đang chuyển đổi...'
+                  : adapterVersions.length > 0 && notes.trim()
+                  ? `Chạy lại Adapter kèm ghi chú (${adapterMode})`
                   : `Chạy Adapter Agent (${adapterMode})`}
               </span>
             </button>
@@ -5132,7 +5984,10 @@ export function ConvertAdapterView({
                   mode: adapterMode,
                   targetPlatformId: targetPlatform.id,
                   sourceItemId: adapterMode === 'REPURPOSE' ? sourceItemId || null : null,
-                  notes
+                  notes: notes.trim(),
+                  ...(notes.trim() && displayedOutput
+                    ? { baseVersion: displayedOutput.version }
+                    : {})
                 })
               }
               className="px-3 py-1 font-semibold text-white bg-red-600 rounded"
@@ -5202,6 +6057,16 @@ export function ConvertAdapterView({
             </div>
           </div>
 
+          {displayedOutput.notes && (
+            <div
+              data-testid="adapter-saved-note-badge"
+              className="px-3 py-2 rounded-lg bg-indigo-50/60 dark:bg-indigo-950/25 border border-indigo-200/70 dark:border-indigo-500/30 text-[11px] text-indigo-950 dark:text-indigo-200 leading-relaxed"
+            >
+              <span className="font-semibold">Ghi chú đã gửi (v{displayedOutput.version}):</span>{' '}
+              <span className="italic">"{displayedOutput.notes}"</span>
+            </div>
+          )}
+
           {showRawJson ? (
             <pre className="p-4 bg-slate-900 dark:bg-[#090C11] border border-slate-800 dark:border-[#2A3240] text-slate-100 text-xs rounded-lg overflow-x-auto max-h-96 font-mono">
               {JSON.stringify(displayedOutput.result, null, 2)}
@@ -5213,6 +6078,34 @@ export function ConvertAdapterView({
             />
           )}
         </section>
+      )}
+
+      {contextModalData && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={contextModalData.title}
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl shadow-xl w-full max-w-3xl max-h-[85vh] flex flex-col overflow-hidden">
+            <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200 dark:border-[#2A3240]">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                {contextModalData.title}
+              </h3>
+              <button
+                type="button"
+                aria-label="Đóng"
+                onClick={() => setContextModalData(null)}
+                className="p-1 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 rounded"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <pre className="p-4 text-[11px] font-mono text-slate-800 dark:text-slate-200 bg-slate-50 dark:bg-[#0E1117] overflow-auto flex-1 whitespace-pre-wrap break-words">
+              {contextModalData.contextXml}
+            </pre>
+          </div>
+        </div>
       )}
     </div>
   );

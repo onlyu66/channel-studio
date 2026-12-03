@@ -299,7 +299,12 @@ service cloud.firestore {
           'signaturePropsEn', 'negativeTraitsEn',
           'referenceSheetLocalKey', 'referenceSheetDriveFileId',
           'referenceSheetDriveUrl', 'referenceSheetMimeType',
-          'referenceSheetSource', 'isLocked',
+          'referenceSheetSource',
+          'portraitSheetLocalKey', 'portraitSheetDriveFileId',
+          'portraitSheetDriveUrl', 'portraitSheetMimeType',
+          'portraitSheetSource',
+          'voicePreset', 'voiceStyleVi', 'voiceRateDelta', 'voicePitchHz', 'voiceSeed',
+          'isLocked',
           'createdAt', 'updatedAt', 'schemaVersion'
         ])
         && data.id == characterId
@@ -319,6 +324,51 @@ service cloud.firestore {
         && isOptionalString(data, 'referenceSheetDriveUrl', 1000)
         && isOptionalString(data, 'referenceSheetMimeType', 128)
         && (!('referenceSheetSource' in data) || data.referenceSheetSource == null || data.referenceSheetSource in ['ai_turnaround', 'uploaded'])
+        && isOptionalString(data, 'portraitSheetLocalKey', 256)
+        && isOptionalString(data, 'portraitSheetDriveFileId', 256)
+        && isOptionalString(data, 'portraitSheetDriveUrl', 1000)
+        && isOptionalString(data, 'portraitSheetMimeType', 128)
+        && (!('portraitSheetSource' in data) || data.portraitSheetSource == null || data.portraitSheetSource in ['ai_portrait', 'uploaded'])
+        && (!('voicePreset' in data) || data.voicePreset == null || data.voicePreset in ['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr'])
+        && isOptionalString(data, 'voiceStyleVi', 600)
+        && (!('voiceRateDelta' in data) || data.voiceRateDelta == null || (data.voiceRateDelta is number && data.voiceRateDelta >= -35 && data.voiceRateDelta <= 50))
+        && (!('voicePitchHz' in data) || data.voicePitchHz == null || (data.voicePitchHz is number && data.voicePitchHz >= -20 && data.voicePitchHz <= 20))
+        && (!('voiceSeed' in data) || data.voiceSeed == null || (data.voiceSeed is number && data.voiceSeed >= 1 && data.voiceSeed <= 2147483646))
+        && data.isLocked is bool
+        && isOptionalString(data, 'createdAt', 64)
+        && isOptionalString(data, 'updatedAt', 64)
+        && isOptionalNumber(data, 'schemaVersion');
+    }
+
+    function isValidChannelLocation(data, uid, channelId, locationId) {
+      return data is map
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'channelId', 'code', 'nameVi',
+          'settingDnaVi', 'settingDnaEn', 'lightingTimeEn',
+          'keyPropsEn', 'colorPaletteEn', 'negativeTraitsEn',
+          'referencePlateLocalKey', 'referencePlateDriveFileId',
+          'referencePlateDriveUrl', 'referencePlateMimeType',
+          'referencePlateSource',
+          'isLocked',
+          'createdAt', 'updatedAt', 'schemaVersion'
+        ])
+        && data.id == locationId
+        && data.ownerId == uid
+        && data.ownerId != 'local'
+        && data.channelId == channelId
+        && data.code is string && data.code.size() >= 2 && data.code.size() <= 32
+        && data.nameVi is string && data.nameVi.size() >= 1 && data.nameVi.size() <= 180
+        && isOptionalString(data, 'settingDnaVi', 2500)
+        && isOptionalString(data, 'settingDnaEn', 2500)
+        && isOptionalString(data, 'lightingTimeEn', 800)
+        && isOptionalString(data, 'keyPropsEn', 1200)
+        && isOptionalString(data, 'colorPaletteEn', 600)
+        && isOptionalString(data, 'negativeTraitsEn', 800)
+        && isOptionalString(data, 'referencePlateLocalKey', 256)
+        && isOptionalString(data, 'referencePlateDriveFileId', 256)
+        && isOptionalString(data, 'referencePlateDriveUrl', 1000)
+        && isOptionalString(data, 'referencePlateMimeType', 128)
+        && (!('referencePlateSource' in data) || data.referencePlateSource == null || data.referencePlateSource in ['ai_plate', 'uploaded'])
         && data.isLocked is bool
         && isOptionalString(data, 'createdAt', 64)
         && isOptionalString(data, 'updatedAt', 64)
@@ -465,6 +515,13 @@ service cloud.firestore {
         allow create: if isOwner(uid) && isValidId(channelId) && isValidId(characterId) && isValidChannelCharacter(incoming(), uid, channelId, characterId);
         allow update: if isOwner(uid) && isValidId(channelId) && isValidId(characterId) && isValidChannelCharacter(incoming(), uid, channelId, characterId) && isUnchangedCreatedAt();
         allow delete: if isOwner(uid) && isValidId(channelId) && isValidId(characterId);
+      }
+
+      match /locations/{locationId} {
+        allow get, list: if isOwner(uid);
+        allow create: if isOwner(uid) && isValidId(channelId) && isValidId(locationId) && isValidChannelLocation(incoming(), uid, channelId, locationId);
+        allow update: if isOwner(uid) && isValidId(channelId) && isValidId(locationId) && isValidChannelLocation(incoming(), uid, channelId, locationId) && isUnchangedCreatedAt();
+        allow delete: if isOwner(uid) && isValidId(channelId) && isValidId(locationId);
       }
     }
 

@@ -82,112 +82,112 @@ export const AGENT_OUTPUT_USAGE_GUIDES: Record<AgentId, AgentStepOutputGuide> = 
   },
   script: {
     agentId: 'script',
-    quickSummaryVi: 'Chọn 1 trong 3 câu mở đầu (Hooks), dùng Kịch bản 5 phần để quay/dựng và duyệt để mở khóa Đóng gói & Media.',
-    downstreamFlowVi: '5. Packaging · 6. Production · 6a. Image · 6b. Video · 7. QA · 7b. Publisher',
+    quickSummaryVi: 'Chủ sở hữu duy nhất lời thoại & chữ cốt lõi — có thể tự chỉnh sửa trực tiếp, sau đó đồng bộ sang 5 → 7b và xưởng Media.',
+    downstreamFlowVi: '5. Packaging · 6. Production · 6a. Image · 6b. Video · 6c. Edit · 7. QA · 7b. Publisher',
     coreLayer: {
-      titleVi: 'Lớp LÕI (Core) — Thông điệp & Nhịp câu chuyện',
-      keyFields: ['key_message', 'story_beats', 'evidence (Dẫn chứng thực tế)'],
-      usageSummaryVi: 'Đảm bảo người xem nhớ đúng 1 thông điệp duy nhất kèm dẫn chứng củng cố niềm tin.'
+      titleVi: 'Lớp LÕI (Core) — Thông điệp, Thể loại & Nhịp câu chuyện',
+      keyFields: ['key_message', 'content_genre', 'script_mode', 'story_beats', 'evidence'],
+      usageSummaryVi: 'Khóa 1 thông điệp duy nhất, thể loại nội dung và chế độ thoại (screenplay / voiceover / hybrid) cho toàn bộ bài.'
     },
     platformLayer: {
-      titleVi: 'Lớp NỀN TẢNG (Platform) — 3 Hooks, Kịch bản 5 phần & Lời đọc TTS sạch',
-      keyFields: ['hooks (3 phương án)', 'script (hook/problem/main/climax/cta)', 'voiceover_clean', 'on_screen_captions'],
-      usageSummaryVi: 'Cấu trúc 5 phần chặt chẽ, kèm bản lời đọc sạch dấu (voiceover_clean) sẵn sàng thu âm hoặc chạy TTS.'
+      titleVi: 'Lớp NỀN TẢNG (Platform) — 3 Hooks, Kịch bản 5 phần, Thoại nhân vật & Lời đọc sạch',
+      keyFields: ['hooks (3 phương án)', 'script (5 phần)', 'dialogue_lines (CHAR_XX)', 'voiceover_clean', 'on_screen_captions'],
+      usageSummaryVi: 'Bản kịch bản chuẩn gốc cấp thẳng thoại nhân vật (CHAR_XX) và lời đọc TTS sạch (voiceover_clean) sang các bước sau.'
     },
     actionStepsVi: [
-      'Chọn câu mở đầu (Hook) mạnh nhất trong 3 phương án để thu hút 3 giây đầu tiên.',
-      'Kiểm tra phần CTA cuối kịch bản đã tuân thủ đúng cơ chế tương tác hợp lệ của nền tảng chưa.',
-      'Bấm "✓ Duyệt" để truyền kịch bản và lời đọc sạch sang Bước 5, 6, 6a (Ảnh) và 6b (Video/TTS).'
+      'Đọc kỹ 5 phần kịch bản, bảng thoại nhân vật (dialogue_lines) và lời đọc sạch (voiceover_clean).',
+      'Cần chỉnh câu chữ hoặc đổi người nói? Bấm "Chỉnh sửa kịch bản" ngay trên thanh công cụ để sửa trực tiếp và lưu phiên bản mới.',
+      'Bấm "✓ Duyệt" (hoặc lưu bản tự sửa) — nếu các bước 5 → 7b đã chạy trước đó, hệ thống sẽ tự báo cần đồng bộ lại.'
     ],
-    proTipVi: 'Các bài đã lưu trong "Thư viện thắng" sẽ tự động được nạp vào ngữ cảnh của Script Agent để học cấu trúc thành công.'
+    proTipVi: 'Mỗi lần tự chỉnh sửa kịch bản đều lưu thành phiên bản mới v(N+1) và giữ nguyên bản cũ trong lịch sử để bạn so sánh hoặc khôi phục bất kỳ lúc nào.'
   },
   packaging: {
     agentId: 'packaging',
-    quickSummaryVi: 'Chọn phương án Caption, lấy cụm chữ bìa (cover_text) cho Thumbnail và câu hỏi mở cho bình luận ghim.',
-    downstreamFlowVi: '6. Production · 6a. Image (Chữ bìa) · 7. QA · 7b. Post Publisher',
+    quickSummaryVi: 'Ngân hàng 5 góc mở/caption, cụm chữ ảnh bìa chuẩn (cover_text cấp cho 6a) và bộ từ khóa thô trước khi 7b chốt đăng.',
+    downstreamFlowVi: '6. Production · 6a. Image (Chữ bìa) · 7. QA · 7b. Post Publisher (Chọn & chốt bản cuối)',
     coreLayer: {
       titleVi: 'Lớp LÕI (Core) — Tóm tắt góc đóng gói',
       keyFields: ['summary'],
-      usageSummaryVi: 'Ghi nhận trọng tâm đóng gói để giữ nhất quán giữa ảnh bìa và nội dung bài viết.'
+      usageSummaryVi: 'Ghi nhận trọng tâm đóng gói và sắc thái chủ đạo của ảnh bìa.'
     },
     platformLayer: {
-      titleVi: 'Lớp NỀN TẢNG (Platform) — 5 Caption, Chữ Ảnh bìa & Bình luận ghim',
-      keyFields: ['caption_options (5 bản)', 'cover_text', 'hashtags_or_keywords', 'pinned_or_first_comment', 'discussion_question'],
-      usageSummaryVi: 'Tối ưu tỷ lệ dừng lại xem tự nhiên mà không dùng giật tít (clickbait) sai sự thật.'
+      titleVi: 'Lớp NỀN TẢNG (Platform) — 5 Góc Caption, Chữ Ảnh bìa chuẩn & Ngân hàng từ khóa',
+      keyFields: ['caption_options (5 góc mở)', 'cover_text (≤ 7 từ)', 'hashtags_or_keywords', 'pinned_or_first_comment', 'discussion_question'],
+      usageSummaryVi: 'Đóng vai ngân hàng phương án sáng tạo; Bước 7b sẽ lọc chọn phương án tốt nhất và áp dụng góp ý QA để chốt bài đăng.'
     },
     actionStepsVi: [
-      'Kiểm tra "cover_text" (ngắn gọn, sắc nét) — cụm chữ này sẽ tự động truyền sang Bước 6a để đóng lên ảnh bìa.',
-      'Xem 5 phương án "caption_options" và câu hỏi thảo luận mở ở "discussion_question".',
-      'Bấm "✓ Duyệt" để mở khóa Bước 6 (Checklist sản xuất) và truyền dữ liệu sang Bước 7b (Bài đăng hoàn chỉnh).'
+      'Kiểm tra "cover_text" (≤ 7 từ) — cụm chữ này sẽ tự động truyền nguyên sang Bước 6a để đóng lên ảnh bìa.',
+      'Rà soát 5 phương án "caption_options" và câu hỏi thảo luận mở ở "discussion_question".',
+      'Bấm "✓ Duyệt" để mở khóa Bước 6 (Khung cảnh) và truyền dữ liệu sang Bước 7b (Chốt bài đăng).'
     ],
-    proTipVi: 'Luôn ghim "pinned_or_first_comment" kèm câu hỏi mở ngay sau khi đăng để kích hoạt thảo luận tự nhiên đầu giờ.'
+    proTipVi: 'Bước 5 tập trung tạo phương án đa dạng & chốt chữ ảnh bìa; việc tinh chỉnh đúng giới hạn ký tự và 3–5 hashtag chuẩn nền tảng được giao trọn cho Bước 7b.'
   },
   production: {
     agentId: 'production',
-    quickSummaryVi: 'Dùng danh sách phân cảnh (shot_list) để tự quay hoặc duyệt để AI tự động thiết kế Storyboard ở bước 6a & 6b.',
-    downstreamFlowVi: '6a. Image Generator · 6b. Video & Audio Producer · 7. QA',
+    quickSummaryVi: 'Khung số cảnh chuẩn 1..N khớp kịch bản, quy tắc vùng an toàn chữ (Safe Zone), âm thanh/SFX và checklist hậu cần gọn nhẹ.',
+    downstreamFlowVi: '6a. Image Generator (Tách đa góc quay) · 6b. Video & Audio · 7. QA',
     coreLayer: {
       titleVi: 'Lớp LÕI (Core) — Phương án thực thi',
       keyFields: ['summary'],
-      usageSummaryVi: 'Tóm tắt phương án sản xuất phù hợp với ngân sách và thiết bị hiện có của kênh.'
+      usageSummaryVi: 'Tóm tắt phương án sản xuất (tự quay hay dùng AI) phù hợp ngân sách và thiết bị của kênh.'
     },
     platformLayer: {
-      titleVi: 'Lớp NỀN TẢNG (Platform) — Shot List, Chữ màn hình & Kế hoạch quay gộp',
-      keyFields: ['shot_list (Từng cảnh)', 'on_screen_text', 'aspect_ratio_and_length', 'music_notes', 'checklist', 'batch_plan'],
-      usageSummaryVi: 'Bảng phân cảnh chi tiết từng góc máy/hình ảnh khớp với lời thoại và thời lượng định dạng.'
+      titleVi: 'Lớp NỀN TẢNG (Platform) — Khung Cảnh 1..N, Safe Zone, Âm thanh & Checklist',
+      keyFields: ['shot_list (Khung cảnh 1..N)', 'on_screen_text (Vùng an toàn)', 'aspect_ratio_and_length', 'music_notes', 'checklist', 'batch_plan'],
+      usageSummaryVi: 'Khóa cấu trúc số cảnh và hậu cần thực thi mà không lặp lại mô tả hình ảnh dài dòng của Bước 6a.'
     },
     actionStepsVi: [
-      'Nếu tự quay: dùng "shot_list" làm kịch bản bấm máy và "batch_plan" để gom quay nhiều bài cùng lúc.',
-      'Nếu tạo ảnh/video bằng AI: kiểm tra số lượng cảnh trong "shot_list" trước khi chuyển sang 6a/6b.',
-      'Bấm "✓ Duyệt" để mở khóa Bước 6a (Thiết kế Hình ảnh), Bước 6b (Video/TTS) và Bước 7 (QA).'
+      'Kiểm tra số lượng cảnh (1..N) và mã nhân vật trong "shot_list" xem đã khớp mạch kịch bản Bước 4 chưa.',
+      'Dùng "checklist" và "batch_plan" nếu tự quay, hoặc chuyển thẳng sang Bước 6a nếu sản xuất bằng AI.',
+      'Bấm "✓ Duyệt" để mở khóa Bước 6a (Storyboard hình ảnh đa góc máy) và Bước 7 (QA).'
     ],
-    proTipVi: 'Duyệt bước 6 là điều kiện bắt buộc để Bước 6a tự động tách từng cảnh quay thành bộ Prompt tạo ảnh chính xác.'
+    proTipVi: 'Khung cảnh 1..N ở Bước 6 là trục xương sống giúp Bước 6a tách góc quay (1A, 1B, 1C) mà không bị sót tình tiết.'
   },
   image_gen: {
     agentId: 'image_gen',
-    quickSummaryVi: 'Copy Prompt tiếng Anh tạo ảnh $0 trên Gemini Web / Whisk, tải ảnh lên để đóng chữ Tiếng Việt chuẩn Safe Zone.',
-    downstreamFlowVi: '6b. Video & Audio Producer (Khung hình gốc Image-to-Video) · Google Drive 2TB',
+    quickSummaryVi: 'Kinh thánh Nhân vật (cast_sheet), Bối cảnh (scene_bible) & Storyboard đa góc máy (shot_code 1A/1B) sạch chữ tiếng Anh.',
+    downstreamFlowVi: '6b. Video & Audio (Khớp 1-1 shot_code) · 6c. Edit Video · 7. QA',
     coreLayer: {
-      titleVi: 'Lớp LÕI (Core) — Bảng màu & Đồng nhất Nhân vật (Whisk)',
-      keyFields: ['visual_style_guide', 'character_consistency_notes'],
-      usageSummaryVi: 'Dán "character_consistency_notes" vào ô Subject/Style của Google Whisk để giữ nhân vật giống nhau ở mọi cảnh.'
+      titleVi: 'Lớp LÕI (Core) — Kinh thánh Nhân vật, Bối cảnh & Phong cách Thị giác',
+      keyFields: ['visual_style_guide', 'character_consistency_notes', 'cast_sheet (CHAR_XX)', 'scene_bible (LOC_XX)'],
+      usageSummaryVi: 'Khóa chặt ngoại hình từng nhân vật (CHAR_XX) và từng địa điểm (LOC_XX) để mọi góc quay đều đồng nhất 100%.'
     },
     platformLayer: {
-      titleVi: 'Lớp NỀN TẢNG (Platform) — Prompt Ảnh bìa & Storyboard Không Chữ + Lớp Chữ Việt',
-      keyFields: ['aspect_ratio', 'cover_image (base_prompt_en + overlay_text_vi)', 'scene_images (Cảnh 1..N)'],
-      usageSummaryVi: 'Prompt tiếng Anh luôn kết thúc bằng hậu tố không chữ ("no text"); chữ tiếng Việt tách riêng để vẽ bằng Canvas.'
+      titleVi: 'Lớp NỀN TẢNG (Platform) — Ảnh bìa (khớp cover_text Bước 5) & Storyboard đa góc máy',
+      keyFields: ['aspect_ratio', 'cover_image', 'scene_images (scene + shot_code 1A/1B + spatial_blocking)'],
+      usageSummaryVi: 'Prompt tiếng Anh sạch chữ 100%; chữ tiếng Việt tách riêng ở overlay_text_vi để CleanFrame Canvas đóng đúng vùng an toàn.'
     },
     actionStepsVi: [
-      'Trong khung Media Studio bên dưới: bấm "Copy Prompt" từng cảnh → tạo ảnh miễn phí trên Gemini Web / Google Whisk (hoặc bấm "Tạo bằng API").',
-      'Bấm "Tải tệp lên" để đưa ảnh vừa tạo vào ô Slot tương ứng (Ảnh bìa, Cảnh 1..N).',
-      'Dùng khung "Trình dựng chữ Tiếng Việt (Canvas)" kiểm tra vùng an toàn (Safe Zone) → bấm "Xuất PNG" và bấm "✓ Duyệt".'
+      'Kiểm tra "character_consistency_notes", "cast_sheet" (CHAR_XX) và "scene_bible" (LOC_XX) đã khớp thư viện nhân vật/bối cảnh kênh chưa.',
+      'Rà "cover_image" và "scene_images" trong CleanFrame Studio bên dưới: tạo ảnh bằng API hoặc "Copy Prompt" tạo ảnh sạch, sau đó đóng chữ tiếng Việt chuẩn Safe Zone.',
+      'Bấm "✓ Duyệt" để truyền đúng danh sách shot_code (1A, 1B...) sang Bước 6b (Video & Audio).'
     ],
-    proTipVi: 'Tách riêng ảnh nền AI không chữ và đóng chữ Tiếng Việt bằng HTML5 Canvas giúp 100% không bao giờ bị lỗi dấu tiếng Việt.'
+    proTipVi: 'Khi duyệt phiên bản 6a mới, hệ thống tự đánh dấu Bước 7 (QA) và 7b lỗi thời nếu đã chạy trước đó để nhắc bạn rà soát lại.'
   },
   video_gen: {
     agentId: 'video_gen',
-    quickSummaryVi: 'Tạo giọng đọc TTS chuẩn dấu, dùng ảnh 6a + Motion Prompt tạo video trên Google Flow, tải phụ đề .SRT & Manifest.',
-    downstreamFlowVi: 'Trình dựng CapCut / Premiere (.SRT + Assembly Manifest) · Google Drive 2TB',
+    quickSummaryVi: 'Điều phối Motion Prompt khớp 1-1 shot_code của 6a, khóa chế độ thoại/nhép miệng (speech_mode) cho Phonic TTS & nhạc nền Lyria.',
+    downstreamFlowVi: '6c. Edit Video (Timeline EDL theo shot_code) · 7. QA · Google Drive',
     coreLayer: {
       titleVi: 'Lớp LÕI (Core) — Nhịp dựng & Đạo diễn Âm thanh',
       keyFields: ['pacing_plan', 'audio_direction'],
-      usageSummaryVi: 'Hướng dẫn điểm cắt chuyển cảnh giữ chân và cân bằng âm lượng giọng đọc / nhạc nền.'
+      usageSummaryVi: 'Hướng dẫn nhịp giữ chân 3 giây đầu, tốc độ thoại và cân bằng âm lượng auto-ducking.'
     },
     platformLayer: {
-      titleVi: 'Lớp NỀN TẢNG (Platform) — Giọng đọc TTS, Nhạc Lyria & Motion Prompt từng cảnh',
-      keyFields: ['voiceover (clean_text_vi)', 'background_music (lyria_prompt_en)', 'scene_clips (motion_prompt_en)', 'assembly_notes'],
-      usageSummaryVi: 'Cung cấp câu lệnh chuyển động máy quay (Motion Prompt) cho Google Flow / Veo và lời thoại khớp từng cảnh.'
+      titleVi: 'Lớp NỀN TẢNG (Platform) — Giọng TTS, Nhạc Lyria & Clip khớp shot_code + speech_mode',
+      keyFields: ['voiceover (clean_text_vi)', 'background_music (lyria_prompt_en)', 'scene_clips (shot_code, speech_mode, speaker_code, spoken_line_vi)', 'assembly_notes'],
+      usageSummaryVi: 'Mỗi clip khóa rõ on_camera_lipsync / off_camera_voiceover / silent và gắn đúng speaker_code để Phonic Studio giữ ổn định giọng từng nhân vật.'
     },
     actionStepsVi: [
-      'Copy "motion_prompt_en" từng cảnh sang Google Flow (kèm ảnh tĩnh bước 6a) để tạo video clip 4–8s, hoặc thu âm/tạo TTS từ "clean_text_vi".',
-      'Tải các file .mp4 / .wav lên các ô Slot trong Media Studio → bấm "Phát thử Timeline (Auto-Ducking)" để nghe thử.',
-      'Bấm "Tải phụ đề .SRT" (đồng bộ theo thời lượng giọng đọc thực tế) và "Tải Assembly Manifest (.json)" để dựng nhanh trên CapCut/Premiere.'
+      'Kiểm tra "scene_clips" và "motion_prompt_en" (Motion Prompt): đảm bảo mỗi clip khớp đúng shot_code 6a và speaker_code thuộc danh sách nhân vật có mặt trong khung.',
+      'Rà "clean_text_vi" để tạo giọng thoại trên Phonic Studio (khớp giọng cố định theo từng nhân vật) và tạo clip chuyển động + nhạc nền Lyria.',
+      'Bấm "✓ Duyệt" để chuyển trục clip & thời lượng sang Bước 6c (Edit Video) và Bước 7 (QA).'
     ],
-    proTipVi: 'Hệ thống lấy thời lượng file WAV Giọng đọc làm trục chuẩn (Master Clock) để tự động chia chính xác thời gian từng dòng phụ đề .SRT.'
+    proTipVi: 'Nếu bạn vừa chỉnh sửa kịch bản ở Bước 4, hãy đồng bộ lại Bước 6b và tạo lại giọng thoại trên Phonic Studio để lời đọc khớp 100% kịch bản mới.'
   },
   video_edit: {
     agentId: 'video_edit',
-    quickSummaryVi: 'Sinh kịch bản dựng AI (EDL), cắt khoảng lặng giọng đọc tự động, kết xuất trực tiếp video hoàn chỉnh (WebM/MP4) và xuất gói .SRT + EDL + FCPXML lên Drive.',
+    quickSummaryVi: 'Lập kịch bản dựng EDL khớp 1-1 từng shot_code (1A, 1B...) từ 6b/6a, cắt khoảng lặng giọng đọc và xuất gói .SRT + EDL + FCPXML.',
     downstreamFlowVi: '7. QA Agent (Kiểm duyệt bản dựng) · Google Drive 04_Phu_De_Va_Ban_Dung',
     coreLayer: {
       titleVi: 'Lớp LÕI (Core) — Chiến lược Nhịp dựng & Master Âm thanh',
@@ -195,55 +195,55 @@ export const AGENT_OUTPUT_USAGE_GUIDES: Record<AgentId, AgentStepOutputGuide> = 
       usageSummaryVi: 'Định hướng nhịp cắt giữ chân 3 giây đầu, mức nén khoảng lặng giọng đọc và đường cong Auto-Ducking nhạc nền.'
     },
     platformLayer: {
-      titleVi: 'Lớp NỀN TẢNG (Platform) — Bảng điểm cắt EDL, Hiệu ứng Ken Burns & Phụ đề',
-      keyFields: ['master_specs', 'timeline_cuts', 'caption_styling', 'nle_export_notes'],
-      usageSummaryVi: 'Cung cấp ma trận điểm cắt từng cảnh (Zoom/Pan, Crossfade/Whip Pan, vị trí chữ Safe Zone) đồng bộ trực tiếp vào bàn dựng NLE.'
+      titleVi: 'Lớp NỀN TẢNG (Platform) — Bảng điểm cắt EDL theo shot_code, Hiệu ứng & Style Phụ đề',
+      keyFields: ['master_specs', 'timeline_cuts (scene + shot_code)', 'caption_styling', 'nle_export_notes'],
+      usageSummaryVi: 'Ánh xạ 1-1 từng lát cắt theo shot_code từ 6b/6a, giữ nguyên nội dung phụ đề chuẩn kịch bản và cấu hình style hiển thị.'
     },
     actionStepsVi: [
-      'Xem bảng "timeline_cuts" và tinh chỉnh hiệu ứng chuyển động (Zoom/Pan), kiểu chuyển cảnh ngay trên Bàn dựng NLE bên dưới.',
-      'Bấm "Tự động cắt khoảng lặng giọng đọc" để loại bỏ khoảng nghỉ thừa trong file WAV và căn lại trục thời gian các cảnh.',
-      'Bấm "Kết xuất Video Hoàn chỉnh (WebM/MP4)" và "Xuất .SRT + EDL + FCPXML" để lưu vào thư mục 04_Phu_De_Va_Ban_Dung trên Google Drive.'
+      'Rà bảng "timeline_cuts" đã đủ toàn bộ mã shot_code (1A, 1B...) và liền mạch trục thời gian từ 0 giây chưa.',
+      'Dùng Bàn dựng NLE bên dưới để cắt khoảng lặng giọng đọc, tinh chỉnh hiệu ứng Ken Burns / chuyển cảnh và xem thử.',
+      'Kết xuất Video hoàn chỉnh hoặc xuất gói .SRT + EDL + FCPXML rồi bấm "✓ Duyệt" để chuyển sang Bước 7 (QA).'
     ],
     proTipVi: 'Tệp video thành phẩm và tệp dự án FCPXML được lưu riêng tại 04_Phu_De_Va_Ban_Dung để không lẫn với các clip cảnh thô ở 02_Video_Canh_Quay.'
   },
   qa: {
     agentId: 'qa',
-    quickSummaryVi: 'Kiểm tra bảng điểm 5 tiêu chí; nếu chưa đạt, bấm nút sửa nhanh 1-click theo chỉ định của QA; nếu đạt, duyệt để xuất bản.',
-    downstreamFlowVi: '7b. Post Publisher (Mở khóa khi QA được duyệt) · Nút Sửa nhanh bước lỗi',
+    quickSummaryVi: 'Kiểm duyệt toàn diện 360° (4 → 6c) đối chiếu Nhân vật, Bối cảnh, Thể loại & CTA nền tảng; xuất danh sách required_fixes truyền thẳng sang 7b.',
+    downstreamFlowVi: '7b. Post Publisher (Tự nhận required_fixes & issues) · Nút Sửa nhanh bước lỗi',
     coreLayer: {
-      titleVi: 'Lớp LÕI (Core) — Đối chiếu tiêu chuẩn',
-      keyFields: ['(Kiểm toán trực tiếp trên lớp Platform)'],
-      usageSummaryVi: 'Đánh giá chéo toàn bộ Script, Packaging, Production, Image & Video so với Strategy đã duyệt.'
+      titleVi: 'Lớp LÕI (Core) — Tóm tắt kết luận kiểm duyệt',
+      keyFields: ['summary'],
+      usageSummaryVi: 'Tổng kết nhanh điểm mạnh cần giữ và lỗi trọng tâm cần sửa xuyên suốt gói sản xuất (4 → 6c).'
     },
     platformLayer: {
-      titleVi: 'Lớp NỀN TẢNG (Platform) — Điểm 5 Tiêu chí, Lỗi vi phạm & Bước cần làm lại',
+      titleVi: 'Lớp NỀN TẢNG (Platform) — Điểm 5 Tiêu chí, Lỗi chi tiết & Danh sách required_fixes',
       keyFields: ['scores (5 tiêu chí)', 'total (>= 7.0)', 'pass (Đạt/Không đạt)', 'issues', 'required_fixes', 'agent_to_redo'],
-      usageSummaryVi: 'Chỉ đạt (pass = true) khi điểm trung bình >= 7.0 và không có tiêu chí nào dưới 5 điểm.'
+      usageSummaryVi: 'Chỉ đạt (pass = true) khi điểm trung bình >= 7.0 và không có tiêu chí nào dưới 5 điểm; required_fixes được truyền thẳng sang 7b.'
     },
     actionStepsVi: [
-      'Xem kết luận ĐẠT / CẦN SỬA và danh sách vấn đề phát hiện (issues) theo mức độ Nghiêm trọng (high/medium/low).',
-      'Nếu CẦN SỬA: bấm ngay nút màu cam "Chạy lại [TÊN AGENT] kèm yêu cầu sửa của QA" để AI tự động sửa đúng chỗ yếu.',
-      'Nếu ĐẠT: bấm "✓ Duyệt" để mở khóa Bước 7b (Biên tập bản bài đăng xuất bản hoàn chỉnh).'
+      'Xem kết luận ĐẠT / CẦN SỬA và kiểm tra chi tiết từng lỗi (issues) gắn theo bước bị lệch.',
+      'Nếu CẦN SỬA: bấm nút "Chạy lại [TÊN AGENT] kèm yêu cầu sửa của QA" để sửa tận gốc bước lỗi rồi chạy lại QA.',
+      'Nếu ĐẠT: bấm "✓ Duyệt" để mở khóa Bước 7b (Chốt bài đăng hoàn chỉnh đã áp dụng góp ý QA).'
     ],
     proTipVi: 'Khi nội dung có nhắc đến chính sách kiếm tiền hoặc quy định nhạy cảm, hãy bấm nút "Kiểm tra sâu (Search)" để QA tra cứu web mới nhất.'
   },
   post_publisher: {
     agentId: 'post_publisher',
-    quickSummaryVi: 'Sao chép 1-click Bài đăng hoàn chỉnh (Caption + Hashtag) và Bình luận đầu tiên, kiểm tra giới hạn ký tự & nhãn AI.',
+    quickSummaryVi: 'Chốt 1 bài đăng duy nhất sau QA (áp dụng triệt để required_fixes), đúng giới hạn ký tự, đúng 3–5 hashtag tinh gọn & sẵn sàng copy 1-click.',
     downstreamFlowVi: 'Đăng lên Nền tảng đích → Đổi trạng thái mục lịch sang "Đã đăng" & Lưu Thư viện thắng',
     coreLayer: {
-      titleVi: 'Lớp LÕI (Core) — Tóm tắt xuất bản & Ghi chú đăng chéo',
+      titleVi: 'Lớp LÕI (Core) — Tóm tắt bản chốt & Ghi chú đăng chéo',
       keyFields: ['publish_summary', 'cross_post_notes'],
-      usageSummaryVi: 'Gợi ý cách tinh chỉnh nhanh nếu bạn muốn đăng bài này sang các nền tảng phụ khác.'
+      usageSummaryVi: 'Ghi nhận phương án đã chốt từ Bước 5, các góp ý QA đã tích hợp và lưu ý khi đăng chéo nền tảng phụ.'
     },
     platformLayer: {
-      titleVi: 'Lớp NỀN TẢNG (Platform) — Bài đăng Copy-Paste, Bộ đếm Ký tự & Checklist Nhãn AI',
-      keyFields: ['final_title_or_hook', 'final_caption', 'hashtags', 'first_comment', 'character_count', 'ai_disclosure_checklist'],
-      usageSummaryVi: 'Bài đăng đã ngắt dòng dễ đọc trên điện thoại, kèm kiểm tra tự động giới hạn ký tự và nhãn minh bạch AI.'
+      titleVi: 'Lớp NỀN TẢNG (Platform) — Bài đăng Chốt, 3–5 Hashtag, Bộ đếm Ký tự & Checklist Nhãn AI',
+      keyFields: ['final_title_or_hook', 'final_caption', 'hashtags (3–5 thẻ)', 'first_comment', 'best_posting_window', 'character_count', 'ai_disclosure_checklist'],
+      usageSummaryVi: 'Bài đăng duy nhất đã tinh chỉnh đúng giới hạn ký tự, đúng hành vi khán giả và kiểm tra nhãn minh bạch AI tự động.'
     },
     actionStepsVi: [
       'Trong khung Post Publisher bên dưới: bấm "Sao chép Bài đăng Hoàn chỉnh" và "Sao chép Bình luận đầu tiên" để dán lên mạng xã hội.',
-      'Rà soát bảng "Checklist nhãn minh bạch AI" (ai_disclosure_checklist) để bật đúng công tắc nhãn AI trên TikTok/YouTube/Meta.',
+      'Rà soát bảng "Checklist nhãn minh bạch AI" (ai_disclosure_checklist) để bật đúng công tắc nhãn AI trên nền tảng đích.',
       'Sau khi đăng: chọn trạng thái "Đã đăng" ở cuối ngăn kéo, dán URL bài đăng và bấm "+ Thư viện thắng" nếu bài hiệu quả cao.'
     ],
     proTipVi: 'Bộ đếm "character_count" được hệ thống tính toán xác định (deterministic) chuẩn Unicode nên hoàn toàn chính xác 100%.'

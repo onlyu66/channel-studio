@@ -347,7 +347,7 @@ export function getAgentResponseSchema(agentId: AgentId, mode: string = 'standar
               story_beats: { type: Type.ARRAY, items: { type: Type.STRING } },
               evidence: { type: Type.ARRAY, items: { type: Type.STRING } }
             },
-            required: ['key_message', 'story_beats', 'evidence']
+            required: ['key_message', 'content_genre', 'script_mode', 'story_beats', 'evidence']
           },
           platform: {
             type: Type.OBJECT,
@@ -383,7 +383,7 @@ export function getAgentResponseSchema(agentId: AgentId, mode: string = 'standar
               voiceover_clean: { type: Type.STRING },
               format_id: { type: Type.STRING }
             },
-            required: ['hooks', 'script', 'on_screen_captions', 'format_id']
+            required: ['hooks', 'script', 'voiceover_clean', 'on_screen_captions', 'format_id']
           },
           assumptions: { type: Type.ARRAY, items: { type: Type.STRING } },
           verify_next: { type: Type.ARRAY, items: { type: Type.STRING } },
@@ -703,9 +703,40 @@ export function getAgentResponseSchema(agentId: AgentId, mode: string = 'standar
             type: Type.OBJECT,
             properties: {
               visual_style_guide: { type: Type.STRING },
-              character_consistency_notes: { type: Type.STRING }
+              character_consistency_notes: { type: Type.STRING },
+              cast_sheet: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    code: { type: Type.STRING },
+                    name: { type: Type.STRING },
+                    role_vi: { type: Type.STRING },
+                    visual_dna_vi: { type: Type.STRING },
+                    visual_dna_en: { type: Type.STRING },
+                    default_outfit_en: { type: Type.STRING },
+                    signature_props_en: { type: Type.STRING }
+                  },
+                  required: ['code', 'name', 'role_vi', 'visual_dna_vi', 'visual_dna_en', 'default_outfit_en']
+                }
+              },
+              scene_bible: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    id: { type: Type.STRING },
+                    name_vi: { type: Type.STRING },
+                    setting_dna_en: { type: Type.STRING },
+                    lighting_time_en: { type: Type.STRING },
+                    key_props_en: { type: Type.STRING },
+                    color_palette_en: { type: Type.STRING }
+                  },
+                  required: ['id', 'name_vi', 'setting_dna_en', 'lighting_time_en']
+                }
+              }
             },
-            required: ['visual_style_guide', 'character_consistency_notes']
+            required: ['visual_style_guide', 'character_consistency_notes', 'cast_sheet', 'scene_bible']
           },
           platform: {
             type: Type.OBJECT,
@@ -717,7 +748,9 @@ export function getAgentResponseSchema(agentId: AgentId, mode: string = 'standar
                   base_prompt_en: { type: Type.STRING },
                   overlay_text_vi: { type: Type.STRING },
                   text_position: { type: Type.STRING, enum: ['top_safe', 'center', 'bottom_safe'] },
-                  composition_notes: { type: Type.STRING }
+                  composition_notes: { type: Type.STRING },
+                  characters_present: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  location_id: { type: Type.STRING }
                 },
                 required: [
                   'base_prompt_en',
@@ -732,6 +765,24 @@ export function getAgentResponseSchema(agentId: AgentId, mode: string = 'standar
                   type: Type.OBJECT,
                   properties: {
                     scene: { type: Type.NUMBER },
+                    shot_code: { type: Type.STRING },
+                    is_scene_anchor: { type: Type.BOOLEAN },
+                    camera_angle: {
+                      type: Type.STRING,
+                      enum: [
+                        'establishing_wide',
+                        'medium_two_shot',
+                        'over_the_shoulder',
+                        'closeup_reaction',
+                        'reverse_shot',
+                        'low_angle',
+                        'high_angle',
+                        'insert_detail'
+                      ]
+                    },
+                    location_id: { type: Type.STRING },
+                    characters_present: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    spatial_blocking: { type: Type.STRING },
                     base_prompt_en: { type: Type.STRING },
                     overlay_text_vi: { type: Type.STRING },
                     text_position: { type: Type.STRING, enum: ['top_safe', 'center', 'bottom_safe'] },
@@ -739,6 +790,11 @@ export function getAgentResponseSchema(agentId: AgentId, mode: string = 'standar
                   },
                   required: [
                     'scene',
+                    'shot_code',
+                    'is_scene_anchor',
+                    'camera_angle',
+                    'location_id',
+                    'characters_present',
                     'base_prompt_en',
                     'overlay_text_vi',
                     'text_position',
@@ -774,7 +830,10 @@ export function getAgentResponseSchema(agentId: AgentId, mode: string = 'standar
               voiceover: {
                 type: Type.OBJECT,
                 properties: {
-                  voice_preset: { type: Type.STRING },
+                  voice_preset: {
+                    type: Type.STRING,
+                    enum: ['Puck', 'Charon', 'Kore', 'Fenrir', 'Aoede']
+                  },
                   speaking_style_prompt: { type: Type.STRING },
                   clean_text_vi: { type: Type.STRING },
                   estimated_duration_sec: { type: Type.NUMBER }
@@ -802,17 +861,31 @@ export function getAgentResponseSchema(agentId: AgentId, mode: string = 'standar
                   type: Type.OBJECT,
                   properties: {
                     scene: { type: Type.NUMBER },
+                    shot_code: { type: Type.STRING },
+                    location_id: { type: Type.STRING },
+                    characters_present: { type: Type.ARRAY, items: { type: Type.STRING } },
                     duration_sec: { type: Type.NUMBER },
                     camera_movement: { type: Type.STRING },
                     motion_prompt_en: { type: Type.STRING },
+                    speech_mode: {
+                      type: Type.STRING,
+                      enum: ['on_camera_lipsync', 'off_camera_voiceover', 'silent']
+                    },
+                    speaker_code: { type: Type.STRING },
+                    delivery_tone_en: { type: Type.STRING },
                     spoken_line_vi: { type: Type.STRING },
                     on_screen_caption_vi: { type: Type.STRING }
                   },
                   required: [
                     'scene',
+                    'shot_code',
+                    'characters_present',
                     'duration_sec',
                     'camera_movement',
                     'motion_prompt_en',
+                    'speech_mode',
+                    'speaker_code',
+                    'delivery_tone_en',
                     'spoken_line_vi',
                     'on_screen_caption_vi'
                   ]
@@ -867,6 +940,7 @@ export function getAgentResponseSchema(agentId: AgentId, mode: string = 'standar
                   type: Type.OBJECT,
                   properties: {
                     scene: { type: Type.NUMBER },
+                    shot_code: { type: Type.STRING },
                     start_sec: { type: Type.NUMBER },
                     end_sec: { type: Type.NUMBER },
                     duration_sec: { type: Type.NUMBER },
@@ -896,6 +970,7 @@ export function getAgentResponseSchema(agentId: AgentId, mode: string = 'standar
                   },
                   required: [
                     'scene',
+                    'shot_code',
                     'start_sec',
                     'end_sec',
                     'duration_sec',

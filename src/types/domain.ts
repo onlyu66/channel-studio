@@ -118,6 +118,18 @@ export interface ChannelCharacter {
   referenceSheetDriveUrl?: string | null;
   referenceSheetMimeType?: string | null;
   referenceSheetSource?: 'ai_turnaround' | 'uploaded' | null;
+  portraitSheetLocalKey?: string | null;
+  portraitSheetDriveFileId?: string | null;
+  portraitSheetDriveUrl?: string | null;
+  portraitSheetMimeType?: string | null;
+  portraitSheetSource?: 'ai_portrait' | 'uploaded' | null;
+  /** Khóa giọng đọc cố định theo kênh cho Phonic Studio */
+  voicePreset?: 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr' | null;
+  voiceStyleVi?: string;
+  voiceRateDelta?: number;
+  voicePitchHz?: number;
+  /** Hạt giống giọng cố định (1..2147483646) giúp cùng 1 nhân vật giữ nguyên chất giọng qua nhiều lần render */
+  voiceSeed?: number;
   isLocked: boolean;
   schemaVersion?: number;
   createdAt: string;
@@ -136,8 +148,63 @@ export interface CastSheetProposal {
   isNewProposal: boolean;
 }
 
+export interface ChannelLocation {
+  id: string;
+  ownerId: string;
+  channelId: string;
+  code: string; // e.g. LOC_01, LOC_02
+  nameVi: string;
+  settingDnaVi: string;
+  settingDnaEn: string;
+  lightingTimeEn?: string;
+  keyPropsEn?: string;
+  colorPaletteEn?: string;
+  negativeTraitsEn?: string;
+  referencePlateLocalKey?: string | null;
+  referencePlateDriveFileId?: string | null;
+  referencePlateDriveUrl?: string | null;
+  referencePlateMimeType?: string | null;
+  referencePlateSource?: 'ai_plate' | 'uploaded' | null;
+  isLocked: boolean;
+  schemaVersion?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ChannelStyleLock {
+  enabled: boolean;
+  styleNameVi: string;
+  visualStyleEn: string;
+  cameraLensEn?: string;
+  lightingColorGradeEn?: string;
+  negativeStyleEn?: string;
+  styleAnchorLocalKey?: string | null;
+  styleAnchorDriveFileId?: string | null;
+  styleAnchorDriveUrl?: string | null;
+  styleAnchorMimeType?: string | null;
+  styleAnchorLabel?: string | null;
+  updatedAt: string;
+}
+
+export interface VisionContinuityAuditResult {
+  slotKey: string;
+  sceneNumber: number | null;
+  shotCode?: string;
+  overallScore: number;
+  scores: {
+    character: number;
+    outfit: number;
+    location: number;
+    styleColor: number;
+  };
+  status: 'pass' | 'warn' | 'fail';
+  driftIssuesVi: string[];
+  fixPromptPatchEn: string;
+  auditedAt: string;
+}
+
 export interface ImageReferencePayload {
-  role: 'character_sheet' | 'scene_anchor' | 'style_ref';
+  role: 'character_sheet' | 'scene_anchor' | 'style_ref' | 'location_plate' | 'prev_shot';
   label: string;
   mimeType: string;
   base64Data: string;
@@ -319,6 +386,8 @@ export interface ChannelProfile {
   scaleConditions: ScaleConditions;
   /** Bật/tắt quy ước đặt tên thư mục có tiền tố số & trạng thái ('01_', '02_', '03_') trên Google Drive (mặc định: true) */
   enableDriveMetadataPrefix?: boolean;
+  /** Khóa Phong cách & Tông màu toàn tập (Master Style & Color Lock) tái sử dụng theo kênh */
+  styleLock?: ChannelStyleLock;
 }
 
 export interface Channel {

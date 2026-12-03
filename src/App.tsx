@@ -52,6 +52,7 @@ import {
   reconcileServerAgentRuns,
   savePendingRunMeta
 } from './utils/activeAgentRuns';
+import { resolvePreviousOutputForRevision } from './utils/agentRevisionHelper';
 import {
   DEFAULT_AGENTS_CONFIG,
   SYSTEM_INSTRUCTION_VERSION,
@@ -79,6 +80,7 @@ import {
   deleteFirestoreCalendarItem,
   deleteFirestoreChannelCascade,
   deleteFirestoreChannelCharacter,
+  deleteFirestoreChannelLocation,
   deleteFirestoreMetricEntry,
   deleteFirestorePlatformProfile,
   deleteFirestoreWinningItem,
@@ -90,6 +92,7 @@ import {
   getUnsavedOutputsBuffer,
   loadChannelPipelineStateSummary,
   loadFirestoreChannelCharacters,
+  loadFirestoreChannelLocations,
   loadFirestoreChannelSubcollections,
   loadFirestoreWorkspace,
   loadStepVersionHistoryPaginated,
@@ -102,6 +105,7 @@ import {
   saveFirestoreCalendarItem,
   saveFirestoreChannel,
   saveFirestoreChannelCharacter,
+  saveFirestoreChannelLocation,
   saveFirestoreMetricEntry,
   saveFirestoreOutput,
   saveFirestorePlatformProfile,
@@ -118,8 +122,14 @@ import {
 } from './firebase';
 import {
   loadLocalChannelCharactersCache,
-  saveLocalChannelCharactersCache
+  loadLocalChannelLocationsCache,
+  loadLocalChannelStyleLockCache,
+  saveLocalChannelCharactersCache,
+  saveLocalChannelLocationsCache,
+  saveLocalChannelStyleLockCache
 } from './services/characterAssetStore';
+import { extractAutoSyncCharactersFromOutputs } from './utils/characterContinuity';
+import { extractAutoSyncLocationsFromOutputs } from './utils/sceneConsistencyEngine';
 import {
   GoogleSessionStatusSnapshot,
   getGoogleSessionStatus,
@@ -135,6 +145,8 @@ import {
   CalendarItem,
   Channel,
   ChannelCharacter,
+  ChannelLocation,
+  ChannelStyleLock,
   MetricEntry,
   PlatformProfile,
   SCHEMA_VERSION,
@@ -174,6 +186,7 @@ import {
   selectAutoBackfillPlannerOutput,
   updateRecentChannelIds
 } from './utils/contextBuilder';
+import { ScriptManualEditMeta } from './utils/scriptManualEditor';
 import { useDebouncedSearch } from './hooks/useDebounce';
 import { BackupView } from './components/BackupView';
 import { ChannelProfileView } from './components/ChannelProfileView';
@@ -349,6 +362,8 @@ export default function App() {
     () => loadLocalWorkspace().agentConfigs
   );
   const [channelCharacters, setChannelCharacters] = useState<ChannelCharacter[]>([]);
+  const [channelLocations, setChannelLocations] = useState<ChannelLocation[]>([]);
+  const [localStyleLockOverride, setLocalStyleLockOverride] = useState<ChannelStyleLock | null>(null);
 
   const [selectedChannelId, setSelectedChannelId] = useState<string>(() => {
     const savedId = readSavedSelectedChannelId();
@@ -1233,6 +1248,11 @@ export default function App() {
     return getAuthenticatedUid() || 'local';
   }, [getAuthenticatedUid]);
 
+  const channelCharactersRef = useRef<ChannelCharacter[]>([]);
+  useEffect(() => {
+    channelCharactersRef.current = channelCharacters;
+  }, [channelCharacters]);
+
   // Tải Thư viện Nhân vật (Channel Character Bible) theo Kênh đang chọn (Local cache tức thì + đồng bộ Firestore nếu đã đăng nhập)
   useEffect(() => {
     const channelId = activeChannel?.id;
@@ -1251,14 +1271,29 @@ export default function App() {
     loadFirestoreChannelCharacters(authUid, channelId)
       .then((remoteChars) => {
         if (cancelled) return;
-        const mergedMap = new Map<string, ChannelCharacter>();
-        for (const c of localCached) mergedMap.set(c.id, c);
-        for (const c of remoteChars) mergedMap.set(c.id, c);
-        const merged = Array.from(mergedMap.values()).sort((a, b) =>
-          a.code.localeCompare(b.code)
-        );
-        setChannelCharacters(merged);
-        saveLocalChannelCharactersCache(channelId, merged);
+        setChannelCharacters((prev) => {
+          const mergedMap = new Map<string, ChannelCharacter>();
+          const putNewest = (c: ChannelCharacter) => {
+            const existing = mergedMap.get(c.id);
+            if (!existing) {
+              mergedMap.set(c.id, c);
+              return;
+            }
+            const existingTime = Date.parse(existing.updatedAt || '') || 0;
+            const incomingTime = Date.parse(c.updatedAt || '') || 0;
+            if (incomingTime >= existingTime) {
+              mergedMap.set(c.id, c);
+            }
+          };
+          for (const c of localCached) putNewest(c);
+          for (const c of prev) putNewest(c);
+          for (const c of remoteChars) putNewest(c);
+          const merged = Array.from(mergedMap.values()).sort((a, b) =>
+            a.code.localeCompare(b.code)
+          );
+          saveLocalChannelCharactersCache(channelId, merged);
+          return merged;
+        });
       })
       .catch(() => {
         // Giữ dữ liệu cache cục bộ khi chưa có kết nối Firestore
@@ -1285,6 +1320,7 @@ export default function App() {
           ? prev.map((c) => (c.id === normalized.id ? normalized : c))
           : [...prev, normalized];
         next.sort((a, b) => a.code.localeCompare(b.code));
+        channelCharactersRef.current = next;
         saveLocalChannelCharactersCache(activeChannel.id, next);
         return next;
       });
@@ -1294,6 +1330,37 @@ export default function App() {
       }
     },
     [activeChannel, getAuthenticatedUid]
+  );
+
+  const autoSyncCharactersFromItemOutputs = useCallback(
+    (params: {
+      channelId: string;
+      imageResult?: Record<string, unknown> | null;
+      scriptResult?: Record<string, unknown> | null;
+      imageOutputUpdatedAt?: string | null;
+    }) => {
+      const { channelId, imageResult, scriptResult, imageOutputUpdatedAt = null } = params;
+      if (!activeChannel || activeChannel.id !== channelId) return;
+      if (!imageResult && !scriptResult) return;
+
+      const ownerId = getCurrentOwnerId();
+      const existing = channelCharactersRef.current.filter((c) => c.channelId === channelId);
+      const syncResult = extractAutoSyncCharactersFromOutputs({
+        imageResult,
+        scriptResult,
+        existingCharacters: existing,
+        channelId,
+        ownerId,
+        imageOutputUpdatedAt
+      });
+      if (syncResult.toUpsert.length === 0) return;
+
+      channelCharactersRef.current = syncResult.mergedCharacters;
+      for (const ch of syncResult.toUpsert) {
+        void handleSaveCharacter(ch).catch(() => undefined);
+      }
+    },
+    [activeChannel, getCurrentOwnerId, handleSaveCharacter]
   );
 
   const handleDeleteCharacter = useCallback(
@@ -1312,6 +1379,151 @@ export default function App() {
       }
     },
     [activeChannel, getAuthenticatedUid]
+  );
+
+  // Thư viện Bối cảnh khóa ảnh (Location Bible) & Khóa Phong cách toàn tập theo Kênh
+  const channelLocationsRef = useRef<ChannelLocation[]>([]);
+  useEffect(() => {
+    channelLocationsRef.current = channelLocations;
+  }, [channelLocations]);
+
+  useEffect(() => {
+    const channelId = activeChannel?.id;
+    if (!channelId) {
+      setChannelLocations([]);
+      setLocalStyleLockOverride(null);
+      return;
+    }
+
+    let cancelled = false;
+    const localCachedLocs = loadLocalChannelLocationsCache<ChannelLocation>(channelId);
+    setChannelLocations(localCachedLocs);
+    const localCachedStyle = loadLocalChannelStyleLockCache<ChannelStyleLock>(channelId);
+    setLocalStyleLockOverride(localCachedStyle);
+
+    const authUid = auth.currentUser?.uid || firebaseUser?.uid || null;
+    if (!authUid) return;
+
+    loadFirestoreChannelLocations(authUid, channelId)
+      .then((remoteLocs) => {
+        if (cancelled) return;
+        setChannelLocations((prev) => {
+          const mergedMap = new Map<string, ChannelLocation>();
+          const putNewest = (loc: ChannelLocation) => {
+            const existing = mergedMap.get(loc.id);
+            if (!existing) {
+              mergedMap.set(loc.id, loc);
+              return;
+            }
+            const existingTime = Date.parse(existing.updatedAt || '') || 0;
+            const incomingTime = Date.parse(loc.updatedAt || '') || 0;
+            if (incomingTime >= existingTime) {
+              mergedMap.set(loc.id, loc);
+            }
+          };
+          for (const l of localCachedLocs) putNewest(l);
+          for (const l of prev) putNewest(l);
+          for (const l of remoteLocs) putNewest(l);
+          const merged = Array.from(mergedMap.values()).sort((a, b) =>
+            a.code.localeCompare(b.code)
+          );
+          saveLocalChannelLocationsCache(channelId, merged);
+          return merged;
+        });
+      })
+      .catch(() => {
+        // Giữ dữ liệu cache cục bộ khi chưa có kết nối Firestore
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeChannel?.id, firebaseUser?.uid]);
+
+  const activeStyleLock = useMemo<ChannelStyleLock | null>(() => {
+    const profileLock = activeChannel?.profile?.styleLock || null;
+    if (!profileLock && !localStyleLockOverride) return null;
+    if (!profileLock) return localStyleLockOverride;
+    if (!localStyleLockOverride) return profileLock;
+    const pTime = Date.parse(profileLock.updatedAt || '') || 0;
+    const lTime = Date.parse(localStyleLockOverride.updatedAt || '') || 0;
+    return lTime > pTime ? localStyleLockOverride : profileLock;
+  }, [activeChannel?.profile?.styleLock, localStyleLockOverride]);
+
+  const handleSaveLocation = useCallback(
+    async (location: ChannelLocation) => {
+      if (!activeChannel) return;
+      const authUid = getAuthenticatedUid();
+      const normalized: ChannelLocation = {
+        ...location,
+        ownerId: authUid || location.ownerId || 'local',
+        channelId: activeChannel.id
+      };
+
+      setChannelLocations((prev) => {
+        const exists = prev.some((l) => l.id === normalized.id);
+        const next = exists
+          ? prev.map((l) => (l.id === normalized.id ? normalized : l))
+          : [...prev, normalized];
+        next.sort((a, b) => a.code.localeCompare(b.code));
+        channelLocationsRef.current = next;
+        saveLocalChannelLocationsCache(activeChannel.id, next);
+        return next;
+      });
+
+      if (authUid) {
+        await saveFirestoreChannelLocation(authUid, normalized);
+      }
+    },
+    [activeChannel, getAuthenticatedUid]
+  );
+
+  const handleDeleteLocation = useCallback(
+    async (locationId: string) => {
+      if (!activeChannel) return;
+      const authUid = getAuthenticatedUid();
+
+      setChannelLocations((prev) => {
+        const next = prev.filter((l) => l.id !== locationId);
+        channelLocationsRef.current = next;
+        saveLocalChannelLocationsCache(activeChannel.id, next);
+        return next;
+      });
+
+      if (authUid) {
+        await deleteFirestoreChannelLocation(authUid, activeChannel.id, locationId);
+      }
+    },
+    [activeChannel, getAuthenticatedUid]
+  );
+
+  const autoSyncLocationsFromItemOutputs = useCallback(
+    (params: {
+      channelId: string;
+      imageResult?: Record<string, unknown> | null;
+      imageOutputUpdatedAt?: string | null;
+    }) => {
+      const { channelId, imageResult, imageOutputUpdatedAt = null } = params;
+      if (!activeChannel || activeChannel.id !== channelId) return;
+      if (!imageResult) return;
+
+      const ownerId = getCurrentOwnerId();
+      const existing = channelLocationsRef.current.filter((l) => l.channelId === channelId);
+      const syncResult = extractAutoSyncLocationsFromOutputs({
+        imageResult,
+        existingLocations: existing,
+        channelId,
+        ownerId,
+        imageOutputUpdatedAt
+      });
+      if (syncResult.toUpsert.length === 0) return;
+
+      channelLocationsRef.current = syncResult.mergedLocations;
+      for (const loc of syncResult.toUpsert) {
+        void handleSaveLocation(loc).catch(() => undefined);
+      }
+    },
+    [activeChannel, getCurrentOwnerId, handleSaveLocation]
   );
 
   // Các hàm CRUD Kênh
@@ -1370,6 +1582,24 @@ export default function App() {
       )
     );
   };
+
+  const handleSaveStyleLock = useCallback(
+    async (nextLock: ChannelStyleLock) => {
+      if (!activeChannel) return;
+      saveLocalChannelStyleLockCache(activeChannel.id, nextLock);
+      setLocalStyleLockOverride(nextLock);
+      const updatedChannel: Channel = {
+        ...activeChannel,
+        profile: {
+          ...activeChannel.profile,
+          styleLock: nextLock
+        },
+        updatedAt: new Date().toISOString()
+      };
+      await handleUpdateChannel(updatedChannel);
+    },
+    [activeChannel]
+  );
 
   const handleDuplicateChannel = async (source: Channel) => {
     const authUid = getAuthenticatedUid();
@@ -1655,7 +1885,7 @@ export default function App() {
           contextSent: '',
           inputHash: pendingMeta?.inputHash,
           result: doneRun.result as AgentResultPayload,
-          basedOn: computeOutputBasedOnVersions(doneRun.agentId, approvedOutputs),
+          basedOn: computeOutputBasedOnVersions(doneRun.agentId, doneRun.itemId ?? null, approvedOutputs),
           platformIdAtCreation:
             pendingMeta?.platformIdAtCreation || targetChannel?.platformId || activeChannel?.platformId || '',
           createdAt: new Date(doneRun.completedAt || Date.now()).toISOString(),
@@ -1924,7 +2154,7 @@ export default function App() {
         contextSent: existingOutput.contextSent,
         inputHash,
         result: existingOutput.result,
-        basedOn: computeOutputBasedOnVersions(agentId, approvedOutputs),
+        basedOn: computeOutputBasedOnVersions(agentId, itemId ?? null, approvedOutputs),
         platformIdAtCreation: activeChannel.platformId,
         createdAt: new Date().toISOString(),
         approvedAt: null,
@@ -1953,7 +2183,7 @@ export default function App() {
   const handleRunAgent = async (
     agentId: AgentId,
     notes: string,
-    options?: { forceFresh?: boolean }
+    options?: { forceFresh?: boolean; baseVersion?: number }
   ) => {
     if (!activeChannel || !activePlatformProfile) return;
     const lockKey = `${activeChannel.id}:${agentId}:channel`;
@@ -1966,13 +2196,25 @@ export default function App() {
       (o) => o.channelId === activeChannel.id && o.itemId === null
     );
     const approvedOutputs = channelOutputs.filter((o) => o.status === 'approved');
+    const previousOutput = notes.trim()
+      ? resolvePreviousOutputForRevision({
+          outputs: channelOutputs,
+          channelId: activeChannel.id,
+          agentId,
+          itemId: null,
+          preferredVersion: options?.baseVersion
+        })
+      : null;
     const built = buildAgentContextXml({
       agentId,
       channel: activeChannel,
       platformProfile: activePlatformProfile,
       approvedOutputs,
       channelCharacters,
-      notes
+      channelLocations,
+      styleLock: activeStyleLock,
+      notes,
+      previousOutput
     });
 
     if (built.exceedsLimit) {
@@ -1996,7 +2238,7 @@ export default function App() {
       thinkingLevel: eff.thinkingLevel,
       temperature: eff.temperature,
       systemInstructionVersion: SYSTEM_INSTRUCTION_VERSION,
-      canonicalContext: built.canonicalPrefix || built.contextXml,
+      canonicalContext: built.contextXml,
       notes
     });
 
@@ -2017,7 +2259,8 @@ export default function App() {
           inputHash,
           notes,
           preferReuse: true,
-          onConfirmRerun: () => handleRunAgent(agentId, notes, { forceFresh: true })
+          onConfirmRerun: () =>
+            handleRunAgent(agentId, notes, { ...options, forceFresh: true })
         });
         return;
       }
@@ -2127,7 +2370,7 @@ export default function App() {
         contextSent: built.contextXml,
         inputHash,
         result: data.result as AgentResultPayload,
-        basedOn: computeOutputBasedOnVersions(agentId, approvedOutputs),
+        basedOn: computeOutputBasedOnVersions(agentId, null, approvedOutputs),
         platformIdAtCreation: activeChannel.platformId,
         createdAt: new Date().toISOString(),
         approvedAt: null,
@@ -2302,7 +2545,11 @@ export default function App() {
     );
     const basedOn =
       targetOutput.basedOn ||
-      computeOutputBasedOnVersions(targetOutput.agentId, channelApprovedBefore);
+      computeOutputBasedOnVersions(
+        targetOutput.agentId,
+        targetOutput.itemId ?? null,
+        channelApprovedBefore
+      );
 
     const updatedOutputs = outputs.map((o) => {
       if (o.channelId !== targetOutput.channelId || o.itemId !== targetOutput.itemId) {
@@ -2435,6 +2682,33 @@ export default function App() {
       )
     );
 
+    if (
+      (newlyApproved.agentId === 'script' || newlyApproved.agentId === 'image_gen') &&
+      newlyApproved.result &&
+      typeof newlyApproved.result === 'object'
+    ) {
+      autoSyncCharactersFromItemOutputs({
+        channelId: newlyApproved.channelId,
+        imageResult:
+          newlyApproved.agentId === 'image_gen'
+            ? (newlyApproved.result as unknown as Record<string, unknown>)
+            : null,
+        scriptResult:
+          newlyApproved.agentId === 'script'
+            ? (newlyApproved.result as unknown as Record<string, unknown>)
+            : null,
+        imageOutputUpdatedAt:
+          newlyApproved.agentId === 'image_gen' ? newlyApproved.createdAt : null
+      });
+      if (newlyApproved.agentId === 'image_gen') {
+        autoSyncLocationsFromItemOutputs({
+          channelId: newlyApproved.channelId,
+          imageResult: newlyApproved.result as unknown as Record<string, unknown>,
+          imageOutputUpdatedAt: newlyApproved.createdAt
+        });
+      }
+    }
+
     if (authUid && activeChannel) {
       setFirestoreActiveOperation(
         targetOutput.agentId === 'research'
@@ -2467,6 +2741,128 @@ export default function App() {
         ),
         allChannelItems: plannerItemsSync.mergedChannelItems,
         allChannelItemsCount: plannerItemsSync.mergedChannelItems.length
+      });
+    }
+  };
+
+  // Lưu bản chỉnh sửa kịch bản thủ công (Bước 4) thành phiên bản approved mới v(N+1) và tự động đánh dấu đồng bộ lại 5 → 7b & 9. Adapter
+  const handleSaveManualScriptEdit = async (params: {
+    item: CalendarItem;
+    baseOutput: AgentOutput;
+    nextResult: AgentResultPayload;
+    meta: ScriptManualEditMeta;
+    summaryVi: string;
+    suggestedSyncNoteVi: string;
+  }) => {
+    const { item, baseOutput, nextResult, summaryVi } = params;
+    const authUid = getAuthenticatedUid();
+    const ownerId = authUid || baseOutput.ownerId || 'local';
+    const nowIso = new Date().toISOString();
+    const fbFlags = getFirebaseOptimizationFlags();
+    const dependentAgents = getDependentAgentsToMarkStale('script');
+
+    const channelOutputsBefore = outputs.filter((o) => o.channelId === baseOutput.channelId);
+    const channelApprovedBefore = channelOutputsBefore.filter((o) => o.status === 'approved');
+    const existingScriptVersions = channelOutputsBefore.filter(
+      (o) => o.agentId === 'script' && (o.itemId ?? null) === item.id
+    );
+    const nextVersion =
+      existingScriptVersions.length > 0
+        ? Math.max(...existingScriptVersions.map((v) => v.version)) + 1
+        : baseOutput.version + 1;
+
+    const newScriptOutput: AgentOutput = {
+      id: `out_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      ownerId,
+      channelId: baseOutput.channelId,
+      agentId: 'script',
+      itemId: item.id,
+      version: nextVersion,
+      status: 'approved',
+      inherited: false,
+      notes: `[Tự chỉnh sửa kịch bản] ${summaryVi}`.slice(0, 900),
+      contextSent: baseOutput.contextSent || '',
+      inputHash: baseOutput.inputHash,
+      result: nextResult,
+      basedOn: computeOutputBasedOnVersions('script', item.id, channelApprovedBefore),
+      platformIdAtCreation:
+        baseOutput.platformIdAtCreation || activeChannel?.platformId || 'default',
+      createdAt: nowIso,
+      approvedAt: nowIso,
+      schemaVersion: SCHEMA_VERSION
+    };
+
+    const previousApprovedSameAgent = outputs.filter(
+      (o) =>
+        o.channelId === baseOutput.channelId &&
+        (o.itemId ?? null) === item.id &&
+        o.agentId === 'script' &&
+        o.status === 'approved'
+    );
+
+    const updatedExisting = outputs.map((o) => {
+      if (o.channelId !== baseOutput.channelId || (o.itemId ?? null) !== item.id) {
+        return o;
+      }
+      if (o.agentId === 'script' && o.status === 'approved') {
+        return { ...o, ownerId, status: 'draft' as const };
+      }
+      if (dependentAgents.includes(o.agentId) && o.status === 'approved') {
+        return { ...o, ownerId, status: 'stale' as const };
+      }
+      return o;
+    });
+
+    const nextAllOutputsRaw = [...updatedExisting, newScriptOutput];
+    const staleDownstreamOutputs = !fbFlags.enableReadTimeStaleness
+      ? updatedExisting.filter((o) => {
+          const orig = outputs.find((x) => x.id === o.id);
+          return orig && orig.status !== o.status && o.status === 'stale';
+        })
+      : [];
+
+    const nextAllOutputs = applyReadTimeStalenessToOutputs(
+      nextAllOutputsRaw,
+      activeChannel?.platformId || 'default'
+    );
+    outputsLatestRef.current = nextAllOutputs;
+    setOutputs(nextAllOutputs);
+
+    autoSyncCharactersFromItemOutputs({
+      channelId: newScriptOutput.channelId,
+      imageResult: null,
+      scriptResult: newScriptOutput.result as unknown as Record<string, unknown>,
+      imageOutputUpdatedAt: null
+    });
+
+    const affectedDownstreamCount = updatedExisting.filter(
+      (o) =>
+        o.channelId === baseOutput.channelId &&
+        (o.itemId ?? null) === item.id &&
+        dependentAgents.includes(o.agentId) &&
+        o.status === 'stale'
+    ).length;
+
+    setRecoveredRunNotice(
+      affectedDownstreamCount > 0
+        ? `Đã lưu kịch bản v${nextVersion}. Đã gắn cảnh báo yêu cầu đồng bộ lại cho ${affectedDownstreamCount} bước phía sau và Media Studio.`
+        : `Đã lưu kịch bản mới v${nextVersion} và áp dụng ngay cho mục lịch "${item.topic}".`
+    );
+
+    if (authUid && activeChannel) {
+      setFirestoreActiveOperation('Lưu kịch bản chỉnh sửa thủ công (Bước 4)');
+      const channelItems = items.filter((i) => i.channelId === baseOutput.channelId);
+      await approveOutputAndSyncStateAtomically({
+        uid: authUid,
+        channel: activeChannel,
+        approvedOutput: newScriptOutput,
+        previousApprovedSameAgent,
+        staleDownstreamOutputs,
+        allChannelOutputsAfterApproval: nextAllOutputs.filter(
+          (o) => o.channelId === baseOutput.channelId
+        ),
+        allChannelItems: channelItems,
+        allChannelItemsCount: channelItems.length
       });
     }
   };
@@ -2729,7 +3125,7 @@ export default function App() {
     );
     const basedOn =
       plannerOutput.basedOn ||
-      computeOutputBasedOnVersions('planner', channelApprovedBefore);
+      computeOutputBasedOnVersions('planner', null, channelApprovedBefore);
 
     const approvedPlanner: AgentOutput = {
       ...plannerOutput,
@@ -2896,7 +3292,7 @@ export default function App() {
     item: CalendarItem,
     agentId: AgentId,
     notes: string,
-    options?: { forceSearch?: boolean; forceFresh?: boolean }
+    options?: { forceSearch?: boolean; forceFresh?: boolean; baseVersion?: number }
   ) => {
     if (!activeChannel || !activePlatformProfile) return;
     const stepKey = `${item.id}:${agentId}`;
@@ -2909,6 +3305,15 @@ export default function App() {
     const channelOutputs = outputs.filter((o) => o.channelId === activeChannel.id);
     const approvedOutputs = channelOutputs.filter((o) => o.status === 'approved');
     const channelWins = winning.filter((w) => w.channelId === activeChannel.id);
+    const previousOutput = notes.trim()
+      ? resolvePreviousOutputForRevision({
+          outputs: channelOutputs,
+          channelId: activeChannel.id,
+          agentId,
+          itemId: item.id,
+          preferredVersion: options?.baseVersion
+        })
+      : null;
 
     const built = buildAgentContextXml({
       agentId,
@@ -2919,7 +3324,10 @@ export default function App() {
       calendarItem: item,
       winningItems: channelWins,
       channelCharacters,
-      notes
+      channelLocations,
+      styleLock: activeStyleLock,
+      notes,
+      previousOutput
     });
 
     if (built.exceedsLimit) {
@@ -3086,7 +3494,7 @@ export default function App() {
         contextSent: built.contextXml,
         inputHash,
         result: data.result as AgentResultPayload,
-        basedOn: computeOutputBasedOnVersions(agentId, approvedOutputs),
+        basedOn: computeOutputBasedOnVersions(agentId, item.id, approvedOutputs),
         platformIdAtCreation: activeChannel.platformId,
         createdAt: new Date().toISOString(),
         approvedAt: null,
@@ -3100,6 +3508,28 @@ export default function App() {
       inFlightLocksRef.current.delete(lockKey);
       activeRunAbortRef.current.delete(lockKey);
       setAgentRunningState(stepKey, false);
+
+      if (agentId === 'script' || agentId === 'image_gen') {
+        autoSyncCharactersFromItemOutputs({
+          channelId: activeChannel.id,
+          imageResult:
+            agentId === 'image_gen'
+              ? (newOutput.result as unknown as Record<string, unknown>)
+              : null,
+          scriptResult:
+            agentId === 'script'
+              ? (newOutput.result as unknown as Record<string, unknown>)
+              : null,
+          imageOutputUpdatedAt: agentId === 'image_gen' ? newOutput.createdAt : null
+        });
+        if (agentId === 'image_gen') {
+          autoSyncLocationsFromItemOutputs({
+            channelId: activeChannel.id,
+            imageResult: newOutput.result as unknown as Record<string, unknown>,
+            imageOutputUpdatedAt: newOutput.createdAt
+          });
+        }
+      }
 
       if (authUid) {
         void saveOutputAndSyncStateAtomically({
@@ -3135,7 +3565,7 @@ export default function App() {
 
   const handleRunAnalyticsAgent = async (
     notes: string,
-    options?: { forceFresh?: boolean }
+    options?: { forceFresh?: boolean; baseVersion?: number }
   ) => {
     if (!activeChannel || !activePlatformProfile) return;
     const lockKey = `${activeChannel.id}:analytics:channel`;
@@ -3148,6 +3578,15 @@ export default function App() {
     const approvedOutputs = channelOutputs.filter((o) => o.status === 'approved');
     const channelMetrics = metrics.filter((m) => m.channelId === activeChannel.id);
     const channelWins = winning.filter((w) => w.channelId === activeChannel.id);
+    const previousOutput = notes.trim()
+      ? resolvePreviousOutputForRevision({
+          outputs: channelOutputs,
+          channelId: activeChannel.id,
+          agentId: 'analytics',
+          itemId: null,
+          preferredVersion: options?.baseVersion
+        })
+      : null;
 
     const built = buildAgentContextXml({
       agentId: 'analytics',
@@ -3156,7 +3595,8 @@ export default function App() {
       approvedOutputs,
       metricEntries: channelMetrics,
       winningItems: channelWins,
-      notes
+      notes,
+      previousOutput
     });
 
     if (built.exceedsLimit) {
@@ -3201,7 +3641,8 @@ export default function App() {
           inputHash,
           notes,
           preferReuse: true,
-          onConfirmRerun: () => handleRunAnalyticsAgent(notes, { forceFresh: true })
+          onConfirmRerun: () =>
+            handleRunAnalyticsAgent(notes, { ...options, forceFresh: true })
         });
         return;
       }
@@ -3303,7 +3744,7 @@ export default function App() {
         contextSent: built.contextXml,
         inputHash,
         result: data.result as AgentResultPayload,
-        basedOn: computeOutputBasedOnVersions('analytics', approvedOutputs),
+        basedOn: computeOutputBasedOnVersions('analytics', null, approvedOutputs),
         platformIdAtCreation: activeChannel.platformId,
         createdAt: new Date().toISOString(),
         approvedAt: null,
@@ -3356,6 +3797,7 @@ export default function App() {
       targetPlatformId: string;
       sourceItemId?: string | null;
       notes: string;
+      baseVersion?: number;
     },
     options?: { forceFresh?: boolean }
   ) => {
@@ -3374,6 +3816,15 @@ export default function App() {
     const channelOutputs = outputs.filter((o) => o.channelId === activeChannel.id);
     const approvedOutputs = channelOutputs.filter((o) => o.status === 'approved');
     const channelWins = winning.filter((w) => w.channelId === activeChannel.id);
+    const previousOutput = params.notes.trim()
+      ? resolvePreviousOutputForRevision({
+          outputs: channelOutputs,
+          channelId: activeChannel.id,
+          agentId: 'adapter',
+          itemId: sourceItem?.id || null,
+          preferredVersion: params.baseVersion
+        })
+      : null;
 
     const built = buildAgentContextXml({
       agentId: 'adapter',
@@ -3386,6 +3837,7 @@ export default function App() {
       calendarItem: sourceItem,
       winningItems: channelWins,
       notes: params.notes,
+      previousOutput,
       taskInput: {
         targetPlatformId: targetPlatform.id,
         targetPlatformName: targetPlatform.name
@@ -3534,7 +3986,7 @@ export default function App() {
         contextSent: built.contextXml,
         inputHash,
         result: data.result as AgentResultPayload,
-        basedOn: computeOutputBasedOnVersions('adapter', approvedOutputs),
+        basedOn: computeOutputBasedOnVersions('adapter', sourceItem?.id ?? null, approvedOutputs),
         platformIdAtCreation: activeChannel.platformId,
         createdAt: new Date().toISOString(),
         approvedAt: null,
@@ -4777,6 +5229,12 @@ export default function App() {
               channelCharacters={channelCharacters}
               onSaveCharacter={handleSaveCharacter}
               onDeleteCharacter={handleDeleteCharacter}
+              channelLocations={channelLocations}
+              onSaveLocation={handleSaveLocation}
+              onDeleteLocation={handleDeleteLocation}
+              styleLock={activeStyleLock}
+              onSaveStyleLock={handleSaveStyleLock}
+              getAuthHeaders={getFirebaseAuthHeaders}
               onSelectChannel={(id) => {
                 setSelectedChannelId(id);
                 setAgentErrors({});
@@ -4794,6 +5252,7 @@ export default function App() {
               channel={activeChannel}
               platformProfile={activePlatformProfile}
               outputs={outputs}
+              items={items}
               runningAgents={runningAgents}
               runningAgentStartedAt={runningAgentStartedAt}
               activeStepTab={pipelineActiveStepTab}
@@ -4820,6 +5279,11 @@ export default function App() {
               channelCharacters={channelCharacters}
               onSaveCharacter={handleSaveCharacter}
               onDeleteCharacter={handleDeleteCharacter}
+              channelLocations={channelLocations}
+              onSaveLocation={handleSaveLocation}
+              onDeleteLocation={handleDeleteLocation}
+              styleLock={activeStyleLock}
+              onSaveStyleLock={handleSaveStyleLock}
               runningAgents={runningAgents}
               agentErrors={agentErrors}
               onSaveCalendarItem={handleSaveCalendarItem}
@@ -4830,6 +5294,7 @@ export default function App() {
               onRunItemAgent={handleRunItemAgent}
               onCancelAgent={handleCancelAgent}
               onApproveOutput={handleApproveOutput}
+              onSaveManualScriptEdit={handleSaveManualScriptEdit}
               onSaveWinningItem={handleSaveWinningItem}
               onNavigateTab={setActiveTab}
             />

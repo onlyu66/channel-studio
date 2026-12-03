@@ -33,6 +33,11 @@ import {
   resolveSceneMediaAssetForTimeline,
   trimWavSilenceAndCompressPauses
 } from '../utils/manifestAndSrtBuilder';
+import {
+  buildStudioItemKey,
+  loadVideoEditorState,
+  saveVideoEditorState
+} from '../services/studioUiStateStore';
 
 export interface VideoEditorStudioSectionProps {
   channel: Channel;
@@ -394,17 +399,32 @@ export const VideoEditorStudioSection: React.FC<VideoEditorStudioSectionProps> =
     [videoEditOutput, segments, aspectRatio, item.topic]
   );
 
-  // User overrides on top of AI EDL plan (per scene)
+  const currentEditorItemKey = buildStudioItemKey(channel.id, item.id);
+  const initialEditorUi = useMemo(
+    () =>
+      loadVideoEditorState({
+        channelId: channel.id,
+        itemId: item.id,
+        defaultScene: segments[0]?.scene || 1,
+        defaultSilenceMaxPauseMs: basePlan.silenceTrimMs || 220
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
+
+  // User overrides on top of AI EDL plan (per scene, persisted in localStorage)
   const [cutOverrides, setCutOverrides] = useState<
     Record<number, Partial<VideoEditCutConfig>>
-  >({});
-  const [selectedScene, setSelectedScene] = useState<number>(() => segments[0]?.scene || 1);
+  >(initialEditorUi.cutOverrides);
+  const [selectedScene, setSelectedScene] = useState<number>(initialEditorUi.selectedScene);
   const [previewProgress, setPreviewProgress] = useState<number>(0.35);
-  const [showSafeZone, setShowSafeZone] = useState<boolean>(true);
+  const [showSafeZone, setShowSafeZone] = useState<boolean>(initialEditorUi.showSafeZone);
   const [silenceMaxPauseMs, setSilenceMaxPauseMs] = useState<number>(
-    () => basePlan.silenceTrimMs || 220
+    initialEditorUi.silenceMaxPauseMs
   );
-  const [silenceThresholdDb, setSilenceThresholdDb] = useState<number>(-38);
+  const [silenceThresholdDb, setSilenceThresholdDb] = useState<number>(
+    initialEditorUi.silenceThresholdDb
+  );
   const [isTrimmingSilence, setIsTrimmingSilence] = useState<boolean>(false);
   const [lastTrimReport, setLastTrimReport] = useState<{
     originalDurationSec: number;
@@ -414,13 +434,59 @@ export const VideoEditorStudioSection: React.FC<VideoEditorStudioSectionProps> =
   } | null>(null);
 
   // In-browser Master Video Render state
-  const [shortClipMode, setShortClipMode] = useState<ShortClipHandlingMode>('smart_slow_mo');
+  const [shortClipMode, setShortClipMode] = useState<ShortClipHandlingMode>(
+    initialEditorUi.shortClipMode
+  );
   const [isRenderingMaster, setIsRenderingMaster] = useState<boolean>(false);
   const [renderProgressPct, setRenderProgressPct] = useState<number>(0);
   const [renderStatusLabel, setRenderStatusLabel] = useState<string>('');
   const [isExportingNle, setIsExportingNle] = useState<boolean>(false);
   const renderCancelRef = useRef<boolean>(false);
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const activeEditorItemKeyRef = useRef<string>(currentEditorItemKey);
+
+  useEffect(() => {
+    if (activeEditorItemKeyRef.current === currentEditorItemKey) return;
+    activeEditorItemKeyRef.current = currentEditorItemKey;
+    const restored = loadVideoEditorState({
+      channelId: channel.id,
+      itemId: item.id,
+      defaultScene: segments[0]?.scene || 1,
+      defaultSilenceMaxPauseMs: basePlan.silenceTrimMs || 220
+    });
+    setCutOverrides(restored.cutOverrides);
+    setSelectedScene(restored.selectedScene);
+    setShowSafeZone(restored.showSafeZone);
+    setSilenceMaxPauseMs(restored.silenceMaxPauseMs);
+    setSilenceThresholdDb(restored.silenceThresholdDb);
+    setShortClipMode(restored.shortClipMode);
+  }, [basePlan.silenceTrimMs, channel.id, currentEditorItemKey, item.id, segments]);
+
+  useEffect(() => {
+    if (activeEditorItemKeyRef.current !== currentEditorItemKey) return;
+    saveVideoEditorState({
+      channelId: channel.id,
+      itemId: item.id,
+      state: {
+        cutOverrides,
+        selectedScene,
+        showSafeZone,
+        silenceMaxPauseMs,
+        silenceThresholdDb,
+        shortClipMode
+      }
+    });
+  }, [
+    channel.id,
+    currentEditorItemKey,
+    cutOverrides,
+    item.id,
+    selectedScene,
+    shortClipMode,
+    showSafeZone,
+    silenceMaxPauseMs,
+    silenceThresholdDb
+  ]);
 
   const effectivePlan = useMemo<VideoEditPlan>(() => {
     return {

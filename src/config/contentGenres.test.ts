@@ -345,6 +345,8 @@ test('Agent response schemas remain backward-compatible while supporting genre &
   assert.ok(scriptSchema);
   assert.deepEqual(scriptSchema.properties.core.required, [
     'key_message',
+    'content_genre',
+    'script_mode',
     'story_beats',
     'evidence'
   ]);
@@ -354,6 +356,7 @@ test('Agent response schemas remain backward-compatible while supporting genre &
   assert.deepEqual(scriptSchema.properties.platform.required, [
     'hooks',
     'script',
+    'voiceover_clean',
     'on_screen_captions',
     'format_id'
   ]);

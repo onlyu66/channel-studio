@@ -31,13 +31,16 @@ import {
 import {
   Channel,
   ChannelCharacter,
+  ChannelLocation,
   ChannelProfile,
+  ChannelStyleLock,
   ContentGenreId,
   PlatformProfile
 } from '../types/domain';
 import { createDefaultChannelProfile, formatDateVN } from '../utils/contextBuilder';
 import { getFirestoreMetricsSnapshot } from '../utils/firestoreMetrics';
 import { ChannelCharacterBiblePanel } from './ChannelCharacterBiblePanel';
+import { ChannelLocationBiblePanel } from './ChannelLocationBiblePanel';
 
 interface ChannelProfileViewProps {
   channels: Channel[];
@@ -47,6 +50,12 @@ interface ChannelProfileViewProps {
   channelCharacters?: ChannelCharacter[];
   onSaveCharacter?: (character: ChannelCharacter) => Promise<void>;
   onDeleteCharacter?: (characterId: string) => Promise<void>;
+  channelLocations?: ChannelLocation[];
+  onSaveLocation?: (location: ChannelLocation) => Promise<void>;
+  onDeleteLocation?: (locationId: string) => Promise<void>;
+  styleLock?: ChannelStyleLock | null;
+  onSaveStyleLock?: (styleLock: ChannelStyleLock) => Promise<void>;
+  getAuthHeaders?: () => Promise<Record<string, string>>;
   onSelectChannel: (channelId: string) => void;
   onCreateChannel: (params: { name: string; platformId: string; channelType: string }) => Promise<void>;
   onUpdateChannel: (channel: Channel) => Promise<void>;
@@ -63,6 +72,12 @@ export function ChannelProfileView({
   channelCharacters = [],
   onSaveCharacter,
   onDeleteCharacter,
+  channelLocations = [],
+  onSaveLocation,
+  onDeleteLocation,
+  styleLock = null,
+  onSaveStyleLock,
+  getAuthHeaders,
   onSelectChannel,
   onCreateChannel,
   onUpdateChannel,
@@ -1295,6 +1310,22 @@ export function ChannelProfileView({
           onSaveCharacter={onSaveCharacter}
           onDeleteCharacter={onDeleteCharacter}
         />
+      )}
+
+      {/* Thư viện Bối cảnh khóa ảnh (Location Bible) & Khóa Phong cách toàn tập */}
+      {activeChannel && onSaveLocation && onDeleteLocation && onSaveStyleLock && (
+        <div className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl p-5">
+          <ChannelLocationBiblePanel
+            channelId={activeChannel.id}
+            ownerId={ownerId}
+            locations={channelLocations}
+            onSaveLocation={onSaveLocation}
+            onDeleteLocation={onDeleteLocation}
+            styleLock={styleLock}
+            onSaveStyleLock={onSaveStyleLock}
+            getAuthHeaders={getAuthHeaders}
+          />
+        </div>
       )}
     </div>
   );

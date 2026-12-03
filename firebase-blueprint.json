@@ -326,12 +326,49 @@
         "referenceSheetDriveUrl": { "type": "string", "maxLength": 1000 },
         "referenceSheetMimeType": { "type": "string", "maxLength": 128 },
         "referenceSheetSource": { "type": "string", "enum": ["ai_turnaround", "uploaded"] },
+        "portraitSheetLocalKey": { "type": "string", "maxLength": 256 },
+        "portraitSheetDriveFileId": { "type": "string", "maxLength": 256 },
+        "portraitSheetDriveUrl": { "type": "string", "maxLength": 1000 },
+        "portraitSheetMimeType": { "type": "string", "maxLength": 128 },
+        "portraitSheetSource": { "type": "string", "enum": ["ai_portrait", "uploaded"] },
+        "voicePreset": { "type": "string", "enum": ["Puck", "Charon", "Kore", "Fenrir", "Zephyr"] },
+        "voiceStyleVi": { "type": "string", "maxLength": 600 },
+        "voiceRateDelta": { "type": "number" },
+        "voicePitchHz": { "type": "number" },
         "isLocked": { "type": "boolean" },
         "schemaVersion": { "type": "number" },
         "createdAt": { "type": "string", "maxLength": 64 },
         "updatedAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "ownerId", "channelId", "code", "name", "visualDnaEn", "isLocked", "createdAt", "updatedAt"]
+    },
+    "ChannelLocation": {
+      "title": "ChannelLocation",
+      "description": "Reusable location / environment Bible entry scoped per channel with Empty Establishing Plate references.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channelId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "minLength": 2, "maxLength": 32 },
+        "nameVi": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "settingDnaVi": { "type": "string", "maxLength": 2500 },
+        "settingDnaEn": { "type": "string", "maxLength": 2500 },
+        "lightingTimeEn": { "type": "string", "maxLength": 800 },
+        "keyPropsEn": { "type": "string", "maxLength": 1200 },
+        "colorPaletteEn": { "type": "string", "maxLength": 600 },
+        "negativeTraitsEn": { "type": "string", "maxLength": 800 },
+        "referencePlateLocalKey": { "type": "string", "maxLength": 256 },
+        "referencePlateDriveFileId": { "type": "string", "maxLength": 256 },
+        "referencePlateDriveUrl": { "type": "string", "maxLength": 1000 },
+        "referencePlateMimeType": { "type": "string", "maxLength": 128 },
+        "referencePlateSource": { "type": "string", "enum": ["ai_plate", "uploaded"] },
+        "isLocked": { "type": "boolean" },
+        "schemaVersion": { "type": "number" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "ownerId", "channelId", "code", "nameVi", "settingDnaEn", "isLocked", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -342,6 +379,10 @@
     "/users/{uid}/channels/{channelId}/characters/{characterId}": {
       "schema": { "$ref": "#/entities/ChannelCharacter" },
       "description": "Reusable per-channel Character Bible metadata (images stored in IndexedDB & Google Drive)."
+    },
+    "/users/{uid}/channels/{channelId}/locations/{locationId}": {
+      "schema": { "$ref": "#/entities/ChannelLocation" },
+      "description": "Reusable per-channel Location Bible metadata and Empty Establishing Plate references (images stored in IndexedDB & Google Drive)."
     },
     "/users/{uid}/channels/{channelId}/state/{stateId}": {
       "schema": { "$ref": "#/entities/PipelineState" },
