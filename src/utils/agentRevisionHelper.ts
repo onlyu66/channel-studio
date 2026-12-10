@@ -189,6 +189,31 @@ export function buildRevisionContextPayload(params: {
         ...(snapshot.platform ? { platform: shrinkObject(snapshot.platform, 100) } : {}),
         truncated: true
       };
+      serialized = JSON.stringify(snapshot);
+    }
+    if (serialized.length > maxChars) {
+      const capKeys = (obj?: Record<string, unknown>, budget = 500) => {
+        if (!obj) return undefined;
+        const kept: Record<string, unknown> = {};
+        let used = 2;
+        for (const [k, v] of Object.entries(obj)) {
+          const valStr = typeof v === 'string' ? v.slice(0, 80) : JSON.stringify(v).slice(0, 120);
+          const candidateVal = typeof v === 'string' && v.length > 80 ? `${valStr}…` : typeof v === 'string' ? v : valStr.length >= 120 ? `${valStr}…` : v;
+          const entryLen = JSON.stringify(k).length + JSON.stringify(candidateVal).length + 2;
+          if (used + entryLen > budget) break;
+          kept[k] = candidateVal;
+          used += entryLen;
+        }
+        return Object.keys(kept).length > 0 ? kept : undefined;
+      };
+      const halfBudget = Math.max(240, Math.floor((maxChars - 180) / 2));
+      snapshot = {
+        base_version: prev.version,
+        ...(prev.notes?.trim() ? { previous_notes: prev.notes.trim().slice(0, 120) } : {}),
+        ...(snapshot.core ? { core: capKeys(snapshot.core, halfBudget) } : {}),
+        ...(snapshot.platform ? { platform: capKeys(snapshot.platform, halfBudget) } : {}),
+        truncated: true
+      };
     }
   }
 

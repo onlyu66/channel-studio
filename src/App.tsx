@@ -2209,6 +2209,7 @@ export default function App() {
           preferredVersion: options?.baseVersion
         })
       : null;
+    const effectiveMaxInputChars = statusData?.maxInputChars;
     const built = buildAgentContextXml({
       agentId,
       channel: activeChannel,
@@ -2218,7 +2219,9 @@ export default function App() {
       channelLocations,
       styleLock: activeStyleLock,
       notes,
-      previousOutput
+      previousOutput,
+      maxInputChars: effectiveMaxInputChars,
+      optimizationFlags: statusData?.optimizationFlags
     });
 
     if (built.exceedsLimit) {
@@ -2227,7 +2230,7 @@ export default function App() {
         [agentId]: {
           message:
             built.exceedsLimitReason ||
-            'Ngữ cảnh đầu vào vượt quá giới hạn MAX_INPUT_CHARS (60.000 ký tự).',
+            `Ngữ cảnh đầu vào vượt quá giới hạn MAX_INPUT_CHARS (${(effectiveMaxInputChars || 60000).toLocaleString('vi-VN')} ký tự).`,
           retryable: false
         }
       }));
@@ -2883,7 +2886,9 @@ export default function App() {
       mode: 'platform_profile_draft',
       platformProfile: profile,
       approvedOutputs: [],
-      notes
+      notes,
+      maxInputChars: statusData?.maxInputChars,
+      optimizationFlags: statusData?.optimizationFlags
     });
 
     const res = await fetchWithFirebaseAuth('/api/agent/run', {
@@ -3036,7 +3041,9 @@ export default function App() {
       channel: activeChannel,
       platformProfile: activePlatformProfile,
       approvedOutputs,
-      notes: taskPrompt
+      notes: taskPrompt,
+      maxInputChars: statusData?.maxInputChars,
+      optimizationFlags: statusData?.optimizationFlags
     });
 
     const override = agentConfigs.find((a) => a.id === 'planner');
@@ -3321,6 +3328,7 @@ export default function App() {
         })
       : null;
 
+    const effectiveMaxInputChars = statusData?.maxInputChars;
     const built = buildAgentContextXml({
       agentId,
       channel: activeChannel,
@@ -3333,7 +3341,9 @@ export default function App() {
       channelLocations,
       styleLock: activeStyleLock,
       notes,
-      previousOutput
+      previousOutput,
+      maxInputChars: effectiveMaxInputChars,
+      optimizationFlags: statusData?.optimizationFlags
     });
 
     if (built.exceedsLimit) {
@@ -3342,7 +3352,7 @@ export default function App() {
         [stepKey]: {
           message:
             built.exceedsLimitReason ||
-            'Ngữ cảnh đầu vào vượt quá giới hạn MAX_INPUT_CHARS (60.000 ký tự).',
+            `Ngữ cảnh đầu vào vượt quá giới hạn MAX_INPUT_CHARS (${(effectiveMaxInputChars || 60000).toLocaleString('vi-VN')} ký tự).`,
           retryable: false
         }
       }));
@@ -3594,6 +3604,7 @@ export default function App() {
         })
       : null;
 
+    const effectiveMaxInputChars = statusData?.maxInputChars;
     const built = buildAgentContextXml({
       agentId: 'analytics',
       channel: activeChannel,
@@ -3602,7 +3613,9 @@ export default function App() {
       metricEntries: channelMetrics,
       winningItems: channelWins,
       notes,
-      previousOutput
+      previousOutput,
+      maxInputChars: effectiveMaxInputChars,
+      optimizationFlags: statusData?.optimizationFlags
     });
 
     if (built.exceedsLimit) {
@@ -3611,7 +3624,7 @@ export default function App() {
         analytics: {
           message:
             built.exceedsLimitReason ||
-            'Ngữ cảnh đầu vào vượt quá giới hạn MAX_INPUT_CHARS (60.000 ký tự).',
+            `Ngữ cảnh đầu vào vượt quá giới hạn MAX_INPUT_CHARS (${(effectiveMaxInputChars || 60000).toLocaleString('vi-VN')} ký tự).`,
           retryable: false
         }
       }));
@@ -3832,6 +3845,7 @@ export default function App() {
         })
       : null;
 
+    const effectiveMaxInputChars = statusData?.maxInputChars;
     const built = buildAgentContextXml({
       agentId: 'adapter',
       mode: params.mode,
@@ -3844,6 +3858,8 @@ export default function App() {
       winningItems: channelWins,
       notes: params.notes,
       previousOutput,
+      maxInputChars: effectiveMaxInputChars,
+      optimizationFlags: statusData?.optimizationFlags,
       taskInput: {
         targetPlatformId: targetPlatform.id,
         targetPlatformName: targetPlatform.name
@@ -3856,7 +3872,7 @@ export default function App() {
         adapter: {
           message:
             built.exceedsLimitReason ||
-            'Ngữ cảnh đầu vào vượt quá giới hạn MAX_INPUT_CHARS (60.000 ký tự).',
+            `Ngữ cảnh đầu vào vượt quá giới hạn MAX_INPUT_CHARS (${(effectiveMaxInputChars || 60000).toLocaleString('vi-VN')} ký tự).`,
           retryable: false
         }
       }));

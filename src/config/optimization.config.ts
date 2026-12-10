@@ -96,8 +96,8 @@ export const DEFAULT_OPTIMIZATION_FLAGS: OptimizationFlags = {
  * Bộ hằng số ngưỡng cho các cơ chế tối ưu (Mục 1 - Mục 6).
  */
 export const OPTIMIZATION_CONSTANTS = {
-  /** Ngưỡng ký tự đầu vào tối đa sau khi chiếu ngữ cảnh (Mục 2 & 12) */
-  MAX_INPUT_CHARS: 24000,
+  /** Ngưỡng ký tự đầu vào tối đa sau khi chiếu ngữ cảnh (Mục 2 & 12 — khớp MAX_INPUT_CHARS trong .env.example) */
+  MAX_INPUT_CHARS: 60000,
   /** Ngưỡng token tối thiểu của phần tiền tố tĩnh khi tạo explicit cache (Mục 3) */
   CACHE_MIN_TOKENS: 4096,
   /** Số ngày lưu kết quả Search theo (nền tảng, ngách, ngôn ngữ, chế độ) cho research & adapter (Mục 5b) */

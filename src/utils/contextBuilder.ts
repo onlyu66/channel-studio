@@ -488,6 +488,65 @@ function projectCompactSceneImages(rawSceneImages: unknown): unknown[] {
     .filter(Boolean);
 }
 
+/**
+ * Chiếu gọn danh sách scene_images của 6a cho 6b (video_gen):
+ * Giữ đầy đủ khóa liên tục (scene, shot_code, location_id, characters_present, camera_angle, visual_goal, composition_notes)
+ * cùng tóm tắt ngắn visual_frame_summary_en (<= 240 ký tự) thay vì nhúng nguyên prompt ảnh/negative prompt hàng nghìn ký tự mỗi cảnh.
+ */
+function projectCompactSceneImagesForVideoGen(rawSceneImages: unknown): unknown[] {
+  if (!Array.isArray(rawSceneImages)) return [];
+  return rawSceneImages
+    .map((s) => {
+      if (!s || typeof s !== 'object') return undefined;
+      const obj = s as Record<string, unknown>;
+      const rawPrompt = String(obj.base_prompt_en || obj.prompt_en || '').trim();
+      const summaryEn =
+        rawPrompt.length > 240 ? `${rawPrompt.slice(0, 240).trimEnd()}…` : rawPrompt || undefined;
+      return stripEmptyValues({
+        scene: obj.scene,
+        shot_code: obj.shot_code,
+        is_scene_anchor: obj.is_scene_anchor,
+        camera_angle: obj.camera_angle,
+        location_id: obj.location_id,
+        characters_present: obj.characters_present,
+        overlay_text_vi: obj.overlay_text_vi,
+        text_position: obj.text_position,
+        visual_goal: obj.visual_goal,
+        composition_notes: obj.composition_notes,
+        visual_frame_summary_en: summaryEn
+      });
+    })
+    .filter(Boolean);
+}
+
+function stripHeavyMetaForReview(value: unknown): unknown {
+  if (value === null || value === undefined) return undefined;
+  if (Array.isArray(value)) {
+    return value.map((item) => stripHeavyMetaForReview(item)).filter((item) => item !== undefined);
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      const lower = k.toLowerCase();
+      if (
+        k === 'assumptions' ||
+        k === 'verify_next' ||
+        k === 'sources' ||
+        k === 'contextSent' ||
+        k === 'manual_edit_meta' ||
+        lower.includes('base64') ||
+        lower.includes('dataurl')
+      ) {
+        continue;
+      }
+      const cleaned = stripHeavyMetaForReview(v);
+      if (cleaned !== undefined) out[k] = cleaned;
+    }
+    return out;
+  }
+  return value;
+}
+
 function projectCompactSceneClips(rawSceneClips: unknown): unknown[] {
   if (!Array.isArray(rawSceneClips)) return [];
   return rawSceneClips
@@ -757,7 +816,7 @@ function projectUpstreamOutputForConsumer(
           character_consistency_notes: core.character_consistency_notes,
           cast_sheet: core.cast_sheet,
           scene_bible: core.scene_bible,
-          scene_images: platform.scene_images
+          scene_images: projectCompactSceneImagesForVideoGen(platform.scene_images)
         }) as Record<string, unknown>) || {}
       );
     }
@@ -1010,7 +1069,7 @@ export function buildAgentContextXml(params: BuildAgentContextParams): {
       exceedsLimit: xml.length > maxInputChars,
       exceedsLimitReason:
         xml.length > maxInputChars
-          ? buildExceedsLimitMessage(xml.length, maxInputChars, sectionLengths)
+          ? buildExceedsLimitMessage(xml.length, maxInputChars, sectionLengths, useProjection)
           : undefined,
       sectionLengths,
       canonicalPrefix: prefixParts.join('\n')
@@ -1138,8 +1197,10 @@ export function buildAgentContextXml(params: BuildAgentContextParams): {
     }
   }
 
-  // Xây dựng <task> chứa các trường phụ thuộc từng mục / từng lần chạy (Mục 2 & Mục 3)
-  const revisionPayload = buildRevisionContextPayload({
+  // Xây dựng <task> chứa các trường phụ thuộc từng mục / từng lần chạy (Mục 2 & Mục 3).
+  // Lưu ý: previous_version_snapshot sẽ được căn chỉnh dung lượng theo ngân sách còn lại sau khi dựng prefix
+  // để vừa giữ nguyên user_notes vừa không đẩy tổng ngữ cảnh vượt ngưỡng MAX_INPUT_CHARS.
+  const initialRevisionPayload = buildRevisionContextPayload({
     notes,
     previousOutput
   });
@@ -1149,11 +1210,8 @@ export function buildAgentContextXml(params: BuildAgentContextParams): {
     itemId: calendarItem?.id || itemId || undefined,
     contentLanguage: channel?.profile.contentLanguage || 'Tiếng Việt',
     notes: notes.trim() || undefined,
-    ...(revisionPayload.revisionRequest
-      ? { revision_request: revisionPayload.revisionRequest }
-      : {}),
-    ...(revisionPayload.previousVersionSnapshot
-      ? { previous_version_snapshot: revisionPayload.previousVersionSnapshot }
+    ...(initialRevisionPayload.revisionRequest
+      ? { revision_request: initialRevisionPayload.revisionRequest }
       : {}),
     ...taskInput
   };
@@ -1228,13 +1286,13 @@ export function buildAgentContextXml(params: BuildAgentContextParams): {
       const videoEditOut = findApprovedOutput('video_edit');
       taskPayload.review_package = stripEmptyValues({
         script: scriptOut?.result
-          ? { core: scriptOut.result.core, platform: scriptOut.result.platform }
+          ? stripHeavyMetaForReview({ core: scriptOut.result.core, platform: scriptOut.result.platform })
           : undefined,
         packaging: packagingOut?.result
-          ? { core: packagingOut.result.core, platform: packagingOut.result.platform }
+          ? stripHeavyMetaForReview({ core: packagingOut.result.core, platform: packagingOut.result.platform })
           : undefined,
         production: productionOut?.result
-          ? { core: productionOut.result.core, platform: productionOut.result.platform }
+          ? stripHeavyMetaForReview({ core: productionOut.result.core, platform: productionOut.result.platform })
           : undefined,
         image_gen: imageGenOut?.result
           ? projectUpstreamOutputForConsumer('qa', 'image_gen', imageGenOut.result)
@@ -1318,7 +1376,7 @@ export function buildAgentContextXml(params: BuildAgentContextParams): {
       )
     : '';
   const approvedContextStr = serializeBlock(approvedContextMap);
-  const taskStr = serializeBlock(taskPayload);
+  const baseTaskStr = serializeBlock(taskPayload);
 
   const shouldIncludeChannelCharacters =
     channelCharacters.length > 0 &&
@@ -1416,7 +1474,7 @@ export function buildAgentContextXml(params: BuildAgentContextParams): {
     platform_profile: platformStr.length,
     channel_profile: channelStr.length,
     approved_context: approvedContextStr.length,
-    task: taskStr.length
+    task: baseTaskStr.length
   };
   if (genreBlueprintStr) {
     sectionLengths.content_genre_blueprint = genreBlueprintStr.length;
@@ -1535,6 +1593,47 @@ export function buildAgentContextXml(params: BuildAgentContextParams): {
   }
 
   const canonicalPrefix = prefixSections.join('\n');
+
+  // Căn chỉnh dung lượng previous_version_snapshot theo ngân sách còn lại của maxInputChars
+  // để không làm vượt trần khi chạy lại kèm ghi chú trên các tập dài, đồng thời giữ canonicalPrefix bất biến.
+  let finalTaskPayload: Record<string, unknown> = taskPayload;
+  if (initialRevisionPayload.previousVersionSnapshot) {
+    const taskOverheadChars = 32; // `<task>\n...\n</task>` + newline
+    const baseXmlLength = canonicalPrefix.length + baseTaskStr.length + taskOverheadChars;
+    const remainingForSnapshot = maxInputChars - baseXmlLength - 400;
+    if (remainingForSnapshot >= 7500) {
+      finalTaskPayload = {
+        ...taskPayload,
+        previous_version_snapshot: initialRevisionPayload.previousVersionSnapshot
+      };
+    } else if (remainingForSnapshot >= 1200) {
+      const fittedRevision = buildRevisionContextPayload({
+        notes,
+        previousOutput,
+        maxSnapshotChars: remainingForSnapshot
+      });
+      finalTaskPayload = {
+        ...taskPayload,
+        ...(fittedRevision.previousVersionSnapshot
+          ? { previous_version_snapshot: fittedRevision.previousVersionSnapshot }
+          : {})
+      };
+    } else {
+      finalTaskPayload = {
+        ...taskPayload,
+        revision_snapshot_omitted_reason:
+          'Bản chụp phiên bản cũ được tự lược bớt do ngữ cảnh các bước trước đã gần ngưỡng giới hạn; giữ nguyên toàn bộ revision_request.user_notes.'
+      };
+    }
+    if (useProjection) {
+      finalTaskPayload =
+        (stripEmptyValues(finalTaskPayload) as Record<string, unknown>) || finalTaskPayload;
+    }
+  }
+
+  const taskStr = serializeBlock(finalTaskPayload);
+  sectionLengths.task = taskStr.length;
+
   const fullSections = [...prefixSections, `<task>`, taskStr, `</task>`];
   const contextXml = fullSections.join('\n');
   const exceedsLimit = contextXml.length > maxInputChars;
@@ -1544,7 +1643,7 @@ export function buildAgentContextXml(params: BuildAgentContextParams): {
     charCount: contextXml.length,
     exceedsLimit,
     exceedsLimitReason: exceedsLimit
-      ? buildExceedsLimitMessage(contextXml.length, maxInputChars, sectionLengths)
+      ? buildExceedsLimitMessage(contextXml.length, maxInputChars, sectionLengths, useProjection)
       : undefined,
     sectionLengths,
     canonicalPrefix
@@ -1554,7 +1653,8 @@ export function buildAgentContextXml(params: BuildAgentContextParams): {
 function buildExceedsLimitMessage(
   totalChars: number,
   maxChars: number,
-  sectionLengths: Record<string, number>
+  sectionLengths: Record<string, number>,
+  useProjection = true
 ): string {
   const sorted = Object.entries(sectionLengths).sort((a, b) => b[1] - a[1]);
   const topSection = sorted[0];
@@ -1564,8 +1664,9 @@ function buildExceedsLimitMessage(
     suggestion =
       'Phần <task> (ghi chú/dữ liệu dán hoặc gói nội dung kiểm duyệt) đang quá dài. Hãy rút gọn ghi chú hoặc nội dung kịch bản.';
   } else if (topSection?.[0] === 'approved_context') {
-    suggestion =
-      'Phần <approved_context> (kết quả các bước trước) quá dài. Hãy bật công tắc "Thu gọn ngữ cảnh (Context Projection)" hoặc rút gọn bản duyệt trước đó.';
+    suggestion = useProjection
+      ? 'Phần <approved_context> (kết quả các bước trước đã thu gọn tối đa) vẫn rất dài. Hãy rút gọn bớt nội dung/số cảnh ở bản duyệt trước đó hoặc tăng biến môi trường MAX_INPUT_CHARS.'
+      : 'Phần <approved_context> (kết quả các bước trước) quá dài. Hãy bật công tắc "Thu gọn ngữ cảnh (Context Projection)" hoặc rút gọn bản duyệt trước đó.';
   } else if (topSection?.[0] === 'channel_profile') {
     suggestion = 'Phần <channel_profile> quá dài. Hãy tóm tắt ngắn gọn hơn mục ngách và đối thủ trong Hồ sơ kênh.';
   }

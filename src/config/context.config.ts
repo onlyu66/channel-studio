@@ -180,7 +180,22 @@ export const CONTEXT_PROJECTION_CONFIG: Record<AgentId, AgentContextProjectionRu
       },
       image_gen: {
         coreFields: ['visual_style_guide', 'character_consistency_notes', 'cast_sheet', 'scene_bible'],
-        platformFields: ['scene_images']
+        platformFields: ['scene_images'],
+        nestedPick: {
+          scene_images: [
+            'scene',
+            'shot_code',
+            'is_scene_anchor',
+            'camera_angle',
+            'location_id',
+            'characters_present',
+            'overlay_text_vi',
+            'text_position',
+            'visual_goal',
+            'composition_notes',
+            'visual_frame_summary_en'
+          ]
+        }
       }
     },
     maxWinningItems: 0,

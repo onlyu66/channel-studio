@@ -73,6 +73,7 @@ import {
   resolveThinkingParameterForModel
 } from '../config/models.config';
 import {
+  OPTIMIZATION_CONSTANTS,
   setBaselineMeasurementMode,
   updateOptimizationFlags
 } from '../config/optimization.config';
@@ -2596,4 +2597,232 @@ test('resolveDefaultDrawerStepSubViewMode mặc định studio_only cho các bư
   assert.equal(resolveDefaultDrawerStepSubViewMode(true), 'studio_only');
   assert.equal(resolveDefaultDrawerStepSubViewMode(false), 'compact_both');
 });
+
+test('MAX_INPUT_CHARS = 60.000, video_gen chiếu gọn scene_images, và previous_version_snapshot tự co giãn theo ngân sách', () => {
+  assert.equal(OPTIMIZATION_CONSTANTS.MAX_INPUT_CHARS, 60000);
+
+  const plat = getPresetPlatformProfiles('local')[0];
+  const now = '2026-12-10T00:00:00.000Z';
+  const ch: Channel = {
+    id: 'ch_long_episode',
+    ownerId: 'local',
+    name: 'Kênh Phim Ngắn Gia Đình',
+    platformId: plat.id,
+    channelType: plat.channelTypes[0] || 'Short',
+    status: 'active',
+    profile: {
+      ...createDefaultChannelProfile(),
+      niche: 'Phim ngắn gia đình Việt Nam',
+      audience: 'Khán giả 25-45 tuổi',
+      tone: 'Ấm áp, kịch tính đời thường',
+      contentLanguage: 'Tiếng Việt'
+    },
+    createdAt: now,
+    updatedAt: now
+  };
+  const item: CalendarItem = {
+    id: 'item_long_1',
+    ownerId: 'local',
+    channelId: ch.id,
+    day: 1,
+    topic: 'Quyển sổ đi chợ và sự thật phía sau bữa cơm tối',
+    formatId: plat.formats[0]?.id || 'short_vertical',
+    goal: 'giữ chân',
+    pillar: 'Gia đình',
+    origin: 'planner',
+    status: 'in_progress',
+    publishedAt: null,
+    publishedUrl: null,
+    createdAt: now,
+    updatedAt: now
+  };
+
+  // Tạo bản 6a có 15 cảnh với prompt ảnh tiếng Anh dài ~1.400 ký tự mỗi cảnh (>21.000 ký tự nếu không chiếu gọn)
+  const heavySceneImages = Array.from({ length: 15 }, (_, idx) => ({
+    scene: idx + 1,
+    shot_code: `${idx + 1}A`,
+    is_scene_anchor: true,
+    camera_angle: 'Medium wide eye-level',
+    location_id: 'LOC_01',
+    characters_present: ['CHAR_01', 'CHAR_02'],
+    overlay_text_vi: `Cảnh ${idx + 1}: Điểm nhấn cảm xúc`,
+    text_position: 'bottom_safe',
+    visual_goal: `Thể hiện diễn biến cảnh ${idx + 1}`,
+    composition_notes: 'CHAR_01 bên trái, CHAR_02 bên phải',
+    base_prompt_en:
+      `Cinematic 35mm medium wide shot in warm Vietnamese family dining room for scene ${idx + 1}. ` +
+      'Detailed photography lighting texture wardrobe prop continuity block. '.repeat(20),
+    negative_prompt_en: 'text, watermark, logo, blurry, distorted anatomy, extra fingers, lowres '.repeat(6)
+  }));
+
+  const approvedOutputs: AgentOutput[] = [
+    {
+      id: 'out_script',
+      ownerId: 'local',
+      channelId: ch.id,
+      itemId: item.id,
+      agentId: 'script',
+      platformIdAtCreation: plat.id,
+      version: 1,
+      status: 'approved',
+      inherited: false,
+      notes: '',
+      inputHash: 'hs',
+      result: {
+        core: { key_message: 'Tình thương giấu sau sự nghiêm khắc' },
+        platform: {
+          script: Array.from({ length: 15 }, (_, i) => `Cảnh ${i + 1}: Lời thoại và hành động chi tiết cho cảnh ${i + 1}.`).join('\n'),
+          dialogue_lines: Array.from({ length: 15 }, (_, i) => ({
+            scene: i + 1,
+            speaker_code: i % 2 === 0 ? 'CHAR_01' : 'CHAR_02',
+            line_vi: `Câu thoại cảm xúc số ${i + 1}`
+          }))
+        },
+        assumptions: [],
+        verify_next: [],
+        sources: []
+      },
+      createdAt: now,
+      approvedAt: now
+    },
+    {
+      id: 'out_6a',
+      ownerId: 'local',
+      channelId: ch.id,
+      itemId: item.id,
+      agentId: 'image_gen',
+      platformIdAtCreation: plat.id,
+      version: 1,
+      status: 'approved',
+      inherited: false,
+      notes: '',
+      inputHash: 'hi',
+      result: {
+        core: {
+          visual_style_guide: 'Naturalistic Vietnamese cinema 35mm',
+          character_consistency_notes: 'Keep CHAR_01 emerald ao ba ba',
+          cast_sheet: [{ code: 'CHAR_01', name: 'Mẹ chồng' }],
+          scene_bible: [{ id: 'LOC_01', name_vi: 'Phòng ăn', setting_dna_en: 'Warm dining room' }]
+        },
+        platform: {
+          scene_images: heavySceneImages
+        },
+        assumptions: [],
+        verify_next: [],
+        sources: []
+      },
+      createdAt: now,
+      approvedAt: now
+    }
+  ];
+
+  const heavyPrevVideoGen: AgentOutput = {
+    id: 'out_6b_v1',
+    ownerId: 'local',
+    channelId: ch.id,
+    itemId: item.id,
+    agentId: 'video_gen',
+    platformIdAtCreation: plat.id,
+    version: 1,
+    status: 'approved',
+    inherited: false,
+    notes: '',
+    inputHash: 'hv1',
+    result: {
+      core: {
+        pacing_plan: 'Nhịp dựng 6b v1 '.repeat(120),
+        audio_direction: 'Hướng dẫn âm thanh v1 '.repeat(120)
+      },
+      platform: {
+        scene_clips: Array.from({ length: 15 }, (_, i) => ({
+          scene: i + 1,
+          shot_code: `${i + 1}A`,
+          motion_prompt_en: `Slow push-in camera motion for scene ${i + 1}. `.repeat(15),
+          spoken_line_vi: `Câu thoại ${i + 1}`
+        }))
+      },
+      assumptions: [],
+      verify_next: [],
+      sources: []
+    },
+    createdAt: now,
+    approvedAt: now
+  };
+
+  // 1. Khi bật projection cho video_gen + làm lại kèm ghi chú: không vượt ngưỡng và không nhúng negative_prompt_en thừa
+  const builtVideo = buildAgentContextXml({
+    agentId: 'video_gen',
+    channel: ch,
+    platformProfile: plat,
+    approvedOutputs,
+    itemId: item.id,
+    calendarItem: item,
+    notes: 'Giảm tốc độ máy quay cảnh 1-3 mượt hơn',
+    previousOutput: heavyPrevVideoGen
+  });
+
+  assert.equal(builtVideo.exceedsLimit, false);
+  assert.ok(builtVideo.sectionLengths.approved_context < 16000, `Expected compact approved_context, got ${builtVideo.sectionLengths.approved_context}`);
+  assert.ok(builtVideo.contextXml.includes('visual_frame_summary_en'));
+  assert.ok(builtVideo.contextXml.includes('LOC_01'));
+  assert.ok(builtVideo.contextXml.includes('CHAR_01'));
+  assert.ok(!builtVideo.contextXml.includes('negative_prompt_en'));
+  assert.ok(builtVideo.contextXml.includes('Giảm tốc độ máy quay cảnh 1-3 mượt hơn'));
+
+  // 2. Khi ngân sách maxInputChars chật hơn: previous_version_snapshot tự co gọn để không đẩy vượt trần mà vẫn giữ nguyên user_notes & canonicalPrefix
+  const cleanVideo = buildAgentContextXml({
+    agentId: 'video_gen',
+    channel: ch,
+    platformProfile: plat,
+    approvedOutputs,
+    itemId: item.id,
+    calendarItem: item,
+    notes: ''
+  });
+  const tightCap = cleanVideo.charCount + 2400;
+  const fittedRedo = buildAgentContextXml({
+    agentId: 'video_gen',
+    channel: ch,
+    platformProfile: plat,
+    approvedOutputs,
+    itemId: item.id,
+    calendarItem: item,
+    notes: 'Giảm tốc độ máy quay cảnh 1-3 mượt hơn',
+    previousOutput: heavyPrevVideoGen,
+    maxInputChars: tightCap
+  });
+  assert.equal(fittedRedo.canonicalPrefix, cleanVideo.canonicalPrefix);
+  assert.equal(fittedRedo.exceedsLimit, false, `Expected budget-fitted redo <= ${tightCap}, got ${fittedRedo.charCount}`);
+  assert.ok(fittedRedo.contextXml.includes('Giảm tốc độ máy quay cảnh 1-3 mượt hơn'));
+
+  // 3. Khi thực sự vượt ngưỡng với Context Projection đang BẬT: thông báo không được gợi ý ngược "Hãy bật công tắc Thu gọn ngữ cảnh"
+  const forcedOverflow = buildAgentContextXml({
+    agentId: 'video_gen',
+    channel: ch,
+    platformProfile: plat,
+    approvedOutputs,
+    itemId: item.id,
+    calendarItem: item,
+    maxInputChars: 4000,
+    optimizationFlags: { enableContextProjection: true }
+  });
+  assert.equal(forcedOverflow.exceedsLimit, true);
+  assert.ok(forcedOverflow.exceedsLimitReason);
+  assert.ok(!forcedOverflow.exceedsLimitReason.includes('Hãy bật công tắc "Thu gọn ngữ cảnh'));
+
+  // 4. Khi vượt ngưỡng với Context Projection đang TẮT: giữ gợi ý bật công tắc
+  const forcedOverflowUnprojected = buildAgentContextXml({
+    agentId: 'video_gen',
+    channel: ch,
+    platformProfile: plat,
+    approvedOutputs,
+    itemId: item.id,
+    calendarItem: item,
+    maxInputChars: 4000,
+    optimizationFlags: { enableContextProjection: false }
+  });
+  assert.equal(forcedOverflowUnprojected.exceedsLimit, true);
+  assert.ok(forcedOverflowUnprojected.exceedsLimitReason?.includes('Hãy bật công tắc "Thu gọn ngữ cảnh'));
+});
+
 
