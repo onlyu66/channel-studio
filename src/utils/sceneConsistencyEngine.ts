@@ -19,6 +19,7 @@ import {
   buildEffectiveCharacterPoolForStoryboard,
   buildExternalCharacterPromptEn,
   buildExternalRenderPromptForFrame,
+  detectApronStateTransition,
   groupFramesBySceneWithAnchors,
   isNarratorSpeakerToken,
   normalizeCharacterNameForMatch,
@@ -28,6 +29,7 @@ import {
   resolveConcreteLocationSpec,
   resolveEffectiveSceneBible,
   resolveLocationForFrame,
+  sanitizeConflictingTvGlowLighting,
   sanitizeEnglishPromptSegment,
   stripInteractiveHandheldPropsFromFixedSet,
   stripTrailingPeriod
@@ -161,6 +163,7 @@ export interface MultiPlatformExternalRenderPack {
   shots: MultiPlatformShotEntry[];
   hasMotionPrompts: boolean;
   alignmentValidation: ImageVideoAlignmentValidation;
+  museSanitizationNotesVi?: string[];
   sectionTexts: {
     part1Characters: string;
     part2Locations: string;
@@ -629,17 +632,23 @@ export function buildEmptyLocationPlatePromptEn(
   }
 
   if (format === 'muse_ai') {
+    const museSetting = stripTrailingPeriod(sanitizeConflictingTvGlowLighting(cleanSetting).text);
+    const museLighting = stripTrailingPeriod(sanitizeConflictingTvGlowLighting(cleanLighting).text);
+    const museGuide = stripTrailingPeriod(sanitizeConflictingTvGlowLighting(cleanGuide).text);
+    const museStyleBlock = styleInfo.active
+      ? stripTrailingPeriod(sanitizeConflictingTvGlowLighting(styleInfo.styleBlockEn).text)
+      : '';
     const sections = [
       `EMPTY LOCATION PLATE (${normalizeLocationCode(location.code)} · Aspect Ratio ${aspectRatio}):`,
       `Wide eye-level architectural establishing still of the completely empty, uninhabited room ready to serve as a locked background reference plate.`,
-      `ARCHITECTURE & FURNITURE:\n${cleanSetting}.`,
-      cleanLighting ? `LIGHTING:\n${cleanLighting}.` : '',
+      `ARCHITECTURE & FURNITURE:\n${museSetting}.`,
+      museLighting ? `LIGHTING:\n${museLighting}.` : '',
       fixedProps ? `FIXED SET PROPS:\n${fixedProps}.` : '',
       cleanPalette ? `COLOR PALETTE:\n${cleanPalette}.` : '',
       styleInfo.active
-        ? `STYLE & COLOR LOCK:\n${styleInfo.styleBlockEn}`
-        : cleanGuide
-          ? `VISUAL STYLE:\n${cleanGuide}.`
+        ? `STYLE & COLOR LOCK:\n${museStyleBlock}.`
+        : museGuide
+          ? `VISUAL STYLE:\n${museGuide}.`
           : '',
       `Clean uninhabited architectural still with natural unbranded surfaces. Aspect ratio ${aspectRatio}.`
     ];
@@ -1765,9 +1774,19 @@ export function buildMultiPlatformExternalRenderPack(params: {
     });
 
   const styleInfo = buildMasterStyleLockBlockEn(styleLock);
-  const effectiveVisualStyle = styleInfo.active
+  const museSanitizationNotesVi: string[] = [];
+  const rawEffectiveVisualStyle = styleInfo.active
     ? styleInfo.styleBlockEn
     : visualStyleGuide || '';
+  const sanitizedVisualStyleCheck = isMuseAi
+    ? sanitizeConflictingTvGlowLighting(rawEffectiveVisualStyle)
+    : { text: rawEffectiveVisualStyle, hadConflict: false };
+  const effectiveVisualStyle = sanitizedVisualStyleCheck.text;
+  if (isMuseAi && sanitizedVisualStyleCheck.hadConflict) {
+    museSanitizationNotesVi.push(
+      'Visual Style chứa nguồn sáng xung đột TV glow — đã tự động ép về consistent warm tungsten 3000K indoor lighting, TV switched off cho Muse AI.'
+    );
+  }
 
   const baseCharFormat = format === 'midjourney_video' ? 'midjourney' : 'standard';
 
@@ -1801,9 +1820,20 @@ export function buildMultiPlatformExternalRenderPack(params: {
       },
       effectiveVisualStyle
     );
+    const locLightingCheck = isMuseAi
+      ? sanitizeConflictingTvGlowLighting(concrete.lightingTimeEn)
+      : { text: concrete.lightingTimeEn, hadConflict: false };
+    const locSettingCheck = isMuseAi
+      ? sanitizeConflictingTvGlowLighting(concrete.settingDnaEn)
+      : { text: concrete.settingDnaEn, hadConflict: false };
+    if (isMuseAi && (locLightingCheck.hadConflict || locSettingCheck.hadConflict)) {
+      museSanitizationNotesVi.push(
+        `Bối cảnh ${normalizeLocationCode(loc.code)} chứa cụm TV glow gây ám tím/lệch màu — đã tự động chuẩn hóa về consistent warm tungsten 3000K indoor lighting, TV switched off.`
+      );
+    }
     const summaryParts = [
-      concrete.settingDnaEn,
-      concrete.lightingTimeEn ? `Lighting: ${concrete.lightingTimeEn}` : '',
+      locSettingCheck.text,
+      locLightingCheck.text ? `Lighting: ${locLightingCheck.text}` : '',
       concrete.keyPropsEn ? `Props: ${concrete.keyPropsEn}` : '',
       concrete.colorPaletteEn ? `Palette: ${concrete.colorPaletteEn}` : ''
     ].filter(Boolean);
@@ -1815,7 +1845,7 @@ export function buildMultiPlatformExternalRenderPack(params: {
       settingSummaryEn: summaryParts.join(' | '),
       emptyPlatePromptEn: buildEmptyLocationPlatePromptEn(loc, {
         styleLock,
-        visualStyleGuide,
+        visualStyleGuide: effectiveVisualStyle,
         aspectRatio,
         format
       }),
@@ -1823,11 +1853,23 @@ export function buildMultiPlatformExternalRenderPack(params: {
     };
   });
 
+  const effectiveStyleLockBlockEn = isMuseAi
+    ? sanitizeConflictingTvGlowLighting(styleInfo.styleBlockEn).text
+    : styleInfo.styleBlockEn;
+
+  const rawStyleAnchorPromptEn = styleLock
+    ? buildMasterStyleAnchorPromptEn(styleLock, aspectRatio)
+    : '';
+  const effectiveStyleAnchorPromptEn =
+    isMuseAi && rawStyleAnchorPromptEn
+      ? sanitizeConflictingTvGlowLighting(rawStyleAnchorPromptEn).text
+      : rawStyleAnchorPromptEn;
+
   const styleLockSummary = {
     enabled: styleInfo.active,
     styleNameVi: styleLock?.styleNameVi || 'Phong cách kênh',
-    styleLockBlockEn: styleInfo.styleBlockEn,
-    styleAnchorPromptEn: styleLock ? buildMasterStyleAnchorPromptEn(styleLock, aspectRatio) : '',
+    styleLockBlockEn: effectiveStyleLockBlockEn,
+    styleAnchorPromptEn: effectiveStyleAnchorPromptEn,
     hasAnchorImage: Boolean(styleLock?.styleAnchorLocalKey || styleLock?.styleAnchorDriveFileId)
   };
 
@@ -1838,6 +1880,8 @@ export function buildMultiPlatformExternalRenderPack(params: {
   }
 
   const sceneShotCounter = new Map<number, number>();
+  // Theo dõi các nhân vật đã tháo/không mặc tạp dề theo từng bối cảnh (LOC_XX) xuyên suốt các shot kế tiếp
+  const removedApronByLocation = new Map<string, Set<string>>();
 
   const shots: MultiPlatformShotEntry[] = frames.map((frame) => {
     const slotKey = mapSlotKey ? mapSlotKey(frame) : frame.id;
@@ -1931,6 +1975,28 @@ export function buildMultiPlatformExternalRenderPack(params: {
     const continuityNote = (frameContinuityNotes[slotKey] || '').trim();
     const cleanContinuityNoteEn = sanitizeEnglishPromptSegment(continuityNote);
 
+    const locKey = matchedLocation ? normalizeLocationCode(matchedLocation.id) : '__DEFAULT__';
+    const locRemovedApronSet = removedApronByLocation.get(locKey) || new Set<string>();
+    const apronTransition =
+      frame.kind === 'cover'
+        ? { removedNowCodes: [], removedAfterShotCodes: [], restoredCodes: [] }
+        : detectApronStateTransition(
+            [frame.basePromptEn, frame.cleanPrompt, frame.outfitOverrideEn]
+              .filter(Boolean)
+              .join('. '),
+            matchedCharacters
+          );
+
+    // Các nhân vật bị strip tạp dề NGAY ở shot hiện tại:
+    // - COVER không bao giờ kế thừa hoặc làm thay đổi trạng thái tháo tạp dề của timeline cảnh.
+    // - Shot đang thực hiện hành động tháo tạp dề (VD 3A "removes ... apron") GIỮ NGUYÊN tạp dề trong shot này,
+    //   rồi mới thêm vào locRemovedApronSet cho các shot kế tiếp (4A -> 7A).
+    const stripApronCodesForCurrentShot = new Set<string>(
+      frame.kind === 'cover' ? [] : locRemovedApronSet
+    );
+    for (const code of apronTransition.removedNowCodes) stripApronCodesForCurrentShot.add(code);
+    for (const code of apronTransition.restoredCodes) stripApronCodesForCurrentShot.delete(code);
+
     const baseShot = buildExternalRenderPromptForFrame({
       frame,
       anchorFrame,
@@ -1944,8 +2010,16 @@ export function buildMultiPlatformExternalRenderPack(params: {
         styleInfo.active && format !== 'midjourney_video' ? '' : effectiveVisualStyle,
       format: baseCharFormat,
       museAiMode: isMuseAi,
-      extraRequiredCharacterCodes
+      extraRequiredCharacterCodes,
+      stripApronForCharacterCodes: Array.from(stripApronCodesForCurrentShot)
     });
+
+    if (frame.kind !== 'cover') {
+      for (const code of apronTransition.removedNowCodes) locRemovedApronSet.add(code);
+      for (const code of apronTransition.removedAfterShotCodes) locRemovedApronSet.add(code);
+      for (const code of apronTransition.restoredCodes) locRemovedApronSet.delete(code);
+      removedApronByLocation.set(locKey, locRemovedApronSet);
+    }
 
     const extraNegatives = [
       stripTrailingPeriod(sanitizeEnglishPromptSegment(matchedChannelLocation?.negativeTraitsEn)),
@@ -1980,7 +2054,7 @@ export function buildMultiPlatformExternalRenderPack(params: {
     } else if (isMuseAi) {
       const extraBlocks: string[] = [];
       if (styleInfo.active && !imagePromptEn.includes('MASTER STYLE & COLOR LOCK')) {
-        extraBlocks.push(`MASTER STYLE & COLOR LOCK:\n${styleInfo.styleBlockEn}`);
+        extraBlocks.push(`MASTER STYLE & COLOR LOCK:\n${effectiveStyleLockBlockEn}`);
       }
       if (prevShotFrame) {
         const prevCode = prevShotFrame.shotCode || `${prevShotFrame.sceneNumber}A`;
@@ -2111,8 +2185,16 @@ export function buildMultiPlatformExternalRenderPack(params: {
       `Tên gói phong cách: ${styleLockSummary.styleNameVi}\nKhối khóa tự động nhúng vào mọi cảnh:\n${styleLockSummary.styleLockBlockEn}\n\n[PROMPT TẠO ẢNH NEO PHONG CÁCH (STYLE ANCHOR)]\n${styleLockSummary.styleAnchorPromptEn}`
     );
   } else {
+    const displayGuide = isMuseAi
+      ? stripTrailingPeriod(sanitizeConflictingTvGlowLighting(sanitizeEnglishPromptSegment(visualStyleGuide)).text)
+      : stripTrailingPeriod(sanitizeEnglishPromptSegment(visualStyleGuide));
     part3Lines.push(
-      `Chưa bật Khóa Phong cách riêng — đang dùng Visual Style Guide của bản 6a: ${stripTrailingPeriod(sanitizeEnglishPromptSegment(visualStyleGuide)) || 'Cinematic natural lighting'}.`
+      `Chưa bật Khóa Phong cách riêng — đang dùng Visual Style Guide của bản 6a: ${displayGuide || 'Cinematic natural lighting'}.`
+    );
+  }
+  if (museSanitizationNotesVi.length > 0) {
+    part3Lines.push(
+      `[LƯU Ý TỰ ĐỘNG CHUẨN HÓA MUSE AI]\n${museSanitizationNotesVi.map((n) => `- ${n}`).join('\n')}`
     );
   }
   const part3StyleLock = part3Lines.join('\n').trim();
@@ -2279,6 +2361,7 @@ export function buildMultiPlatformExternalRenderPack(params: {
     shots,
     hasMotionPrompts,
     alignmentValidation,
+    ...(museSanitizationNotesVi.length > 0 ? { museSanitizationNotesVi } : {}),
     sectionTexts: {
       part1Characters,
       part2Locations,

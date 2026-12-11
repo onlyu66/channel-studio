@@ -11,7 +11,13 @@ import {
   buildCharacterPortraitPromptEn,
   buildExternalRenderPromptForFrame,
   resolveFramingHintForCharacterCount,
-  stripInteractiveHandheldPropsFromFixedSet
+  sanitizeConflictingTvGlowLighting,
+  sanitizePhoneScreenUiParadox,
+  sanitizeSceneActionLightingForMuseAi,
+  stripApronFromOutfitEn,
+  stripFlickerProneMicroAccessories,
+  stripInteractiveHandheldPropsFromFixedSet,
+  syncSceneActionFramingForCharacterCount
 } from './characterContinuity';
 import {
   buildMultiPlatformExternalRenderPack,
@@ -521,3 +527,291 @@ test('Group 6: production agent context marks ai_video workflow and agent config
   assert.match(DEFAULT_AGENTS_CONFIG.image_gen.systemInstruction, /static_overlay_in_post/);
   assert.match(CONTENT_GENRE_PRESETS.short_film_drama.visualAudioRulesVi, /warm tungsten 3000K/i);
 });
+
+// REGRESSION FIXES 1-3: Phone screen UI grammar, legacy Muse AI sanitizers (apron state, micro-accessories, TV glow), and 3-char framing sync
+test('Fix 1: sanitizePhoneScreenUiParadox replaces glowing smartphone banking UI + finger pointing cleanly with grammatical English', () => {
+  const exactInput =
+    'a glowing smartphone displaying a clean banking statement interface, her index finger pointing firmly at red expense figures';
+  const cleaned = sanitizePhoneScreenUiParadox(exactInput);
+
+  assert.equal(
+    cleaned,
+    'a smartphone angled away from the camera with its screen hidden from view for post-production overlay'
+  );
+  assert.doesNotMatch(cleaned, /displaying a holding/i);
+  assert.doesNotMatch(cleaned, /red expense figures/i);
+  assert.doesNotMatch(cleaned, /banking statement interface/i);
+
+  const inSentence = sanitizePhoneScreenUiParadox(
+    'CHAR_02 holds a glowing smartphone displaying a clean banking statement interface, her index finger pointing firmly at red expense figures across the dining table.'
+  );
+  assert.equal(
+    inSentence,
+    'CHAR_02 holds a smartphone angled away from the camera with its screen hidden from view for post-production overlay across the dining table.'
+  );
+  assert.doesNotMatch(inSentence, /displaying a holding/i);
+  assert.doesNotMatch(inSentence, /red expense figures/i);
+});
+
+test('Fix 2 & 3: Clause-level Muse AI sanitizers leave zero orphan fragments, respect apron timeline boundary, and clean 2A + Visual Style cool lighting', () => {
+  // 1) Clause-level micro-accessory stripping: zero orphan adjectives like "slim" or "minimalist silver analog"
+  assert.equal(stripFlickerProneMicroAccessories('slim wristwatch'), '');
+  assert.equal(stripFlickerProneMicroAccessories('minimalist silver analog wristwatch'), '');
+  assert.equal(
+    stripFlickerProneMicroAccessories(
+      'minimalist silver analog wristwatch, small gold stud earrings, thin necklace, jade bracelet, blue market ledger'
+    ),
+    'blue market ledger'
+  );
+  assert.equal(
+    stripFlickerProneMicroAccessories('soft ivory cotton blouse with small pearl stud earrings'),
+    'soft ivory cotton blouse'
+  );
+
+  // 2) Clause-level apron stripping: zero "gray-" orphan fragment
+  assert.equal(
+    stripApronFromOutfitEn(
+      'soft ivory cotton blouse with clean collar, gray-blue linen apron, tailored warm-taupe straight-leg trousers'
+    ),
+    'soft ivory cotton blouse with clean collar, tailored warm-taupe straight-leg trousers'
+  );
+  assert.equal(
+    stripApronFromOutfitEn('faded blue kitchen apron over a soft floral home blouse, dark trousers'),
+    'soft floral home blouse, dark trousers'
+  );
+
+  // 3) Clause-level TV glow & cooler ambient lighting sanitization: zero "sofa area," orphan
+  const locLightCheck = sanitizeConflictingTvGlowLighting(
+    'Warm overhead tungsten dining lamp casting soft shadows, cooler ambient television glow from the living room sofa area.'
+  );
+  assert.equal(locLightCheck.hadConflict, true);
+  assert.doesNotMatch(locLightCheck.text, /sofa area|television glow|tv glow/i);
+  assert.equal(
+    locLightCheck.text,
+    'Warm overhead tungsten dining lamp casting soft shadows, consistent warm tungsten 3000K indoor lighting, TV switched off'
+  );
+
+  const visualStyleCheck = sanitizeConflictingTvGlowLighting(
+    'Warm tungsten overhead dining light contrasts against cooler ambient evening light from the living room, creating tense domestic intimacy'
+  );
+  assert.equal(visualStyleCheck.hadConflict, true);
+  assert.doesNotMatch(visualStyleCheck.text, /cooler ambient evening light/i);
+  assert.equal(
+    visualStyleCheck.text,
+    'Consistent warm tungsten 3000K overhead dining light throughout the open-plan space with TV switched off, creating tense domestic intimacy'
+  );
+
+  const scene2ALighting = sanitizeSceneActionLightingForMuseAi(
+    'CHAR_03 sits quietly on the sofa. Cooler TV glow foreground, warm tungsten dining background.'
+  );
+  assert.doesNotMatch(scene2ALighting, /Cooler TV glow/i);
+  assert.equal(
+    scene2ALighting,
+    'CHAR_03 sits quietly on the sofa. Soft warm indoor foreground, warm tungsten dining background.'
+  );
+
+  assert.equal(
+    syncSceneActionFramingForCharacterCount(
+      'A tense medium two-shot around the dining table framing both characters.',
+      3
+    ),
+    'A tense medium group shot around the dining table framing all 3 characters.'
+  );
+
+  // Full Muse AI pack integration test with COVER + 1A -> 7A legacy saved data
+  const legacyImgJson = JSON.stringify({
+    core: {
+      visual_style_guide:
+        'Warm tungsten overhead dining light contrasts against cooler ambient evening light from the living room, creating tense domestic intimacy.',
+      scene_bible: [
+        {
+          id: 'LOC_01',
+          name_vi: 'Bàn ăn gia đình',
+          setting_dna_en: 'Cozy Vietnamese dining room with wooden table and dark cabinet.',
+          lighting_time_en:
+            'Warm overhead tungsten dining lamp casting soft shadows, cooler ambient television glow from the living room sofa area.',
+          key_props_en: 'wooden dining table, smartphone, blue market ledger',
+          color_palette_en: 'warm amber, wood brown'
+        }
+      ]
+    },
+    platform: {
+      aspect_ratio: '9:16',
+      cover_image: {
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01', 'CHAR_02'],
+        base_prompt_en:
+          'CHAR_01 confronts CHAR_02 at the dining table while CHAR_02 stands in her gray-blue linen apron.'
+      },
+      scene_images: [
+        {
+          scene: 1,
+          shot_code: '1A',
+          camera_angle: 'medium_two_shot',
+          location_id: 'LOC_01',
+          characters_present: ['CHAR_01', 'CHAR_02'],
+          spatial_blocking: 'CHAR_01 left, CHAR_02 right',
+          base_prompt_en:
+            'CHAR_01 questions CHAR_02 while CHAR_02 stands by the table wearing her gray-blue linen apron.'
+        },
+        {
+          scene: 2,
+          shot_code: '2A',
+          camera_angle: 'medium_two_shot',
+          location_id: 'LOC_01',
+          characters_present: ['CHAR_03'],
+          spatial_blocking: 'CHAR_03 foreground left',
+          base_prompt_en:
+            'CHAR_03 looks over his shoulder from the sofa. Cooler TV glow foreground, warm tungsten dining background.'
+        },
+        {
+          scene: 3,
+          shot_code: '3A',
+          camera_angle: 'medium_two_shot',
+          location_id: 'LOC_01',
+          characters_present: ['CHAR_01', 'CHAR_02'],
+          spatial_blocking: 'CHAR_01 left, CHAR_02 right',
+          base_prompt_en: 'CHAR_02 calmly removes her gray-blue linen apron and sets it aside.'
+        },
+        {
+          scene: 4,
+          shot_code: '4A',
+          camera_angle: 'medium_two_shot',
+          location_id: 'LOC_01',
+          characters_present: ['CHAR_01', 'CHAR_02'],
+          spatial_blocking: 'CHAR_01 left, CHAR_02 right',
+          base_prompt_en: 'CHAR_02 sits calmly in her soft ivory cotton blouse across from CHAR_01.'
+        },
+        {
+          scene: 5,
+          shot_code: '5A',
+          camera_angle: 'closeup_reaction',
+          location_id: 'LOC_01',
+          characters_present: ['CHAR_02'],
+          spatial_blocking: 'CHAR_02 center-right',
+          base_prompt_en:
+            'CHAR_02 holds a glowing smartphone displaying a clean banking statement interface, her index finger pointing firmly at red expense figures.'
+        },
+        {
+          scene: 7,
+          shot_code: '7A',
+          camera_angle: 'medium_two_shot',
+          location_id: 'LOC_01',
+          characters_present: ['CHAR_01', 'CHAR_02', 'CHAR_03'],
+          spatial_blocking: 'CHAR_01 left, CHAR_03 center, CHAR_02 right',
+          base_prompt_en:
+            'A quiet medium two-shot framing both characters as all three sit at the dining table.'
+        }
+      ]
+    }
+  });
+
+  const synced = syncImageAndVideoStoryboards(legacyImgJson, '');
+  const chars = [
+    makeChar({
+      id: 'c1',
+      code: 'CHAR_01',
+      name: 'Mẹ chồng',
+      defaultOutfitEn: 'dark teal linen blouse, small pearl stud earrings',
+      signaturePropsEn: 'slim wristwatch'
+    }),
+    makeChar({
+      id: 'c2',
+      code: 'CHAR_02',
+      name: 'Con dâu',
+      defaultOutfitEn:
+        'soft ivory cotton blouse with clean collar, gray-blue linen apron, tailored warm-taupe straight-leg trousers',
+      signaturePropsEn: 'minimalist silver analog wristwatch, blue market ledger'
+    }),
+    makeChar({
+      id: 'c3',
+      code: 'CHAR_03',
+      name: 'Chồng',
+      defaultOutfitEn: 'navy polo shirt',
+      signaturePropsEn: 'minimalist silver analog wristwatch'
+    })
+  ];
+
+  const pack = buildMultiPlatformExternalRenderPack({
+    topicTitle: 'Một cân thịt bò ba trăm nghìn',
+    frames: synced.frames,
+    characters: chars,
+    sceneBible: synced.imageStatus.ok ? synced.imageStatus.sceneBible : [],
+    aspectRatio: '9:16',
+    visualStyleGuide: synced.imageStatus.ok ? synced.imageStatus.visualStyleGuide : '',
+    format: 'muse_ai'
+  });
+
+  // Assert ZERO broken orphan fragments anywhere in the entire Muse AI export!
+  assert.doesNotMatch(pack.fullText, /\bgray-(?=\s|,|\.|$)/i);
+  assert.doesNotMatch(pack.fullText, /props:\s*slim\b/i);
+  assert.doesNotMatch(pack.fullText, /Accessories:\s*slim\b/i);
+  assert.doesNotMatch(pack.fullText, /minimalist silver analog/i);
+  assert.doesNotMatch(pack.fullText, /sofa area,/i);
+  assert.doesNotMatch(pack.fullText, /Cooler TV glow/i);
+  assert.doesNotMatch(pack.fullText, /cooler ambient evening light/i);
+  assert.doesNotMatch(pack.fullText, /cooler ambient television glow/i);
+
+  // When all props were stripped (CHAR_01 "slim wristwatch", CHAR_03 "minimalist silver analog wristwatch"),
+  // their Part 1 sheets must NOT print empty/dangling "Facial / Ear / Neck Accessories:" or "Signature Props & Accessories:" labels!
+  const char1Entry = pack.characters.find((c) => c.code === 'CHAR_01');
+  const char3Entry = pack.characters.find((c) => c.code === 'CHAR_03');
+  assert.ok(char1Entry && char3Entry);
+  assert.doesNotMatch(char1Entry.portraitPromptEn, /Facial \/ Ear \/ Neck Accessories:/);
+  assert.doesNotMatch(char1Entry.bodyPromptEn, /Signature Props & Accessories:/);
+  assert.doesNotMatch(char3Entry.portraitPromptEn, /Facial \/ Ear \/ Neck Accessories:/);
+  assert.doesNotMatch(char3Entry.bodyPromptEn, /Signature Props & Accessories:/);
+  // Real prop (blue market ledger on CHAR_02) is preserved
+  assert.match(pack.sectionTexts.part4Shots, /props:\s*blue market ledger/i);
+
+  // Visual Style & Part 2 LOC_01 lighting normalized cleanly
+  assert.match(
+    pack.sectionTexts.part2Locations,
+    /Warm overhead tungsten dining lamp casting soft shadows, consistent warm tungsten 3000K indoor lighting, TV switched off/i
+  );
+  assert.match(
+    pack.sectionTexts.part3StyleLock,
+    /Consistent warm tungsten 3000K overhead dining light throughout the open-plan space with TV switched off, creating tense domestic intimacy/i
+  );
+  assert.ok(pack.museSanitizationNotesVi && pack.museSanitizationNotesVi.length >= 1);
+
+  // Exact apron boundary: COVER, 1A, and 3A (the shot where she removes the apron) KEEP "gray-blue linen apron"
+  const shotCover = pack.shots.find((s) => s.shotCode === 'COVER');
+  const shot1A = pack.shots.find((s) => s.shotCode === '1A');
+  const shot2A = pack.shots.find((s) => s.shotCode === '2A');
+  const shot3A = pack.shots.find((s) => s.shotCode === '3A');
+  const shot4A = pack.shots.find((s) => s.shotCode === '4A');
+  const shot5A = pack.shots.find((s) => s.shotCode === '5A');
+  const shot7A = pack.shots.find((s) => s.shotCode === '7A');
+  assert.ok(shotCover && shot1A && shot2A && shot3A && shot4A && shot5A && shot7A);
+
+  assert.match(shotCover.imagePromptEn, /CHARACTERS IN FRAME[\s\S]*CHAR_02:[^\n]*gray-blue linen apron/i);
+  assert.match(shot1A.imagePromptEn, /CHARACTERS IN FRAME[\s\S]*CHAR_02:[^\n]*gray-blue linen apron/i);
+  assert.match(shot3A.imagePromptEn, /CHARACTERS IN FRAME[\s\S]*CHAR_02:[^\n]*gray-blue linen apron/i);
+
+  // Shot 2A SCENE & ACTION cleaned from "Cooler TV glow foreground" -> "Soft warm indoor foreground"
+  assert.match(shot2A.imagePromptEn, /Soft warm indoor foreground, warm tungsten dining background/i);
+  assert.doesNotMatch(shot2A.imagePromptEn, /props:\s*minimalist/i);
+
+  // Shots AFTER 3A (4A, 5A, 7A) strip "gray-blue linen apron" cleanly with zero "gray-" residue
+  for (const postShot of [shot4A, shot5A, shot7A]) {
+    assert.doesNotMatch(postShot.imagePromptEn, /CHARACTERS IN FRAME[\s\S]*CHAR_02:[^\n]*apron/i);
+    assert.match(
+      postShot.imagePromptEn,
+      /CHAR_02:[^\n]*soft ivory cotton blouse with clean collar, tailored warm-taupe straight-leg trousers/i
+    );
+  }
+
+  // Shot 5A phone screen UI sanitized cleanly
+  assert.match(
+    shot5A.imagePromptEn,
+    /CHAR_02 holds a smartphone angled away from the camera with its screen hidden from view for post-production overlay\./
+  );
+  assert.doesNotMatch(shot5A.imagePromptEn, /displaying a holding|red expense figures/i);
+
+  // Shot 7A (3 characters): SCENE & ACTION rewrites "medium two-shot" -> "medium group shot"
+  assert.doesNotMatch(shot7A.imagePromptEn, /medium two-shot|two-shot framing both/i);
+  assert.match(shot7A.imagePromptEn, /medium group shot framing all 3 characters/i);
+});
+
+

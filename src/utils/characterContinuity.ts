@@ -176,6 +176,413 @@ export function stripInteractiveHandheldPropsFromFixedSet(propsEn?: string | nul
   return items.join(', ');
 }
 
+function cleanupEnglishListPunctuation(text: string): string {
+  return text
+    .replace(/\s+,/g, ',')
+    .replace(/,\s*,+/g, ',')
+    .replace(/\b(?:with|and|plus|under|underneath|beneath)\s*(?=[,.;]|$)/gi, '')
+    .replace(/,\s*(?:and|with|plus)\s*(?=[,.;]|$)/gi, '')
+    .replace(/(?:^|,\s*)(?:and|with|plus)\s*,/gi, ',')
+    .replace(/^\s*[,;]+\s*/, '')
+    .replace(/\s*[,;]+\s*$/, '')
+    .replace(/,\s*\./g, '.')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+/**
+ * Thay sạch cụm mô tả màn hình điện thoại hiển thị sao kê/UI + hành động chỉ vào chữ/số trên màn hình
+ * thành 1 mệnh đề tiếng Anh đúng ngữ pháp (không còn lỗi "displaying a holding..." hay "pointing at red expense figures").
+ */
+export function sanitizePhoneScreenUiParadox(
+  textEn: string,
+  forceHideScreen = false
+): string {
+  const raw = String(textEn || '').trim();
+  if (!raw) return '';
+
+  const hasScreenUiCue =
+    forceHideScreen ||
+    /\b(?:banking\s+(?:app\s+)?statement|bank\s+statement|expense\s+(?:statement|sheet|list|tracker)|transaction\s+(?:list|history|screen|log)|receipt\s+screen|chat\s+messages?\s+on\s+(?:the\s+)?screen|text\s+messages?\s+on\s+(?:the\s+)?screen|readable\s+phone\s+screen)\b/i.test(
+      raw
+    ) ||
+    /\b(?:smartphone|mobile\s+phone|cell\s*phone|phone)(?:\s+screen)?\s+(?:displaying|showing|featuring|revealing)\b/i.test(
+      raw
+    );
+
+  if (!hasScreenUiCue) return raw;
+
+  let out = raw;
+
+  // 1. Thay trọn cụm "[a glowing] smartphone displaying/showing [a clean] banking statement interface/screen"
+  out = out.replace(
+    /\b((?:a|an|the|her|his|their)\s+)?(?:(?:glowing|lit|bright|illuminated|modern|sleek|black|white|silver|dark|open)\s+)*(?:smartphone|mobile\s+phone|cell\s*phone|iphone|phone)(?:\s+screen)?\s+(?:displaying|showing|featuring|revealing|with)\s+(?:a\s+|an\s+|the\s+)?(?:(?:clean|clear|detailed|readable|bright|glowing|mobile|digital|open)\s+)*(?:banking\s+(?:app\s+)?statement|bank\s+statement|expense\s+(?:statement|sheet|list|tracker)|transaction\s+(?:list|history|screen|log)|receipt|chat\s+messages?|text\s+messages?|sms\s+messages?|financial\s+(?:statement|breakdown)|phone\s+screen)(?:\s+(?:interface|screen|ui|page|app|layout|view))?\b/gi,
+    (_match, det: string | undefined) =>
+      `${det ? det : ''}smartphone angled away from the camera with its screen hidden from view for post-production overlay`
+  );
+
+  // 2. Bỏ mệnh đề mâu thuẫn mô tả chỉ ngón tay vào chữ/số/tiền trên màn hình đã giấu
+  out = out.replace(
+    /,?\s*(?:with\s+|and\s+)?(?:(?:her|his|their|one's)\s+)?(?:(?:index|fore|right|left)\s+)?finger\s+pointing\s+(?:(?:firmly|sharply|directly|angrily|calmly|tensely|emphatically|closely)\s+)*(?:at|to|toward|towards)\s+(?:a\s+|an\s+|the\s+)?(?:(?:red|highlighted|bold|specific|visible|glowing|screen|on-screen|listed|itemized|expense|cost|price|bank|banking|statement|transaction|account)\s+)*(?:figures?|numbers?|digits?|amounts?|totals?|text|words?|lines?|entries?|items?|prices?|values?|screen(?:\s+contents?)?|interface)\b/gi,
+    ''
+  );
+  out = out.replace(
+    /,?\s*(?:and\s+)?pointing\s+(?:(?:firmly|sharply|directly|angrily|calmly|tensely|emphatically)\s+)*(?:at|to|toward|towards)\s+(?:a\s+|an\s+|the\s+)?(?:(?:red|highlighted|bold|specific|visible|glowing|screen|on-screen|listed|itemized|expense|cost|price|bank|banking|statement|transaction|account)\s+)*(?:figures?|numbers?|digits?|amounts?|totals?|text|words?|lines?|entries?|items?|prices?|values?|screen(?:\s+contents?)?|interface)\b/gi,
+    ''
+  );
+
+  // 3. Fallback cho cụm UI/sao kê đứng lẻ (không đi kèm "smartphone displaying" phía trước)
+  out = out.replace(
+    /\b(?:displaying|showing|featuring|revealing)\s+(?:a\s+|an\s+|the\s+)?(?:(?:clean|clear|detailed|readable|bright|glowing|mobile)\s+)*(?:banking\s+(?:app\s+)?statement|bank\s+statement|expense\s+statement|transaction\s+(?:list|history|screen)|receipt\s+screen|chat\s+messages?\s+on\s+(?:the\s+)?screen|readable\s+phone\s+screen)(?:\s+(?:interface|screen|ui|page|app|layout|view))?\b/gi,
+    'angled away from the camera with its screen hidden from view for post-production overlay'
+  );
+  out = out.replace(
+    /\b(?:a\s+|an\s+|the\s+)?(?:(?:clean|clear|detailed|readable|bright|glowing|mobile)\s+)*(?:banking\s+(?:app\s+)?statement\s+(?:interface|screen|ui|page|app)|bank\s+statement\s+(?:interface|screen)|receipt\s+screen|readable\s+phone\s+screen|chat\s+messages?\s+on\s+(?:the\s+)?screen)\b/gi,
+    'a smartphone angled away from the camera with its screen hidden from view for post-production overlay'
+  );
+
+  return out
+    .replace(/\s+,/g, ',')
+    .replace(/,\s*,+/g, ',')
+    .replace(/,\s*\./g, '.')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/,\s*$/, '')
+    .trim();
+}
+
+const MICRO_ACCESSORY_ITEM_RE =
+  /\b(?:wrist\s*watch(?:es)?|watch(?:es)?|earrings?|studs?|necklaces?|bracelets?)\b/i;
+
+const GARMENT_WORD_RE =
+  /\b(?:blouse|shirt|t-shirt|tee|top|dress|trousers|pants|jeans|skirt|jacket|cardigan|sweater|polo|coat|vest|shorts|shoes|slippers|sandals|sneakers|loafers|apron|collar|sleeves?)\b/i;
+
+/**
+ * Tách chuỗi props/accessories theo dấu phẩy/chấm phẩy (clause-level filtering) và loại bỏ
+ * toàn bộ item là phụ kiện vi mô dễ nhấp nháy (wristwatch, watch, earrings, studs, necklace, bracelet).
+ * Không bao giờ để sót mảnh tính từ lẻ như "slim" hay "minimalist silver analog".
+ */
+export function stripFlickerProneMicroAccessories(textEn?: string | null): string {
+  const raw = String(textEn || '').trim();
+  if (!raw) return '';
+  const items = raw
+    .split(/[,;]+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  const kept: string[] = [];
+  for (const item of items) {
+    if (!MICRO_ACCESSORY_ITEM_RE.test(item)) {
+      kept.push(item);
+      continue;
+    }
+    // Nếu là cụm trang phục có gắn thêm "with/and <phụ kiện>" trong cùng 1 mệnh đề, giữ lại trang phục
+    if (GARMENT_WORD_RE.test(item)) {
+      const strippedItem = item
+        .replace(
+          /\s+(?:with|and|plus)\s+[^,;]*?\b(?:wrist\s*watch(?:es)?|watch(?:es)?|earrings?|studs?|necklaces?|bracelets?)\b[^,;]*/gi,
+          ''
+        )
+        .trim();
+      if (strippedItem && !MICRO_ACCESSORY_ITEM_RE.test(strippedItem)) {
+        kept.push(strippedItem);
+      }
+    }
+    // Ngược lại: toàn bộ item là phụ kiện vi mô -> bỏ nguyên item
+  }
+  return cleanupEnglishListPunctuation(kept.join(', '));
+}
+
+const COOL_OR_TV_LIGHT_CLAUSE_RE =
+  /\b(?:(?:cooler|cool|cold|blue(?:ish)?|bluish|ambient|flickering|distant)?\s*(?:television|tv)\s+(?:screen\s+)?(?:glow|light|lighting|flicker|reflection|cast|spill)|cool(?:er)?\s+ambient(?:\s+evening)?\s+(?:light|lighting|glow|tv|television)|cool\s+evening\s+light\s+from\s+(?:the\s+)?living\s+room)\b/i;
+
+const WARM_CONTRAST_COOL_CLAUSE_RE =
+  /\b(?:contrasts?\s+(?:against|with)|contrasting\s+(?:against|with)|mixed\s+with|balanced\s+against|clashes?\s+with)\s+[^,;.!?]*?\b(?:cool(?:er)?\s+ambient(?:\s+evening)?\s+(?:light|lighting|glow|tv|television)|(?:television|tv)\s+(?:screen\s+)?(?:glow|light|lighting))\b/i;
+
+/**
+ * Tách mệnh đề theo dấu chấm & dấu phẩy để loại bỏ NGUYÊN MỆNH ĐỀ chứa TV glow / cooler ambient light
+ * (không bao giờ rơi mảnh vụn như "sofa area,") và chuẩn hóa về nguồn sáng ấm 3000K, TV tắt.
+ */
+export function sanitizeConflictingTvGlowLighting(
+  textEn?: string | null
+): { text: string; hadConflict: boolean } {
+  const raw = String(textEn || '').trim();
+  if (!raw) return { text: '', hadConflict: false };
+  if (!COOL_OR_TV_LIGHT_CLAUSE_RE.test(raw) && !WARM_CONTRAST_COOL_CLAUSE_RE.test(raw)) {
+    return { text: raw, hadConflict: false };
+  }
+
+  let hadConflict = false;
+  const sentences = raw
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const rebuiltSentences: string[] = [];
+
+  for (const sentence of sentences) {
+    const trailingPunct = /[.!?]$/.test(sentence) ? sentence.slice(-1) : '';
+    const body = trailingPunct ? sentence.slice(0, -1) : sentence;
+    const clauses = body
+      .split(/[,;]+/)
+      .map((c) => c.trim())
+      .filter(Boolean);
+
+    const keptClauses: string[] = [];
+    for (const clause of clauses) {
+      if (WARM_CONTRAST_COOL_CLAUSE_RE.test(clause)) {
+        hadConflict = true;
+        keptClauses.push(
+          'Consistent warm tungsten 3000K overhead dining light throughout the open-plan space with TV switched off'
+        );
+        continue;
+      }
+      if (COOL_OR_TV_LIGHT_CLAUSE_RE.test(clause)) {
+        hadConflict = true;
+        // Bỏ nguyên mệnh đề chứa TV glow / cooler ambient (bao gồm cả "from the living room sofa area")
+        continue;
+      }
+      keptClauses.push(clause);
+    }
+
+    const joinedSentence = cleanupEnglishListPunctuation(keptClauses.join(', '));
+    if (joinedSentence) {
+      rebuiltSentences.push(`${stripTrailingPeriod(joinedSentence)}${trailingPunct}`);
+    }
+  }
+
+  const cleaned = stripTrailingPeriod(rebuiltSentences.join(' ').trim());
+
+  if (!cleaned) {
+    return {
+      text: 'consistent warm tungsten 3000K indoor lighting, TV switched off',
+      hadConflict: true
+    };
+  }
+  const has3000K = /\b3000\s*k\b/i.test(cleaned);
+  const hasTvOff = /\btv\s+switched\s+off\b/i.test(cleaned);
+  if (has3000K && hasTvOff) {
+    return { text: cleaned, hadConflict };
+  }
+  if (has3000K) {
+    return { text: `${cleaned}, TV switched off`, hadConflict };
+  }
+  return {
+    text: `${cleaned}, consistent warm tungsten 3000K indoor lighting, TV switched off`,
+    hadConflict
+  };
+}
+
+/**
+ * Chuẩn hóa mệnh đề ánh sáng TV glow / ánh sáng lạnh lọt trong `SCENE & ACTION` của từng shot khi xuất Muse AI
+ * (ví dụ: "Cooler TV glow foreground, warm tungsten dining background" -> "Soft warm indoor foreground, warm tungsten dining background").
+ */
+export function sanitizeSceneActionLightingForMuseAi(textEn?: string | null): string {
+  const raw = String(textEn || '').trim();
+  if (!raw) return '';
+  if (!COOL_OR_TV_LIGHT_CLAUSE_RE.test(raw) && !WARM_CONTRAST_COOL_CLAUSE_RE.test(raw)) {
+    return raw;
+  }
+
+  const sentences = raw
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const rebuiltSentences: string[] = [];
+  for (const sentence of sentences) {
+    const trailingPunct = /[.!?]$/.test(sentence) ? sentence.slice(-1) : '';
+    const body = trailingPunct ? sentence.slice(0, -1) : sentence;
+    const clauses = body
+      .split(/[,;]+/)
+      .map((c) => c.trim())
+      .filter(Boolean);
+
+    const nextClauses: string[] = [];
+    for (let idx = 0; idx < clauses.length; idx++) {
+      const clause = clauses[idx];
+      if (WARM_CONTRAST_COOL_CLAUSE_RE.test(clause)) {
+        nextClauses.push(
+          'Consistent warm tungsten 3000K indoor lighting throughout the open-plan space with TV switched off'
+        );
+        continue;
+      }
+      if (COOL_OR_TV_LIGHT_CLAUSE_RE.test(clause)) {
+        if (/\bforeground\b/i.test(clause)) {
+          nextClauses.push(idx === 0 ? 'Soft warm indoor foreground' : 'soft warm indoor foreground');
+          continue;
+        }
+        if (/\bbackground\b/i.test(clause)) {
+          nextClauses.push(idx === 0 ? 'Soft warm indoor background' : 'soft warm indoor background');
+          continue;
+        }
+        // Nếu mệnh đề có chủ ngữ/hành động nhân vật (VD: "CHAR_03 lit by cooler TV glow"), thay cụm sáng thay vì xóa hành động
+        const hasCharacterOrAction =
+          /\b(?:CHAR_\d+|sits?|sitting|stands?|standing|looks?|looking|holds?|holding|speaks?|speaking|turns?|turning|watches?|watching|leans?|leaning|face|eyes)\b/i.test(
+            clause
+          );
+        if (hasCharacterOrAction) {
+          nextClauses.push(
+            clause.replace(COOL_OR_TV_LIGHT_CLAUSE_RE, 'soft warm indoor light')
+          );
+        }
+        // Ngược lại: mệnh đề thuần mô tả ánh sáng TV lạnh -> bỏ trọn mệnh đề
+        continue;
+      }
+      nextClauses.push(clause);
+    }
+
+    const joined = cleanupEnglishListPunctuation(nextClauses.join(', '));
+    if (joined) {
+      rebuiltSentences.push(`${stripTrailingPeriod(joined)}${trailingPunct}`);
+    }
+  }
+
+  return rebuiltSentences.join(' ').trim();
+}
+
+/**
+ * Tách chuỗi trang phục theo dấu phẩy/chấm phẩy và loại bỏ NGUYÊN CỤM chứa `apron`
+ * (ví dụ "gray-blue linen apron" bị xóa sạch cả cụm, tuyệt đối không để sót "gray-").
+ */
+export function stripApronFromOutfitEn(outfitEn?: string | null): string {
+  const raw = String(outfitEn || '').trim();
+  if (!raw || !/\bapron\b/i.test(raw)) return raw;
+
+  const clauses = raw
+    .split(/[,;]+/)
+    .map((c) => c.trim())
+    .filter(Boolean);
+  const kept: string[] = [];
+
+  for (const clause of clauses) {
+    if (!/\bapron\b/i.test(clause)) {
+      kept.push(clause);
+      continue;
+    }
+    // Trường hợp "gray-blue linen apron over a soft ivory cotton blouse" -> giữ lại "soft ivory cotton blouse"
+    if (/\bapron\s+over\b/i.test(clause)) {
+      const afterOver = clause
+        .replace(/^.*?\bapron\s+over\s+(?:a\s+|an\s+|the\s+)?/i, '')
+        .trim();
+      if (afterOver && !/\bapron\b/i.test(afterOver)) {
+        kept.push(afterOver);
+      }
+      continue;
+    }
+    // Trường hợp "cream cotton blouse with/under/and gray-blue linen apron" -> giữ lại "cream cotton blouse"
+    if (/\b(?:with|under|underneath|beneath|and|plus)\s+[^,;]*?\bapron\b/i.test(clause)) {
+      const beforeApron = clause
+        .replace(/\s+(?:with|under|underneath|beneath|and|plus)\s+[^,;]*?\bapron\b[^,;]*/i, '')
+        .trim();
+      if (beforeApron && !/\bapron\b/i.test(beforeApron)) {
+        kept.push(beforeApron);
+      }
+      continue;
+    }
+    // Toàn bộ cụm là tạp dề (VD: "gray-blue linen apron") -> bỏ trọn cụm
+  }
+
+  return cleanupEnglishListPunctuation(kept.join(', '));
+}
+
+// Hành động ĐANG tháo tạp dề trong shot hiện tại (như 3A): shot này vẫn giữ tạp dề, chỉ strip ở các shot ĐỨNG SAU
+const APRON_ACTIVE_REMOVAL_RE =
+  /\b(?:removes?|removing|takes?\s+off|taking\s+off|unties?|untying|hangs?\s+up|hanging\s+up|sets?\s+aside|setting\s+aside|slips?\s+off|slipping\s+off|pulls?\s+off|pulling\s+off)\b[^.;]{0,60}\bapron\b|\btakes?\s+(?:her|his|the)\s+(?:[\w-]+\s+){0,3}apron\s+off\b/i;
+
+// Trạng thái ĐÃ không mặc tạp dề ngay ở shot hiện tại (VD: "without apron", "no apron")
+const APRON_ALREADY_OFF_RE =
+  /\b(?:without\s+(?:a\s+|an\s+|the\s+|her\s+|his\s+)?(?:[\w-]+\s+){0,3}apron|no\s+apron|apronless)\b/i;
+
+const APRON_RESTORE_RE = /\b(?:puts?\s+on|putting\s+on|ties?\s+on|tying\s+on)\b[^.;]{0,60}\bapron\b/i;
+
+/**
+ * Phát hiện trạng thái tháo / không mặc / mặc lại tạp dề trong SCENE & ACTION / outfit_override_en:
+ * - `removedAfterShotCodes`: nhân vật đang thực hiện hành động tháo tạp dề trong shot này -> GIỮ tạp dề ở shot hiện tại, strip ở các shot kế tiếp.
+ * - `removedNowCodes`: nhân vật đã được chỉ định rõ là không mặc tạp dề ngay trong shot này -> strip ngay và giữ tiếp ở các shot sau.
+ * - `restoredCodes`: nhân vật mặc lại tạp dề.
+ */
+export function detectApronStateTransition(
+  actionText: string,
+  matchedCharacters: Array<{ code: string; name?: string; defaultOutfitEn?: string }>
+): { removedNowCodes: string[]; removedAfterShotCodes: string[]; restoredCodes: string[] } {
+  const raw = String(actionText || '').trim();
+  if (!raw || matchedCharacters.length === 0) {
+    return { removedNowCodes: [], removedAfterShotCodes: [], restoredCodes: [] };
+  }
+
+  const isAlreadyOff = APRON_ALREADY_OFF_RE.test(raw);
+  const isActiveRemoval = !isAlreadyOff && APRON_ACTIVE_REMOVAL_RE.test(raw);
+  const isRestore = !isAlreadyOff && !isActiveRemoval && APRON_RESTORE_RE.test(raw);
+  if (!isAlreadyOff && !isActiveRemoval && !isRestore) {
+    return { removedNowCodes: [], removedAfterShotCodes: [], restoredCodes: [] };
+  }
+
+  const apronWearers = matchedCharacters.filter((c) =>
+    /\bapron\b/i.test(String(c.defaultOutfitEn || ''))
+  );
+
+  const sentencesWithApron = raw
+    .split(/(?<=[.!?])\s+|\n+/)
+    .filter((s) => /\bapron\b/i.test(s))
+    .join(' ');
+  const explicitlyMentioned = matchedCharacters.filter((c) => {
+    const codeRe = new RegExp(`\\b${c.code.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
+    const nameMatch =
+      c.name && c.name.trim().length >= 2
+        ? sentencesWithApron.toLowerCase().includes(c.name.trim().toLowerCase())
+        : false;
+    return codeRe.test(sentencesWithApron) || nameMatch;
+  });
+
+  const explicitApronWearers = explicitlyMentioned.filter((c) =>
+    apronWearers.some((w) => w.code === c.code)
+  );
+  const targets =
+    explicitApronWearers.length > 0
+      ? explicitApronWearers
+      : apronWearers.length > 0
+        ? apronWearers
+        : explicitlyMentioned.length > 0
+          ? explicitlyMentioned
+          : matchedCharacters.length === 1
+            ? matchedCharacters
+            : [];
+
+  const codes = targets.map((c) => c.code.trim().toUpperCase());
+  if (isAlreadyOff) {
+    return { removedNowCodes: codes, removedAfterShotCodes: [], restoredCodes: [] };
+  }
+  if (isActiveRemoval) {
+    return { removedNowCodes: [], removedAfterShotCodes: codes, restoredCodes: [] };
+  }
+  return { removedNowCodes: [], removedAfterShotCodes: [], restoredCodes: codes };
+}
+
+/**
+ * Đồng bộ cụm cỡ cảnh trong `SCENE & ACTION` theo đúng số lượng nhân vật in_frame
+ * để tránh đá nhau với dòng `Framing` ở dưới (ví dụ 3 nhân vật không được ghi "medium two-shot").
+ */
+export function syncSceneActionFramingForCharacterCount(
+  textEn: string,
+  characterCount: number
+): string {
+  const raw = String(textEn || '').trim();
+  if (!raw) return '';
+  if (characterCount >= 3) {
+    return raw
+      .replace(/\bmedium\s+two[-\s]shot\b/gi, 'medium group shot')
+      .replace(/\bwide\s+two[-\s]shot\b/gi, 'wide group shot')
+      .replace(/\btwo[-\s]shot\b/gi, 'group shot')
+      .replace(/\bframing\s+both\s+characters\b/gi, `framing all ${characterCount} characters`);
+  }
+  if (characterCount === 1) {
+    return raw
+      .replace(/\bmedium\s+two[-\s]shot\b/gi, 'medium single shot')
+      .replace(/\bwide\s+two[-\s]shot\b/gi, 'wide single shot')
+      .replace(/\bframing\s+both\s+characters\b/gi, 'framing the single character');
+  }
+  return raw;
+}
+
 export function normalizeCharacterCode(raw?: string | null, fallbackIndex = 1): string {
   const cleaned = String(raw || '')
     .trim()
@@ -839,14 +1246,17 @@ export function buildCharacterBodyTurnaroundPromptEn(
 ): string {
   const spec = resolveConcreteCharacterVisualSpec(character);
   const neg = stripTrailingPeriod(sanitizeEnglishPromptSegment(character.negativeTraitsEn));
-  const cleanDna = stripTrailingPeriod(
+  const museAiMode = Boolean(options?.museAiMode);
+  const rawDna = stripTrailingPeriod(
     sanitizeEnglishPromptSegment(spec.visualDnaEn) || spec.visualDnaEn
   );
-  const cleanOutfit = stripTrailingPeriod(
+  const rawOutfit = stripTrailingPeriod(
     sanitizeEnglishPromptSegment(spec.defaultOutfitEn) || spec.defaultOutfitEn
   );
-  const cleanProps = stripTrailingPeriod(sanitizeEnglishPromptSegment(spec.signaturePropsEn));
-  const museAiMode = Boolean(options?.museAiMode);
+  const rawProps = stripTrailingPeriod(sanitizeEnglishPromptSegment(spec.signaturePropsEn));
+  const cleanDna = museAiMode ? stripFlickerProneMicroAccessories(rawDna) : rawDna;
+  const cleanOutfit = museAiMode ? stripFlickerProneMicroAccessories(rawOutfit) : rawOutfit;
+  const cleanProps = museAiMode ? stripFlickerProneMicroAccessories(rawProps) : rawProps;
 
   // Phần 1 (Character Sheet nền xám studio) cố tình TÁCH RỜI ánh sáng Studio trung tính —
   // KHÔNG chèn Channel Visual Style (đèn vàng phòng ăn / ánh sáng TV...) để tránh ám màu lên ảnh gốc nhân vật.
@@ -3615,13 +4025,16 @@ export function buildCharacterPortraitPromptEn(
   const museAiMode = Boolean(options?.museAiMode);
   const spec = resolveConcreteCharacterVisualSpec(character);
   const neg = stripTrailingPeriod(sanitizeEnglishPromptSegment(character.negativeTraitsEn));
-  const cleanDna = stripTrailingPeriod(
+  const rawDna = stripTrailingPeriod(
     sanitizeEnglishPromptSegment(spec.visualDnaEn) || spec.visualDnaEn
   );
-  const cleanOutfit = stripTrailingPeriod(
+  const rawOutfit = stripTrailingPeriod(
     sanitizeEnglishPromptSegment(spec.defaultOutfitEn) || spec.defaultOutfitEn
   );
-  const cleanProps = stripTrailingPeriod(sanitizeEnglishPromptSegment(spec.signaturePropsEn));
+  const rawProps = stripTrailingPeriod(sanitizeEnglishPromptSegment(spec.signaturePropsEn));
+  const cleanDna = museAiMode ? stripFlickerProneMicroAccessories(rawDna) : rawDna;
+  const cleanOutfit = museAiMode ? stripFlickerProneMicroAccessories(rawOutfit) : rawOutfit;
+  const cleanProps = museAiMode ? stripFlickerProneMicroAccessories(rawProps) : rawProps;
 
   // Tách ánh sáng Studio trung tính cho Ảnh Chân dung Phần 1 — KHÔNG nhúng ánh sáng bối cảnh (Channel Visual Style)
   const parts: string[] = [
@@ -3687,6 +4100,8 @@ export function buildExternalRenderPromptForFrame(params: {
   format?: ExternalImagePromptFormat;
   museAiMode?: boolean;
   extraRequiredCharacterCodes?: string[];
+  /** Danh sách mã nhân vật đã tháo tạp dề ở shot hiện tại hoặc shot trước trong cùng bối cảnh */
+  stripApronForCharacterCodes?: string[];
 }): ExternalShotPromptResult {
   const {
     frame,
@@ -3700,7 +4115,8 @@ export function buildExternalRenderPromptForFrame(params: {
     visualStyleGuide,
     format = 'standard',
     museAiMode = false,
-    extraRequiredCharacterCodes = []
+    extraRequiredCharacterCodes = [],
+    stripApronForCharacterCodes = []
   } = params;
 
   const shotCode =
@@ -3741,24 +4157,21 @@ export function buildExternalRenderPromptForFrame(params: {
     )
   );
 
-  // Chặn bẫy chữ AI trên màn hình điện thoại / sao kê: nếu cờ staticOverlayInPost bật hoặc prompt đòi vẽ màn hình giao diện sao kê,
-  // tự động hướng góc máy nghiêng giấu màn hình để ghép UI thật ở CapCut.
-  const hasScreenUiParadox =
-    Boolean(frame.staticOverlayInPost) ||
-    /\b(?:banking\s+statement\s+interface|bank\s+statement\s+screen|receipt\s+screen|chat\s+messages?\s+on\s+(?:the\s+)?screen|readable\s+phone\s+screen)\b/i.test(
-      baseClean
-    );
-  if (hasScreenUiParadox) {
-    baseClean = baseClean
-      .replace(
-        /\b(?:showing\s+(?:a\s+)?)?(?:clean\s+)?(?:banking\s+statement\s+interface|bank\s+statement\s+screen|readable\s+phone\s+screen|chat\s+messages?\s+on\s+(?:the\s+)?screen)\b/gi,
-        'holding smartphone angled slightly away from camera so screen contents remain hidden for post-production overlay'
-      )
-      .replace(/\s{2,}/g, ' ')
-      .trim();
+  // 1. Vá bẫy chữ AI trên màn hình điện thoại/sao kê thành 1 mệnh đề tiếng Anh đúng ngữ pháp (không cắt ghép gãy câu)
+  baseClean = sanitizePhoneScreenUiParadox(baseClean, Boolean(frame.staticOverlayInPost));
+
+  // 2. Đồng bộ text "medium two-shot" trong SCENE & ACTION theo đúng số lượng nhân vật in_frame
+  baseClean = syncSceneActionFramingForCharacterCount(baseClean, matchedCharacters.length);
+
+  // 3. Trong chế độ Muse AI: dọn cụm ánh sáng TV glow / cooler ambient lọt trong SCENE & ACTION (VD: 2A)
+  if (museAiMode) {
+    baseClean = sanitizeSceneActionLightingForMuseAi(baseClean);
   }
 
-  const cleanStyle = stripTrailingPeriod(sanitizeEnglishPromptSegment(visualStyleGuide));
+  const rawStyleClean = stripTrailingPeriod(sanitizeEnglishPromptSegment(visualStyleGuide));
+  const cleanStyle = museAiMode
+    ? stripTrailingPeriod(sanitizeConflictingTvGlowLighting(rawStyleClean).text)
+    : rawStyleClean;
   const cleanBlockingEn = stripTrailingPeriod(
     normalizeBlockingToEnglish(
       frame.spatialBlocking,
@@ -3786,18 +4199,51 @@ export function buildExternalRenderPromptForFrame(params: {
     }
   }
 
+  // Theo dõi trạng thái tạp dề:
+  // - Chỉ áp dụng `removedNowCodes` (VD "without apron") cho shot hiện tại + `stripApronForCharacterCodes` từ các shot ĐỨNG TRƯỚC.
+  // - Shot đang thực hiện hành động tháo tạp dề (VD 3A "removes ... apron") GIỮ NGUYÊN tạp dề để khớp SCENE & ACTION; các shot sau mới strip.
+  const apronStateNow =
+    frame.kind === 'cover'
+      ? { removedNowCodes: [], removedAfterShotCodes: [], restoredCodes: [] }
+      : detectApronStateTransition(
+          [baseClean, rawOutfitOverride].filter(Boolean).join('. '),
+          matchedCharacters
+        );
+  const stripApronSet = new Set<string>(
+    frame.kind === 'cover'
+      ? []
+      : stripApronForCharacterCodes.map((c) => c.trim().toUpperCase())
+  );
+  for (const code of apronStateNow.removedNowCodes) stripApronSet.add(code);
+  for (const code of apronStateNow.restoredCodes) stripApronSet.delete(code);
+
   const characterSpecs = matchedCharacters.map((ch) => {
     const spec = resolveConcreteCharacterVisualSpec(ch);
-    const cleanDna = stripTrailingPeriod(
+    const upperCode = ch.code.trim().toUpperCase();
+    let cleanDna = stripTrailingPeriod(
       sanitizeEnglishPromptSegment(spec.visualDnaEn) || spec.visualDnaEn
     );
     const overriddenOutfit =
-      outfitOverrideByCode.get(ch.code.trim().toUpperCase()) ||
+      outfitOverrideByCode.get(upperCode) ||
       (matchedCharacters.length === 1 ? globalOutfitOverride : '');
-    const cleanOutfit = stripTrailingPeriod(
+    let cleanOutfit = stripTrailingPeriod(
       overriddenOutfit || sanitizeEnglishPromptSegment(spec.defaultOutfitEn)
     );
-    const cleanProps = stripTrailingPeriod(sanitizeEnglishPromptSegment(spec.signaturePropsEn));
+    let cleanProps = stripTrailingPeriod(sanitizeEnglishPromptSegment(spec.signaturePropsEn));
+
+    // Nếu nhân vật đã tháo/không mặc tạp dề (ở shot hiện tại hoặc shot trước cùng location), strip cụm apron khỏi outfit & props
+    if (stripApronSet.has(upperCode) && !overriddenOutfit) {
+      cleanOutfit = stripTrailingPeriod(stripApronFromOutfitEn(cleanOutfit));
+      cleanProps = stripTrailingPeriod(stripApronFromOutfitEn(cleanProps));
+    }
+
+    // Chế độ ổn định AI Video (Muse AI): gỡ phụ kiện vi mô dễ nhấp nháy (wristwatch, stud earrings)
+    if (museAiMode) {
+      cleanDna = stripTrailingPeriod(stripFlickerProneMicroAccessories(cleanDna));
+      cleanOutfit = stripTrailingPeriod(stripFlickerProneMicroAccessories(cleanOutfit));
+      cleanProps = stripTrailingPeriod(stripFlickerProneMicroAccessories(cleanProps));
+    }
+
     const parts = [cleanDna];
     if (cleanOutfit) parts.push(`wearing ${cleanOutfit}`);
     if (cleanProps) parts.push(`props: ${cleanProps}`);
@@ -3813,28 +4259,38 @@ export function buildExternalRenderPromptForFrame(params: {
     ? resolveConcreteLocationSpec(matchedLocation, visualStyleGuide)
     : null;
   const fixedLocationProps = stripInteractiveHandheldPropsFromFixedSet(concreteLoc?.keyPropsEn);
+  const effectiveLocSettingEn = concreteLoc?.settingDnaEn
+    ? museAiMode
+      ? stripTrailingPeriod(sanitizeConflictingTvGlowLighting(concreteLoc.settingDnaEn).text)
+      : stripTrailingPeriod(concreteLoc.settingDnaEn)
+    : '';
+  const effectiveLocLightingEn = concreteLoc?.lightingTimeEn
+    ? museAiMode
+      ? stripTrailingPeriod(sanitizeConflictingTvGlowLighting(concreteLoc.lightingTimeEn).text)
+      : stripTrailingPeriod(concreteLoc.lightingTimeEn)
+    : '';
 
   const locationSegments: string[] = [];
   if (matchedLocation && concreteLoc) {
     if (museAiMode && isTightShot) {
       // Muse AI Close-Up / Macro Insert: chỉ giữ ánh sáng + phông nền bokeh ngắn gọn để không loãng trọng số
-      if (concreteLoc.lightingTimeEn) {
-        locationSegments.push(`lighting: ${stripTrailingPeriod(concreteLoc.lightingTimeEn)}`);
+      if (effectiveLocLightingEn) {
+        locationSegments.push(`lighting: ${effectiveLocLightingEn}`);
       }
       if (concreteLoc.colorPaletteEn) {
         locationSegments.push(`soft bokeh background tones: ${stripTrailingPeriod(concreteLoc.colorPaletteEn)}`);
       }
-      if (locationSegments.length === 0 && concreteLoc.settingDnaEn) {
+      if (locationSegments.length === 0 && effectiveLocSettingEn) {
         locationSegments.push(
-          `softly blurred background matching ${stripTrailingPeriod(concreteLoc.settingDnaEn).slice(0, 90)}`
+          `softly blurred background matching ${effectiveLocSettingEn.slice(0, 90)}`
         );
       }
     } else {
-      if (concreteLoc.settingDnaEn) {
-        locationSegments.push(stripTrailingPeriod(concreteLoc.settingDnaEn));
+      if (effectiveLocSettingEn) {
+        locationSegments.push(effectiveLocSettingEn);
       }
-      if (concreteLoc.lightingTimeEn) {
-        locationSegments.push(`lighting & time: ${stripTrailingPeriod(concreteLoc.lightingTimeEn)}`);
+      if (effectiveLocLightingEn) {
+        locationSegments.push(`lighting & time: ${effectiveLocLightingEn}`);
       }
       if (fixedLocationProps) {
         locationSegments.push(`key props: ${stripTrailingPeriod(fixedLocationProps)}`);
