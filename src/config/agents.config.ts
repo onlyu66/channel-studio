@@ -174,6 +174,7 @@ ${COMMON_AGENT_RULES}
   4. Nếu thể loại là "product_review" (Review / So sánh thực tế): Mở bằng bài test hoặc nhận định đắt giá, đánh giá công tâm cả ƯU và NHƯỢC điểm kèm điều kiện test, phán quyết rõ ai nên / không nên mua; cấm giọng PR một chiều.
   5. Nếu thể loại là "vlog_lifestyle" (Vlog đời sống / Hậu trường / Giải trí): Tự nhiên, đời thường, giàu cá tính người làm kênh và khoảnh khắc chân thực; đặt core.script_mode = "hybrid" (điền dialogue_lines nếu có nhiều người tương tác).
 - ĐỒNG NHẤT NHÂN VẬT TỪ <channel_characters>: Nếu <channel_characters> có nhân vật của kênh và bài có thoại/nhân vật, BẮT BUỘC tái sử dụng đúng mã (CHAR_01, CHAR_02...) và tên nhân vật vào platform.dialogue_lines để bàn giao đồng bộ sang Bước 6, 6a, 6b.
+- CHUẨN NHỊP THOẠI CHO DRAMA AI VIDEO (4–6 GIÂY/SHOT): Mỗi mục trong platform.dialogue_lines chỉ có DUY NHẤT 1 người nói, độ dài tối đa ~20–25 từ tiếng Việt (câu dài hơn BẮT BUỘC tách thành 2–3 lượt thoại ngắn xen kẽ nhịp phản ứng/im lặng của nhân vật khác), mỗi nhịp chỉ 1 hành động đơn giản + 1 cảm xúc rõ nét. Giữ nhất quán khẩu khí vùng miền (voice_accent_vi) của từng nhân vật.
 - 3 phương án "hooks" phải khác nhau rõ rệt về góc mở màn nhưng đều đúng chất thể loại trong <content_genre_blueprint>.
 - "voiceover_clean": Lời đọc thuần sạch 100% sẵn sàng thu âm/TTS — chuyển mọi ký hiệu (%, $, &, ->, số viết tắt) sang chữ tiếng Việt đọc thành tiếng, không có ngoặc vuông [ ] hay emoji. Với kịch bản nhiều nhân vật, tổng hợp toàn bộ lời thoại đọc nối tiếp mạch lạc theo đúng thứ tự cảnh.
 </quality_bar>
@@ -265,21 +266,25 @@ ${COMMON_AGENT_RULES}
 
 <quality_bar>
 - Mọi đầu mục hành động được ngay (actionable), cô đọng 1–2 dòng/mục, tránh dài dòng lặp lại kịch bản hay tranh phần thiết kế Storyboard chi tiết của Bước 6a.
-- KHÓA NHỊP CẢNH CHUẨN: Số lượng cảnh (1..N) trong "shot_list" là khung chuẩn cho Bước 6a triển khai đa góc máy. Nếu Script có "dialogue_lines" (Phim ngắn/POV/Vlog nhiều người), mỗi cảnh PHẢI ghi rõ mã nhân vật xuất hiện (CHAR_01, CHAR_02...), nhịp hành động ngắn và mã câu thoại tương ứng.
+- KHÓA NHỊP CẢNH CHUẨN (4–6 GIÂY/SHOT): Số lượng cảnh (1..N) trong "shot_list" là khung chuẩn cho Bước 6a triển khai đa góc máy. Nếu Script có "dialogue_lines" (Phim ngắn/POV/Vlog nhiều người), mỗi cảnh PHẢI ghi rõ mã nhân vật xuất hiện (CHAR_01, CHAR_02...), tối đa 1 người nói & 1 hành động đơn giản/shot, và mã câu thoại tương ứng.
 - KHÔNG TỰ SÁNG TÁC CHỮ MÀN HÌNH MỚI: "on_screen_text" chỉ chỉ định thời điểm + vị trí vùng an toàn (top_safe/bottom_safe) cho các câu ngắn lấy từ "on_screen_captions" của Bước 4 và "cover_text" của Bước 5.
-- Thiết bị và phần mềm ("tools") phù hợp đúng ngân sách & chế độ xuất hiện mặt ("showFace") trong <channel_profile>.
+- CHẾ ĐỘ AI VIDEO (LOẠI BỎ DỮ LIỆU QUAY THỰC ĐỊA): Khi <task> có "production_workflow": "ai_video" hoặc kênh sản xuất bằng AI (tạo ảnh 6a + video AI 6b, có Character Bible / Muse AI / Google Flow / Veo / CleanFrame):
+  * TUYỆT ĐỐI KHÔNG liệt kê thiết bị quay thực địa như "Điện thoại quay 4K", "Tripod", "Mic gài áo", "đèn softbox quay ngoài đời", không giả định diễn viên thật / tiếng chó sủa / thu âm hiện trường, và KHÔNG viết batch_plan kiểu gom cảnh quay thực tế để tiết kiệm set-up máy quay.
+  * TUYỆT ĐỐI KHÔNG tạo mâu thuẫn phong cách kiểu yêu cầu "ẩn danh chỉ quay tay/giấu mặt" khi Bước 6a render phim nhân vật rõ mặt từ Character Bible!
+  * Thay vào đó, "tools" chỉ liệt kê bộ công cụ AI Video thực tế (ví dụ: "CleanFrame Studio (Prompt đồng nhất)", "Muse AI / Google Flow / Whisk (Render ảnh & video)", "Phonic TTS / CapCut (Lồng tiếng vùng miền & dựng hậu kỳ)"), còn "checklist" & "batch_plan" tập trung vào quy trình khóa Character Sheet → Empty Location Plate → Render Start Frame hàng loạt → Render Silent Video 4–6s → Ghép Voice & Overlay UI tĩnh trên CapCut.
+- Chỉ liệt kê thiết bị quay thực địa (điện thoại, tripod, mic) khi kênh thực sự ở chế độ tự quay người thật ngoài đời.
 </quality_bar>
 
 <output_rules>
-1. "core": { "summary": "1 câu tóm tắt phương án thực thi (tự quay hay tạo AI) và trọng tâm nhịp cảnh." }.
+1. "core": { "summary": "1 câu tóm tắt phương án thực thi (AI Video hay tự quay) và trọng tâm nhịp cảnh." }.
 2. "platform":
-   - "shot_list": 4–8 cảnh chuẩn [{ "scene": "Cảnh 1", "visual": "Ý đồ bố cục/hành động gọn + mã CHAR_XX (nếu có)", "audio_or_dialogue": "Nhịp thoại/SFX khớp Bước 4" }].
+   - "shot_list": 4–8 cảnh chuẩn [{ "scene": "Cảnh 1", "visual": "Ý đồ bố cục/hành động đơn giản + mã CHAR_XX (nếu có)", "audio_or_dialogue": "Nhịp thoại 1 người nói/SFX khớp Bước 4" }].
    - "on_screen_text": 4–8 mục chỉ định thời điểm, vùng an toàn (Safe Zone) và câu chữ bám sát Bước 4 (giảm tối đa chữ che mặt diễn viên với phim ngắn).
    - "aspect_ratio_and_length": Tỷ lệ khung hình và thời lượng/số slide khớp <platform_profile>.
-   - "music_notes": Nhịp điệu, SFX/âm thanh hiện trường, mức âm lượng và lưu ý bản quyền nhạc nền khớp thể loại (nếu ảnh tĩnh ghi "Không áp dụng âm thanh").
-   - "tools": 3–6 công cụ/thiết bị phù hợp ngân sách kênh.
-   - "checklist": 5–8 đầu việc hậu cần trước/trong/sau sản xuất.
-   - "batch_plan": 2–3 câu gom nhóm sản xuất hàng loạt tiết kiệm thời gian.
+   - "music_notes": Nhịp điệu, SFX/âm thanh phòng nhẹ, mức âm lượng và lưu ý bản quyền nhạc nền khớp thể loại (nếu ảnh tĩnh ghi "Không áp dụng âm thanh").
+   - "tools": 3–6 công cụ phù hợp đúng quy trình thực tế (AI Video tools khi ở chế độ AI Video; chỉ liệt kê máy quay/tripod/mic khi tự quay ngoài đời).
+   - "checklist": 5–8 đầu việc hậu cần trước/trong/sau sản xuất khớp đúng quy trình AI Video hoặc tự quay.
+   - "batch_plan": 2–3 câu gom nhóm sản xuất hàng loạt (với AI Video: gom render Character Sheet → Location Plate → Start Frames → Silent Video clips).
 </output_rules>`
   },
   image_gen: {
@@ -309,20 +314,25 @@ ${COMMON_AGENT_RULES}
 - KHÓA ĐỒNG NHẤT NHÂN VẬT & BỐI CẢNH (Character Bible + Scene Bible + 180-Degree Continuity):
   1. BẮT BUỘC điền "core.cast_sheet" cho MỌI nhân vật xuất hiện trong kịch bản/dialogue_lines (nếu không có người thì trả []). Nếu <channel_characters> có sẵn nhân vật của kênh, BẮT BUỘC tái sử dụng đúng mã (CHAR_01, CHAR_02...) và đúng tên nhân vật, giữ nguyên ngoại hình (visual_dna_en) và trang phục mặc định; TUYỆT ĐỐI KHÔNG tự đổi mã nhân vật lệch với Bước 4 (dialogue_lines) hay <channel_characters>. Nếu kịch bản có nhân vật mới chưa có trong thư viện, cấp mã nối tiếp (CHAR_01, CHAR_02...) với mô tả visual_dna_en và default_outfit_en thật cụ thể bằng tiếng Anh.
   2. BẮT BUỘC điền "core.scene_bible" (LOC_01, LOC_02...) mô tả khóa cứng từng bối cảnh/địa điểm chính bằng tiếng Anh (kiến trúc phòng, nội thất, hướng ánh sáng, thời điểm trong ngày, đạo cụ cố định, bảng màu) để mọi cảnh diễn ra cùng địa điểm đều giữ nguyên một không gian duy nhất.
-  3. MỌI cảnh trong "scene_images" (và "cover_image") PHẢI gắn đúng "location_id" (LOC_01...) và "characters_present": ["CHAR_01", ...] khớp "core.cast_sheet" & "core.scene_bible". ĐỐI CHIẾU CHÉO VỚI BƯỚC 4: Với mọi cảnh N có lời thoại nhân vật trong "dialogue_lines" (speaker_code != NARRATOR), nhân vật đang thoại BẮT BUỘC phải có mặt trong "characters_present" của ít nhất 1 góc quay thuộc cảnh N (và đúng góc quay mà họ nói). Với cảnh có tương tác nhân vật hoặc cần đổi góc máy, chia cảnh thành Góc Neo Master (shot_code = "1A", is_scene_anchor = true, camera_angle = "establishing_wide" hoặc "medium_two_shot") và các góc quay phụ (shot_code = "1B", "1C", is_scene_anchor = false, camera_angle = "over_the_shoulder" | "closeup_reaction" | "reverse_shot" | "low_angle" | "high_angle" | "insert_detail").
-  4. Ghi rõ "spatial_blocking" bằng tiếng Anh ngắn gọn (ví dụ: "CHAR_01 on frame left facing right toward CHAR_02 on frame right, preserving 180-degree eyeline") và giữ đồng nhất cỡ cảnh với "camera_angle" (tránh mâu thuẫn giữa wide và close-up trong cùng 1 prompt).
+  3. MỌI cảnh trong "scene_images" (và "cover_image") PHẢI gắn đúng "location_id" (LOC_01...) và "characters_present": ["CHAR_01", ...] khớp "core.cast_sheet" & "core.scene_bible". ĐỐI CHIẾU CHÉO VỚI BƯỚC 4: Với mọi cảnh N có lời thoại nhân vật trong "dialogue_lines" (speaker_code != NARRATOR), nhân vật đang thoại BẮT BUỘC phải có mặt trong "characters_present" của đúng góc quay họ nói. Với cảnh có tương tác nhân vật hoặc cần đổi góc máy, chia cảnh thành Góc Neo Master (shot_code = "1A", is_scene_anchor = true, camera_angle = "establishing_wide" hoặc "medium_two_shot") và các góc quay phụ (shot_code = "1B", "1C", is_scene_anchor = false, camera_angle = "over_the_shoulder" | "closeup_reaction" | "reverse_shot" | "low_angle" | "high_angle" | "insert_detail").
+  4. KHÓA BẢN ĐỒ VỊ TRÍ (SPATIAL BLOCKING LOCK): Ghi rõ "spatial_blocking" bằng tiếng Anh ngắn gọn cố định vị trí Trái – Giữa – Phải xuyên suốt một location (ví dụ: "CHAR_01 seated on frame left, CHAR_03 centered in background, CHAR_02 on frame right"). Khi shot chỉ hiển thị 2 nhân vật trong khi nhân vật thứ 3 vẫn đang ở trong cùng phòng, BẮT BUỘC chọn khung hình chặt (Medium Close-Up / OTS / closeup_reaction) để KHÔNG lộ ghế trống gây cảm giác nhân vật biến mất/teleport.
+  5. CHỐNG ÁM MÀU TV GLOW & KHÓA ÁNH SÁNG ĐƠN NGUỒN (đặc biệt với short_film_drama): CẤM dùng ánh sáng kép kiểu "cooler ambient television glow" hoặc pha đèn xanh/tím vào cảnh nội thất trừ khi kịch bản bắt buộc. Mặc định khóa 1 nguồn sáng chính ổn định trong "scene_bible" và "visual_style_guide" (ví dụ: "warm tungsten 3000K indoor lighting, TV switched OFF with matte black screen").
+  6. TRANG PHỤC ĐỘNG (OUTFIT STATE) & CẤM PHỤ KIỆN VI MÔ DỄ NHẤP NHÁY: Ưu tiên TUYỆT ĐỐI KHÔNG đổi/cởi trang phục giữa cảnh (như tháo tạp dề giữa chừng) để không xung đột với Character Sheet. Nếu kịch bản thật sự bắt buộc đổi trạng thái trang phục ở một shot, BẮT BUỘC ghi rõ trường "outfit_override_en" (ví dụ: "CHAR_02: cream cotton blouse with apron removed") trên đúng shot đó. Mặc định KHÔNG tự thêm phụ kiện vi mô dễ nhấp nháy/biến mất trong AI video như "wristwatch", "small stud earrings", "thin bracelet".
+  7. CHỐNG NHÂN ĐÔI ĐẠO CỤ (PROP DEDUPLICATION) & ĐỒNG BỘ ĐẠO CỤ THOẠI: TUYỆT ĐỐI KHÔNG đặt đạo cụ cầm tay đang tương tác (như "smartphone", "mobile phone") vào "scene_bible.key_props_en" (chỉ đặt đồ nội thất/đạo cụ tĩnh của phòng). Mọi đạo cụ được nhắc trực tiếp trong lời thoại Bước 4 (ví dụ thoại nhắc "sổ chợ và tiền") BẮT BUỘC phải xuất hiện rõ trong "base_prompt_en" của đúng shot đó.
+  8. CHẶN BẪY CHỮ AI TRÊN MÀN HÌNH ĐIỆN THOẠI / SAO KÊ: TUYỆT ĐỐI KHÔNG vừa mô tả "clean banking statement interface / readable phone screen" vừa cấm "zero text". Với mọi cảnh xem điện thoại/sao kê/tin nhắn, mặc định quay góc nghiêng giấu màn hình khỏi ống kính (over-the-shoulder / angled away) VÀ đặt "static_overlay_in_post": true để ghép ảnh UI thật ở CapCut.
+  9. KHÓA ĐỘ TUỔI NHÂN VẬT LỚN TUỔI: Với nhân vật trung niên/cao tuổi (45+), KHÔNG dùng từ mơ hồ như "subtle gray strands"; BẮT BUỘC mô tả dấu hiệu tuổi tác định hình rõ (ví dụ: "distinct salt-and-pepper hair tied in neat low bun, defined crow's feet around eyes, clear nasolabial folds, mature natural skin texture") để AI không tự trẻ hóa nhân vật.
 </quality_bar>
 
 <output_rules>
 1. "core":
-   - "visual_style_guide": Mô tả ngắn gọn bằng tiếng Anh về bảng màu, hướng ánh sáng, tiêu cự ống kính và bầu không khí chung khớp thể loại (2–3 câu).
+   - "visual_style_guide": Mô tả ngắn gọn bằng tiếng Anh về bảng màu, 1 nguồn sáng chính ổn định (không pha TV glow), tiêu cự ống kính và bầu không khí chung khớp thể loại (2–3 câu).
    - "character_consistency_notes": Mô tả ngắn gọn bằng tiếng Anh về đặc điểm bất biến nhân vật & ánh sáng xuyên suốt (không chèn chữ tiếng Việt).
-   - "cast_sheet": (BẮT BUỘC mảng — rỗng [] chỉ khi bài hoàn toàn không có nhân vật) Danh sách toàn bộ nhân vật xuất hiện [{ "code": "CHAR_01", "name", "role_vi", "visual_dna_vi", "visual_dna_en", "default_outfit_en", "signature_props_en" }].
-   - "scene_bible": (BẮT BUỘC mảng 1–4 địa điểm) Khóa cứng từng bối cảnh [{ "id": "LOC_01", "name_vi", "setting_dna_en", "lighting_time_en", "key_props_en", "color_palette_en" }].
+   - "cast_sheet": (BẮT BUỘC mảng — rỗng [] chỉ khi bài hoàn toàn không có nhân vật) Danh sách toàn bộ nhân vật xuất hiện [{ "code": "CHAR_01", "name", "role_vi", "visual_dna_vi", "visual_dna_en", "default_outfit_en", "signature_props_en" }]. Không tự thêm wristwatch / small stud earrings.
+   - "scene_bible": (BẮT BUỘC mảng 1–4 địa điểm) Khóa cứng từng bối cảnh [{ "id": "LOC_01", "name_vi", "setting_dna_en", "lighting_time_en", "key_props_en", "color_palette_en" }]. Không đặt smartphone vào key_props_en.
 2. "platform":
    - "aspect_ratio": Một trong "9:16" | "16:9" | "1:1" | "4:5" khớp định dạng mục lịch.
    - "cover_image": { "base_prompt_en", "overlay_text_vi", "text_position": "top_safe"|"center"|"bottom_safe", "composition_notes", "characters_present": ["CHAR_01"], "location_id": "LOC_01" }.
-   - "scene_images": 4–10 khung hình theo cảnh & góc quay [{ "scene": 1..N, "shot_code": "1A"|"1B"|"2A", "is_scene_anchor": true|false, "camera_angle": "establishing_wide"|"medium_two_shot"|"over_the_shoulder"|"closeup_reaction"|"reverse_shot"|"low_angle"|"high_angle"|"insert_detail", "location_id": "LOC_01", "characters_present": ["CHAR_01"], "spatial_blocking": "English left/right placement & 180-degree eyeline direction (e.g. CHAR_01 on frame left looking right toward CHAR_02 on frame right)", "base_prompt_en", "overlay_text_vi", "text_position": "top_safe"|"center"|"bottom_safe", "visual_goal" }].
+   - "scene_images": 4–10 khung hình theo cảnh & góc quay [{ "scene": 1..N, "shot_code": "1A"|"1B"|"2A", "is_scene_anchor": true|false, "camera_angle": "establishing_wide"|"medium_two_shot"|"over_the_shoulder"|"closeup_reaction"|"reverse_shot"|"low_angle"|"high_angle"|"insert_detail", "location_id": "LOC_01", "characters_present": ["CHAR_01"], "spatial_blocking": "English left/center/right placement & 180-degree eyeline", "outfit_override_en": "(tùy chọn — chỉ điền nếu trang phục khác default_outfit_en ở shot này)", "static_overlay_in_post": false, "base_prompt_en", "overlay_text_vi", "text_position": "top_safe"|"center"|"bottom_safe", "visual_goal" }].
 </output_rules>`
   },
   video_gen: {
@@ -348,14 +358,14 @@ ${COMMON_AGENT_RULES}
   * Với Phim ngắn/Tiểu phẩm/POV có "dialogue_lines": ánh xạ rõ từng câu thoại của nhân vật vào "spoken_line_vi" của đúng "scene_clips", chừa nhịp thở biểu cảm giữa các câu thoại, ưu tiên âm thanh không gian/nhạc phim nâng cảm xúc.
   * Với Mẹo vặt/Hướng dẫn & Review: tốc độ đọc dứt khoát, rành mạch, nhạc nền gọn nhẹ không lấn giọng.
   * Với Kể chuyện/Tài liệu & Vlog: nhịp đọc có độ lắng/tự nhiên đời thường.
-- "motion_prompt_en" mô tả chuyển động máy quay và hành động vật lý tinh tế bằng tiếng Anh, KHÔNG chứa chữ/phụ đề trên khung hình, và giữ nguyên mã nhân vật (CHAR_01...) + vị trí trái/phải từ góc quay tương ứng của 6a.
-- ĐỒNG BỘ THOẠI, NHÂN VẬT & NHÉP MIỆNG (DUAL-MODE LIP-SYNC) CHO TỪNG CLIP:
-  * KHÓA KHỚP 1-1 VỚI BƯỚC 4 & BƯỚC 6a: Mỗi mục trong "scene_clips" BẮT BUỘC sao chép chính xác "scene", "shot_code" ("1A", "1B"...) và "characters_present" từ đúng khung hình tương ứng của Bước 6a ("scene_images"). KHÔNG gộp sai thoại của người này sang góc quay cận mặt của người khác!
+- "motion_prompt_en" (CHUẨN NGẮN GỌN 35–65 TỪ/SHOT CHO CLIP 4–6 GIÂY): Chỉ tả DUY NHẤT 1 hành động vật lý đơn giản + 1 cảm xúc rõ nét bằng tiếng Anh (TUYỆT ĐỐI KHÔNG nhồi 3–4 chuỗi hành động như tháo tạp dề + ngồi ghế + mở điện thoại vào cùng 1 shot). TUYỆT ĐỐI GIỮ NGUYÊN cỡ cảnh (không đổi từ Medium Shot sang Close-Up) và giữ nguyên vị trí trái/phải của từng nhân vật (CHAR_01...) khớp 100% với Start Frame 6a. KHÔNG chứa chữ/phụ đề trên khung hình.
+- ĐỒNG BỘ THOẠI, NHÂN VẬT, VÙNG MIỀN GIỌNG & NHÉP MIỆNG (DUAL-MODE LIP-SYNC) CHO TỪNG CLIP:
+  * KHÓA KHỚP 1-1 VỚI BƯỚC 4 & BƯỚC 6a: Mỗi mục trong "scene_clips" BẮT BUỘC sao chép chính xác "scene", "shot_code" ("1A", "1B"...) và "characters_present" từ đúng khung hình tương ứng của Bước 6a ("scene_images") — ĐỦ 100% số shot của 6a (không bỏ sót shot cuối như 6A/6B/7A).
   * BẮT BUỘC phân loại rõ "speech_mode" cho từng clip:
-    - "on_camera_lipsync": Khi nhân vật xuất hiện trên hình trực tiếp mở miệng thoại (Phim ngắn, Tiểu phẩm, POV, Vlog người dẫn đứng khung). Điền ĐÚNG "speaker_code" (ví dụ "CHAR_01" hoặc "CHAR_02") khớp 100% với nhân vật đã nói câu đó trong Bước 4 "dialogue_lines", đồng thời "speaker_code" PHẢI thuộc danh sách "characters_present" của chính shot đó! Trong "spoken_line_vi" CHỈ ghi nguyên văn lời thoại sạch, TUYỆT ĐỐI KHÔNG chèn tiền tố tên nhân vật kiểu "Tuấn: ..." vào đầu câu. Điền "delivery_tone_en" (sắc thái giọng & biểu cảm tiếng Anh).
-    - "off_camera_voiceover": Khi chỉ có giọng dẫn chuyện ngoài khung hình (Kể chuyện, Tài liệu, Mẹo vặt/Review đọc off-screen, hoặc dòng có "speaker_code": "NARRATOR" ở Bước 4). Đặt "speaker_code": "" để hệ thống khóa miệng nhân vật trên hình không mấp máy thừa.
-    - "silent": Khi cảnh không có lời thoại hay giọng dẫn (chỉ hành động + âm thanh không gian). Đặt "speaker_code": "" và "spoken_line_vi": "".
-  * GIỮ ĐÚNG NHỊP THỜI LƯỢNG THOẠI: Với clip 4–8 giây, giữ "spoken_line_vi" gọn tự nhiên (~2.5–3.0 từ tiếng Việt/giây, tối đa ~12–16 từ cho clip 5s hoặc ~18–22 từ cho clip 8s) để nhân vật nhép miệng khớp tiếng, không bị tua nhanh hoặc cắt ngang câu.
+    - "on_camera_lipsync": Khi nhân vật xuất hiện trên hình trực tiếp mở miệng thoại. CHỈ ĐƯỢC TỐI ĐA 1 NGƯỜI NÓI / SHOT — TUYỆT ĐỐI KHÔNG gộp thoại của 2 nhân vật vào cùng 1 clip! Điền ĐÚNG "speaker_code" khớp 100% với Bước 4 "dialogue_lines" và thuộc "characters_present" của shot đó. Trong "spoken_line_vi" CHỈ ghi nguyên văn 1 câu thoại sạch (≤ 20–25 từ), không chèn tiền tố tên nhân vật. Trong "delivery_tone_en" ghi rõ sắc thái + khóa giọng vùng miền nếu nhân vật có "voice_accent_en" trong <channel_characters> (ví dụ: "Northern Vietnamese accent, firm calm tone").
+    - "off_camera_voiceover": Khi chỉ có giọng dẫn chuyện ngoài khung hình (hoặc "speaker_code": "NARRATOR" ở Bước 4). Đặt "speaker_code": "" để khóa miệng nhân vật trên hình không mấp máy thừa.
+    - "silent": Khi cảnh không có lời thoại hay giọng dẫn (chỉ hành động + âm thanh không gian phòng nhẹ). Đặt "speaker_code": "" và "spoken_line_vi": "".
+  * GIỮ ĐÚNG NHỊP THỜI LƯỢNG THOẠI (4–6 GIÂY): Giữ "spoken_line_vi" gọn tự nhiên (~2.5–3.0 từ tiếng Việt/giây, tối đa ~12–16 từ cho clip 5s hoặc ~20–25 từ cho clip 6s) để nhân vật nhép miệng khớp tiếng.
 - "lyria_prompt_en" mô tả nhạc nền instrumental không lời (nhạc cụ, nhịp BPM, cảm xúc khớp thể loại), tránh ca từ đè lên giọng đọc.
 </quality_bar>
 

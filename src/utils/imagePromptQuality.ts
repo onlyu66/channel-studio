@@ -440,16 +440,22 @@ export function stripVietnameseFromEnglishPrompt(rawPrompt: string): string {
  */
 export function stripRedundantNoTextClauses(rawPrompt: string): string {
   let text = String(rawPrompt || '');
-  text = text.replace(POSITIVE_TEXT_TRIGGER_REGEX, '');
+  text = text.replace(POSITIVE_TEXT_TRIGGER_REGEX, ' ');
   for (const pattern of ZERO_TEXT_CLAUSE_PATTERNS) {
-    text = text.replace(pattern, '');
+    text = text.replace(pattern, ' ');
   }
   text = text.replace(
-    /,?\s*\b(?:zero text|no text)\b(?:,?\s*\b(?:no words|no letters|no captions|no titles|no watermark(?:s)?|no typography|no subtitles)\b){1,6}\.?/gi,
-    ''
+    /(?:[,;.\s]*)\b(?:zero|no)\s+(?:on-screen\s+|burned-in\s+)?(?:text|words|letters|captions|titles|subtitles|ui\s+text\s+overlays?|text\s+overlays?|ui\s+overlays?|watermarks?|typography|labels?|logos?)\b(?:(?:\s*,\s*|\s+and\s+|\s+)\b(?:zero|no)\s+(?:on-screen\s+|burned-in\s+)?(?:text|words|letters|captions|titles|subtitles|ui\s+text\s+overlays?|text\s+overlays?|ui\s+overlays?|watermarks?|typography|labels?|logos?)\b)+(?:\s+anywhere(?:\s+in\s+the\s+image)?)?\.?/gi,
+    ' '
+  );
+  text = text.replace(
+    /(?:[,;\s]*)\b(?:no\s+subtitles|no\s+captions|no\s+watermarks?|no\s+ui\s+text\s+overlays?|no\s+text\s+overlays?)\b\.?/gi,
+    ' '
   );
   return text
+    .replace(/\s+([,.;:])/g, '$1')
     .replace(/(?:,\s*){2,}/g, ', ')
+    .replace(/\.{2,}/g, '.')
     .replace(/^\s*[,.;:\s]+/, '')
     .replace(/[ \t]{2,}/g, ' ')
     .replace(/\n{3,}/g, '\n\n')
@@ -1524,19 +1530,20 @@ export function autoFixImagePrompt(
         !promptHasConcreteLocationInfo(working, context.matchedLocation, context.visualStyleGuide)
     );
 
+    const trimDot = (s: string) => s.trim().replace(/\.+$/, '').trim();
     if (needsLockedLocation && context.matchedLocation && concreteLoc) {
-      const locParts = [concreteLoc.settingDnaEn];
-      if (concreteLoc.lightingTimeEn) locParts.push(`Lighting & Time: ${concreteLoc.lightingTimeEn}`);
-      if (concreteLoc.keyPropsEn) locParts.push(`Key Props: ${concreteLoc.keyPropsEn}`);
-      if (concreteLoc.colorPaletteEn) locParts.push(`Palette: ${concreteLoc.colorPaletteEn}`);
-      working = `${working}\n\nLOCKED ENVIRONMENT (${context.matchedLocation.id}):\n${locParts.join('. ')}.`.trim();
+      const locParts = [trimDot(concreteLoc.settingDnaEn)];
+      if (concreteLoc.lightingTimeEn) locParts.push(`Lighting & Time: ${trimDot(concreteLoc.lightingTimeEn)}`);
+      if (concreteLoc.keyPropsEn) locParts.push(`Key Props: ${trimDot(concreteLoc.keyPropsEn)}`);
+      if (concreteLoc.colorPaletteEn) locParts.push(`Palette: ${trimDot(concreteLoc.colorPaletteEn)}`);
+      working = `${working}\n\nLOCKED ENVIRONMENT (${context.matchedLocation.id}):\n${locParts.filter(Boolean).join('. ')}.`.trim();
       addedBackfills.push(`bối cảnh ${context.matchedLocation.id} & ánh sáng`);
     } else {
       if (!SETTING_CUE_REGEX.test(working)) {
         const settingText =
           concreteLoc?.settingDnaEn ||
           'Realistic contemporary Vietnamese indoor home setting with natural everyday props';
-        working = `${working}\n\nLOCKED ENVIRONMENT:\n${stripVietnameseFromEnglishPrompt(settingText)}.`.trim();
+        working = `${working}\n\nLOCKED ENVIRONMENT:\n${trimDot(stripVietnameseFromEnglishPrompt(settingText))}.`.trim();
         addedBackfills.push('bối cảnh');
       }
 
@@ -1545,7 +1552,7 @@ export function autoFixImagePrompt(
           concreteLoc?.lightingTimeEn ||
           (context.visualStyleGuide ? stripVietnameseFromEnglishPrompt(context.visualStyleGuide) : '') ||
           'Soft natural directional daylight with balanced shadows and realistic skin tones';
-        working = `${working}\n\nLighting: ${stripVietnameseFromEnglishPrompt(lightingText)}.`.trim();
+        working = `${working}\n\nLighting: ${trimDot(stripVietnameseFromEnglishPrompt(lightingText))}.`.trim();
         addedBackfills.push('ánh sáng');
       }
     }
@@ -1557,7 +1564,7 @@ export function autoFixImagePrompt(
         (chars.length >= 2
           ? `${chars[0].code} positioned on frame left looking right toward ${chars[1].code} positioned on frame right, preserving 180-degree continuity`
           : 'Consistent 180-degree eyeline and screen-left/right subject placement matching anchor shot');
-      working = `${working}\n\nBlocking: ${blockingEn}.`.trim();
+      working = `${working}\n\nBlocking: ${trimDot(blockingEn)}.`.trim();
       addedBackfills.push('trục 180°');
     }
   }

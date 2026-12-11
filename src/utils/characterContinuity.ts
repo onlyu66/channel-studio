@@ -13,6 +13,7 @@ import {
   normalizeLocationId,
   normalizeRawCastSheetEntries,
   RawCastSheetEntry,
+  sanitizeBasePrompt,
   SceneBibleEntry,
   SupportedAspectRatio,
   TEXT_NEGATIVE_GUARD,
@@ -127,6 +128,52 @@ export function normalizeCameraAngleId(raw?: string | null): CameraAngleId {
     return 'insert_detail';
   }
   return 'establishing_wide';
+}
+
+export function stripTrailingPeriod(text?: string | null): string {
+  return String(text || '')
+    .trim()
+    .replace(/\.{2,}/g, '.')
+    .replace(/\.+$/, '')
+    .trim();
+}
+
+/**
+ * Chọn mô tả cỡ cảnh khớp chính xác số lượng nhân vật trong khung hình
+ * (tránh lỗi hardcode "two-shot framing both characters" cho cảnh 1 hoặc 3 nhân vật).
+ */
+export function resolveFramingHintForCharacterCount(
+  angleId: CameraAngleId,
+  matchedCharCount: number
+): string {
+  if (angleId === 'medium_two_shot') {
+    if (matchedCharCount === 1) {
+      return 'Waist-up medium shot framing the single character clearly in natural posture, preserving exact screen position and eye-line from the Scene Master Anchor';
+    }
+    if (matchedCharCount >= 3) {
+      return `Waist-up medium group shot framing all ${matchedCharCount} characters in natural interaction, preserving their exact left-to-center-to-right screen positions and eye-lines`;
+    }
+    return CAMERA_ANGLE_PRESETS.medium_two_shot.promptHintEn;
+  }
+  return CAMERA_ANGLE_PRESETS[angleId].promptHintEn;
+}
+
+const INTERACTIVE_HANDHELD_PROP_RE =
+  /^(?:a\s+|an\s+|the\s+)?(?:(?:black|white|silver|dark|modern|sleek|old|cracked|screen-lit)\s+)*(?:smartphone|smartphones|mobile\s+phone|cell\s*phone|iphone|android\s+phone|phone(?:\s+on\s+(?:the\s+)?table)?|handheld\s+phone)$/i;
+
+/**
+ * Loại bỏ các đạo cụ cầm tay tương tác (như smartphone) khỏi danh sách FIXED SET PROPS của LOC_XX
+ * để tránh AI nhân đôi điện thoại (vừa nằm trên bàn vừa trên tay nhân vật).
+ */
+export function stripInteractiveHandheldPropsFromFixedSet(propsEn?: string | null): string {
+  const raw = String(propsEn || '').trim();
+  if (!raw) return '';
+  const items = raw
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .filter((item) => !INTERACTIVE_HANDHELD_PROP_RE.test(item.replace(/\.+$/, '').trim()));
+  return items.join(', ');
 }
 
 export function normalizeCharacterCode(raw?: string | null, fallbackIndex = 1): string {
@@ -787,15 +834,22 @@ export function buildCharacterBodyTurnaroundPromptEn(
     ChannelCharacter,
     'name' | 'code' | 'visualDnaEn' | 'visualDnaVi' | 'defaultOutfitEn' | 'signaturePropsEn' | 'negativeTraitsEn'
   > & { roleVi?: string },
-  channelVisualStyleGuide?: string
+  _channelVisualStyleGuide?: string,
+  options?: { museAiMode?: boolean }
 ): string {
   const spec = resolveConcreteCharacterVisualSpec(character);
-  const neg = sanitizeEnglishPromptSegment(character.negativeTraitsEn);
-  const cleanStyle = sanitizeEnglishPromptSegment(channelVisualStyleGuide);
-  const cleanDna = sanitizeEnglishPromptSegment(spec.visualDnaEn) || spec.visualDnaEn;
-  const cleanOutfit = sanitizeEnglishPromptSegment(spec.defaultOutfitEn) || spec.defaultOutfitEn;
-  const cleanProps = sanitizeEnglishPromptSegment(spec.signaturePropsEn);
+  const neg = stripTrailingPeriod(sanitizeEnglishPromptSegment(character.negativeTraitsEn));
+  const cleanDna = stripTrailingPeriod(
+    sanitizeEnglishPromptSegment(spec.visualDnaEn) || spec.visualDnaEn
+  );
+  const cleanOutfit = stripTrailingPeriod(
+    sanitizeEnglishPromptSegment(spec.defaultOutfitEn) || spec.defaultOutfitEn
+  );
+  const cleanProps = stripTrailingPeriod(sanitizeEnglishPromptSegment(spec.signaturePropsEn));
+  const museAiMode = Boolean(options?.museAiMode);
 
+  // Phần 1 (Character Sheet nền xám studio) cố tình TÁCH RỜI ánh sáng Studio trung tính —
+  // KHÔNG chèn Channel Visual Style (đèn vàng phòng ăn / ánh sáng TV...) để tránh ám màu lên ảnh gốc nhân vật.
   const parts: string[] = [
     `Photorealistic film character FULL-BODY turnaround reference sheet showing the exact same person head-to-toe from 3 consistent standing views side-by-side horizontally: (1) front standing view on the left, (2) three-quarter 45-degree standing view in the center, and (3) clean side-profile standing view on the right.`,
     `Character Identity (${character.code}): ${cleanDna}.`
@@ -806,21 +860,21 @@ export function buildCharacterBodyTurnaroundPromptEn(
   if (cleanProps) {
     parts.push(`Signature Props & Accessories: ${cleanProps}.`);
   }
-  if (cleanStyle) {
-    const normalizedStyle = cleanStyle.replace(/^Visual Style:\s*/i, '').replace(/\.+$/, '').trim();
-    if (normalizedStyle) {
-      parts.push(`Channel Visual Style: ${normalizedStyle}.`);
-    }
-  }
   parts.push(
-    `Studio Setup: Neutral light-gray seamless backdrop, even full-length softbox lighting, full head-to-toe framing with feet and shoes clearly visible, identical height, build, and clothing across all 3 views.`
+    `Studio Setup: Neutral light-gray seamless backdrop, pure even neutral 5500K studio softbox lighting with zero warm/cool ambient color cast, full head-to-toe framing with feet and shoes clearly visible, identical height, build, and clothing across all 3 views.`
   );
-  if (neg) {
+  if (neg && !museAiMode) {
     parts.push(`Avoid: ${neg}.`);
   }
-  parts.push(
-    `Strictly clean visual reference sheet only: zero text, no labels, no arrows, no watermarks, no measurement numbers, no typography anywhere.`
-  );
+  if (museAiMode) {
+    parts.push(
+      `Clean studio full-body reference sheet on pure seamless light-gray background with natural unbranded wardrobe.`
+    );
+  } else {
+    parts.push(
+      `Strictly clean visual reference sheet only: zero text, no labels, no arrows, no watermarks, no measurement numbers, no typography anywhere.`
+    );
+  }
   return parts.join('\n\n');
 }
 
@@ -3032,30 +3086,43 @@ export function buildShotContinuityPlan(params: {
         : matchedLocation,
       styleLockApplied ? styleLockBlockEn : visualStyleGuide
     );
-    if (concreteLoc.settingDnaEn) locationLockParts.push(concreteLoc.settingDnaEn);
-    if (concreteLoc.lightingTimeEn) locationLockParts.push(`Lighting & Time: ${concreteLoc.lightingTimeEn}`);
-    if (concreteLoc.keyPropsEn) locationLockParts.push(`Key Props: ${concreteLoc.keyPropsEn}`);
-    if (concreteLoc.colorPaletteEn) locationLockParts.push(`Palette: ${concreteLoc.colorPaletteEn}`);
+    const fixedProps = stripInteractiveHandheldPropsFromFixedSet(concreteLoc.keyPropsEn);
+    if (concreteLoc.settingDnaEn) locationLockParts.push(stripTrailingPeriod(concreteLoc.settingDnaEn));
+    if (concreteLoc.lightingTimeEn) {
+      locationLockParts.push(`Lighting & Time: ${stripTrailingPeriod(concreteLoc.lightingTimeEn)}`);
+    }
+    if (fixedProps) locationLockParts.push(`Key Props: ${stripTrailingPeriod(fixedProps)}`);
+    if (concreteLoc.colorPaletteEn) {
+      locationLockParts.push(`Palette: ${stripTrailingPeriod(concreteLoc.colorPaletteEn)}`);
+    }
   }
   const locationLockLine =
     matchedLocation && locationLockParts.length > 0
       ? `Locked Environment (${matchedLocation.id}): ${locationLockParts.join('. ')}.`
       : '';
 
-  const baseRaw = sanitizeEnglishPromptSegment(
-    frame.basePromptEn || frame.cleanPrompt.replace(TEXT_NEGATIVE_GUARD, '')
+  const baseRaw = sanitizeBasePrompt(
+    sanitizeEnglishPromptSegment(
+      frame.basePromptEn || frame.cleanPrompt.replace(TEXT_NEGATIVE_GUARD, '')
+    )
   );
-  const cleanStyle = sanitizeEnglishPromptSegment(visualStyleGuide);
-  const cleanBlockingEn = normalizeBlockingToEnglish(
-    frame.spatialBlocking,
-    matchedCharacters.map((c) => c.code)
+  const cleanStyle = stripTrailingPeriod(sanitizeEnglishPromptSegment(visualStyleGuide));
+  const cleanBlockingEn = stripTrailingPeriod(
+    normalizeBlockingToEnglish(
+      frame.spatialBlocking,
+      matchedCharacters.map((c) => c.code)
+    )
   );
-  const cleanContinuityNote = sanitizeEnglishPromptSegment(continuityNoteEn);
+  const cleanContinuityNote = stripTrailingPeriod(sanitizeEnglishPromptSegment(continuityNoteEn));
   const cleanVisionFixPatch = sanitizeEnglishPromptSegment(visionFixPatchEn);
 
   const fallbackParts: string[] = [];
   if (anglePreset) {
-    fallbackParts.push(`Camera Framing (${shotCode}): ${anglePreset.promptHintEn}.`);
+    const dynamicFraming = resolveFramingHintForCharacterCount(
+      anglePreset.id,
+      matchedCharacters.length
+    );
+    fallbackParts.push(`Camera Framing (${shotCode}): ${stripTrailingPeriod(dynamicFraming)}.`);
   }
   if (baseRaw) {
     fallbackParts.push(baseRaw);
@@ -3086,9 +3153,9 @@ export function buildShotContinuityPlan(params: {
     fallbackParts.push(`CONTINUITY CORRECTION PATCH:\n${cleanVisionFixPatch}`);
   }
   const avoidTraits = [
-    ...matchedCharacters.map((ch) => sanitizeEnglishPromptSegment(ch.negativeTraitsEn)),
-    sanitizeEnglishPromptSegment(matchedChannelLocation?.negativeTraitsEn),
-    negativeStyleLockEn
+    ...matchedCharacters.map((ch) => stripTrailingPeriod(sanitizeEnglishPromptSegment(ch.negativeTraitsEn))),
+    stripTrailingPeriod(sanitizeEnglishPromptSegment(matchedChannelLocation?.negativeTraitsEn)),
+    stripTrailingPeriod(negativeStyleLockEn)
   ]
     .filter(Boolean)
     .join('; ');
@@ -3497,17 +3564,22 @@ export function buildExternalCharacterPromptEn(
     format?: ExternalImagePromptFormat;
     visualStyleGuide?: string;
     part?: 'portrait' | 'body';
+    museAiMode?: boolean;
   }
 ): string {
   const format = options?.format || 'standard';
+  const museAiMode = Boolean(options?.museAiMode);
   if (options?.part === 'portrait') {
     return buildCharacterPortraitPromptEn(character, {
       format,
-      visualStyleGuide: options?.visualStyleGuide
+      visualStyleGuide: options?.visualStyleGuide,
+      museAiMode
     });
   }
-  const base = buildCharacterBodyTurnaroundPromptEn(character, options?.visualStyleGuide);
-  if (format === 'midjourney') {
+  const base = buildCharacterBodyTurnaroundPromptEn(character, options?.visualStyleGuide, {
+    museAiMode
+  });
+  if (format === 'midjourney' && !museAiMode) {
     const oneLine = base
       .replace(/\s*\n+\s*/g, ' ')
       .replace(/Strictly clean visual reference sheet only:.*$/i, '')
@@ -3536,16 +3608,22 @@ export function buildCharacterPortraitPromptEn(
   options?: {
     format?: ExternalImagePromptFormat;
     visualStyleGuide?: string;
+    museAiMode?: boolean;
   }
 ): string {
   const format = options?.format || 'standard';
+  const museAiMode = Boolean(options?.museAiMode);
   const spec = resolveConcreteCharacterVisualSpec(character);
-  const neg = sanitizeEnglishPromptSegment(character.negativeTraitsEn);
-  const cleanDna = sanitizeEnglishPromptSegment(spec.visualDnaEn) || spec.visualDnaEn;
-  const cleanOutfit = sanitizeEnglishPromptSegment(spec.defaultOutfitEn) || spec.defaultOutfitEn;
-  const cleanProps = sanitizeEnglishPromptSegment(spec.signaturePropsEn);
-  const cleanStyle = sanitizeEnglishPromptSegment(options?.visualStyleGuide);
+  const neg = stripTrailingPeriod(sanitizeEnglishPromptSegment(character.negativeTraitsEn));
+  const cleanDna = stripTrailingPeriod(
+    sanitizeEnglishPromptSegment(spec.visualDnaEn) || spec.visualDnaEn
+  );
+  const cleanOutfit = stripTrailingPeriod(
+    sanitizeEnglishPromptSegment(spec.defaultOutfitEn) || spec.defaultOutfitEn
+  );
+  const cleanProps = stripTrailingPeriod(sanitizeEnglishPromptSegment(spec.signaturePropsEn));
 
+  // Tách ánh sáng Studio trung tính cho Ảnh Chân dung Phần 1 — KHÔNG nhúng ánh sáng bối cảnh (Channel Visual Style)
   const parts: string[] = [
     `Photorealistic film character CLOSE-UP PORTRAIT reference sheet (head-and-shoulders framing) showing the exact same person from 3 consistent facial angles side-by-side horizontally: (1) straight-on front close-up portrait on the left, (2) three-quarter 45-degree portrait in the center, and (3) clean side-profile portrait on the right.`,
     `Character Identity (${character.code}): ${cleanDna}.`
@@ -3556,20 +3634,21 @@ export function buildCharacterPortraitPromptEn(
   if (cleanProps) {
     parts.push(`Facial / Ear / Neck Accessories: ${cleanProps}.`);
   }
-  if (cleanStyle) {
-    const normalizedStyle = cleanStyle.replace(/^Visual Style:\s*/i, '').replace(/\.+$/, '').trim();
-    if (normalizedStyle) {
-      parts.push(`Channel Visual Style: ${normalizedStyle}.`);
-    }
-  }
   parts.push(
-    `Studio Setup: Shot on 85mm portrait lens, neutral light-gray seamless backdrop, even softbox portrait lighting, sharp facial geometry, realistic skin texture, and 100% identical face across all 3 angles.`
+    `Studio Setup: Shot on 85mm portrait lens, neutral light-gray seamless backdrop, pure even neutral 5500K studio softbox portrait lighting with zero ambient color tint, sharp facial geometry, realistic skin texture, and 100% identical face across all 3 angles.`
   );
 
-  if (format === 'midjourney') {
+  if (format === 'midjourney' && !museAiMode) {
     const oneLine = parts.join(' ').replace(/\s+/g, ' ').trim();
     const negExtra = neg ? `, ${neg}` : '';
     return `${oneLine} --ar 16:9 --style raw --no text, typography, labels, arrows, watermark, logo, measurement numbers, full body${negExtra}`;
+  }
+
+  if (museAiMode) {
+    parts.push(
+      `Clean studio portrait reference sheet on pure seamless light-gray background.\n\nAspect Ratio: 16:9 (horizontal 3-angle head-and-shoulders close-up portrait sheet).`
+    );
+    return parts.join('\n\n');
   }
 
   if (neg) {
@@ -3606,6 +3685,7 @@ export function buildExternalRenderPromptForFrame(params: {
   aspectRatio?: SupportedAspectRatio;
   visualStyleGuide?: string;
   format?: ExternalImagePromptFormat;
+  museAiMode?: boolean;
   extraRequiredCharacterCodes?: string[];
 }): ExternalShotPromptResult {
   const {
@@ -3619,6 +3699,7 @@ export function buildExternalRenderPromptForFrame(params: {
     aspectRatio = frame.aspectRatio,
     visualStyleGuide,
     format = 'standard',
+    museAiMode = false,
     extraRequiredCharacterCodes = []
   } = params;
 
@@ -3647,51 +3728,130 @@ export function buildExternalRenderPromptForFrame(params: {
     visualStyleGuide
   });
 
-  const anglePreset = frame.cameraAngle
-    ? CAMERA_ANGLE_PRESETS[normalizeCameraAngleId(frame.cameraAngle)]
+  const normalizedAngleId = frame.cameraAngle ? normalizeCameraAngleId(frame.cameraAngle) : null;
+  const framingHintEn = normalizedAngleId
+    ? resolveFramingHintForCharacterCount(normalizedAngleId, matchedCharacters.length)
     : null;
+  const isTightShot =
+    normalizedAngleId === 'closeup_reaction' || normalizedAngleId === 'insert_detail';
 
-  const baseClean = sanitizeEnglishPromptSegment(
-    frame.basePromptEn || frame.cleanPrompt.replace(TEXT_NEGATIVE_GUARD, '')
+  let baseClean = sanitizeBasePrompt(
+    sanitizeEnglishPromptSegment(
+      frame.basePromptEn || frame.cleanPrompt.replace(TEXT_NEGATIVE_GUARD, '')
+    )
   );
-  const cleanStyle = sanitizeEnglishPromptSegment(visualStyleGuide);
-  const cleanBlockingEn = normalizeBlockingToEnglish(
-    frame.spatialBlocking,
-    matchedCharacters.map((c) => c.code)
+
+  // Chặn bẫy chữ AI trên màn hình điện thoại / sao kê: nếu cờ staticOverlayInPost bật hoặc prompt đòi vẽ màn hình giao diện sao kê,
+  // tự động hướng góc máy nghiêng giấu màn hình để ghép UI thật ở CapCut.
+  const hasScreenUiParadox =
+    Boolean(frame.staticOverlayInPost) ||
+    /\b(?:banking\s+statement\s+interface|bank\s+statement\s+screen|receipt\s+screen|chat\s+messages?\s+on\s+(?:the\s+)?screen|readable\s+phone\s+screen)\b/i.test(
+      baseClean
+    );
+  if (hasScreenUiParadox) {
+    baseClean = baseClean
+      .replace(
+        /\b(?:showing\s+(?:a\s+)?)?(?:clean\s+)?(?:banking\s+statement\s+interface|bank\s+statement\s+screen|readable\s+phone\s+screen|chat\s+messages?\s+on\s+(?:the\s+)?screen)\b/gi,
+        'holding smartphone angled slightly away from camera so screen contents remain hidden for post-production overlay'
+      )
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+  }
+
+  const cleanStyle = stripTrailingPeriod(sanitizeEnglishPromptSegment(visualStyleGuide));
+  const cleanBlockingEn = stripTrailingPeriod(
+    normalizeBlockingToEnglish(
+      frame.spatialBlocking,
+      matchedCharacters.map((c) => c.code)
+    )
   );
+
+  // Parse per-shot outfit_override_en (e.g. "CHAR_02: cream blouse without apron" or global override)
+  const rawOutfitOverride = stripTrailingPeriod(
+    sanitizeEnglishPromptSegment(frame.outfitOverrideEn)
+  );
+  const outfitOverrideByCode = new Map<string, string>();
+  let globalOutfitOverride = '';
+  if (rawOutfitOverride) {
+    const taggedMatches = rawOutfitOverride.match(/CHAR_\d+\s*:\s*[^;]+/gi);
+    if (taggedMatches && taggedMatches.length > 0) {
+      for (const seg of taggedMatches) {
+        const [rawCode, ...rest] = seg.split(':');
+        const code = rawCode.trim().toUpperCase();
+        const val = stripTrailingPeriod(rest.join(':'));
+        if (code && val) outfitOverrideByCode.set(code, val);
+      }
+    } else {
+      globalOutfitOverride = rawOutfitOverride;
+    }
+  }
 
   const characterSpecs = matchedCharacters.map((ch) => {
     const spec = resolveConcreteCharacterVisualSpec(ch);
-    const cleanDna = sanitizeEnglishPromptSegment(spec.visualDnaEn) || spec.visualDnaEn;
-    const cleanOutfit = sanitizeEnglishPromptSegment(spec.defaultOutfitEn);
-    const cleanProps = sanitizeEnglishPromptSegment(spec.signaturePropsEn);
+    const cleanDna = stripTrailingPeriod(
+      sanitizeEnglishPromptSegment(spec.visualDnaEn) || spec.visualDnaEn
+    );
+    const overriddenOutfit =
+      outfitOverrideByCode.get(ch.code.trim().toUpperCase()) ||
+      (matchedCharacters.length === 1 ? globalOutfitOverride : '');
+    const cleanOutfit = stripTrailingPeriod(
+      overriddenOutfit || sanitizeEnglishPromptSegment(spec.defaultOutfitEn)
+    );
+    const cleanProps = stripTrailingPeriod(sanitizeEnglishPromptSegment(spec.signaturePropsEn));
     const parts = [cleanDna];
     if (cleanOutfit) parts.push(`wearing ${cleanOutfit}`);
     if (cleanProps) parts.push(`props: ${cleanProps}`);
     return {
       code: ch.code,
       name: ch.name,
-      summary: parts.filter(Boolean).join(', '),
-      negativeTraits: sanitizeEnglishPromptSegment(ch.negativeTraitsEn)
+      summary: stripTrailingPeriod(parts.filter(Boolean).join(', ')),
+      negativeTraits: stripTrailingPeriod(sanitizeEnglishPromptSegment(ch.negativeTraitsEn))
     };
   });
 
+  const concreteLoc = matchedLocation
+    ? resolveConcreteLocationSpec(matchedLocation, visualStyleGuide)
+    : null;
+  const fixedLocationProps = stripInteractiveHandheldPropsFromFixedSet(concreteLoc?.keyPropsEn);
+
   const locationSegments: string[] = [];
-  if (matchedLocation) {
-    const concreteLoc = resolveConcreteLocationSpec(matchedLocation, visualStyleGuide);
-    if (concreteLoc.settingDnaEn) locationSegments.push(concreteLoc.settingDnaEn);
-    if (concreteLoc.lightingTimeEn) locationSegments.push(`lighting & time: ${concreteLoc.lightingTimeEn}`);
-    if (concreteLoc.keyPropsEn) locationSegments.push(`key props: ${concreteLoc.keyPropsEn}`);
-    if (concreteLoc.colorPaletteEn) locationSegments.push(`palette: ${concreteLoc.colorPaletteEn}`);
+  if (matchedLocation && concreteLoc) {
+    if (museAiMode && isTightShot) {
+      // Muse AI Close-Up / Macro Insert: chỉ giữ ánh sáng + phông nền bokeh ngắn gọn để không loãng trọng số
+      if (concreteLoc.lightingTimeEn) {
+        locationSegments.push(`lighting: ${stripTrailingPeriod(concreteLoc.lightingTimeEn)}`);
+      }
+      if (concreteLoc.colorPaletteEn) {
+        locationSegments.push(`soft bokeh background tones: ${stripTrailingPeriod(concreteLoc.colorPaletteEn)}`);
+      }
+      if (locationSegments.length === 0 && concreteLoc.settingDnaEn) {
+        locationSegments.push(
+          `softly blurred background matching ${stripTrailingPeriod(concreteLoc.settingDnaEn).slice(0, 90)}`
+        );
+      }
+    } else {
+      if (concreteLoc.settingDnaEn) {
+        locationSegments.push(stripTrailingPeriod(concreteLoc.settingDnaEn));
+      }
+      if (concreteLoc.lightingTimeEn) {
+        locationSegments.push(`lighting & time: ${stripTrailingPeriod(concreteLoc.lightingTimeEn)}`);
+      }
+      if (fixedLocationProps) {
+        locationSegments.push(`key props: ${stripTrailingPeriod(fixedLocationProps)}`);
+      }
+      if (concreteLoc.colorPaletteEn) {
+        locationSegments.push(`palette: ${stripTrailingPeriod(concreteLoc.colorPaletteEn)}`);
+      }
+    }
   }
 
-  if (format === 'midjourney') {
+  if (format === 'midjourney' && !museAiMode) {
     const mjParts: string[] = [];
-    if (anglePreset) {
-      mjParts.push(anglePreset.promptHintEn);
+    if (framingHintEn) {
+      mjParts.push(stripTrailingPeriod(framingHintEn));
     }
     if (baseClean) {
-      mjParts.push(baseClean);
+      mjParts.push(stripTrailingPeriod(baseClean));
     }
     if (characterSpecs.length > 0) {
       mjParts.push(
@@ -3717,6 +3877,7 @@ export function buildExternalRenderPromptForFrame(params: {
       .join('. ')
       .replace(/,?\s*(?:zero text|no text)[^.]*/gi, '')
       .replace(/\s+/g, ' ')
+      .replace(/\.{2,}/g, '.')
       .replace(/\.\s*\./g, '.')
       .replace(/[.,;\s]+$/, '')
       .trim();
@@ -3730,47 +3891,62 @@ export function buildExternalRenderPromptForFrame(params: {
     };
   }
 
-  // Standard structured prompt (optimal for Gemini Web, Google Whisk, ImageFX, ChatGPT Image, Flux, Grok)
+  // Muse AI hoặc Standard structured prompt
   const sections: string[] = [
     `SCENE & ACTION (${shotCode} · Aspect Ratio ${aspectRatio}):\n${baseClean}`
   ];
 
   if (characterSpecs.length > 0) {
     const charLines = characterSpecs.map((c) => `- ${c.code}: ${c.summary}.`);
+    if (globalOutfitOverride && matchedCharacters.length > 1) {
+      charLines.push(`- Shot Wardrobe State Override: ${globalOutfitOverride}.`);
+    }
     sections.push(
       `CHARACTERS IN FRAME (LOCKED IDENTITY & OUTFIT):\n${charLines.join('\n')}`
     );
   }
 
   if (matchedLocation && locationSegments.length > 0) {
-    sections.push(
-      `LOCKED ENVIRONMENT (${matchedLocation.id}):\n${locationSegments.join('. ')}.`
-    );
+    const envHeader =
+      museAiMode && isTightShot
+        ? `LIGHTING & BOKEH BACKGROUND (${matchedLocation.id}):`
+        : `LOCKED ENVIRONMENT (${matchedLocation.id}):`;
+    sections.push(`${envHeader}\n${locationSegments.join('. ')}.`);
   }
 
   const cameraLines: string[] = [];
-  if (anglePreset) cameraLines.push(`Framing: ${anglePreset.promptHintEn}.`);
+  if (framingHintEn) cameraLines.push(`Framing: ${stripTrailingPeriod(framingHintEn)}.`);
   if (cleanBlockingEn) {
     cameraLines.push(`Spatial Blocking (180-degree continuity): ${cleanBlockingEn}.`);
+  }
+  if (frame.staticOverlayInPost) {
+    cameraLines.push(
+      'Post-Production Note: Keep phone/document screens angled away from camera (static UI overlay will be composited in CapCut).'
+    );
   }
   if (cameraLines.length > 0) {
     sections.push(`CAMERA & BLOCKING:\n${cameraLines.join('\n')}`);
   }
 
   if (cleanStyle && !baseClean.toLowerCase().includes(cleanStyle.toLowerCase().slice(0, 24))) {
-    const normalizedStyle = cleanStyle.replace(/\.+$/, '').trim();
-    if (normalizedStyle) {
-      sections.push(`VISUAL STYLE & LIGHTING:\n${normalizedStyle}.`);
+    if (cleanStyle) {
+      sections.push(`VISUAL STYLE & LIGHTING:\n${cleanStyle}.`);
     }
   }
 
-  const avoidTraits = characterSpecs
-    .map((c) => c.negativeTraits)
-    .filter(Boolean)
-    .join('; ');
-  sections.push(
-    `${TEXT_NEGATIVE_GUARD}${avoidTraits ? ` Avoid: ${avoidTraits}.` : ''} Aspect ratio ${aspectRatio}.`
-  );
+  if (museAiMode) {
+    sections.push(
+      `Clean uncropped cinematic still frame with natural unbranded surfaces and authentic film texture. Aspect ratio ${aspectRatio}.`
+    );
+  } else {
+    const avoidTraits = characterSpecs
+      .map((c) => c.negativeTraits)
+      .filter(Boolean)
+      .join('; ');
+    sections.push(
+      `${TEXT_NEGATIVE_GUARD}${avoidTraits ? ` Avoid: ${avoidTraits}.` : ''} Aspect ratio ${aspectRatio}.`
+    );
+  }
 
   return {
     frameId: frame.id,
@@ -3778,7 +3954,9 @@ export function buildExternalRenderPromptForFrame(params: {
     label: frame.label,
     matchedCharacterCodes: matchedCharacters.map((c) => c.code),
     matchedLocation,
-    promptEn: sections.join('\n\n')
+    promptEn: sections
+      .join('\n\n')
+      .replace(/\.{2,}/g, '.')
   };
 }
 

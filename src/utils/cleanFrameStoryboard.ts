@@ -222,6 +222,11 @@ export interface RawSceneImage {
   charactersPresent?: string[];
   spatial_blocking?: string;
   spatialBlocking?: string;
+  outfit_override_en?: string;
+  outfit_override?: string;
+  outfitOverrideEn?: string;
+  static_overlay_in_post?: boolean;
+  staticOverlayInPost?: boolean;
   base_prompt_en?: string;
   prompt_en?: string;
   image_prompt_en?: string;
@@ -233,7 +238,7 @@ export interface RawSceneImage {
 
 export type ClipSpeechMode = 'on_camera_lipsync' | 'off_camera_voiceover' | 'silent';
 
-export type MotionAudioExportMode = 'veo3_native_lipsync' | 'external_dubbing';
+export type MotionAudioExportMode = 'veo3_native_lipsync' | 'external_dubbing' | 'silent_render';
 
 export interface RawSceneClip {
   scene?: number | string;
@@ -327,6 +332,10 @@ export interface CleanSceneFrame {
   locationId?: string;
   charactersPresent?: string[];
   spatialBlocking?: string;
+  /** Ghi đè trạng thái trang phục riêng cho shot này (VD: đã tháo tạp dề) */
+  outfitOverrideEn?: string;
+  /** Đánh dấu màn hình UI (sao kê, tin nhắn...) sẽ ghép tĩnh ở hậu kỳ CapCut thay vì bắt AI vẽ chữ */
+  staticOverlayInPost?: boolean;
   anchorSlotKey?: string;
   aspectRatio: SupportedAspectRatio;
   basePromptEn: string;
@@ -365,9 +374,103 @@ export interface SyncedStoryboardsResult {
     clipCount: number;
     matchedCount: number;
     metaSummary: string;
+    unmatchedImageShotCodes?: string[];
+    unmatchedVideoShotCodes?: string[];
+    mismatchWarningVi?: string;
   };
   frames: CleanSceneFrame[];
   aspectRatio: SupportedAspectRatio;
+}
+
+export interface VideoOutputStalenessCheck {
+  isStale: boolean;
+  code:
+    | 'ok'
+    | 'missing'
+    | 'marked_stale'
+    | 'older_image_version'
+    | 'older_script_version'
+    | 'older_timestamp';
+  reasonVi: string | null;
+}
+
+/**
+ * Kiểm tra xem kết quả Bước 6b (video_gen) có đang cũ/lệch so với Bước 6a (image_gen) hoặc Bước 4 (script) hay không.
+ * Dùng để chặn triệt để lỗi trộn Motion Prompt từ kịch bản cũ sang Storyboard 6a mới.
+ */
+export function evaluateVideoOutputStaleness(params: {
+  imageOutput?: AgentOutput | null;
+  videoOutput?: AgentOutput | null;
+  scriptOutput?: AgentOutput | null;
+}): VideoOutputStalenessCheck {
+  const { imageOutput, videoOutput, scriptOutput } = params;
+  if (!videoOutput) {
+    return { isStale: false, code: 'missing', reasonVi: null };
+  }
+  if (videoOutput.status === 'stale') {
+    return {
+      isStale: true,
+      code: 'marked_stale',
+      reasonVi:
+        'Bước 6b (Video & Motion) đã cũ (stale) sau khi kịch bản hoặc Bước 6a thay đổi. Đã tạm tách Motion Prompt cũ để tránh lệch nhân vật/góc máy — hãy chạy lại Bước 6b.'
+    };
+  }
+  const basedOn = videoOutput.basedOn || {};
+  if (
+    imageOutput &&
+    typeof basedOn.image_gen === 'number' &&
+    typeof imageOutput.version === 'number' &&
+    basedOn.image_gen < imageOutput.version
+  ) {
+    return {
+      isStale: true,
+      code: 'older_image_version',
+      reasonVi: `Bước 6b (v${videoOutput.version}) được tạo từ Bước 6a v${basedOn.image_gen}, nhưng hiện tại Bước 6a đã lên v${imageOutput.version}. Đã chặn trộn Motion Prompt cũ — hãy chạy lại Bước 6b.`
+    };
+  }
+  if (
+    scriptOutput &&
+    typeof basedOn.script === 'number' &&
+    typeof scriptOutput.version === 'number' &&
+    basedOn.script < scriptOutput.version
+  ) {
+    return {
+      isStale: true,
+      code: 'older_script_version',
+      reasonVi: `Bước 6b (v${videoOutput.version}) được tạo từ Kịch bản v${basedOn.script}, nhưng hiện tại Kịch bản đã lên v${scriptOutput.version}. Đã chặn trộn Motion Prompt cũ — hãy chạy lại Bước 6b.`
+    };
+  }
+  // Fallback timestamp check when basedOn metadata is missing on older saved outputs
+  const videoTs = videoOutput.createdAt ? Date.parse(videoOutput.createdAt) : Number.NaN;
+  const imageTs = imageOutput?.createdAt ? Date.parse(imageOutput.createdAt) : Number.NaN;
+  const scriptTs = scriptOutput?.createdAt ? Date.parse(scriptOutput.createdAt) : Number.NaN;
+  if (
+    Number.isFinite(videoTs) &&
+    Number.isFinite(imageTs) &&
+    basedOn.image_gen === undefined &&
+    imageTs - videoTs > 5000
+  ) {
+    return {
+      isStale: true,
+      code: 'older_timestamp',
+      reasonVi:
+        'Bước 6a (Storyboard ảnh) mới hơn Bước 6b hiện có. Đã chặn trộn Motion Prompt cũ để tránh lệch kịch bản — hãy chạy lại Bước 6b.'
+    };
+  }
+  if (
+    Number.isFinite(videoTs) &&
+    Number.isFinite(scriptTs) &&
+    basedOn.script === undefined &&
+    scriptTs - videoTs > 5000
+  ) {
+    return {
+      isStale: true,
+      code: 'older_timestamp',
+      reasonVi:
+        'Bước 4 (Kịch bản) đã được cập nhật mới hơn Bước 6b hiện có. Đã chặn trộn Motion Prompt cũ — hãy chạy lại Bước 6b.'
+    };
+  }
+  return { isStale: false, code: 'ok', reasonVi: null };
 }
 
 const SUPPORTED_ASPECT_RATIOS: ReadonlySet<string> = new Set([
@@ -419,12 +522,17 @@ function filterEnglishNotesForImagePrompt(rawNotes?: string): string {
   return kept.join(' ').trim();
 }
 
+const REDUNDANT_NO_TEXT_CHAIN_RE =
+  /(?:[,;.\s]*)\b(?:zero|no)\s+(?:on-screen\s+|burned-in\s+)?(?:text|words|letters|captions|titles|subtitles|ui\s+text\s+overlays?|text\s+overlays?|ui\s+overlays?|watermarks?|typography|labels?|logos?)\b(?:(?:\s*,\s*|\s+and\s+|\s+)\b(?:zero|no)\s+(?:on-screen\s+|burned-in\s+)?(?:text|words|letters|captions|titles|subtitles|ui\s+text\s+overlays?|text\s+overlays?|ui\s+overlays?|watermarks?|typography|labels?|logos?)\b)+(?:\s+anywhere(?:\s+in\s+the\s+image)?)?\.?/gi;
+
 export function sanitizeBasePrompt(rawPrompt: string): string {
   return String(rawPrompt || '')
     .replace(/clean background space for text overlay,?\s*/gi, '')
-    .replace(/,?\s*(?:zero text|no text),?\s*(?:no words,?\s*)?no letters(?:,?\s*no captions)?(?:,?\s*no watermark(?:s)?)?(?:,?\s*no typography)?\.?/gi, '')
+    .replace(REDUNDANT_NO_TEXT_CHAIN_RE, ' ')
+    .replace(/(?:[,;\s]*)\b(?:no\s+subtitles|no\s+captions|no\s+watermarks?|no\s+text\s+overlays?|no\s+ui\s+text\s+overlays?)\b\.?/gi, ' ')
     .replace(/\s+([,.;:])/g, '$1')
     .replace(/(?:,\s*){2,}/g, ', ')
+    .replace(/\.{2,}/g, '.')
     .replace(/\s{2,}/g, ' ')
     .replace(/[,;\s]+$/, '')
     .trim();
@@ -898,6 +1006,14 @@ export function parseStoryboardJson(
         Array.isArray(rawSceneChars) ? (rawSceneChars as string[]) : undefined
       );
       const spatialBlocking = (sceneItem.spatial_blocking ?? sceneItem.spatialBlocking)?.trim() || undefined;
+      const outfitOverrideEn = (
+        sceneItem.outfit_override_en ??
+        sceneItem.outfitOverrideEn ??
+        sceneItem.outfit_override
+      )?.trim() || undefined;
+      const staticOverlayInPost = Boolean(
+        sceneItem.static_overlay_in_post ?? sceneItem.staticOverlayInPost
+      );
 
       frames.push({
         id: frameId,
@@ -910,6 +1026,8 @@ export function parseStoryboardJson(
         ...(locationId ? { locationId } : {}),
         ...(charactersPresent !== undefined ? { charactersPresent } : {}),
         ...(spatialBlocking ? { spatialBlocking } : {}),
+        ...(outfitOverrideEn ? { outfitOverrideEn } : {}),
+        ...(staticOverlayInPost ? { staticOverlayInPost: true } : {}),
         ...(isChildShot ? { anchorSlotKey: `scene_${sceneNum}_image` } : {}),
         aspectRatio,
         basePromptEn: basePrompt,
@@ -1066,12 +1184,15 @@ export function syncImageAndVideoStoryboards(
   let frames: CleanSceneFrame[] = [];
   let aspectRatio: SupportedAspectRatio = '9:16';
   let matchedCount = 0;
+  const unmatchedImageShotCodes: string[] = [];
+  const unmatchedVideoShotCodes: string[] = [];
+  let mismatchWarningVi: string | undefined;
 
   if (imageStatus.ok) {
     aspectRatio = imageStatus.aspectRatio;
     const usedClips = new Set<SyncedVideoPrompt>();
 
-    // Pass 1: Match exact shot_code (e.g., 1A -> 1A, 1B -> 1B) so multi-shot dialogue never bleeds across shots
+    // Pass 1: Strict 1-to-1 match by normalized shot_code (e.g. 1A -> 1A, 6B -> 6B)
     const firstPassMatched = imageStatus.frames.map((frame) => {
       const byShot = frame.shotCode
         ? videoClipsByShotCode.get(frame.shotCode.toUpperCase())
@@ -1084,21 +1205,42 @@ export function syncImageAndVideoStoryboards(
       return frame;
     });
 
-    // Pass 2: Pair remaining unmatched frames with unused clips of the same sceneNumber in order
+    // Pass 2: Legacy fallback ONLY for clips that have NO explicit shot_code (never cross-zip an explicit shot_code onto another shot!)
     frames = firstPassMatched.map((frame) => {
       if (frame.videoPrompt || frame.sceneNumber === null) return frame;
       const sceneList = videoClipsBySceneList.get(frame.sceneNumber) || [];
-      const nextUnused = sceneList.find((c) => !usedClips.has(c));
-      if (!nextUnused) return frame;
-      // If a scene has multiple clips (e.g. 2 clips without shot_code for 1A & 1B), pair them 1-to-1 in order;
-      // if there is only 1 clip and this is a child shot whose anchor wasn't matched, still allow pairing only when no other frame owns it.
+      const nextLegacyUnused = sceneList.find((c) => !usedClips.has(c) && !c.shotCode);
+      if (!nextLegacyUnused) return frame;
       if (frame.isSceneAnchor !== false || sceneList.length > 1 || !frame.shotCode) {
-        usedClips.add(nextUnused);
+        usedClips.add(nextLegacyUnused);
         matchedCount += 1;
-        return { ...frame, videoPrompt: nextUnused };
+        return { ...frame, videoPrompt: nextLegacyUnused };
       }
       return frame;
     });
+
+    for (const fr of frames) {
+      if (fr.kind === 'scene' && !fr.videoPrompt) {
+        unmatchedImageShotCodes.push(
+          fr.shotCode || (fr.sceneNumber !== null ? `${fr.sceneNumber}A` : fr.id)
+        );
+      }
+    }
+    for (const [code, clip] of videoClipsByShotCode.entries()) {
+      if (!usedClips.has(clip)) {
+        unmatchedVideoShotCodes.push(code);
+      }
+    }
+    if (videoOk && totalClipCount > 0) {
+      const sceneFrameCount = frames.filter((f) => f.kind === 'scene').length;
+      if (matchedCount === 0) {
+        mismatchWarningVi = `Bước 6b có ${totalClipCount} clip nhưng 0 clip khớp shot_code với Bước 6a (${sceneFrameCount} cảnh) — có thể đang giữ cache từ kịch bản cũ.`;
+      } else if (unmatchedImageShotCodes.length > 0) {
+        mismatchWarningVi = `Bước 6b mới khớp ${matchedCount}/${sceneFrameCount} cảnh của Bước 6a. Thiếu Motion Prompt cho: ${unmatchedImageShotCodes.join(', ')}.`;
+      } else if (unmatchedVideoShotCodes.length > 0) {
+        mismatchWarningVi = `Bước 6b còn dư ${unmatchedVideoShotCodes.length} clip không có trong Bước 6a (${unmatchedVideoShotCodes.join(', ')}).`;
+      }
+    }
   } else if (!rawImageJson.trim() && videoOk) {
     const fallbackVideoParsed = parseStoryboardJson(rawVideoJson);
     if (fallbackVideoParsed.ok) {
@@ -1115,7 +1257,10 @@ export function syncImageAndVideoStoryboards(
       error: videoError,
       clipCount: totalClipCount,
       matchedCount,
-      metaSummary: videoMetaSummary
+      metaSummary: videoMetaSummary,
+      ...(unmatchedImageShotCodes.length > 0 ? { unmatchedImageShotCodes } : {}),
+      ...(unmatchedVideoShotCodes.length > 0 ? { unmatchedVideoShotCodes } : {}),
+      ...(mismatchWarningVi ? { mismatchWarningVi } : {})
     },
     frames,
     aspectRatio

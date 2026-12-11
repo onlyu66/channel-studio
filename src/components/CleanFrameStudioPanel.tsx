@@ -55,6 +55,7 @@ import {
   CleanFrameImageSize,
   CleanSceneFrame,
   ClipSpeechMode,
+  evaluateVideoOutputStaleness,
   extractScriptDialogueLines,
   formatAllCleanPromptsForCopy,
   mapCleanFrameToChannelSlotKey,
@@ -173,6 +174,7 @@ export interface CleanFrameStudioPanelProps {
   onOpenLightbox: (asset: DriveMediaAsset) => void;
   onLedgerSpendUpdate?: (spentUsd: number) => void;
   onStatusBanner: (banner: { type: 'success' | 'error' | 'info'; text: string } | null) => void;
+  staleVideoWarningVi?: string | null;
 }
 
 async function copyToClipboardSafe(text: string): Promise<boolean> {
@@ -222,11 +224,25 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
   onOpenCanvasForSlot,
   onOpenLightbox,
   onLedgerSpendUpdate,
-  onStatusBanner
+  onStatusBanner,
+  staleVideoWarningVi = null
 }) => {
+  const internalVideoStaleness = useMemo(
+    () =>
+      evaluateVideoOutputStaleness({
+        imageOutput,
+        videoOutput,
+        scriptOutput
+      }),
+    [imageOutput, scriptOutput, videoOutput]
+  );
+  const effectiveStaleVideoWarningVi =
+    staleVideoWarningVi || internalVideoStaleness.reasonVi;
+  const effectiveVideoOutputForSync = effectiveStaleVideoWarningVi ? null : videoOutput;
+
   const autoSynced = useMemo(
-    () => buildCleanFrameJsonFromChannelOutputs(imageOutput, videoOutput),
-    [imageOutput, videoOutput]
+    () => buildCleanFrameJsonFromChannelOutputs(imageOutput, effectiveVideoOutputForSync),
+    [effectiveVideoOutputForSync, imageOutput]
   );
 
   const currentItemStorageKey = buildStudioItemKey(channel.id, item.id);
@@ -629,11 +645,11 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
   }, []);
 
   const imageOutputSyncKey = `${imageOutput?.id ?? 'none'}:${imageOutput?.version ?? 0}:${imageOutput?.createdAt ?? ''}`;
-  const videoOutputSyncKey = `${videoOutput?.id ?? 'none'}:${videoOutput?.version ?? 0}:${videoOutput?.createdAt ?? ''}`;
+  const videoOutputSyncKey = `${effectiveVideoOutputForSync?.id ?? 'none'}:${effectiveVideoOutputForSync?.version ?? 0}:${effectiveVideoOutputForSync?.createdAt ?? ''}`;
   const prevImageOutputSyncKeyRef = useRef<string>(imageOutputSyncKey);
   const prevVideoOutputSyncKeyRef = useRef<string>(videoOutputSyncKey);
 
-  // Tự động làm mới JSON + xóa override cũ CHỈ khi Agent 6a thực sự có phiên bản mới (v1 <-> v2),
+  // Tự động làm mới JSON + xóa cache/override 6b cũ khi Agent 6a thực sự có phiên bản mới (v1 <-> v2),
   // không xóa trạng thái đã lưu khi dữ liệu Agent tải chậm sau lúc reload trang (none -> loaded).
   useEffect(() => {
     const prevImageKey = prevImageOutputSyncKeyRef.current;
@@ -651,6 +667,8 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
     if (imageUpgraded) {
       setHasManualEdit(false);
       setRawImageJson(autoSynced.rawImageJson);
+      setRawVideoJson(autoSynced.rawVideoJson);
+      setClipSpeechOverrides({});
       setPromptOverrides({});
       setPromptFixHistory({});
       setCustomAngleFrames([]);
@@ -659,7 +677,7 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
       setRawImageJson(autoSynced.rawImageJson);
     }
 
-    if (videoUpgraded) {
+    if (videoUpgraded || Boolean(effectiveStaleVideoWarningVi)) {
       setRawVideoJson(autoSynced.rawVideoJson);
     } else if (!hasManualEdit) {
       setRawVideoJson(autoSynced.rawVideoJson);
@@ -667,6 +685,7 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
   }, [
     autoSynced.rawImageJson,
     autoSynced.rawVideoJson,
+    effectiveStaleVideoWarningVi,
     hasManualEdit,
     imageOutputSyncKey,
     videoOutputSyncKey
@@ -4309,6 +4328,24 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
                   <button
                     type="button"
                     role="tab"
+                    aria-selected={externalExportMode === 'muse_ai'}
+                    data-testid="export-mode-muse_ai"
+                    onClick={() => {
+                      setExternalExportMode('muse_ai');
+                      setExternalPromptFormat('standard');
+                      setMotionAudioMode('silent_render');
+                    }}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap transition-colors ${
+                      externalExportMode === 'muse_ai'
+                        ? 'bg-emerald-600 text-white'
+                        : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#252E3D]'
+                    }`}
+                  >
+                    Muse AI (Image + Video)
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
                     aria-selected={externalExportMode === 'google_flow'}
                     data-testid="export-mode-google_flow"
                     onClick={() => {
@@ -4386,13 +4423,26 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/80 dark:border-[#2A3240]">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
-                      Chế độ Thoại &amp; Nhép miệng (Bước 6b):
+                      Chế độ Âm thanh &amp; Thoại (Bước 6b):
                     </span>
                     <div
                       role="group"
                       aria-label="Chế độ âm thanh & Lip-Sync xuất Video"
-                      className="inline-flex items-center rounded-lg border border-violet-200 dark:border-violet-500/40 bg-white dark:bg-[#161B22] p-0.5 gap-0.5"
+                      className="inline-flex flex-wrap items-center rounded-lg border border-violet-200 dark:border-violet-500/40 bg-white dark:bg-[#161B22] p-0.5 gap-0.5"
                     >
+                      <button
+                        type="button"
+                        aria-pressed={motionAudioMode === 'silent_render'}
+                        data-testid="modal-audio-mode-silent_render"
+                        onClick={() => setMotionAudioMode('silent_render')}
+                        className={`px-2.5 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap transition-colors ${
+                          motionAudioMode === 'silent_render'
+                            ? 'bg-emerald-600 text-white'
+                            : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#252E3D]'
+                        }`}
+                      >
+                        Silent Render (Tách voice ngoài)
+                      </button>
                       <button
                         type="button"
                         aria-pressed={motionAudioMode === 'veo3_native_lipsync'}
@@ -4405,7 +4455,7 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
                         }`}
                       >
                         <Mic className="w-3 h-3" />
-                        <span>Veo 3 Nói trực tiếp</span>
+                        <span>Native Audio (Nói trực tiếp)</span>
                       </button>
                       <button
                         type="button"
@@ -4418,33 +4468,62 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
                             : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#252E3D]'
                         }`}
                       >
-                        Lồng tiếng ngoài
+                        External Lip-Sync
                       </button>
                     </div>
                   </div>
                   <span className="text-[11px] text-slate-500 dark:text-[#8B98AB]">
-                    {motionAudioMode === 'veo3_native_lipsync'
-                      ? 'Nhúng thẳng lời thoại + khóa miệng người nghe & cấm phụ đề cho Veo 3'
-                      : 'Tách riêng Phiếu Thoại (TTS / Kling Lip Sync) + khóa miệng khi đọc Voiceover'}
+                    {motionAudioMode === 'silent_render'
+                      ? 'Mặc định cho Muse AI: chỉ giữ âm thanh phòng nhẹ, khép miệng/phản ứng tự nhiên để ghép voice vùng miền ngoài (tránh nhảy giọng & thở lặp)'
+                      : motionAudioMode === 'veo3_native_lipsync'
+                        ? 'Nhúng 1 người nói duy nhất + khóa giọng vùng miền & miệng người nghe'
+                        : 'Tách riêng Phiếu Thoại (TTS / Kling Lip Sync) + mở rõ khung miệng'}
                   </span>
                 </div>
               )}
             </div>
 
             <div className="p-4 overflow-y-auto space-y-5">
+              {/* Stale 6b / Pre-Export 6a<->6b Validation Banner */}
+              {(effectiveStaleVideoWarningVi ||
+                synced.videoStatus.mismatchWarningVi ||
+                (effectiveExternalPack.hasMotionPrompts &&
+                  !effectiveExternalPack.alignmentValidation.isAligned)) && (
+                <div
+                  data-testid="external-pack-alignment-warning"
+                  className="rounded-lg border border-amber-300 dark:border-amber-500/45 bg-amber-50/90 dark:bg-amber-500/10 px-3 py-2.5 text-[11px] text-amber-900 dark:text-amber-200 space-y-1"
+                >
+                  <div className="font-bold flex items-center gap-1.5">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                    <span>Cảnh báo đối soát 6a ↔ 6b trước khi xuất</span>
+                  </div>
+                  {effectiveStaleVideoWarningVi && <p>• {effectiveStaleVideoWarningVi}</p>}
+                  {synced.videoStatus.mismatchWarningVi && (
+                    <p>• {synced.videoStatus.mismatchWarningVi}</p>
+                  )}
+                  {effectiveExternalPack.alignmentValidation.issues.map((iss, i) => (
+                    <p key={`align-iss-${iss.shotCode}-${i}`}>• {iss.messageVi}</p>
+                  ))}
+                </div>
+              )}
+
               {/* Workflow Hint Banner for selected mode */}
               <div className="rounded-lg border border-blue-200 dark:border-blue-500/35 bg-blue-50/70 dark:bg-blue-500/10 px-3 py-2 text-[11px] text-blue-900 dark:text-blue-200 flex items-start gap-2">
                 <Sparkles className="w-3.5 h-3.5 shrink-0 mt-0.5 text-blue-600 dark:text-blue-400" />
                 <span>
-                  {externalExportMode === 'google_flow'
+                  {externalExportMode === 'muse_ai'
                     ? effectiveExternalPack.hasMotionPrompts
-                      ? 'Quy trình Google Flow & Whisk: Tạo trước ảnh Nhân vật (Phần 1) + Ảnh Bối cảnh Trống (Phần 2) + Ảnh Neo Phong cách (Phần 3) làm Ingredients → sang Phần 4 đính kèm đúng các Ingredient theo công thức từng cảnh rồi dán Keyframe & Motion Prompt.'
-                      : 'Quy trình Google Flow & Whisk (Bước 6a Tạo ảnh): Tạo trước ảnh Nhân vật (Phần 1) + Ảnh Bối cảnh Trống (Phần 2) + Ảnh Neo Phong cách (Phần 3) làm Ingredients → sang Phần 4 đính kèm đúng các Ingredient rồi dán Keyframe Prompt. (Chưa chạy Bước 6b Video nên chưa sinh Motion Prompt.)'
-                    : externalExportMode === 'midjourney_video'
+                      ? 'Quy trình Muse AI (Image + Video): (1) Render Phần 1 (Nhân vật nền studio trung tính) & Phần 2 (Bối cảnh trống) → (2) Ở Phần 4 nạp đúng ảnh theo dòng Reference Mapping (Ref 1, Ref 2, Ref 3...) không có cờ Midjourney → (3) Dùng Motion Prompt gọn 40–70 từ ở chế độ Silent Render để tránh nhảy giọng, rồi ghép voice vùng miền ở Phonic/CapCut.'
+                      : 'Quy trình Muse AI (Bước 6a Tạo ảnh): Render Phần 1 (Nhân vật nền studio trung tính) & Phần 2 (Bối cảnh trống) → nạp đúng ảnh theo dòng Reference Mapping (Ref 1, Ref 2...) ở Phần 4. Cảnh cận mặt/cận tay tự động rút gọn bối cảnh thành ánh sáng & bokeh để không loãng trọng số.'
+                    : externalExportMode === 'google_flow'
                       ? effectiveExternalPack.hasMotionPrompts
-                        ? 'Quy trình Midjourney & Video AI: Render nhân vật & style anchor trước để lấy URL cho --cref / --sref → dán Keyframe Prompt vào Midjourney → nạp ảnh vừa tạo vào Kling / Runway / Veo cùng Motion Prompt tách riêng.'
-                        : 'Quy trình Midjourney (Bước 6a Tạo ảnh): Render nhân vật & style anchor trước để lấy URL cho --cref / --sref → dán Keyframe Prompt vào Midjourney để tạo ảnh đồng nhất. (Motion Prompt cho Kling / Runway sẽ tự xuất hiện sau khi chạy Bước 6b Video.)'
-                      : 'Quy trình Đa nền tảng (Gemini Web / ChatGPT / Flux / ImageFX): Mỗi prompt cảnh đã tự nhúng trọn vẹn ngoại hình nhân vật, trang phục, bối cảnh khóa và phong cách toàn tập để dán trực tiếp không cần cài đặt thêm.'}
+                        ? 'Quy trình Google Flow & Whisk: Tạo trước ảnh Nhân vật (Phần 1) + Ảnh Bối cảnh Trống (Phần 2) + Ảnh Neo Phong cách (Phần 3) làm Ingredients → sang Phần 4 đính kèm đúng các Ingredient theo công thức từng cảnh rồi dán Keyframe & Motion Prompt.'
+                        : 'Quy trình Google Flow & Whisk (Bước 6a Tạo ảnh): Tạo trước ảnh Nhân vật (Phần 1) + Ảnh Bối cảnh Trống (Phần 2) + Ảnh Neo Phong cách (Phần 3) làm Ingredients → sang Phần 4 đính kèm đúng các Ingredient rồi dán Keyframe Prompt. (Chưa chạy Bước 6b Video nên chưa sinh Motion Prompt.)'
+                      : externalExportMode === 'midjourney_video'
+                        ? effectiveExternalPack.hasMotionPrompts
+                          ? 'Quy trình Midjourney & Video AI: Render nhân vật & style anchor trước để lấy URL cho --cref / --sref → dán Keyframe Prompt vào Midjourney → nạp ảnh vừa tạo vào Kling / Runway / Veo cùng Motion Prompt tách riêng.'
+                          : 'Quy trình Midjourney (Bước 6a Tạo ảnh): Render nhân vật & style anchor trước để lấy URL cho --cref / --sref → dán Keyframe Prompt vào Midjourney để tạo ảnh đồng nhất. (Motion Prompt cho Kling / Runway sẽ tự xuất hiện sau khi chạy Bước 6b Video.)'
+                        : 'Quy trình Đa nền tảng (Gemini Web / ChatGPT / Flux / ImageFX): Mỗi prompt cảnh đã tự nhúng trọn vẹn ngoại hình nhân vật, trang phục, bối cảnh khóa và phong cách toàn tập để dán trực tiếp không cần cài đặt thêm.'}
                 </span>
               </div>
 

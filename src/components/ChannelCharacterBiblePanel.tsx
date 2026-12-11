@@ -61,6 +61,8 @@ interface CharacterFormState {
   defaultOutfitEn: string;
   signaturePropsEn: string;
   negativeTraitsEn: string;
+  voiceAccentVi: string;
+  voiceAccentEn: string;
   isLocked: boolean;
   // Phần 1: Ảnh Chân dung (3 góc cận mặt)
   portraitSheetLocalKey: string | null;
@@ -76,6 +78,15 @@ interface CharacterFormState {
   pendingPreviewUrl: string | null;
 }
 
+const VOICE_ACCENT_PRESETS: Array<{ labelVi: string; vi: string; en: string }> = [
+  { labelVi: 'Chưa khóa vùng miền (Mặc định)', vi: '', en: '' },
+  { labelVi: 'Giọng miền Bắc (Northern Vietnamese accent)', vi: 'Giọng miền Bắc', en: 'Northern Vietnamese accent' },
+  { labelVi: 'Giọng miền Nam (Southern Vietnamese accent)', vi: 'Giọng miền Nam', en: 'Southern Vietnamese accent' },
+  { labelVi: 'Giọng miền Trung (Central Vietnamese accent)', vi: 'Giọng miền Trung', en: 'Central Vietnamese accent' },
+  { labelVi: 'Giọng Hà Nội chuẩn (Hanoi Northern Vietnamese accent)', vi: 'Giọng Hà Nội chuẩn', en: 'Hanoi Northern Vietnamese accent' },
+  { labelVi: 'Giọng Sài Gòn tự nhiên (Saigon Southern Vietnamese accent)', vi: 'Giọng Sài Gòn tự nhiên', en: 'Saigon Southern Vietnamese accent' }
+];
+
 function createEmptyForm(existing: ChannelCharacter[]): CharacterFormState {
   return {
     id: null,
@@ -87,6 +98,8 @@ function createEmptyForm(existing: ChannelCharacter[]): CharacterFormState {
     defaultOutfitEn: '',
     signaturePropsEn: '',
     negativeTraitsEn: '',
+    voiceAccentVi: '',
+    voiceAccentEn: '',
     isLocked: true,
     portraitSheetLocalKey: null,
     portraitSheetMimeType: null,
@@ -299,6 +312,8 @@ export const ChannelCharacterBiblePanel: React.FC<ChannelCharacterBiblePanelProp
         defaultOutfitEn: ch.defaultOutfitEn || '',
         signaturePropsEn: ch.signaturePropsEn || '',
         negativeTraitsEn: ch.negativeTraitsEn || '',
+        voiceAccentVi: ch.voiceAccentVi || '',
+        voiceAccentEn: ch.voiceAccentEn || '',
         isLocked: ch.isLocked,
         portraitSheetLocalKey: ch.portraitSheetLocalKey || null,
         portraitSheetMimeType: ch.portraitSheetMimeType || null,
@@ -541,6 +556,8 @@ export const ChannelCharacterBiblePanel: React.FC<ChannelCharacterBiblePanelProp
         referenceSheetSource: sheetSource || null,
         ...(existing?.voicePreset ? { voicePreset: existing.voicePreset } : {}),
         ...(existing?.voiceStyleVi ? { voiceStyleVi: existing.voiceStyleVi } : {}),
+        ...(form.voiceAccentVi.trim() ? { voiceAccentVi: form.voiceAccentVi.trim() } : {}),
+        ...(form.voiceAccentEn.trim() ? { voiceAccentEn: form.voiceAccentEn.trim() } : {}),
         ...(typeof existing?.voiceRateDelta === 'number'
           ? { voiceRateDelta: existing.voiceRateDelta }
           : {}),
@@ -998,6 +1015,67 @@ export const ChannelCharacterBiblePanel: React.FC<ChannelCharacterBiblePanelProp
                 onChange={(e) => updateFormFields({ negativeTraitsEn: e.target.value })}
                 placeholder="no beard, no dyed hair, no heavy makeup"
                 className="w-full px-3 py-2 text-sm bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg"
+              />
+            </div>
+          </div>
+
+          {/* Regional Voice Accent Lock */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+            <div>
+              <label
+                htmlFor="char-voice-accent-preset"
+                className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+              >
+                Khóa giọng vùng miền (Voice Accent Lock · Chống trôi giọng Bắc ↔ Nam)
+              </label>
+              <select
+                id="char-voice-accent-preset"
+                data-testid="char-form-voice-accent-select"
+                value={
+                  VOICE_ACCENT_PRESETS.find((p) => p.en === form.voiceAccentEn)?.en ?? '__custom__'
+                }
+                onChange={(e) => {
+                  const chosen = VOICE_ACCENT_PRESETS.find((p) => p.en === e.target.value);
+                  if (chosen) {
+                    updateFormFields({
+                      voiceAccentVi: chosen.vi,
+                      voiceAccentEn: chosen.en
+                    });
+                  }
+                }}
+                className="w-full px-3 py-2 text-sm bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg"
+              >
+                {VOICE_ACCENT_PRESETS.map((preset) => (
+                  <option key={preset.en || 'default'} value={preset.en}>
+                    {preset.labelVi}
+                  </option>
+                ))}
+                {form.voiceAccentEn &&
+                  !VOICE_ACCENT_PRESETS.some((p) => p.en === form.voiceAccentEn) && (
+                    <option value="__custom__">Tùy chỉnh ({form.voiceAccentEn})</option>
+                  )}
+              </select>
+            </div>
+            <div>
+              <label
+                htmlFor="char-voice-accent-en"
+                className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+              >
+                Mô tả giọng vùng miền (English cho Native Audio / Motion Prompt)
+              </label>
+              <input
+                id="char-voice-accent-en"
+                data-testid="char-form-voice-accent-en-input"
+                type="text"
+                value={form.voiceAccentEn}
+                onChange={(e) =>
+                  updateFormFields({
+                    voiceAccentEn: e.target.value,
+                    voiceAccentVi: form.voiceAccentVi || e.target.value
+                  })
+                }
+                placeholder="Northern Vietnamese accent"
+                className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg"
               />
             </div>
           </div>

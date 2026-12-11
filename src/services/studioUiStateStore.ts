@@ -132,12 +132,14 @@ const VALID_ASPECT_RATIOS = new Set<'auto' | SupportedAspectRatio>([
 ]);
 const VALID_MOTION_AUDIO_MODES = new Set<MotionAudioExportMode>([
   'veo3_native_lipsync',
-  'external_dubbing'
+  'external_dubbing',
+  'silent_render'
 ]);
 const VALID_EXPORT_MODES = new Set<MultiPlatformExportFormat>([
   'google_flow',
   'standard',
-  'midjourney_video'
+  'midjourney_video',
+  'muse_ai'
 ]);
 const VALID_PROMPT_FORMATS = new Set<ExternalImagePromptFormat>(['standard', 'midjourney']);
 const VALID_VIEW_MODES = new Set<CleanFrameViewMode>(['storyboard', 'audit']);

@@ -72,6 +72,7 @@ import {
 } from '../utils/manifestAndSrtBuilder';
 import {
   buildCleanFrameJsonFromChannelOutputs,
+  evaluateVideoOutputStaleness,
   extractScriptDialogueLines,
   mapCleanFrameToChannelSlotKey,
   resolveLatestOrActiveAgentOutput,
@@ -352,14 +353,27 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
     ]
   );
 
+  const videoStaleness = useMemo(
+    () =>
+      evaluateVideoOutputStaleness({
+        imageOutput,
+        videoOutput,
+        scriptOutput
+      }),
+    [imageOutput, scriptOutput, videoOutput]
+  );
+
+  // Chặn triệt để việc trộn kết quả Bước 6b cũ (từ kịch bản / 6a trước) vào Storyboard 6a mới
+  const effectiveVideoOutput = videoStaleness.isStale ? null : videoOutput;
+
   const promptPack = useMemo(
     () =>
       buildPromptPack({
         imageGenResult: imageOutput?.result || null,
-        videoGenResult: videoOutput?.result || null,
+        videoGenResult: effectiveVideoOutput?.result || null,
         defaultAspectRatio: '9:16'
       }),
-    [imageOutput, videoOutput]
+    [imageOutput, effectiveVideoOutput]
   );
 
   const mediaKind = useMemo(
@@ -2437,7 +2451,8 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
           channel={channel}
           item={item}
           imageOutput={imageOutput}
-          videoOutput={allowVideoRender ? videoOutput : null}
+          videoOutput={allowVideoRender ? effectiveVideoOutput : null}
+          staleVideoWarningVi={allowVideoRender ? videoStaleness.reasonVi : null}
           scriptOutput={scriptOutput}
           assets={assets}
           channelCharacters={channelCharacters}
@@ -2470,7 +2485,8 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
             channel={channel}
             item={item}
             imageOutput={imageOutput}
-            videoOutput={videoOutput}
+            videoOutput={effectiveVideoOutput}
+            staleVideoWarningVi={videoStaleness.reasonVi}
             assets={assets}
             channelCharacters={channelCharacters}
             allowVideoApi={modeRules.paths.video === 'api'}

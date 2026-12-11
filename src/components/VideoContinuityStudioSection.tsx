@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AlertCircle,
   AlertTriangle,
   Check,
   CheckCircle2,
@@ -55,6 +56,7 @@ export interface VideoContinuityStudioSectionProps {
   item: CalendarItem;
   imageOutput: AgentOutput | null;
   videoOutput: AgentOutput | null;
+  staleVideoWarningVi?: string | null;
   assets: DriveMediaAsset[];
   channelCharacters: ChannelCharacter[];
   allowVideoApi: boolean;
@@ -107,6 +109,7 @@ export const VideoContinuityStudioSection: React.FC<VideoContinuityStudioSection
   item,
   imageOutput,
   videoOutput,
+  staleVideoWarningVi = null,
   assets,
   channelCharacters,
   allowVideoApi,
@@ -669,6 +672,17 @@ export const VideoContinuityStudioSection: React.FC<VideoContinuityStudioSection
           </span>
         </div>
       </div>
+
+      {/* Stale 6b warning banner */}
+      {staleVideoWarningVi && (
+        <div
+          data-testid="video-continuity-stale-banner"
+          className="rounded-lg border border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2"
+        >
+          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+          <span>{staleVideoWarningVi}</span>
+        </div>
+      )}
 
       {/* Empty state if neither 6a nor 6b has shots */}
       {videoShots.length === 0 ? (

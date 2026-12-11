@@ -1277,6 +1277,21 @@ export function buildAgentContextXml(params: BuildAgentContextParams): {
       } else {
         taskPayload.format = { id: calendarItem.formatId };
       }
+      if (agentId === 'production') {
+        // Khi kênh dùng nhân vật AI (Character Bible), chế độ sản xuất AI/Hybrid hoặc thể loại phim ngắn AI,
+        // gắn cờ production_workflow = 'ai_video' để Bước 6 không sinh dữ liệu quay thực địa (Tripod/Mic gài áo/ẩn danh quay tay).
+        const resolvedGenre = calendarItem.contentGenre || channel?.profile?.contentGenre;
+        const isAiVideoWorkflow =
+          channelCharacters.length > 0 ||
+          channelLocations.length > 0 ||
+          resolvedGenre === 'short_film_drama' ||
+          Boolean(channel?.profile?.styleLock?.enabled);
+        if (isAiVideoWorkflow) {
+          taskPayload.production_workflow = 'ai_video';
+          taskPayload.production_workflow_note =
+            'Sản xuất bằng AI Video (CleanFrame + Muse AI / Google Flow / Phonic TTS + CapCut) — không dùng thiết bị quay thực địa (điện thoại 4K, tripod, mic gài áo) hay yêu cầu ẩn danh chỉ quay tay.';
+        }
+      }
     } else if (agentId === 'qa') {
       const scriptOut = findApprovedOutput('script');
       const packagingOut = findApprovedOutput('packaging');
@@ -1398,6 +1413,8 @@ export function buildAgentContextXml(params: BuildAgentContextParams): {
             default_outfit_en: ch.defaultOutfitEn,
             signature_props_en: ch.signaturePropsEn,
             negative_traits_en: ch.negativeTraitsEn,
+            voice_accent_vi: ch.voiceAccentVi,
+            voice_accent_en: ch.voiceAccentEn,
             has_locked_portrait_sheet: Boolean(
               ch.isLocked && (ch.portraitSheetLocalKey || ch.portraitSheetDriveFileId)
             ),

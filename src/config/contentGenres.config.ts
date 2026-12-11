@@ -76,13 +76,13 @@ export const CONTENT_GENRE_PRESETS: Record<ContentGenreId, ContentGenrePreset> =
     structureRulesVi:
       'Ánh xạ 5 phần kịch bản theo mạch phim: hook = khung hình/câu thoại kéo vào tình huống ngay lập tức; problem = biến cố châm ngòi xung đột giữa các nhân vật; main = các nhịp đối đáp & hành động đẩy căng thẳng tăng dần; climax = khoảnh khắc bùng nổ hoặc cú lật (twist) giàu cảm xúc/hài hước; cta = câu chốt dư âm, tình huống mở phần 2 hoặc câu hỏi tranh luận về lựa chọn của nhân vật.',
     dialogueOrVoiceRulesVi:
-      'Đặt core.script_mode = "dialogue_screenplay" và BẮT BUỘC điền platform.dialogue_lines chi tiết theo từng cảnh (scene_no, speaker_code khớp CHAR_01/CHAR_02 trong <channel_characters> nếu có hoặc đặt mã nhân vật nhất quán, speaker_name, emotion_tone, stage_direction, line_vi). Lời thoại ngắn, tự nhiên như đời thực, mỗi nhân vật có khẩu khí riêng. platform.voiceover_clean tổng hợp sạch toàn bộ lời thoại nối tiếp nhau theo thứ tự cảnh để đọc thử/TTS mà không có ngoặc vuông.',
+      'Đặt core.script_mode = "dialogue_screenplay" và BẮT BUỘC điền platform.dialogue_lines chi tiết theo từng cảnh (scene_no, speaker_code khớp CHAR_01/CHAR_02 trong <channel_characters> nếu có hoặc đặt mã nhân vật nhất quán, speaker_name, emotion_tone, stage_direction, line_vi). CHUẨN NHỊP AI VIDEO 4–6 GIÂY: Mỗi shot tối đa 1 người nói, lời thoại ≤ 20–25 từ/câu (câu dài bắt buộc tách thành 2–3 shot xen kẽ Reaction Shot của người nghe); mỗi nhân vật giữ đúng vùng miền giọng nói (voice_accent_vi/voice_accent_en từ <channel_characters> nếu có). platform.voiceover_clean tổng hợp sạch toàn bộ lời thoại nối tiếp nhau theo thứ tự cảnh để đọc thử/TTS mà không có ngoặc vuông.',
     evidenceRulesVi:
       'Trường core.evidence KHÔNG ép số liệu thống kê hay nguồn báo; hãy điền 2–4 chi tiết thị giác, đạo cụ then chốt hoặc cử chỉ nhân vật (Show, don\'t tell) giúp khán giả tự cảm nhận tính cách và bước ngoặt.',
     ctaPolicyVi:
       'CẤM ép CTA bán hàng, kêu gọi follow/like gượng gạo làm đứt mạch cảm xúc phim. Chỉ dùng câu kết dư âm tự nhiên hoặc câu hỏi gợi tranh luận tinh tế ("Nếu là bạn, bạn có...").',
     visualAudioRulesVi:
-      'Ưu tiên góc máy kể chuyện (OTS qua vai, cận biểu cảm, trung cảnh đối đáp theo quy tắc 180 độ), giữ đồng nhất trang phục/khuôn mặt theo mã CHAR_XX. Chừa nhịp thở giữa các câu thoại, dùng âm thanh hiện trường/foley và nhạc nền tăng giảm theo cao trào thay vì nhạc nền dồn dập suốt clip.',
+      'Ưu tiên góc máy kể chuyện (OTS qua vai, cận biểu cảm, trung cảnh đối đáp theo quy tắc 180 độ), giữ đồng nhất trang phục/khuôn mặt theo mã CHAR_XX. KHÓA ÁNH SÁNG ĐƠN NGUỒN: CẤM dùng nguồn sáng kép gây ám màu kiểu "cooler ambient television glow" trừ khi kịch bản bắt buộc; mặc định khóa 1 nguồn sáng chính ổn định (ví dụ: "warm tungsten 3000K indoor lighting, TV switched OFF with black screen"). KHÓA VỊ TRÍ TRÁI–GIỮA–PHẢI (Spatial Blocking): giữ cố định vị trí xuyên suốt 1 bối cảnh; khi chỉ quay 2 nhân vật trong khi nhân vật thứ 3 vẫn đang ở trong phòng, dùng góc Medium Close-Up để không lộ ghế trống gây cảm giác nhân vật biến mất. Chừa nhịp thở giữa các câu thoại, dùng âm thanh hiện trường nhẹ và nhạc nền tăng giảm theo cao trào.',
     packagingRulesVi:
       'Caption viết kiểu teaser gợi tò mò, trích một câu thoại đắt giá hoặc đặt câu hỏi đứng về phe nhân vật; tuyệt đối tránh giọng liệt kê "3 mẹo hay". Cover text ngắn 2–5 từ mang sắc thái điện ảnh/kịch tính.',
     strategyResearchRulesVi:
@@ -90,7 +90,7 @@ export const CONTENT_GENRE_PRESETS: Record<ContentGenreId, ContentGenrePreset> =
     qaRubricOverridesVi:
       'Chấm "appeal" dựa trên sức hút tình huống mở màn & độ căng xung đột; chấm "honesty" theo độ chân thực tâm lý nhân vật và không giật tít lừa dối; chấm "originality" theo chất riêng của thoại và cú lật; TUYỆT ĐỐI KHÔNG trừ điểm vì thiếu số liệu thống kê hay thiếu CTA bán hàng.',
     avoidPitfallsVi:
-      'Tránh giọng giảng đạo/chia sẻ bài học ở cuối phim, tránh nhân vật tự thuyết minh cảm xúc của mình thay vì hành động, tránh nhét CTA kêu gọi follow phá vỡ không khí phim.'
+      'Tránh giọng giảng đạo/chia sẻ bài học ở cuối phim, tránh nhân vật tự thuyết minh cảm xúc thay vì hành động, tránh nhét CTA kêu gọi follow phá vỡ không khí phim, tránh nguồn sáng kép TV glow gây ám tím/xanh, tránh nhồi nhiều người nói hoặc 3–4 chuỗi hành động vào cùng 1 shot.'
   },
 
   tips_howto: {

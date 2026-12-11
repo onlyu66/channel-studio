@@ -20,6 +20,7 @@ export interface PhonicSpeakerProfile {
   roleVi: string;
   voicePreset: PhonicVoicePreset;
   voiceStyleVi: string;
+  voiceAccentVi?: string;
   rateDelta: number;
   pitchHz: number;
   /** Hạt giống giọng cố định (1..2147483646) đảm bảo cùng 1 nhân vật giữ nguyên chất giọng khi render nhiều lần */
@@ -403,10 +404,18 @@ export function buildChannelVoiceCast(
     const voicePreset = hasSavedPreset
       ? normalizeVoicePreset(ch.voicePreset, suggested.voicePreset)
       : suggested.voicePreset;
-    const voiceStyleVi =
+    const baseVoiceStyleVi =
       typeof ch.voiceStyleVi === 'string' && ch.voiceStyleVi.trim().length > 0
         ? ch.voiceStyleVi.trim()
         : suggested.voiceStyleVi;
+    const voiceAccentVi =
+      typeof ch.voiceAccentVi === 'string' && ch.voiceAccentVi.trim().length > 0
+        ? ch.voiceAccentVi.trim()
+        : undefined;
+    const voiceStyleVi =
+      voiceAccentVi && !baseVoiceStyleVi.toLowerCase().includes(voiceAccentVi.toLowerCase())
+        ? `${voiceAccentVi}. ${baseVoiceStyleVi}`
+        : baseVoiceStyleVi;
     const rateDelta =
       typeof ch.voiceRateDelta === 'number' && Number.isFinite(ch.voiceRateDelta)
         ? Math.max(-20, Math.min(25, Math.round(ch.voiceRateDelta)))
@@ -430,6 +439,7 @@ export function buildChannelVoiceCast(
       roleVi: ch.roleVi?.trim() || 'Nhân vật trong kênh',
       voicePreset,
       voiceStyleVi,
+      ...(voiceAccentVi ? { voiceAccentVi } : {}),
       rateDelta,
       pitchHz,
       voiceSeed,

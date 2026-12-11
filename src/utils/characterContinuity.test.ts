@@ -85,7 +85,8 @@ test('buildCharacterBodyTurnaroundPromptEn & buildCharacterPortraitPromptEn prod
   assert.match(bodyPrompt, /zero text/i);
   assert.match(bodyPrompt, /CHAR_01/);
   assert.match(bodyPrompt, /silver wristwatch/);
-  assert.match(bodyPrompt, /Warm documentary film grading/);
+  assert.match(bodyPrompt, /5500K studio softbox/i);
+  assert.doesNotMatch(bodyPrompt, /Warm documentary film grading/);
 
   const portraitPrompt = buildCharacterPortraitPromptEn(ch, {
     format: 'standard',

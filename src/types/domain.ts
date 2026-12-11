@@ -126,6 +126,9 @@ export interface ChannelCharacter {
   /** Khóa giọng đọc cố định theo kênh cho Phonic Studio */
   voicePreset?: 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr' | null;
   voiceStyleVi?: string;
+  /** Khóa vùng miền giọng nói (VD: "Giọng miền Bắc" / "Northern Vietnamese accent") để tránh trôi giọng Bắc -> Nam */
+  voiceAccentVi?: string;
+  voiceAccentEn?: string;
   voiceRateDelta?: number;
   voicePitchHz?: number;
   /** Hạt giống giọng cố định (1..2147483646) giúp cùng 1 nhân vật giữ nguyên chất giọng qua nhiều lần render */
