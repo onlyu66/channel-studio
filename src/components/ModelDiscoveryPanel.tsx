@@ -26,6 +26,10 @@ import {
   SystemStatusResponse,
   TierModelRecommendation
 } from '../types/domain';
+import {
+  fetchGeminiModelsCached,
+  invalidateGeminiModelsClientCache
+} from '../utils/geminiModelsCache';
 
 interface ModelDiscoveryPanelProps {
   statusData?: SystemStatusResponse | null;
@@ -164,20 +168,16 @@ export function ModelDiscoveryPanel({
     }
     setError('');
     try {
-      const url = forceRefresh ? '/api/gemini/models?refresh=1' : '/api/gemini/models';
-      const res = await fetchWithFirebaseAuth(url, { method: 'GET' });
-      const body = (await res.json().catch(() => ({}))) as Partial<GeminiModelsDiscoveryResponse>;
-      if (!res.ok || !body.ok) {
-        setError(
-          body.error || `Không thể tải danh sách model từ Gemini API (HTTP ${res.status}).`
-        );
+      const body = await fetchGeminiModelsCached({ forceRefresh });
+      if (!body?.ok) {
+        setError('Không thể tải danh sách model từ Gemini API.');
         return;
       }
-      setData(body as GeminiModelsDiscoveryResponse);
+      setData(body);
     } catch (err) {
       setError(
         err instanceof Error
-          ? `Lỗi kết nối khi quét model: ${err.message}`
+          ? err.message
           : 'Không thể kết nối tới máy chủ để quét danh sách model.'
       );
     } finally {
@@ -228,6 +228,7 @@ export function ModelDiscoveryPanel({
       if (onRefreshStatus) {
         await onRefreshStatus();
       }
+      invalidateGeminiModelsClientCache();
       await loadModels(false);
       showNotice(true, successMessage);
     } catch (err) {

@@ -3536,7 +3536,7 @@ export interface DriveReconciliationResult {
   skippedReason?: 'no_token' | 'cooldown' | 'nothing_to_check';
 }
 
-const DRIVE_RECONCILE_COOLDOWN_MS = 4_000;
+export const DRIVE_RECONCILE_COOLDOWN_MS = 60_000;
 
 async function downgradeMissingDriveAssets(missingAssets: DriveMediaAsset[]): Promise<number> {
   if (missingAssets.length === 0) return 0;

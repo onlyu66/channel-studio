@@ -363,27 +363,44 @@ export function deriveBgmSynthProfileFromPayload(
   };
 }
 
+export function foldMidiIntoRange(
+  midi: number,
+  minMidi = 52,
+  maxMidi = 74,
+  fallbackMidi = 60
+): number {
+  if (!Number.isFinite(midi)) return fallbackMidi;
+  const low = Number.isFinite(minMidi) ? minMidi : 52;
+  const high = Number.isFinite(maxMidi) && maxMidi >= low ? maxMidi : Math.max(low, 74);
+  if (midi >= low && midi <= high) return midi;
+  if (midi > high) {
+    const octavesDown = Math.ceil((midi - high) / 12);
+    return midi - octavesDown * 12;
+  }
+  const octavesUp = Math.ceil((low - midi) / 12);
+  return midi + octavesUp * 12;
+}
+
 function buildDiatonicChordMidis(
   rootMidi: number,
   scale: number[],
   degree: number,
   addSeventh: boolean
 ): number[] {
+  const safeRoot = Number.isFinite(rootMidi) ? rootMidi : 60;
+  const safeDegree = Number.isFinite(degree) ? Math.trunc(degree) : 0;
+  const safeScale = Array.isArray(scale) && scale.length >= 7 ? scale : [0, 2, 4, 5, 7, 9, 11];
   const pickNote = (scaleOffset: number) => {
-    const idx = degree + scaleOffset;
+    const idx = safeDegree + scaleOffset;
     const oct = Math.floor(idx / 7);
     const deg = ((idx % 7) + 7) % 7;
-    return rootMidi + oct * 12 + scale[deg];
+    const step = Number.isFinite(safeScale[deg]) ? safeScale[deg] : 0;
+    return safeRoot + oct * 12 + step;
   };
   const notes = [pickNote(0), pickNote(2), pickNote(4)];
   if (addSeventh) notes.push(pickNote(6));
-  // Voice-leading normalization around middle register (MIDI 53..74)
-  return notes.map((n) => {
-    let v = n;
-    while (v > 74) v -= 12;
-    while (v < 52) v += 12;
-    return v;
-  });
+  // Voice-leading normalization around middle register (MIDI 52..74)
+  return notes.map((n) => foldMidiIntoRange(n, 52, 74, 60));
 }
 
 function buildBassPatternForGroove(groove: BgmGrooveStyle, rng: () => number): number[] {

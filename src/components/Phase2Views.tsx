@@ -422,8 +422,7 @@ export function CalendarAndProductionView({
     if (channel?.id && hasValidDriveToken()) {
       void reconcileChannelDriveAssets({
         channelId: channel.id,
-        itemId,
-        force: true
+        itemId
       });
     }
     if (!isDrawerOpen) {

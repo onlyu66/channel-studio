@@ -122,6 +122,7 @@ import {
   syncPlannerItemsBatchAtomically,
   testFirestoreConnection,
   translateFirestoreErrorToVietnamese,
+  unsubscribeAllRealtimeListeners,
   updateFirestoreChannelPartial
 } from './firebase';
 import {
@@ -917,35 +918,48 @@ export default function App() {
     isChannelSearchDebouncePending(channelSearchQuery, debouncedChannelSearchQuery);
 
   // Đồng bộ dữ liệu workspace lên bộ chỉ mục tìm kiếm & thống kê phía server (/api/search/sync)
+  // Gom nhóm bằng debounce 500ms + so khớp payload để tránh bắn nhiều POST liên tiếp lúc khởi tạo
+  const lastSearchSyncPayloadRef = useRef<string>('');
   useEffect(() => {
     const controller = new AbortController();
-    const lightweightOutputs = outputs.map((o) => ({
-      id: o.id,
-      ownerId: o.ownerId,
-      channelId: o.channelId,
-      agentId: o.agentId,
-      itemId: o.itemId,
-      version: o.version,
-      status: o.status,
-      inherited: o.inherited,
-      createdAt: o.createdAt,
-      approvedAt: o.approvedAt,
-      platformIdAtCreation: o.platformIdAtCreation
-    }));
-    fetchWithFirebaseAuth('/api/search/sync', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+    const timer = window.setTimeout(() => {
+      const lightweightOutputs = outputs.map((o) => ({
+        id: o.id,
+        ownerId: o.ownerId,
+        channelId: o.channelId,
+        agentId: o.agentId,
+        itemId: o.itemId,
+        version: o.version,
+        status: o.status,
+        inherited: o.inherited,
+        createdAt: o.createdAt,
+        approvedAt: o.approvedAt,
+        platformIdAtCreation: o.platformIdAtCreation
+      }));
+      const serializedBody = JSON.stringify({
         channels,
         items,
         platformProfiles,
         outputs: lightweightOutputs
-      }),
-      signal: controller.signal
-    }).catch(() => {
-      // ignore background sync errors
-    });
+      });
+      if (serializedBody === lastSearchSyncPayloadRef.current) {
+        return;
+      }
+      lastSearchSyncPayloadRef.current = serializedBody;
+      fetchWithFirebaseAuth('/api/search/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: serializedBody,
+        signal: controller.signal
+      }).catch(() => {
+        // Cho phép thử lại lần sau nếu đồng bộ nền lỗi mạng
+        if (lastSearchSyncPayloadRef.current === serializedBody) {
+          lastSearchSyncPayloadRef.current = '';
+        }
+      });
+    }, 500);
     return () => {
+      window.clearTimeout(timer);
       controller.abort();
     };
   }, [channels, items, platformProfiles, outputs]);
@@ -1003,7 +1017,19 @@ export default function App() {
     }
   }, [activeChannel?.id, activeChannel?.name, items]);
 
-  // Mục 3.5: Quản lý tối đa 2 listener realtime có chọn lọc (danh sách kênh + state/pipeline của kênh đang mở)
+  // Mục 3.5: Quản lý tối đa 2 listener realtime có chọn lọc (danh sách kênh ổn định theo uid + state/pipeline của kênh đang mở)
+  const activeChannelPlatformIdRef = useRef<string | undefined>(activeChannel?.platformId);
+  activeChannelPlatformIdRef.current = activeChannel?.platformId;
+
+  useEffect(() => {
+    if (!firebaseUser?.uid) {
+      unsubscribeAllRealtimeListeners();
+    }
+    return () => {
+      unsubscribeAllRealtimeListeners();
+    };
+  }, [firebaseUser?.uid]);
+
   useEffect(() => {
     const authUid = auth.currentUser?.uid || firebaseUser?.uid;
     if (!authUid) return;
@@ -1016,8 +1042,9 @@ export default function App() {
         }
       },
       onPipelineStateUpdate: (summary) => {
-        if (!summary || !activeChannel) return;
-        const extracted = extractOutputsFromPipelineStateSummary(summary, activeChannel.platformId);
+        const currentPlatformId = activeChannelPlatformIdRef.current;
+        if (!summary || !currentPlatformId) return;
+        const extracted = extractOutputsFromPipelineStateSummary(summary, currentPlatformId);
         if (extracted.length > 0) {
           setOutputs((prev) => {
             const other = prev.filter((o) => o.channelId !== summary.channelId);
@@ -1040,7 +1067,7 @@ export default function App() {
             }
             const refreshedChannelOutputs = applyReadTimeStalenessToOutputs(
               Array.from(mergedMap.values()),
-              activeChannel.platformId
+              currentPlatformId
             );
             return [...other, ...refreshedChannelOutputs];
           });
@@ -1081,7 +1108,7 @@ export default function App() {
         }
       }
     });
-  }, [activeChannel?.id, activeChannel?.platformId, firebaseUser?.uid]);
+  }, [activeChannel?.id, firebaseUser?.uid]);
 
   // Mục 3.1 & 5: Khi đổi sang kênh khác hoặc mở Tổng quan/Pipeline, chỉ đọc 1 tài liệu tóm tắt state/pipeline (1 read)
   useEffect(() => {
@@ -1779,15 +1806,38 @@ export default function App() {
     [activeChannel?.id, setAgentRunningState]
   );
 
+  const isSyncingServerRunsRef = useRef<boolean>(false);
+  const consecutiveServerPollFailuresRef = useRef<number>(0);
+
   // Đồng bộ trạng thái các phiên Agent đang chạy / vừa hoàn tất trên server (GET /api/agent/runs)
   const syncActiveRunsFromServer = useCallback(async () => {
+    if (isSyncingServerRunsRef.current) return;
+    isSyncingServerRunsRef.current = true;
     try {
       const res = await fetchWithFirebaseAuth('/api/agent/runs', {
         method: 'GET'
       });
-      if (!res.ok) return;
+      if (!res.ok) {
+        if (res.status === 401 || res.status === 403) {
+          consecutiveServerPollFailuresRef.current = 0;
+          setDetachedPollingActive(false);
+          return;
+        }
+        consecutiveServerPollFailuresRef.current += 1;
+        if (consecutiveServerPollFailuresRef.current >= 6) {
+          setDetachedPollingActive(false);
+        }
+        return;
+      }
       const data = await safeParseJson(res);
-      if (!data || !Array.isArray(data.runs)) return;
+      if (!data || !Array.isArray(data.runs)) {
+        consecutiveServerPollFailuresRef.current += 1;
+        if (consecutiveServerPollFailuresRef.current >= 6) {
+          setDetachedPollingActive(false);
+        }
+        return;
+      }
+      consecutiveServerPollFailuresRef.current = 0;
 
       const serverTimeMs =
         typeof data.serverTimeMs === 'number' && Number.isFinite(data.serverTimeMs)
@@ -1957,7 +2007,12 @@ export default function App() {
 
       setDetachedPollingActive(reconciled.shouldContinuePolling);
     } catch {
-      // ignore transient poll errors
+      consecutiveServerPollFailuresRef.current += 1;
+      if (consecutiveServerPollFailuresRef.current >= 6) {
+        setDetachedPollingActive(false);
+      }
+    } finally {
+      isSyncingServerRunsRef.current = false;
     }
   }, [activeChannel?.id, activeChannel?.platformId, fetchServerStatus, getAuthenticatedUid, setAgentRunningState]);
 

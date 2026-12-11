@@ -255,22 +255,39 @@ export function getDependentAgentsToMarkStale(approvedAgentId: AgentId): AgentId
   return Array.from(result);
 }
 
+const MAX_JSON_RECURSION_DEPTH = 40;
+
 /**
  * Sắp xếp khóa JSON theo thứ tự bảng chữ cái ở mọi cấp độ để chuỗi xuất ra ổn định từng byte (Mục 3 - Cache Prefix).
+ * Có bảo vệ chống vòng lặp tham chiếu (circular reference) và giới hạn độ sâu đệ quy an toàn.
  */
-export function sortJsonKeysCanonical(value: unknown): unknown {
+export function sortJsonKeysCanonical(
+  value: unknown,
+  seen: WeakSet<object> = new WeakSet<object>(),
+  depth = 0
+): unknown {
+  if (depth >= MAX_JSON_RECURSION_DEPTH) {
+    return typeof value === 'object' && value !== null ? null : value;
+  }
   if (Array.isArray(value)) {
-    return value.map((item) => sortJsonKeysCanonical(item));
+    if (seen.has(value)) return [];
+    seen.add(value);
+    const out = value.map((item) => sortJsonKeysCanonical(item, seen, depth + 1));
+    seen.delete(value);
+    return out;
   }
   if (value !== null && typeof value === 'object') {
+    if (seen.has(value)) return {};
+    seen.add(value);
     const obj = value as Record<string, unknown>;
     const sortedKeys = Object.keys(obj).sort((a, b) => a.localeCompare(b));
     const result: Record<string, unknown> = {};
     for (const k of sortedKeys) {
       if (obj[k] !== undefined) {
-        result[k] = sortJsonKeysCanonical(obj[k]);
+        result[k] = sortJsonKeysCanonical(obj[k], seen, depth + 1);
       }
     }
+    seen.delete(value);
     return result;
   }
   return value;
@@ -283,28 +300,42 @@ export function canonicalJsonStringify(value: unknown, pretty = false): string {
 
 /**
  * Loại bỏ đệ quy các trường rỗng (null, undefined, chuỗi rỗng, mảng rỗng, object rỗng) theo Mục 2.
+ * Có bảo vệ chống vòng lặp tham chiếu (circular reference) và giới hạn độ sâu đệ quy an toàn.
  */
-export function stripEmptyValues(value: unknown): unknown {
+export function stripEmptyValues(
+  value: unknown,
+  seen: WeakSet<object> = new WeakSet<object>(),
+  depth = 0
+): unknown {
   if (value === null || value === undefined) return undefined;
+  if (depth >= MAX_JSON_RECURSION_DEPTH) {
+    return typeof value === 'object' ? undefined : value;
+  }
   if (typeof value === 'string') {
     const trimmed = value.trim();
     return trimmed === '' ? undefined : value;
   }
   if (Array.isArray(value)) {
+    if (seen.has(value)) return undefined;
+    seen.add(value);
     const cleaned = value
-      .map((item) => stripEmptyValues(item))
+      .map((item) => stripEmptyValues(item, seen, depth + 1))
       .filter((item) => item !== undefined);
+    seen.delete(value);
     return cleaned.length > 0 ? cleaned : undefined;
   }
   if (typeof value === 'object') {
+    if (seen.has(value)) return undefined;
+    seen.add(value);
     const obj = value as Record<string, unknown>;
     const result: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(obj)) {
-      const cleanedVal = stripEmptyValues(v);
+      const cleanedVal = stripEmptyValues(v, seen, depth + 1);
       if (cleanedVal !== undefined) {
         result[k] = cleanedVal;
       }
     }
+    seen.delete(value);
     return Object.keys(result).length > 0 ? result : undefined;
   }
   return value;

@@ -1,6 +1,6 @@
 import { Router, Request, Response, NextFunction } from 'express';
-import { GoogleGenAI, Modality, Type } from '@google/genai';
-import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
+import type { GoogleGenAI } from '@google/genai';
+import { loadGenAiSdk, loadMsEdgeTts } from './lazyGenAi';
 import {
   getConfiguredImageModel,
   getConfiguredMusicModel,
@@ -20,7 +20,8 @@ import {
 } from '../utils/contextBuilder';
 import {
   formatGeminiQuotaErrorMessage,
-  isQuota429Error
+  isQuota429Error,
+  parseGeminiQuotaErrorDetails
 } from '../utils/geminiQuotaError';
 import {
   getPixelDimensions,
@@ -74,14 +75,15 @@ const FREE_HORDE_MODEL_ID = 'ai-horde-community';
 const VALID_IMAGE_SIZES = new Set<CleanFrameImageSize>(['1K', '2K', '4K']);
 const VALID_ASPECT_RATIOS = new Set<SupportedAspectRatio>(['1:1', '3:4', '4:3', '9:16', '16:9']);
 
-function getGenAiClient(apiVersion?: 'v1alpha' | 'v1beta'): GoogleGenAI {
+async function getGenAiClient(apiVersion?: 'v1alpha' | 'v1beta'): Promise<GoogleGenAI> {
   const apiKey = (process.env.GEMINI_API_KEY || process.env.API_KEY || '').trim();
   if (!apiKey) {
     const err = new Error('Chưa cấu hình GEMINI_API_KEY trên máy chủ.');
     (err as Error & { code?: string }).code = 'MISSING_API_KEY';
     throw err;
   }
-  return new GoogleGenAI({
+  const { GoogleGenAI: GoogleGenAICtor } = await loadGenAiSdk();
+  return new GoogleGenAICtor({
     apiKey,
     httpOptions: {
       ...(apiVersion ? { apiVersion } : {}),
@@ -109,6 +111,24 @@ function extractCleanGeminiRpcMessage(rawMessage: string): string {
   return rawMessage;
 }
 
+export function shouldRetryGeminiTtsError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const lower = msg.toLowerCase();
+  if (isQuota429Error(err)) {
+    const parsedQuota = parseGeminiQuotaErrorDetails(err);
+    if (parsedQuota.isZeroLimit || parsedQuota.isDailyLimit) {
+      return false;
+    }
+    return true;
+  }
+  return (
+    msg.includes('503') ||
+    msg.includes('500') ||
+    lower.includes('unavailable') ||
+    lower.includes('timeout')
+  );
+}
+
 async function generateTtsWithRetry<T>(
   fn: (ai: GoogleGenAI) => Promise<T>,
   maxRetries = 2
@@ -118,7 +138,7 @@ async function generateTtsWithRetry<T>(
   let lastError: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
-      const ai = getGenAiClient(activeVersion);
+      const ai = await getGenAiClient(activeVersion);
       return await fn(ai);
     } catch (err) {
       lastError = err;
@@ -131,13 +151,7 @@ async function generateTtsWithRetry<T>(
         activeVersion = 'v1beta';
         continue;
       }
-      const isTransient =
-        msg.includes('503') ||
-        msg.includes('500') ||
-        msg.includes('429') ||
-        lower.includes('unavailable') ||
-        lower.includes('timeout');
-      if (!isTransient || attempt === maxRetries) {
+      if (!shouldRetryGeminiTtsError(err) || attempt === maxRetries) {
         throw err;
       }
       const delayMs = 600 * Math.pow(2, attempt);
@@ -159,28 +173,68 @@ function isUnsupportedConfigFieldError(err: unknown, fieldName: 'temperature' | 
   return msg.includes(fieldName) || msg.includes('generation_config') || msg.includes('generationconfig');
 }
 
+const unsupportedTtsDeterminismByModel = new Map<
+  string,
+  { temperatureUnsupported?: boolean; seedUnsupported?: boolean }
+>();
+
 async function callGeminiTtsDeterministic<T>(
   buildCall: (ai: GoogleGenAI, determinism: { seed?: number; temperature?: number }) => Promise<T>,
   seed: number,
-  temperature = 0.1
+  temperature = 0.1,
+  modelName?: string
 ): Promise<{ response: T; appliedSeed: boolean; appliedTemperature: boolean }> {
+  const cacheKey = (modelName || '').trim().toLowerCase();
+  const cachedFlags = cacheKey ? unsupportedTtsDeterminismByModel.get(cacheKey) : undefined;
+  const initialDet: { seed?: number; temperature?: number } = {
+    ...(cachedFlags?.seedUnsupported ? {} : { seed }),
+    ...(cachedFlags?.temperatureUnsupported ? {} : { temperature })
+  };
+
   try {
-    const response = await generateTtsWithRetry((ai) => buildCall(ai, { seed, temperature }));
-    return { response, appliedSeed: true, appliedTemperature: true };
+    const response = await generateTtsWithRetry((ai) => buildCall(ai, initialDet));
+    return {
+      response,
+      appliedSeed: typeof initialDet.seed === 'number',
+      appliedTemperature: typeof initialDet.temperature === 'number'
+    };
   } catch (err) {
-    if (isUnsupportedConfigFieldError(err, 'temperature')) {
+    if (typeof initialDet.temperature === 'number' && isUnsupportedConfigFieldError(err, 'temperature')) {
+      if (cacheKey) {
+        unsupportedTtsDeterminismByModel.set(cacheKey, {
+          ...cachedFlags,
+          temperatureUnsupported: true
+        });
+      }
+      const noTempDet = typeof initialDet.seed === 'number' ? { seed: initialDet.seed } : {};
       try {
-        const response = await generateTtsWithRetry((ai) => buildCall(ai, { seed }));
-        return { response, appliedSeed: true, appliedTemperature: false };
+        const response = await generateTtsWithRetry((ai) => buildCall(ai, noTempDet));
+        return {
+          response,
+          appliedSeed: typeof noTempDet.seed === 'number',
+          appliedTemperature: false
+        };
       } catch (seedErr) {
-        if (isUnsupportedConfigFieldError(seedErr, 'seed')) {
+        if (typeof noTempDet.seed === 'number' && isUnsupportedConfigFieldError(seedErr, 'seed')) {
+          if (cacheKey) {
+            unsupportedTtsDeterminismByModel.set(cacheKey, {
+              temperatureUnsupported: true,
+              seedUnsupported: true
+            });
+          }
           const response = await generateTtsWithRetry((ai) => buildCall(ai, {}));
           return { response, appliedSeed: false, appliedTemperature: false };
         }
         throw seedErr;
       }
     }
-    if (isUnsupportedConfigFieldError(err, 'seed')) {
+    if (typeof initialDet.seed === 'number' && isUnsupportedConfigFieldError(err, 'seed')) {
+      if (cacheKey) {
+        unsupportedTtsDeterminismByModel.set(cacheKey, {
+          ...cachedFlags,
+          seedUnsupported: true
+        });
+      }
       const response = await generateTtsWithRetry((ai) => buildCall(ai, {}));
       return { response, appliedSeed: false, appliedTemperature: false };
     }
@@ -502,7 +556,7 @@ export function attachMediaAndBudgetRoutes(params: {
     }
 
     try {
-      const ai = getGenAiClient();
+      const ai = await getGenAiClient();
       const cleanPrompt = ensureNoTextPromptSuffix(rawPrompt);
       const omitImageSize = /^gemini-2\.5-flash-image/i.test(targetImageModel);
 
@@ -757,6 +811,7 @@ export function attachMediaAndBudgetRoutes(params: {
       pitch = '+0Hz'
     ): Promise<Buffer> => {
       let lastErr: unknown;
+      const { MsEdgeTTS, OUTPUT_FORMAT } = await loadMsEdgeTts();
       for (let attempt = 0; attempt < 2; attempt++) {
         const tts = new MsEdgeTTS({ connectionTimeoutMs: 7000, synthesisTimeoutMs: 12000 });
         try {
@@ -1036,6 +1091,7 @@ export function attachMediaAndBudgetRoutes(params: {
           voicePreset: dualData.speakerA.voicePreset,
           customSeed: dualData.voiceSeed
         });
+        const { Modality } = await loadGenAiSdk();
         const { response } = await callGeminiTtsDeterministic(
           (ai, det) =>
             ai.models.generateContent({
@@ -1091,7 +1147,9 @@ export function attachMediaAndBudgetRoutes(params: {
                 }
               }
             }),
-          resolvedDualSeed
+          resolvedDualSeed,
+          0.1,
+          targetDualTtsModel
         );
 
         const inlineAudio =
@@ -1288,6 +1346,7 @@ export function attachMediaAndBudgetRoutes(params: {
               text: speakingStyle ? `(${speakingStyle})\n${chunkText}` : chunkText
             };
 
+        const { Modality } = await loadGenAiSdk();
         const { response } = await callGeminiTtsDeterministic(
           (ai, det) =>
             ai.models.generateContent({
@@ -1311,7 +1370,9 @@ export function attachMediaAndBudgetRoutes(params: {
                 }
               }
             }),
-          resolvedVoiceSeed
+          resolvedVoiceSeed,
+          0.1,
+          effectiveTtsModel
         );
 
         const inlineAudio =
@@ -1473,7 +1534,7 @@ export function attachMediaAndBudgetRoutes(params: {
     }
 
     try {
-      const ai = getGenAiClient();
+      const ai = await getGenAiClient();
       const responseStream = await ai.models.generateContentStream({
         model: targetMusicModel,
         contents: `${promptEn}. Instrumental only, no vocals, no lyrics.`
@@ -1661,7 +1722,7 @@ export function attachMediaAndBudgetRoutes(params: {
     const jobId = `vjob_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
     try {
-      const ai = getGenAiClient() as unknown as {
+      const ai = (await getGenAiClient()) as unknown as {
         interactions?: {
           create: (cfg: Record<string, unknown>) => Promise<{
             id?: string;
@@ -1792,7 +1853,7 @@ export function attachMediaAndBudgetRoutes(params: {
       }
 
       if (job.interactionId) {
-        const ai = getGenAiClient() as unknown as {
+        const ai = (await getGenAiClient()) as unknown as {
           interactions?: {
             get: (id: string) => Promise<{
               status?: string;
@@ -1871,7 +1932,7 @@ export function attachMediaAndBudgetRoutes(params: {
       const payload = validated.data;
 
       try {
-        const ai = getGenAiClient();
+        const [{ Type }, ai] = await Promise.all([loadGenAiSdk(), getGenAiClient()]);
         const parts: Array<{ text: string } | { inlineData: { data: string; mimeType: string } }> = [];
 
         payload.references.forEach((ref, idx) => {

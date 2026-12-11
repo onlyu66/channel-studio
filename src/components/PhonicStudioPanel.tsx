@@ -25,6 +25,7 @@ import {
   DriveMediaAsset,
   GeminiModelsDiscoveryResponse
 } from '../types/domain';
+import { fetchGeminiModelsCached } from '../utils/geminiModelsCache';
 import {
   buildChannelVoiceCast,
   composeConsistentVoiceStylePrompt,
@@ -514,9 +515,7 @@ export const PhonicStudioPanel: React.FC<PhonicStudioPanelProps> = ({
     let cancelled = false;
     (async () => {
       try {
-        const res = await fetchWithFirebaseAuth('/api/gemini/models', { method: 'GET' });
-        if (!res.ok) return;
-        const body = (await res.json().catch(() => null)) as GeminiModelsDiscoveryResponse | null;
+        const body = await fetchGeminiModelsCached();
         if (cancelled || !body?.ok) return;
         const ttsList = (body.models || []).filter((m) => Boolean(m.isTtsModel) && !m.deprecated);
         const musicList = (body.models || []).filter((m) => Boolean(m.isMusicModel) && !m.deprecated);
@@ -1193,7 +1192,7 @@ export const PhonicStudioPanel: React.FC<PhonicStudioPanelProps> = ({
         body: JSON.stringify(reqBody)
       });
       let parsed = await readResponseJsonSafe<GeminiTtsRes>(res, 'Gemini TTS API');
-      if (!parsed.ok && (parsed.isTransient || parsed.isHtml)) {
+      if (!parsed.ok && parsed.isHtml) {
         await new Promise((r) => setTimeout(r, 900));
         res = await fetchWithFirebaseAuth('/api/media/tts', {
           method: 'POST',
@@ -1542,7 +1541,7 @@ export const PhonicStudioPanel: React.FC<PhonicStudioPanelProps> = ({
           body: JSON.stringify(reqBody)
         });
         let parsed = await readResponseJsonSafe<GeminiTtsRes>(res, 'Gemini TTS API');
-        if (!parsed.ok && (parsed.isTransient || parsed.isHtml)) {
+        if (!parsed.ok && parsed.isHtml) {
           await new Promise((r) => setTimeout(r, 900));
           res = await fetchWithFirebaseAuth('/api/media/tts', {
             method: 'POST',

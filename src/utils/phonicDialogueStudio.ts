@@ -1028,8 +1028,11 @@ export function extractMonoPcmFromWavBytes(
   let dataOffset = -1;
   let dataSize = 0;
 
+  const MAX_WAV_CHUNKS = 4096;
   let offset = 12;
-  while (offset + 8 <= wavBytes.byteLength) {
+  let chunksScanned = 0;
+  while (offset + 8 <= wavBytes.byteLength && chunksScanned < MAX_WAV_CHUNKS) {
+    chunksScanned += 1;
     const chunkId = readFourCC(offset);
     const chunkSize = view.getUint32(offset + 4, true);
     const chunkBody = offset + 8;
@@ -1044,7 +1047,9 @@ export function extractMonoPcmFromWavBytes(
       break;
     }
 
-    offset = chunkBody + chunkSize + (chunkSize % 2);
+    const nextOffset = chunkBody + chunkSize + (chunkSize % 2);
+    if (!Number.isFinite(nextOffset) || nextOffset <= offset) break;
+    offset = nextOffset;
   }
 
   if (dataOffset < 0 || dataSize <= 0) {

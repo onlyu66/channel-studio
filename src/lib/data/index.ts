@@ -47,6 +47,12 @@ import {
 } from '../../utils/contextBuilder';
 import { shouldRetryProxyInterceptedResponse } from '../../utils/safeHttpJson';
 import {
+  isResponseFromAwakeApiServer,
+  isServerWakeupGatedUrl,
+  markApiServerConfirmedAwake,
+  waitForApiServerReady
+} from '../../utils/serverWakeupGate';
+import {
   clearAllTrackedListeners,
   recordFirestoreDelete,
   recordFirestoreRead,
@@ -281,6 +287,23 @@ export async function fetchWithFirebaseAuth(
   input: RequestInfo | URL,
   init?: RequestInit
 ): Promise<Response> {
+  // Đảm bảo máy chủ Express đã thực sự thức dậy (/healthz -> 200 JSON + X-Channel-Studio-Api: 1)
+  // TRƯỚC KHI cho phép gửi các lệnh thực thi Agent/Media (chặn hoàn toàn lỗi HTTP 200 Starting Server...)
+  if (isServerWakeupGatedUrl(input)) {
+    const wakeup = await waitForApiServerReady({ signal: init?.signal });
+    if (!wakeup.ready) {
+      if (wakeup.reason === 'aborted') {
+        const abortErr = new Error(wakeup.errorMessage || 'Yêu cầu đã bị hủy.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+      throw new Error(
+        wakeup.errorMessage ||
+          'Máy chủ API chưa sẵn sàng sau khi chờ khởi động. Hãy tải lại trang (F5) rồi thử lại.'
+      );
+    }
+  }
+
   const baseHeaders = await getFirebaseAuthHeaders(false);
   const executeFetch = (authHeaders: Record<string, string>) =>
     fetch(input, {
@@ -294,13 +317,23 @@ export async function fetchWithFirebaseAuth(
 
   let response = await executeFetch(baseHeaders);
 
-  // Nếu proxy preview chặn tạm bằng trang HTML (server vừa khởi động lại, chưa có header X-Channel-Studio-Api)
-  // thì Express chưa hề xử lý lệnh này -> an toàn thử lại đúng 1 lần sau 1.5s để tự phục hồi mượt mà
-  if (shouldRetryProxyInterceptedResponse(response) && !init?.signal?.aborted) {
-    const waited = await waitAbortable(1500, init?.signal);
-    if (waited) {
+  // Lớp bảo vệ thứ 2: nếu máy chủ vừa khởi động lại đúng khoảnh khắc giữa /healthz và lệnh gọi API
+  // (proxy trả HTML không có X-Channel-Studio-Api: 1 -> Express chưa hề nhận request)
+  // thì chờ /healthz xác nhận máy chủ thức dậy hẳn rồi mới gửi lại 1 lần sạch sẽ.
+  const canReplayBody =
+    typeof ReadableStream === 'undefined' || !(init?.body instanceof ReadableStream);
+  if (canReplayBody && shouldRetryProxyInterceptedResponse(response) && !init?.signal?.aborted) {
+    const wakeup = await waitForApiServerReady({
+      signal: init?.signal,
+      forceProbe: true
+    });
+    if (wakeup.ready && !init?.signal?.aborted) {
       response = await executeFetch(baseHeaders);
     }
+  }
+
+  if (isResponseFromAwakeApiServer(response)) {
+    markApiServerConfirmedAwake();
   }
 
   if (response.status === 401 && auth.currentUser) {
@@ -1451,12 +1484,16 @@ export async function flushUnsavedOutputsToFirestore(uid: string): Promise<{
  * Mục 3.6: Quản lý tối đa 2 Listener realtime (1 cho danh sách channels, 1 cho state/pipeline của kênh đang chọn)
  */
 let activeChannelsUnsub: (() => void) | null = null;
+let activeChannelsUid: string | null = null;
+let latestOnChannelsSnapshot: ((channels: Channel[]) => void) | null = null;
 let activePipelineStateUnsub: (() => void) | null = null;
 
 export function unsubscribeAllRealtimeListeners(): void {
   if (activeChannelsUnsub) {
     activeChannelsUnsub();
     activeChannelsUnsub = null;
+    activeChannelsUid = null;
+    latestOnChannelsSnapshot = null;
     unregisterActiveFirestoreListener('listener_channels');
   }
   if (activePipelineStateUnsub) {
@@ -1485,13 +1522,27 @@ export function subscribeSelectiveWorkspaceListeners(params: {
   const onChannelsSnapshot = params.onChannelsSnapshot || params.onChannelsUpdate;
   const onPipelineStateSnapshot = params.onPipelineStateSnapshot || params.onPipelineStateUpdate;
 
-  // Listener 1: Danh sách kênh của người dùng (tối đa 50 kênh)
+  // Nếu đổi tài khoản (uid khác), hủy listener danh sách kênh cũ trước khi đăng ký mới
+  if (activeChannelsUnsub && activeChannelsUid !== uid) {
+    activeChannelsUnsub();
+    activeChannelsUnsub = null;
+    activeChannelsUid = null;
+    latestOnChannelsSnapshot = null;
+    unregisterActiveFirestoreListener('listener_channels');
+  }
+
+  if (onChannelsSnapshot) {
+    latestOnChannelsSnapshot = onChannelsSnapshot;
+  }
+
+  // Listener 1: Danh sách kênh của người dùng (tối đa 50 kênh) — giữ ổn định theo uid, không hủy/đọc lại khi chỉ đổi kênh đang chọn
   if (!activeChannelsUnsub && onChannelsSnapshot) {
     const channelsPath = `users/${uid}/channels`;
     const q = query(
       collection(db, channelsPath),
       limit(FIREBASE_BUDGET_CONSTANTS.DEFAULT_LIST_LIMIT)
     );
+    activeChannelsUid = uid;
     registerActiveFirestoreListener('listener_channels', channelsPath);
     activeChannelsUnsub = onSnapshot(
       q,
@@ -1505,7 +1556,7 @@ export function subscribeSelectiveWorkspaceListeners(params: {
           migrateChannelInMemory(d.data() as Record<string, any>, uid)
         );
         setCachedChannels(uid, list);
-        onChannelsSnapshot(list);
+        latestOnChannelsSnapshot?.(list);
       },
       (err) => {
         markFirestoreDegraded(err);
@@ -1520,10 +1571,11 @@ export function subscribeSelectiveWorkspaceListeners(params: {
     unregisterActiveFirestoreListener('listener_pipeline_state');
   }
 
+  let currentPipelineUnsub: (() => void) | null = null;
   if (activeChannelId && onPipelineStateSnapshot && flags.enablePipelineStateSummaryDoc) {
     const statePath = `users/${uid}/channels/${activeChannelId}/state/pipeline`;
     registerActiveFirestoreListener('listener_pipeline_state', statePath);
-    activePipelineStateUnsub = onSnapshot(
+    currentPipelineUnsub = onSnapshot(
       doc(db, statePath),
       (snap) => {
         if (!snap.exists()) return;
@@ -1539,10 +1591,15 @@ export function subscribeSelectiveWorkspaceListeners(params: {
         markFirestoreDegraded(err);
       }
     );
+    activePipelineStateUnsub = currentPipelineUnsub;
   }
 
   return () => {
-    unsubscribeAllRealtimeListeners();
+    if (currentPipelineUnsub && activePipelineStateUnsub === currentPipelineUnsub) {
+      activePipelineStateUnsub();
+      activePipelineStateUnsub = null;
+      unregisterActiveFirestoreListener('listener_pipeline_state');
+    }
   };
 }
 
@@ -1708,27 +1765,77 @@ export function sanitizeDriveMediaAssetForFirestore(params: {
   });
 }
 
+export const MEDIA_READ_CACHE_TTL_MS = 3 * 60 * 1000;
+
+const outputMediaAssetsCache = new Map<
+  string,
+  { fetchedAtMs: number; items: import('../../types/domain').DriveMediaAsset[] }
+>();
+const outputMediaAssetsInFlight = new Map<
+  string,
+  Promise<import('../../types/domain').DriveMediaAsset[]>
+>();
+
+const channelBudgetConfigCache = new Map<
+  string,
+  { fetchedAtMs: number; config: import('../../types/domain').ChannelBudgetConfig | null }
+>();
+const channelBudgetConfigInFlight = new Map<
+  string,
+  Promise<import('../../types/domain').ChannelBudgetConfig | null>
+>();
+
+export function clearMediaReadCachesForTest(): void {
+  outputMediaAssetsCache.clear();
+  outputMediaAssetsInFlight.clear();
+  channelBudgetConfigCache.clear();
+  channelBudgetConfigInFlight.clear();
+}
+
 export async function loadOutputDriveMediaAssets(params: {
   uid: string;
   channelId: string;
   outputId: string;
+  forceRefresh?: boolean;
 }): Promise<import('../../types/domain').DriveMediaAsset[]> {
-  const { uid, channelId, outputId } = params;
+  const { uid, channelId, outputId, forceRefresh = false } = params;
   const effectiveUid = auth.currentUser?.uid || uid;
   if (!auth.currentUser || !effectiveUid || effectiveUid === 'local' || !channelId || !outputId) {
     return [];
   }
-  const assetsPath = `users/${effectiveUid}/channels/${channelId}/outputs/${outputId}/assets`;
-  try {
-    const snap = await getDocs(query(collection(db, assetsPath), limit(100)));
-    recordFirestoreRead(Math.max(1, snap.docs.length), {
-      fromCache: snap.metadata?.fromCache,
-      operationLabel: 'Đọc danh sách tài sản Drive của Output'
-    });
-    return snap.docs.map((d) => d.data() as import('../../types/domain').DriveMediaAsset);
-  } catch {
-    return [];
+  const cacheKey = `${effectiveUid}::${channelId}::${outputId}`;
+  const now = Date.now();
+  if (!forceRefresh) {
+    const cached = outputMediaAssetsCache.get(cacheKey);
+    if (cached && now - cached.fetchedAtMs < MEDIA_READ_CACHE_TTL_MS) {
+      return cached.items;
+    }
+    const existing = outputMediaAssetsInFlight.get(cacheKey);
+    if (existing) {
+      return existing;
+    }
   }
+
+  const assetsPath = `users/${effectiveUid}/channels/${channelId}/outputs/${outputId}/assets`;
+  const task = (async () => {
+    try {
+      const snap = await getDocs(query(collection(db, assetsPath), limit(100)));
+      recordFirestoreRead(Math.max(1, snap.docs.length), {
+        fromCache: snap.metadata?.fromCache,
+        operationLabel: 'Đọc danh sách tài sản Drive của Output'
+      });
+      const items = snap.docs.map((d) => d.data() as import('../../types/domain').DriveMediaAsset);
+      outputMediaAssetsCache.set(cacheKey, { fetchedAtMs: Date.now(), items });
+      return items;
+    } catch {
+      return [];
+    }
+  })().finally(() => {
+    outputMediaAssetsInFlight.delete(cacheKey);
+  });
+
+  outputMediaAssetsInFlight.set(cacheKey, task);
+  return task;
 }
 
 export async function saveOutputDriveMediaAsset(params: {
@@ -1749,6 +1856,8 @@ export async function saveOutputDriveMediaAsset(params: {
     outputId,
     asset
   });
+  outputMediaAssetsCache.delete(`${effectiveUid}::${channelId}::${outputId}`);
+  outputMediaAssetsCache.delete(`${effectiveUid}::${payload.channelId}::${payload.outputId}`);
   const assetPath = `users/${effectiveUid}/channels/${payload.channelId}/outputs/${payload.outputId}/assets/${payload.id}`;
   try {
     await setDoc(doc(db, assetPath), payload);
@@ -1781,6 +1890,8 @@ export async function deleteOutputDriveMediaAssetDoc(params: {
   const safeChannelId = sanitizeFirestoreDocId(channelId, 'ch');
   const safeOutputId = sanitizeFirestoreDocId(outputId, 'out');
   const safeAssetId = sanitizeFirestoreDocId(assetId, 'asset');
+  outputMediaAssetsCache.delete(`${effectiveUid}::${channelId}::${outputId}`);
+  outputMediaAssetsCache.delete(`${effectiveUid}::${safeChannelId}::${safeOutputId}`);
   const assetPath = `users/${effectiveUid}/channels/${safeChannelId}/outputs/${safeOutputId}/assets/${safeAssetId}`;
   try {
     await deleteDoc(doc(db, assetPath));
@@ -1795,24 +1906,46 @@ export async function deleteOutputDriveMediaAssetDoc(params: {
 export async function loadChannelBudgetConfigDoc(params: {
   uid: string;
   channelId: string;
+  forceRefresh?: boolean;
 }): Promise<import('../../types/domain').ChannelBudgetConfig | null> {
-  const { uid, channelId } = params;
+  const { uid, channelId, forceRefresh = false } = params;
   const effectiveUid = auth.currentUser?.uid || uid;
   if (!auth.currentUser || !effectiveUid || effectiveUid === 'local' || !channelId) return null;
-  const path = `users/${effectiveUid}/channels/${channelId}/budgetConfig/current`;
-  try {
-    const snap = await getDoc(doc(db, path));
-    recordFirestoreRead(1, {
-      fromCache: snap.metadata?.fromCache,
-      operationLabel: 'Đọc cấu hình Chế độ Sản xuất (budgetConfig/current)'
-    });
-    if (snap.exists()) {
-      return snap.data() as import('../../types/domain').ChannelBudgetConfig;
+  const cacheKey = `${effectiveUid}::${channelId}`;
+  const now = Date.now();
+  if (!forceRefresh) {
+    const cached = channelBudgetConfigCache.get(cacheKey);
+    if (cached && now - cached.fetchedAtMs < MEDIA_READ_CACHE_TTL_MS) {
+      return cached.config;
     }
-  } catch {
-    // ignore
+    const existing = channelBudgetConfigInFlight.get(cacheKey);
+    if (existing) {
+      return existing;
+    }
   }
-  return null;
+
+  const path = `users/${effectiveUid}/channels/${channelId}/budgetConfig/current`;
+  const task = (async () => {
+    try {
+      const snap = await getDoc(doc(db, path));
+      recordFirestoreRead(1, {
+        fromCache: snap.metadata?.fromCache,
+        operationLabel: 'Đọc cấu hình Chế độ Sản xuất (budgetConfig/current)'
+      });
+      const cfg = snap.exists()
+        ? (snap.data() as import('../../types/domain').ChannelBudgetConfig)
+        : null;
+      channelBudgetConfigCache.set(cacheKey, { fetchedAtMs: Date.now(), config: cfg });
+      return cfg;
+    } catch {
+      return null;
+    }
+  })().finally(() => {
+    channelBudgetConfigInFlight.delete(cacheKey);
+  });
+
+  channelBudgetConfigInFlight.set(cacheKey, task);
+  return task;
 }
 
 export async function saveChannelBudgetConfigDoc(params: {
@@ -1840,6 +1973,10 @@ export async function saveChannelBudgetConfigDoc(params: {
   });
   try {
     await setDoc(doc(db, path), payload);
+    channelBudgetConfigCache.set(`${effectiveUid}::${channelId}`, {
+      fetchedAtMs: Date.now(),
+      config: payload as unknown as import('../../types/domain').ChannelBudgetConfig
+    });
     recordFirestoreWrite(1, { operationLabel: 'Lưu Chế độ Sản xuất (budgetConfig/current)' });
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);

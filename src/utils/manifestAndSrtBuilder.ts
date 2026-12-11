@@ -50,8 +50,11 @@ export function measureWavDurationFromBytes(bytes: Uint8Array): WavHeaderMetrics
   let bitsPerSample = 16;
   let dataByteLength = Math.max(0, bytes.byteLength - 44);
 
+  const MAX_WAV_CHUNKS = 4096;
   let offset = 12;
-  while (offset + 8 <= bytes.byteLength) {
+  let chunksScanned = 0;
+  while (offset + 8 <= bytes.byteLength && chunksScanned < MAX_WAV_CHUNKS) {
+    chunksScanned += 1;
     const chunkId = String.fromCharCode(
       bytes[offset],
       bytes[offset + 1],
@@ -67,7 +70,9 @@ export function measureWavDurationFromBytes(bytes: Uint8Array): WavHeaderMetrics
       dataByteLength = Math.min(chunkSize, Math.max(0, bytes.byteLength - (offset + 8)));
       break;
     }
-    offset += 8 + chunkSize + (chunkSize % 2);
+    const nextOffset = offset + 8 + chunkSize + (chunkSize % 2);
+    if (!Number.isFinite(nextOffset) || nextOffset <= offset) break;
+    offset = nextOffset;
   }
 
   const bytesPerSec = sampleRate * numChannels * (bitsPerSample / 8);
@@ -142,8 +147,11 @@ export function extractPcmDataFromWav(bytes: Uint8Array): {
     };
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const MAX_WAV_CHUNKS = 4096;
   let offset = 12;
-  while (offset + 8 <= bytes.byteLength) {
+  let chunksScanned = 0;
+  while (offset + 8 <= bytes.byteLength && chunksScanned < MAX_WAV_CHUNKS) {
+    chunksScanned += 1;
     const chunkId = String.fromCharCode(
       bytes[offset],
       bytes[offset + 1],
@@ -161,7 +169,9 @@ export function extractPcmDataFromWav(bytes: Uint8Array): {
         bitsPerSample: meta.bitsPerSample
       };
     }
-    offset += 8 + chunkSize + (chunkSize % 2);
+    const nextOffset = offset + 8 + chunkSize + (chunkSize % 2);
+    if (!Number.isFinite(nextOffset) || nextOffset <= offset) break;
+    offset = nextOffset;
   }
   return {
     pcmData: bytes.subarray(44),

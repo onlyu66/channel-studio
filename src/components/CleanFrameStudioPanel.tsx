@@ -49,6 +49,7 @@ import {
   SCHEMA_VERSION,
   VisionContinuityAuditResult
 } from '../types/domain';
+import { fetchGeminiModelsCached } from '../utils/geminiModelsCache';
 import {
   buildCleanFrameJsonFromChannelOutputs,
   CleanFrameEngineProvider,
@@ -621,12 +622,11 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
     [charSheetUrls]
   );
 
-  // Tự động lấy danh sách model tạo ảnh khả dụng từ GEMINI_API_KEY
+  // Tự động lấy danh sách model tạo ảnh khả dụng từ GEMINI_API_KEY (dùng cache chia sẻ 15 phút)
   useEffect(() => {
     let active = true;
-    void fetchWithFirebaseAuth('/api/gemini/models', { method: 'GET' })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((payload: Partial<GeminiModelsDiscoveryResponse> | null) => {
+    void fetchGeminiModelsCached()
+      .then((payload) => {
         if (!active || !payload?.ok) return;
         const imgModels = (payload.models || []).filter((m) => Boolean(m.isImageGenerationModel));
         if (imgModels.length > 0) {
@@ -1247,10 +1247,16 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
           throw new Error('Đã hủy theo dõi tiến trình tạo ảnh.');
         }
         await new Promise((resolve) => setTimeout(resolve, 2500));
+        if (!isMountedRef.current) {
+          throw new Error('Đã hủy theo dõi tiến trình tạo ảnh.');
+        }
         const res = await fetchWithFirebaseAuth(
           `/api/media/image/horde-status/${encodeURIComponent(jobId)}`,
           { method: 'GET' }
         );
+        if (!isMountedRef.current) {
+          throw new Error('Đã hủy theo dõi tiến trình tạo ảnh.');
+        }
         const parsed = await readResponseJsonSafe<{
           done?: boolean;
           transientRetry?: boolean;
@@ -1282,15 +1288,17 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
             modelUsed: data.modelUsed || 'ai-horde-community'
           };
         }
-        setFrameStates((prev) => ({
-          ...prev,
-          [frameId]: {
-            status: 'loading',
-            queueInfo: data.transientRetry
-              ? 'Đang kết nối lại AI Horde...'
-              : `Hàng đợi #${data.queuePosition ?? 0} · ~${data.waitTime ?? 0}s`
-          }
-        }));
+        if (isMountedRef.current) {
+          setFrameStates((prev) => ({
+            ...prev,
+            [frameId]: {
+              status: 'loading',
+              queueInfo: data.transientRetry
+                ? 'Đang kết nối lại AI Horde...'
+                : `Hàng đợi #${data.queuePosition ?? 0} · ~${data.waitTime ?? 0}s`
+            }
+          }));
+        }
       }
       throw new Error('AI Horde quá thời gian chờ. Hãy thử lại hoặc sao chép Prompt sang Gemini Web.');
     },

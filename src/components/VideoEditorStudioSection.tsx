@@ -446,6 +446,12 @@ export const VideoEditorStudioSection: React.FC<VideoEditorStudioSectionProps> =
   const activeEditorItemKeyRef = useRef<string>(currentEditorItemKey);
 
   useEffect(() => {
+    return () => {
+      renderCancelRef.current = true;
+    };
+  }, []);
+
+  useEffect(() => {
     if (activeEditorItemKeyRef.current === currentEditorItemKey) return;
     activeEditorItemKeyRef.current = currentEditorItemKey;
     const restored = loadVideoEditorState({
@@ -1008,13 +1014,16 @@ export const VideoEditorStudioSection: React.FC<VideoEditorStudioSectionProps> =
       let previousCutRef: VideoEditCutConfig | null = null;
       let previousMediaRef: HTMLImageElement | HTMLVideoElement | null = null;
 
+      let lastUiProgressUpdateMs = 0;
+      let lastReportedScene: number | null = null;
       await new Promise<void>((resolve) => {
         const tick = () => {
           if (renderCancelRef.current) {
             resolve();
             return;
           }
-          const elapsedSec = (performance.now() - startTimeMs) / 1000;
+          const nowMs = performance.now();
+          const elapsedSec = (nowMs - startTimeMs) / 1000;
           if (elapsedSec >= totalRenderSec) {
             resolve();
             return;
@@ -1091,11 +1100,18 @@ export const VideoEditorStudioSection: React.FC<VideoEditorStudioSectionProps> =
               showSafeZone: false
             });
 
-            const pct = Math.min(99, Math.round((elapsedSec / totalRenderSec) * 100));
-            setRenderProgressPct(pct);
-            setRenderStatusLabel(
-              `Đang kết xuất Cảnh ${currentCut.scene}/${effectivePlan.cuts.length} · ${formatTimecodeShort(elapsedSec)} / ${formatTimecodeShort(totalRenderSec)}`
-            );
+            if (
+              nowMs - lastUiProgressUpdateMs >= 250 ||
+              lastReportedScene !== currentCut.scene
+            ) {
+              lastUiProgressUpdateMs = nowMs;
+              lastReportedScene = currentCut.scene;
+              const pct = Math.min(99, Math.round((elapsedSec / totalRenderSec) * 100));
+              setRenderProgressPct(pct);
+              setRenderStatusLabel(
+                `Đang kết xuất Cảnh ${currentCut.scene}/${effectivePlan.cuts.length} · ${formatTimecodeShort(elapsedSec)} / ${formatTimecodeShort(totalRenderSec)}`
+              );
+            }
           }
 
           requestAnimationFrame(tick);

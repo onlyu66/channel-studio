@@ -296,12 +296,34 @@ export function getGoogleSessionStatus(nowMs?: number): GoogleSessionStatusSnaps
   });
 }
 
-function notifyDriveConnectionListeners(): void {
+let lastEmittedSessionSignature: string | null = null;
+
+export function buildGoogleSessionBroadcastSignature(
+  status: Pick<
+    GoogleSessionStatusSnapshot,
+    'phase' | 'connected' | 'expiringSoon' | 'expiredAfterConnect' | 'formattedRemainingVi'
+  >
+): string {
+  return [
+    status.phase,
+    status.connected ? '1' : '0',
+    status.expiringSoon ? '1' : '0',
+    status.expiredAfterConnect ? '1' : '0',
+    status.formattedRemainingVi
+  ].join('|');
+}
+
+function notifyDriveConnectionListeners(force = true): void {
   const status = computeGoogleSessionStatus({
     token: cachedAccessToken,
     expiryMs: cachedTokenExpiryMs,
     hadPreviousSession: hadPreviousDriveSession
   });
+  const sig = buildGoogleSessionBroadcastSignature(status);
+  if (!force && lastEmittedSessionSignature === sig) {
+    return;
+  }
+  lastEmittedSessionSignature = sig;
   for (const listener of driveConnectionListeners) {
     try {
       listener(status.connected);
@@ -329,13 +351,20 @@ function ensureSessionTickTimer(): void {
   }
   if (sessionTickTimer === null) {
     sessionTickTimer = setInterval(() => {
-      if (cachedAccessToken || hadPreviousDriveSession) {
-        if (cachedAccessToken && !isTokenStillValid(cachedAccessToken, cachedTokenExpiryMs)) {
+      if (cachedAccessToken) {
+        if (!isTokenStillValid(cachedAccessToken, cachedTokenExpiryMs)) {
           cachedAccessToken = null;
           cachedTokenExpiryMs = 0;
           clearDriveSessionFromStorage();
+          notifyDriveConnectionListeners(true);
+          return;
         }
-        notifyDriveConnectionListeners();
+        notifyDriveConnectionListeners(false);
+        return;
+      }
+      if (hadPreviousDriveSession) {
+        // Chỉ phát thông báo hết hạn đúng 1 lần, không spam re-render mỗi 10s sau khi phiên đã hết hạn
+        notifyDriveConnectionListeners(false);
       }
     }, 10_000);
   }

@@ -412,6 +412,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
   useEffect(() => {
     const runItemReconcile = () => {
       if (!hasValidDriveToken()) return;
+      if (getItemMediaAssets(channel.id, item.id).length === 0) return;
       void reconcileChannelDriveAssets({
         channelId: channel.id,
         itemId: item.id,
@@ -560,7 +561,6 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
                 void reconcileChannelDriveAssets({
                   channelId: channel.id,
                   itemId: item.id,
-                  force: true,
                   contextHint: {
                     channelName: channel.name,
                     day: item.day,
@@ -580,7 +580,18 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
           }
         }
       }
+    }
+    void loadInitial();
+    return () => {
+      cancelled = true;
+    };
+  }, [uid, channel.id, item.id, activeOutput?.id, itemOutputIdsKey]);
 
+  // Chỉ tải trạng thái ngân sách Media theo kênh khi đổi kênh (không gọi lặp lại mỗi khi đổi ngày/item trong cùng kênh)
+  useEffect(() => {
+    let cancelled = false;
+    const isCloudUid = Boolean(uid && uid !== 'local' && auth.currentUser);
+    async function loadChannelBudgetFromServer() {
       try {
         const res = await fetchWithFirebaseAuth(
           `/api/media/budget/${encodeURIComponent(channel.id)}`
@@ -605,11 +616,11 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
         // ignore
       }
     }
-    void loadInitial();
+    void loadChannelBudgetFromServer();
     return () => {
       cancelled = true;
     };
-  }, [uid, channel.id, item.id, activeOutput?.id, itemOutputIdsKey]);
+  }, [uid, channel.id]);
 
   // Sync overlayTextVi when selectedSlotKey changes (giữ nguyên giá trị người dùng đã tùy chỉnh khi reload)
   useEffect(() => {
@@ -1513,19 +1524,23 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
     [activeAgentId]
   );
 
+  const timelineCursorSecRef = useRef<number>(timelineCursorSec);
+  timelineCursorSecRef.current = timelineCursorSec;
+
   useEffect(() => {
     if (!isPlayingTimeline) return;
+    const totalDur = Math.max(0.25, srtAndTimings.totalDurationSec || 0);
     const interval = setInterval(() => {
-      setSelectedTimelineScene(null);
-      setTimelineCursorSec((prev) => {
-        const next = Number((prev + 0.25).toFixed(2));
-        if (next >= srtAndTimings.totalDurationSec) {
-          setIsPlayingTimeline(false);
-          setSelectedTimelineScene(1);
-          return 0;
-        }
-        return next;
-      });
+      const next = Number((timelineCursorSecRef.current + 0.25).toFixed(2));
+      if (next >= totalDur) {
+        timelineCursorSecRef.current = 0;
+        setTimelineCursorSec(0);
+        setIsPlayingTimeline(false);
+        setSelectedTimelineScene(1);
+        return;
+      }
+      timelineCursorSecRef.current = next;
+      setTimelineCursorSec(next);
     }, 250);
     return () => clearInterval(interval);
   }, [isPlayingTimeline, srtAndTimings.totalDurationSec]);

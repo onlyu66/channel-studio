@@ -285,10 +285,14 @@ export function parseGeminiQuotaErrorDetails(err: unknown): ParsedGeminiQuotaErr
     statusCode = 429;
   }
 
-  const isDailyLimit = violations.some((v) =>
-    /perday|per_day|daily/i.test(`${v.quotaId || ''} ${v.quotaMetric || ''}`)
-  );
-  const isZeroLimit = violations.some((v) => v.quotaValue === '0');
+  const isDailyLimit =
+    violations.some((v) =>
+      /perday|per_day|daily/i.test(`${v.quotaId || ''} ${v.quotaMetric || ''}`)
+    ) ||
+    /perday|per_day|daily\s+(?:quota|limit|request)/i.test(googleMessage);
+  const isZeroLimit =
+    violations.some((v) => v.quotaValue === '0') ||
+    /\blimit:\s*0\b/i.test(googleMessage);
 
   return {
     statusCode,

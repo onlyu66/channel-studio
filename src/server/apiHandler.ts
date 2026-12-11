@@ -1,6 +1,6 @@
 import express, { Request, Response, NextFunction } from 'express';
-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
-import { createRemoteJWKSet, jwtVerify } from 'jose';
+import type { ThinkingLevel } from '@google/genai';
+import { createLazyExpressMiddleware, loadGenAiSdk } from './lazyGenAi';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -75,7 +75,6 @@ import {
   searchAndPaginateOptions
 } from '../utils/contextBuilder';
 import { getAgentResponseSchema } from './schemas';
-import { attachMediaAndBudgetRoutes } from './mediaHandler';
 import {
   extractGroundingSourcesFromMetadata,
   reconcileAgentGroundingSources,
@@ -174,13 +173,33 @@ export function getFirebaseDatabaseId(): string {
   return process.env.FIRESTORE_DATABASE_ID || '(default)';
 }
 
-const GOOGLE_JWKS = createRemoteJWKSet(
-  new URL('https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com')
-);
+type JoseModule = typeof import('jose');
+let joseAndJwksPromise: Promise<{
+  jwtVerify: JoseModule['jwtVerify'];
+  jwks: ReturnType<JoseModule['createRemoteJWKSet']>;
+}> | null = null;
+
+function loadGoogleJwksVerifier() {
+  if (!joseAndJwksPromise) {
+    joseAndJwksPromise = import('jose')
+      .then((jose) => ({
+        jwtVerify: jose.jwtVerify,
+        jwks: jose.createRemoteJWKSet(
+          new URL('https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com')
+        )
+      }))
+      .catch((err) => {
+        joseAndJwksPromise = null;
+        throw err;
+      });
+  }
+  return joseAndJwksPromise;
+}
 
 export function createDefaultTokenVerifier(projectId: string = getFirebaseProjectId()): TokenVerifierFn {
   return async (token: string) => {
-    const { payload } = await jwtVerify(token, GOOGLE_JWKS, {
+    const { jwtVerify, jwks } = await loadGoogleJwksVerifier();
+    const { payload } = await jwtVerify(token, jwks, {
       issuer: `https://securetoken.google.com/${projectId}`,
       audience: projectId
     });
@@ -210,6 +229,7 @@ export function createDefaultGeminiGenerator(): GeminiGenerateFn {
       throw abortErr;
     }
 
+    const { GoogleGenAI, ThinkingLevel: ThinkingLevelEnum } = await loadGenAiSdk();
     const ai = new GoogleGenAI({
       apiKey,
       httpOptions: {
@@ -239,8 +259,9 @@ export function createDefaultGeminiGenerator(): GeminiGenerateFn {
     const modelSpec = getModelThinkingSpec(params.model);
     if (resolvedThinking.thinkingConfig) {
       if (resolvedThinking.thinkingConfig.thinkingLevel) {
-        const lvlKey = resolvedThinking.thinkingConfig.thinkingLevel as keyof typeof ThinkingLevel;
-        const enumValue = ThinkingLevel[lvlKey] ?? (resolvedThinking.thinkingConfig.thinkingLevel as ThinkingLevel);
+        const lvlKey = resolvedThinking.thinkingConfig.thinkingLevel as keyof typeof ThinkingLevelEnum;
+        const enumValue =
+          ThinkingLevelEnum[lvlKey] ?? (resolvedThinking.thinkingConfig.thinkingLevel as ThinkingLevel);
         config.thinkingConfig = { thinkingLevel: enumValue };
       } else {
         config.thinkingConfig = resolvedThinking.thinkingConfig;
@@ -335,6 +356,7 @@ export function createDefaultGeminiModelLister(): GeminiModelListerFn {
       throw err;
     }
 
+    const { GoogleGenAI } = await loadGenAiSdk();
     const ai = new GoogleGenAI({
       apiKey,
       httpOptions: {
@@ -375,7 +397,8 @@ export function createApiRouter(options?: {
   const persistUsageToDisk = options?.persistUsageToDisk ?? false;
 
   let cachedRawModels: { fetchedAtMs: number; models: RawGeminiApiModel[] } | null = null;
-  const MODEL_DISCOVERY_CACHE_TTL_MS = 60 * 1000;
+  let inFlightModelListPromise: Promise<RawGeminiApiModel[]> | null = null;
+  const MODEL_DISCOVERY_CACHE_TTL_MS = 15 * 60 * 1000;
 
   const rawAllowed = process.env.ALLOWED_EMAILS || 'ngoclinhthai8@gmail.com';
   const defaultAllowedEmails = rawAllowed
@@ -1341,9 +1364,22 @@ export function createApiRouter(options?: {
       ) {
         rawModels = cachedRawModels.models;
         fromCache = true;
+      } else if (!forceRefresh && inFlightModelListPromise) {
+        rawModels = await inFlightModelListPromise;
+        fromCache = true;
       } else {
-        rawModels = await modelLister();
-        cachedRawModels = { fetchedAtMs: now, models: rawModels };
+        const listPromise = modelLister().then((models) => {
+          cachedRawModels = { fetchedAtMs: Date.now(), models };
+          return models;
+        });
+        if (!forceRefresh) {
+          inFlightModelListPromise = listPromise.finally(() => {
+            if (inFlightModelListPromise === listPromise) {
+              inFlightModelListPromise = null;
+            }
+          });
+        }
+        rawModels = await listPromise;
       }
 
       const currentPro = getConfiguredProModel();
@@ -1886,8 +1922,11 @@ export function createApiRouter(options?: {
         const maxTransientRetries = flags.enableSelectiveRetryWithJitter
           ? OPTIMIZATION_CONSTANTS.MAX_TRANSIENT_RETRIES
           : 2;
+        const maxInnerIterations = maxTransientRetries + 4;
+        let innerIteration = 0;
 
-        while (true) {
+        while (innerIteration < maxInnerIterations) {
+          innerIteration += 1;
           if (abortController.signal.aborted) {
             const abortErr = new Error('Yêu cầu đã bị người dùng hủy.');
             (abortErr as Error & { code?: string }).code = 'ABORTED';
@@ -2057,9 +2096,28 @@ export function createApiRouter(options?: {
                   : 400 * Math.pow(2, transientRetryCount - 1);
             const jitter = Math.floor(Math.random() * 150);
             const waitMs = Math.min(runtimeConfig.maxRetryDelayMs, baseWait + jitter);
-            await new Promise((r) => setTimeout(r, waitMs));
+            await new Promise<void>((resolve, reject) => {
+              if (abortController.signal.aborted) {
+                const abortErr = new Error('Yêu cầu đã bị người dùng hủy.');
+                (abortErr as Error & { code?: string }).code = 'ABORTED';
+                reject(abortErr);
+                return;
+              }
+              const onAbort = () => {
+                clearTimeout(sleepTimer);
+                const abortErr = new Error('Yêu cầu đã bị người dùng hủy.');
+                (abortErr as Error & { code?: string }).code = 'ABORTED';
+                reject(abortErr);
+              };
+              const sleepTimer = setTimeout(() => {
+                abortController.signal.removeEventListener('abort', onAbort);
+                resolve();
+              }, waitMs);
+              abortController.signal.addEventListener('abort', onAbort, { once: true });
+            });
           }
         }
+        throw new Error('Đã vượt quá giới hạn số lần thử lại an toàn cho lượt gọi Gemini API.');
       };
 
       // Lần gọi 1
@@ -2481,9 +2539,27 @@ export function createApiRouter(options?: {
     }
   });
 
-  attachMediaAndBudgetRoutes({
-    router,
-    requireAuth
+  const lazyMediaAndTestingRouter = createLazyExpressMiddleware(async () => {
+    const { attachMediaAndBudgetRoutes } = await import('./mediaHandler');
+    const subRouter = express.Router();
+    attachMediaAndBudgetRoutes({
+      router: subRouter,
+      requireAuth
+    });
+    return subRouter;
+  });
+
+  router.use((req, res, next) => {
+    if (
+      req.path !== '/media' &&
+      !req.path.startsWith('/media/') &&
+      req.path !== '/testing' &&
+      !req.path.startsWith('/testing/')
+    ) {
+      next();
+      return;
+    }
+    lazyMediaAndTestingRouter(req, res, next);
   });
 
   return {

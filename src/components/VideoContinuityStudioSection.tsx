@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -187,6 +187,25 @@ export const VideoContinuityStudioSection: React.FC<VideoContinuityStudioSection
     selectedCharIdsByShot,
     startFrameDisabledMap
   ]);
+
+  const isMountedRef = useRef<boolean>(true);
+  const activePollAbortControllersRef = useRef<Set<AbortController>>(new Set());
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    const controllers = activePollAbortControllersRef.current;
+    return () => {
+      isMountedRef.current = false;
+      for (const ctrl of controllers) {
+        try {
+          ctrl.abort();
+        } catch {
+          // ignore
+        }
+      }
+      controllers.clear();
+    };
+  }, []);
 
   // Hydrate character thumbnails (Portrait prioritized, fallback Full-Body) from IndexedDB
   useEffect(() => {
@@ -553,37 +572,71 @@ export const VideoContinuityStudioSection: React.FC<VideoContinuityStudioSection
 
       let currentJob = createParsed.data.job;
       let pollAttempts = 0;
+      const pollController = new AbortController();
+      activePollAbortControllersRef.current.add(pollController);
 
-      while (
-        currentJob.status !== 'completed' &&
-        currentJob.status !== 'failed' &&
-        currentJob.status !== 'canceled' &&
-        pollAttempts < 45
-      ) {
-        pollAttempts += 1;
-        setJobProgressMap((prev) => ({
-          ...prev,
-          [shot.id]: `Omni Flash đang dựng video góc ${shot.shotCode} (${pollAttempts * 4}s)...`
-        }));
-        await new Promise((r) => setTimeout(r, 4000));
+      try {
+        while (
+          currentJob.status !== 'completed' &&
+          currentJob.status !== 'failed' &&
+          currentJob.status !== 'canceled' &&
+          pollAttempts < 45
+        ) {
+          if (!isMountedRef.current || pollController.signal.aborted) {
+            return;
+          }
+          pollAttempts += 1;
+          setJobProgressMap((prev) => ({
+            ...prev,
+            [shot.id]: `Omni Flash đang dựng video góc ${shot.shotCode} (${pollAttempts * 4}s)...`
+          }));
+          await new Promise<void>((resolve) => {
+            if (pollController.signal.aborted) {
+              resolve();
+              return;
+            }
+            const onAbort = () => {
+              clearTimeout(timer);
+              resolve();
+            };
+            const timer = setTimeout(() => {
+              pollController.signal.removeEventListener('abort', onAbort);
+              resolve();
+            }, 4000);
+            pollController.signal.addEventListener('abort', onAbort, { once: true });
+          });
 
-        const pollRes = await fetchWithFirebaseAuth(
-          `/api/media/video/jobs/${encodeURIComponent(currentJob.id)}?channelId=${encodeURIComponent(
-            channel.id
-          )}`,
-          { method: 'GET' }
-        );
-        const pollParsed = await readResponseJsonSafe<{
-          job?: MediaGenerationJob;
-          error?: string;
-        }>(pollRes, 'Video Omni Flash Poll API');
-        if (!pollRes.ok || !pollParsed.ok || !pollParsed.data?.job) {
-          const pollErr = !pollParsed.ok
-            ? pollParsed.error
-            : pollParsed.data?.error || `Lỗi kiểm tra Job Video (HTTP ${pollRes.status}).`;
-          throw new Error(pollErr);
+          if (!isMountedRef.current || pollController.signal.aborted) {
+            return;
+          }
+
+          const pollRes = await fetchWithFirebaseAuth(
+            `/api/media/video/jobs/${encodeURIComponent(currentJob.id)}?channelId=${encodeURIComponent(
+              channel.id
+            )}`,
+            { method: 'GET', signal: pollController.signal }
+          );
+          if (!isMountedRef.current || pollController.signal.aborted) {
+            return;
+          }
+          const pollParsed = await readResponseJsonSafe<{
+            job?: MediaGenerationJob;
+            error?: string;
+          }>(pollRes, 'Video Omni Flash Poll API');
+          if (!pollRes.ok || !pollParsed.ok || !pollParsed.data?.job) {
+            const pollErr = !pollParsed.ok
+              ? pollParsed.error
+              : pollParsed.data?.error || `Lỗi kiểm tra Job Video (HTTP ${pollRes.status}).`;
+            throw new Error(pollErr);
+          }
+          currentJob = pollParsed.data.job;
         }
-        currentJob = pollParsed.data.job;
+      } finally {
+        activePollAbortControllersRef.current.delete(pollController);
+      }
+
+      if (!isMountedRef.current || pollController.signal.aborted) {
+        return;
       }
 
       if (currentJob.status !== 'completed') {
@@ -621,6 +674,7 @@ export const VideoContinuityStudioSection: React.FC<VideoContinuityStudioSection
         });
       }
 
+      if (!isMountedRef.current) return;
       setJobProgressMap((prev) => ({ ...prev, [shot.id]: '' }));
       onStatusBanner?.({
         type: 'success',
@@ -629,12 +683,17 @@ export const VideoContinuityStudioSection: React.FC<VideoContinuityStudioSection
         }).`
       });
     } catch (err) {
+      if (!isMountedRef.current || (err instanceof DOMException && err.name === 'AbortError')) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'Lỗi tạo video Omni Flash.';
       setJobErrorMap((prev) => ({ ...prev, [shot.id]: msg }));
       setJobProgressMap((prev) => ({ ...prev, [shot.id]: '' }));
       onStatusBanner?.({ type: 'error', text: msg });
     } finally {
-      setRenderingShotId(null);
+      if (isMountedRef.current) {
+        setRenderingShotId(null);
+      }
     }
   };
 

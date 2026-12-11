@@ -176,8 +176,12 @@ export function ChannelDriveStructureBanner({
   }, [channel.id, channel.name, calendarItems]);
 
   useEffect(() => {
+    let latestAssetsCount = getAllChannelMediaAssets(channel.id).length;
+    let prevConnected = getGoogleSessionStatus().connected;
+
     const runSilentReconcile = () => {
       if (!hasValidDriveToken()) return;
+      if (latestAssetsCount === 0 && getAllChannelMediaAssets(channel.id).length === 0) return;
       void reconcileChannelDriveAssets({
         channelId: channel.id,
         contextHint: { channelName: channel.name }
@@ -197,11 +201,14 @@ export function ChannelDriveStructureBanner({
     };
 
     const unsubAssets = subscribeChannelMediaAssets(channel.id, (assets) => {
+      latestAssetsCount = assets.length;
       setChannelAssets(assets);
     });
     const unsubDrive = subscribeGoogleSessionStatus((status) => {
       setDriveStatus(status);
-      if (status.connected) {
+      const justConnected = !prevConnected && status.connected;
+      prevConnected = status.connected;
+      if (justConnected) {
         runSilentReconcile();
       }
     });
