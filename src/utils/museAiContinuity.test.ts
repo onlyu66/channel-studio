@@ -26,8 +26,13 @@ import {
   buildSyncedMotionPromptEn,
   extractCharacterSidesFromText,
   hasDynamicCameraMovement,
+  isIndoorQuietEnvironment,
+  needsStaticIndoorWetnessGuard,
+  resolveEffectiveMuseVoiceAccentEn,
+  stripDuplicateAccentFromToneEn,
   stripHumanPortraitClausesForEmptyPlate,
   UNIVERSAL_MUSE_WORKFLOW_V2,
+  UNIVERSAL_MUSE_WORKFLOW_V2_1,
   validateImageVideoPackAlignment
 } from './sceneConsistencyEngine';
 import { stripRedundantNoTextClauses } from './imagePromptQuality';
@@ -354,10 +359,10 @@ test('Group 3: Muse AI export preset removes Midjourney flags, adds Reference Ma
     shot1A.imagePromptEn,
     /Reference Mapping: Ref 1 = CHAR_01 portrait\/body, Ref 2 = CHAR_02 portrait\/body, Ref 3 = LOC_01 empty plate/
   );
-  // Silent Render motion prompt is concise (under 70 words) and includes quiet room ambience
+  // Silent Render motion prompt is concise (under 70 words) and includes indoor quiet room tone lock
   const wordCount = shot1A.motionPromptEn.trim().split(/\s+/).length;
   assert.ok(wordCount >= 18 && wordCount <= 70, `Expected 18-70 words for Muse Motion, got ${wordCount}: ${shot1A.motionPromptEn}`);
-  assert.match(shot1A.motionPromptEn, /natural quiet room ambience only, no dialogue/i);
+  assert.match(shot1A.motionPromptEn, /quiet indoor room tone only, no dialogue, no birdsong, no rain sound/i);
 
   // Shot 1B (Close-Up): does NOT dump full LOCKED ENVIRONMENT furniture list; applies outfit_override_en; avoids screen-text paradox
   const shot1B = musePack.shots.find((s) => s.shotCode === '1B');
@@ -1020,8 +1025,10 @@ test('Group 9: Muse AI motion prompt preserves up to 45 words and rolls back cle
     exportFormat: 'muse_ai'
   });
   assert.ok(
-    motion2A.includes('beside the ceramic teacup. Hold exact Start Frame'),
-    `Expected clean clause-boundary rollback before Hold exact Start Frame, got:\n${motion2A}`
+    motion2A.includes(
+      'beside the ceramic teacup. Locked tripod camera with zero unintended zoom or push-in; hold exact Start Frame'
+    ),
+    `Expected clean clause-boundary rollback before Locked tripod camera lock, got:\n${motion2A}`
   );
   assert.doesNotMatch(motion2A, /distant rain taps/);
 });
@@ -1357,7 +1364,7 @@ test('Group 13: hasDynamicCameraMovement & Muse AI Start Frame lock clause adapt
     })
   );
 
-  // Case 1: Static shot keeps "Hold exact Start Frame shot size..."
+  // Case 1: Static shot uses Anti-Drift Tripod Lock ("Locked tripod camera with zero unintended zoom or push-in; hold exact Start Frame shot size...")
   const staticMotion = buildSyncedMotionPromptEn({
     frame: synced.frames[0],
     matchedCharacters: [ch, ch2],
@@ -1367,9 +1374,9 @@ test('Group 13: hasDynamicCameraMovement & Muse AI Start Frame lock clause adapt
   });
   assert.ok(
     staticMotion.includes(
-      'Hold exact Start Frame shot size, left-to-right blocking, and CHAR_01, CHAR_02 appearance steadily.'
+      'Locked tripod camera with zero unintended zoom or push-in; hold exact Start Frame shot size, left-to-right blocking, and CHAR_01, CHAR_02 appearance steadily.'
     ),
-    `Expected static lock clause, got:\n${staticMotion}`
+    `Expected Anti-Drift Tripod static lock clause, got:\n${staticMotion}`
   );
 
   // Case 2: Dynamic shot from frame.videoPrompt.cameraMovement switches to "Start from the exact Start Frame framing..."
@@ -1386,7 +1393,7 @@ test('Group 13: hasDynamicCameraMovement & Muse AI Start Frame lock clause adapt
     ),
     `Expected dynamic lock clause, got:\n${dynamicMotion}`
   );
-  assert.doesNotMatch(dynamicMotion, /Hold exact Start Frame shot size/);
+  assert.doesNotMatch(dynamicMotion, /Locked tripod camera with zero unintended zoom/);
 
   // Case 3: Empty camera_movement + negated zoom + human/prop tilt/pan stays static
   const negatedMotion = buildSyncedMotionPromptEn({
@@ -1398,9 +1405,9 @@ test('Group 13: hasDynamicCameraMovement & Muse AI Start Frame lock clause adapt
   });
   assert.ok(
     negatedMotion.includes(
-      'Hold exact Start Frame shot size, left-to-right blocking, and CHAR_01 appearance steadily.'
+      'Locked tripod camera with zero unintended zoom or push-in; hold exact Start Frame shot size, left-to-right blocking, and CHAR_01 appearance steadily.'
     ),
-    `Expected static lock clause for negated/prop motion, got:\n${negatedMotion}`
+    `Expected Anti-Drift Tripod static lock clause for negated/prop motion, got:\n${negatedMotion}`
   );
 
   // Case 4: Dynamic shot with 0 characters + explicit cameraMovement override works cleanly
@@ -1417,6 +1424,221 @@ test('Group 13: hasDynamicCameraMovement & Muse AI Start Frame lock clause adapt
     )
   );
 });
+
+// GROUP 14: Muse Cinematic Continuity & Realism Upgrade (v2.1, MuseVoiceAccent dedup & auto fallback, isIndoorQuietEnvironment incidental views, combined Static Wetness + Indoor Room Tone)
+test('Group 14: Muse AI v2.1 workflow, voice accent lock (dedup + auto fallback), indoor room tone with incidental exterior views, and merged static wetness guard', () => {
+  // 1. UNIVERSAL_MUSE_WORKFLOW_V2 upgraded to v2.1 with alias UNIVERSAL_MUSE_WORKFLOW_V2_1
+  assert.equal(UNIVERSAL_MUSE_WORKFLOW_V2, UNIVERSAL_MUSE_WORKFLOW_V2_1);
+  assert.match(UNIVERSAL_MUSE_WORKFLOW_V2, /UNIVERSAL MUSE AI WORKFLOW v2\.1/);
+  assert.match(UNIVERSAL_MUSE_WORKFLOW_V2, /State Anchor Face & Set Lock/);
+  assert.match(UNIVERSAL_MUSE_WORKFLOW_V2, /180° Background Continuity on Close-Ups/);
+
+  // 2. resolveEffectiveMuseVoiceAccentEn priority + stripDuplicateAccentFromToneEn
+  assert.equal(
+    resolveEffectiveMuseVoiceAccentEn({
+      museVoiceAccent: 'southern',
+      characterVoiceAccentEn: 'Northern Vietnamese accent',
+      voiceoverSpeakingStylePrompt: 'Giọng Bắc trầm ấm'
+    }),
+    'Southern Vietnamese accent'
+  );
+  assert.equal(
+    resolveEffectiveMuseVoiceAccentEn({
+      museVoiceAccent: 'auto',
+      characterVoiceAccentEn: '',
+      voiceoverSpeakingStylePrompt: 'Giọng miền Bắc nhẹ nhàng'
+    }),
+    'Northern Vietnamese accent'
+  );
+  // Multi-region speaking_style_prompt -> auto returns empty so minimal fallback lock kicks in
+  assert.equal(
+    resolveEffectiveMuseVoiceAccentEn({
+      museVoiceAccent: 'auto',
+      characterVoiceAccentEn: '',
+      voiceoverSpeakingStylePrompt: 'Mẹ giọng Bắc, con dâu giọng Nam'
+    }),
+    ''
+  );
+  assert.equal(
+    stripDuplicateAccentFromToneEn('Northern Vietnamese accent, cold restrained delivery'),
+    'cold restrained delivery'
+  );
+
+  // 3. isIndoorQuietEnvironment prioritizes primary indoor LOC_xx and ignores incidental doorway/window views
+  assert.equal(
+    isIndoorQuietEnvironment({
+      location: {
+        id: 'LOC_01',
+        nameVi: 'Phòng khách nhà cũ',
+        settingDnaEn:
+          'Traditional Vietnamese living room with wooden altar cabinet, open doorway leading to the yard, and a window overlooking the street.',
+        lightingTimeEn: 'Warm 3000K indoor ceiling light'
+      }
+    }),
+    true
+  );
+  assert.equal(
+    isIndoorQuietEnvironment({
+      location: {
+        id: 'LOC_02',
+        nameVi: 'Sân ngoài trời',
+        settingDnaEn: 'Outdoor brick courtyard under overcast afternoon sky.',
+        lightingTimeEn: 'Natural daylight'
+      }
+    }),
+    false
+  );
+  assert.equal(
+    isIndoorQuietEnvironment({
+      location: {
+        id: 'LOC_01',
+        nameVi: 'Phòng khách',
+        settingDnaEn: 'Living room interior with heavy rainstorm and birds chirping outside.',
+        lightingTimeEn: 'Overcast rainy afternoon light'
+      }
+    }),
+    false
+  );
+
+  // 4. needsStaticIndoorWetnessGuard: true for already-wet indoors, false for active splashing or outdoors
+  assert.equal(
+    needsStaticIndoorWetnessGuard({
+      isIndoor: true,
+      text: 'CHAR_01 stands soaked with wet hair and damp clothing in the living room.'
+    }),
+    true
+  );
+  assert.equal(
+    needsStaticIndoorWetnessGuard({
+      isIndoor: true,
+      text: 'CHAR_02 splashes water from a bucket onto CHAR_01 in the living room.'
+    }),
+    false
+  );
+  assert.equal(
+    needsStaticIndoorWetnessGuard({
+      isIndoor: false,
+      text: 'CHAR_01 stands soaked in the outdoor courtyard.'
+    }),
+    false
+  );
+
+  // 5. End-to-end buildMultiPlatformExternalRenderPack + buildSyncedMotionPromptEn verification:
+  //    - Combined Static Wetness + Indoor Room Tone merges cleanly with ONLY ONE "no rain"
+  //    - Accent dedup + tight pacing + auto fallback lock
+  const ch1 = makeChar({ id: 'c1', code: 'CHAR_01', name: 'Lan', voiceAccentEn: '' });
+  const ch2 = makeChar({ id: 'c2', code: 'CHAR_02', name: 'Mẹ chồng', voiceAccentEn: '' });
+  const indoorLoc = {
+    id: 'LOC_01',
+    nameVi: 'Phòng khách',
+    settingDnaEn:
+      'Vietnamese living room with wooden ancestral altar, open doorway leading to the yard, and window overlooking the street.',
+    lightingTimeEn: 'Warm 3000K indoor tungsten lamp'
+  };
+
+  const synced = syncImageAndVideoStoryboards(
+    JSON.stringify({
+      platform: {
+        aspect_ratio: '9:16',
+        scene_images: [
+          {
+            scene: 1,
+            shot_code: '1A',
+            location_id: 'LOC_01',
+            characters_present: ['CHAR_01', 'CHAR_02'],
+            base_prompt_en:
+              'CHAR_01 stands soaked with wet hair and damp heavy opaque white polo shirt indoors facing CHAR_02.'
+          }
+        ]
+      }
+    }),
+    JSON.stringify({
+      platform: {
+        scene_clips: [
+          {
+            scene: 1,
+            shot_code: '1A',
+            location_id: 'LOC_01',
+            characters_present: ['CHAR_01', 'CHAR_02'],
+            camera_movement: 'Static locked tripod',
+            speech_mode: 'on_camera_lipsync',
+            speaker_code: 'CHAR_01',
+            spoken_line_vi: 'Con không làm gì sai cả.',
+            delivery_tone_en: 'Northern Vietnamese accent, trembling restrained voice',
+            motion_prompt_en: 'CHAR_01 holds her gaze steadily while trembling slightly.'
+          }
+        ]
+      }
+    })
+  );
+
+  // Case A: Explicit Northern accent -> strips duplicate "Northern Vietnamese accent" from tone, merges Static Wetness + Indoor Room Tone with 1 "no rain"
+  const packNorthern = buildMultiPlatformExternalRenderPack({
+    format: 'muse_ai',
+    museExportMode: 'agent_workflow',
+    museVoiceAccent: 'northern',
+    motionAudioMode: 'veo3_native_lipsync',
+    frames: synced.frames,
+    characters: [ch1, ch2],
+    sceneBible: [indoorLoc],
+    aspectRatio: '9:16'
+  });
+
+  const shot1 = packNorthern.shots[0];
+  assert.match(
+    shot1.imagePromptEn,
+    /Already wet indoors under a dry ceiling, no falling water or rain\./
+  );
+  assert.match(
+    shot1.motionPromptEn,
+    /Single speaker CHAR_01 speaks in consistent Northern Vietnamese accent \(consistent voice timbre across shots, trembling restrained voice\): "Con không làm gì sai cả\."\./
+  );
+  assert.match(
+    shot1.motionPromptEn,
+    /Starts speaking promptly with tight natural pacing, no long silent pauses\./
+  );
+  assert.match(
+    shot1.motionPromptEn,
+    /Already wet indoors under a dry ceiling, no falling water or rain\./
+  );
+  assert.match(
+    shot1.motionPromptEn,
+    /Quiet indoor room tone only, clean dialogue, no birdsong, no background music\./
+  );
+  // Critical Refinement #1: "no rain" must appear AT MOST ONCE (not repeated twice!)
+  const noRainMatches = shot1.motionPromptEn.match(/no\s+(?:falling\s+water\s+or\s+)?rain/gi) || [];
+  assert.equal(
+    noRainMatches.length,
+    1,
+    `Expected exactly 1 "no rain" occurrence when Static Wetness + Indoor Room Tone combine, got ${noRainMatches.length} in:\n${shot1.motionPromptEn}`
+  );
+  // Duplicate accent phrase was stripped from tone bracket
+  const northernMatches = shot1.motionPromptEn.match(/Northern Vietnamese accent/gi) || [];
+  assert.equal(northernMatches.length, 1);
+
+  // Case B: museVoiceAccent === 'auto' with multi-region / ambiguous voiceover -> keeps minimal accent+timbre lock
+  const motionAutoFallback = buildSyncedMotionPromptEn({
+    frame: synced.frames[0],
+    matchedCharacters: [ch1, ch2],
+    allCharacters: [ch1, ch2],
+    matchedLocation: indoorLoc,
+    audioMode: 'veo3_native_lipsync',
+    exportFormat: 'muse_ai',
+    museVoiceAccent: 'auto',
+    voiceoverSpeakingStylePrompt: 'Mẹ giọng Bắc, con dâu giọng Nam'
+  });
+  assert.match(
+    motionAutoFallback,
+    /Single speaker CHAR_01 speaks in Vietnamese \(consistent Vietnamese voice accent and timbre across all shots, trembling restrained voice\):/
+  );
+
+  // Case C: Mid-clause regional accent stripping leaves clean punctuation (no "angry , sharp")
+  assert.equal(
+    stripDuplicateAccentFromToneEn('angry Northern Vietnamese accent, sharp scolding tone'),
+    'angry, sharp scolding tone'
+  );
+});
+
 
 
 

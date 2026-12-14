@@ -22,7 +22,15 @@ export type ProductionLintCode =
   | 'VOICEOVER_SPEAKER_MISMATCH'
   | 'MOTION_PROMPT_BLOATED'
   | 'ACTION_DRIFT_6A_6B'
-  | 'FULL_BODY_HEAVY_LOCOMOTION';
+  | 'FULL_BODY_HEAVY_LOCOMOTION'
+  | 'RED_SMUDGE_BLOOD_RISK'
+  | 'ACCENT_INCONSISTENCY'
+  | 'WET_SHEER_FABRIC_RISK'
+  | 'HEAVY_PROP_ONE_HAND_RISK'
+  | 'CAUSALITY_PREMATURE_RESULT'
+  | 'UNRESOLVED_SETUP_ACTION'
+  | 'VANISHING_CHARACTER_RISK'
+  | 'CAMERA_MONOTONY_WARNING';
 
 export interface ProductionLintIssue {
   code: ProductionLintCode;
@@ -68,6 +76,7 @@ export interface ImageToVideoHandoffShotLock {
   spatial_blocking?: string;
   character_sides_lock?: Record<string, 'left' | 'right'>;
   start_frame_action_props_en?: string;
+  next_shot_preview?: string;
 }
 
 export interface ImageToVideoHandoffLock {
@@ -243,9 +252,58 @@ function summarizeStartFrameActionAndProps(basePromptEn: string, visualGoal?: st
 }
 
 /**
+ * Sinh chuỗi tóm tắt ngắn gọn (<= 100 ký tự) trạng thái của shot kế tiếp (N+1)
+ * để Agent 6b biết trước biến cố/chuyển cảnh (ướt, bỏ khăn, rời phòng...) và viết động tác nối mượt ở cuối shot N.
+ */
+export function buildCompactNextShotPreview(
+  nextRaw: unknown,
+  nextIdx: number
+): string | undefined {
+  if (!isPlainObject(nextRaw)) return undefined;
+  const nextSceneNum = Number(nextRaw.scene) || nextIdx + 1;
+  const nextShotCode = normalizeShotCode(nextRaw.shot_code, nextRaw.shot_id, nextSceneNum);
+  const nextLoc = String(nextRaw.location_id || '').trim();
+  const nextChars = Array.isArray(nextRaw.characters_present)
+    ? nextRaw.characters_present.map((c) => normalizeCharCode(c)).filter(Boolean)
+    : [];
+  const nextPrompt = String(nextRaw.base_prompt_en || nextRaw.prompt_en || '').trim();
+  const nextGoal = String(nextRaw.visual_goal || '').trim();
+
+  const headerParts = [nextLoc, nextChars.length > 0 ? nextChars.join(',') : ''].filter(Boolean);
+  const prefix = `${nextShotCode}${headerParts.length > 0 ? ` (${headerParts.join(' · ')})` : ''}`;
+
+  // Ưu tiên gom tín hiệu trạng thái chuyển tiếp nổi bật (ướt, tháo đồ, ngã, rời đi...)
+  const stateSignals: string[] = [];
+  if (/\b(?:soaked|drenched|dripping\s+wet|wet\s+hair|wet\s+clothes|splashed)\b/i.test(nextPrompt)) {
+    stateSignals.push('wet/soaked');
+  }
+  if (/\b(?:bareheaded|without\s+(?:the\s+|her\s+|his\s+)?(?:headband|mourning|apron|hat)|lies\s+on\s+the\s+floor|dropped\s+on\s+the\s+floor)\b/i.test(nextPrompt)) {
+    stateSignals.push('item removed/on floor');
+  }
+  if (/\b(?:knocked\s+down|reeling|holding\s+(?:his|her)\s+cheek|red\s+cheek|falls?\s+to\s+the\s+floor|kneeling|crouched)\b/i.test(nextPrompt)) {
+    stateSignals.push('impact/fallen');
+  }
+  if (/\b(?:leaves?|walking\s+out|slips?\s+out|doorway|exiting)\b/i.test(nextPrompt)) {
+    stateSignals.push('exiting');
+  }
+
+  const rawSnippet = summarizeStartFrameActionAndProps(nextPrompt, nextGoal) || '';
+  const detail =
+    stateSignals.length > 0
+      ? `${stateSignals.join(', ')}${rawSnippet ? `; ${rawSnippet}` : ''}`
+      : rawSnippet;
+
+  const full = detail ? `${prefix}: ${detail}` : prefix;
+  if (full.length <= 100) return full;
+  const sliced = full.slice(0, 99);
+  const lastBreak = Math.max(sliced.lastIndexOf(','), sliced.lastIndexOf(' '));
+  return `${(lastBreak > 60 ? sliced.slice(0, lastBreak) : sliced).trimEnd()}…`;
+}
+
+/**
  * Xây dựng khối `handoff_lock_6a` gọn từ kết quả Bước 6a (`image_gen`) để nhúng vào context Bước 6b (`video_gen`).
  * Không chứa `quality_audit_meta`, giữ đủ khóa shot_code, camera_angle, location_id, characters_present,
- * spatial_blocking, character_sides_lock và tóm tắt hành động/đạo cụ Start Frame.
+ * spatial_blocking, character_sides_lock, tóm tắt hành động/đạo cụ Start Frame và `next_shot_preview`.
  */
 export function buildImageToVideoHandoffLock(
   rawImageResult: AgentResultPayload | null | undefined
@@ -300,6 +358,8 @@ export function buildImageToVideoHandoffLock(
       basePromptEn,
       String(raw.visual_goal || '').trim()
     );
+    const nextShotPreview =
+      idx + 1 < rawScenes.length ? buildCompactNextShotPreview(rawScenes[idx + 1], idx + 1) : undefined;
 
     shots.push({
       shot_code: shotCode,
@@ -309,7 +369,8 @@ export function buildImageToVideoHandoffLock(
       characters_present: charactersPresent,
       ...(spatialBlocking ? { spatial_blocking: spatialBlocking } : {}),
       ...(Object.keys(characterSidesLock).length > 0 ? { character_sides_lock: characterSidesLock } : {}),
-      ...(summary ? { start_frame_action_props_en: summary } : {})
+      ...(summary ? { start_frame_action_props_en: summary } : {}),
+      ...(nextShotPreview ? { next_shot_preview: nextShotPreview } : {})
     });
   });
 
@@ -972,6 +1033,311 @@ function isSpeakerCoveredInVoicePrompt(params: {
   return true;
 }
 
+// ============================================================================
+// 8 RULE MỚI — MUSE CINEMATIC CONTINUITY & REALISM (CHỐNG BÁO GIẢ CHẶT CHẼ)
+// ============================================================================
+
+const INTENTIONAL_BLOOD_INJURY_RE =
+  /\b(?:blood|bloody|bleeding\s+(?:lip|mouth|nose|cheek|wound|cut|forehead)|wound|wounded|slap\s+mark|split\s+lip|cut\s+lip|bruised\s+lip|máu|thương\s+tích|chảy\s+máu)\b/i;
+
+const RED_SMUDGE_LIPSTICK_PATTERNS: RegExp[] = [
+  /\b(?:smudged|smeared|running|streaked|bleeding|messy|dripping)\s+(?:[a-z0-9'-]+\s+){0,2}(?:red|crimson|scarlet|bright\s+red|dark\s+red)\s+lipstick\b/i,
+  /\b(?:red|crimson|scarlet)\s+lipstick\s+(?:is\s+)?(?:smudged|smeared|running|streaked|bleeding|dripping)\b/i
+];
+
+function detectRedSmudgeBloodRisk(basePromptEn: string, visualGoal?: string): string | null {
+  const raw = String(basePromptEn || '').trim();
+  if (!raw) return null;
+  const combinedIntent = `${raw} ${String(visualGoal || '')}`;
+  if (INTENTIONAL_BLOOD_INJURY_RE.test(combinedIntent)) {
+    return null;
+  }
+  const withoutNeg = raw.replace(NEGATED_ACTION_CLAUSE_RE, ' ').replace(/\s{2,}/g, ' ').trim();
+  if (!withoutNeg) return null;
+  for (const re of RED_SMUDGE_LIPSTICK_PATTERNS) {
+    const m = withoutNeg.match(re);
+    if (m) return m[0].trim();
+  }
+  return null;
+}
+
+const WET_CLOTHES_EXPLICIT_RE =
+  /\b(?:soaked|drenched|dripping\s+wet|water-soaked|wet\s+through|clinging\s+wet)\b|\b(?:wet|damp|soaked|drenched|clinging)\s+(?:[a-z0-9'-]+\s+){0,4}(?:polo\s+shirt|polo|t-shirt|tshirt|tee|shirt|blouse|dress|ao\s+dai|ao\s+ba\s+ba|top|tunic|fabric|clothes|clothing|outfit|garment|attire|sleeves?|collar)\b/i;
+const WET_ONLY_HAIR_OR_FLOOR_RE =
+  /\b(?:wet|damp)\s+(?:hair|strands|locks|floor|tiles?|pavement|ground|courtyard|road|steps?)\b/gi;
+const LIGHT_COLOR_GARMENT_RE =
+  /\b(?:white|ivory|cream|off-white|beige|pale|light-colored|light\s+colored|light\s+cream)\s+(?:[a-z0-9'-]+\s+){0,4}(?:polo\s+shirt|polo|t-shirt|tshirt|tee|shirt|blouse|dress|ao\s+dai|ao\s+ba\s+ba|top|tunic|fabric|garment|outfit|clothes|clothing)\b/i;
+const DARK_GARMENT_OVERRIDE_RE =
+  /\b(?:black|navy|charcoal|dark\s+brown|dark\s+grey|dark\s+gray|dark\s+blue|dark\s+green|maroon)\s+(?:[a-z0-9'-]+\s+){0,3}(?:polo\s+shirt|polo|t-shirt|tshirt|tee|shirt|blouse|dress|ao\s+dai|ao\s+ba\s+ba|top|tunic|outfit|clothes|clothing)\b/i;
+const OPAQUE_FABRIC_GUARD_RE =
+  /\b(?:opaque|non-sheer|non\s+sheer|not\s+sheer|not\s+transparent|not\s+see-through|heavy\s+damp\s+cotton|thick\s+(?:damp\s+)?(?:cotton|fabric|weave))\b/i;
+
+function detectWetSheerFabricRisk(params: {
+  basePromptEn: string;
+  outfitOverrideEn?: string;
+  presentCharDefaultOutfitsEn: string[];
+}): string | null {
+  const basePrompt = String(params.basePromptEn || '').trim();
+  if (!basePrompt) return null;
+  if (OPAQUE_FABRIC_GUARD_RE.test(basePrompt)) return null;
+
+  // Khử các cụm chỉ tả tóc ướt / sàn ướt để không ghép nhầm cast_sheet trên cảnh cực cận mắt/tay chỉ có tóc ướt
+  const strippedHairFloor = basePrompt
+    .replace(WET_ONLY_HAIR_OR_FLOOR_RE, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  const hasWetClothingState = WET_CLOTHES_EXPLICIT_RE.test(strippedHairFloor);
+  if (!hasWetClothingState) return null;
+
+  const directLightMatch = basePrompt.match(LIGHT_COLOR_GARMENT_RE);
+  if (directLightMatch) {
+    return directLightMatch[0].trim();
+  }
+
+  const overrideText = String(params.outfitOverrideEn || '').trim();
+  if (overrideText) {
+    if (OPAQUE_FABRIC_GUARD_RE.test(overrideText)) return null;
+    const overrideLight = overrideText.match(LIGHT_COLOR_GARMENT_RE);
+    if (overrideLight) return overrideLight[0].trim();
+    if (DARK_GARMENT_OVERRIDE_RE.test(overrideText)) return null;
+  }
+
+  // Nếu base_prompt_en đã nói rõ áo tối màu thì bỏ qua
+  if (DARK_GARMENT_OVERRIDE_RE.test(basePrompt)) return null;
+
+  for (const defaultOutfit of params.presentCharDefaultOutfitsEn) {
+    if (!defaultOutfit || OPAQUE_FABRIC_GUARD_RE.test(defaultOutfit)) continue;
+    const castLight = defaultOutfit.match(LIGHT_COLOR_GARMENT_RE);
+    if (castLight) return castLight[0].trim();
+  }
+
+  return null;
+}
+
+const HEAVY_PROP_ACTIVE_LIFT_RE =
+  /\b(?:holds?|holding|held|lifts?|lifting|lifted|raises?|raising|raised|carries?|carrying|carried|hoists?|hoisting|swings?|swinging|hefts?|hefting|wields?|wielding)\s+(?:[^.,;]{0,42}?)\b((?:water\s+bucket|mop\s+bucket|bucket\s+of\s+water|heavy\s+bucket|bucket|pail|water\s+basin|metal\s+basin|plastic\s+basin|basin|heavy\s+pot|cooking\s+pot|soup\s+pot|cauldron|crate|gas\s+cylinder|rice\s+sack|sack\s+of\s+rice|water\s+jug|jerrycan))\b/i;
+const EMPTY_OR_LIGHT_PROP_RE =
+  /\b(?:empty|small|light|lightweight|tiny|mini|toy)\s+(?:[a-z0-9'-]+\s+){0,2}(?:bucket|pail|basin|pot|crate|sack|jug|tray)\b/i;
+const TWO_HAND_GRIP_RE =
+  /\b(?:both\s+hands|two\s+hands|two-handed|both\s+arms|with\s+both\s+hands)\b/i;
+const ONE_HAND_OR_OVERHEAD_RE =
+  /\b(?:one\s+hand|single\s+hand|one-handed|with\s+(?:his|her|their)\s+(?:left|right)\s+hand|overhead|above\s+(?:his|her|their)\s+head|high\s+overhead)\b/i;
+
+function detectHeavyPropOneHandRisk(text: string): { prop: string; reason: 'one_hand_or_overhead' | 'missing_both_hands' } | null {
+  const raw = String(text || '').trim();
+  if (!raw) return null;
+
+  const clauses = raw
+    .split(/[.;\n]+/)
+    .map((c) => c.trim())
+    .filter(Boolean);
+
+  for (const clause of clauses) {
+    const withoutNeg = clause.replace(NEGATED_ACTION_CLAUSE_RE, ' ').replace(/\s{2,}/g, ' ').trim();
+    if (!withoutNeg) continue;
+    const match = withoutNeg.match(HEAVY_PROP_ACTIVE_LIFT_RE);
+    if (!match) continue;
+    if (EMPTY_OR_LIGHT_PROP_RE.test(withoutNeg)) continue;
+
+    const prop = match[1].trim();
+    if (ONE_HAND_OR_OVERHEAD_RE.test(withoutNeg)) {
+      return { prop, reason: 'one_hand_or_overhead' };
+    }
+    if (!TWO_HAND_GRIP_RE.test(withoutNeg)) {
+      return { prop, reason: 'missing_both_hands' };
+    }
+  }
+  return null;
+}
+
+export type VietnameseAccentRegion = 'northern' | 'southern' | 'central';
+
+const NEGATED_ACCENT_CLAUSE_RE =
+  /\b(?:not|no|never|without|avoid(?:ing)?)\s+(?:a\s+)?(?:northern|southern|central|north|south|hanoi|saigon|hue)\b[^,.;]*/gi;
+const NEGATED_ACCENT_VI_RE =
+  /\b(?:khong|khong\s+phai|tranh)\s+(?:giong\s+)?(?:bac|nam|trung|mien\s+bac|mien\s+nam|mien\s+trung)\b[^,.;]*/gi;
+
+export function extractVietnameseAccentRegions(text?: string | null): VietnameseAccentRegion[] {
+  const raw = String(text || '').trim();
+  if (!raw) return [];
+  const cleanedEn = raw.replace(NEGATED_ACCENT_CLAUSE_RE, ' ');
+  const cleanedVi = stripVietnameseDiacritics(cleanedEn).replace(NEGATED_ACCENT_VI_RE, ' ');
+
+  const found = new Set<VietnameseAccentRegion>();
+  if (
+    /\b(?:northern\s+vietnamese|northern\s+accent|north\s+vietnamese|hanoi\s+accent)\b/i.test(cleanedEn) ||
+    /(?:^|[\s,.;:()/-])(?:giong\s+bac|giong\s+mien\s+bac|mien\s+bac|giong\s+ha\s+noi)(?:$|[\s,.;:()/-])/i.test(cleanedVi)
+  ) {
+    found.add('northern');
+  }
+  if (
+    /\b(?:southern\s+vietnamese|southern\s+accent|south\s+vietnamese|saigon\s+accent|ho\s+chi\s+minh\s+accent)\b/i.test(cleanedEn) ||
+    /(?:^|[\s,.;:()/-])(?:giong\s+nam|giong\s+mien\s+nam|mien\s+nam|giong\s+sai\s+gon)(?:$|[\s,.;:()/-])/i.test(cleanedVi)
+  ) {
+    found.add('southern');
+  }
+  if (
+    /\b(?:central\s+vietnamese|central\s+accent|hue\s+accent|da\s+nang\s+accent)\b/i.test(cleanedEn) ||
+    /(?:^|[\s,.;:()/-])(?:giong\s+trung|giong\s+mien\s+trung|mien\s+trung|giong\s+hue)(?:$|[\s,.;:()/-])/i.test(cleanedVi)
+  ) {
+    found.add('central');
+  }
+
+  return Array.from(found);
+}
+
+const ACCENT_REGION_LABEL_VI: Record<VietnameseAccentRegion, string> = {
+  northern: 'Giọng Bắc (Northern)',
+  southern: 'Giọng Nam (Southern)',
+  central: 'Giọng Trung (Central)'
+};
+
+const CAUSALITY_PAST_REFLECTIVE_RE =
+  /(?:^|[\s,.;:!?()/-])(?:da\s+(?:coi|thao|vut|bo|go)|(?:coi|thao|vut|bo|go)\s+roi|(?:sao|tai\s+sao)\s+(?:may|co|anh|em|chi|nguoi)\s+(?:dam\s+|lai\s+)?(?:coi|thao|vut|bo|go)|ai\s+cho\s+(?:may|co|anh|em|chi)\s+(?:coi|thao|vut|bo|go)|already\s+(?:took\s+off|removed|dropped|threw)|why\s+did\s+you\s+(?:remove|take\s+off|throw|drop)|who\s+(?:told|let)\s+you\s+(?:to\s+)?(?:remove|take\s+off|drop))(?:$|[\s,.;:!?()/-])/i;
+
+interface CausalityPropGroup {
+  id: string;
+  labelVi: string;
+  dialogueCommandRe: RegExp;
+  startFrameAlreadyRemovedRe: RegExp;
+  startFrameStillWearingRe: RegExp;
+}
+
+const CAUSALITY_PROP_GROUPS: CausalityPropGroup[] = [
+  {
+    id: 'headgear',
+    labelVi: 'khăn tang / mũ',
+    dialogueCommandRe:
+      /(?:(?:coi|thao|vut|bo|go)\s+(?:ngay\s+|het\s+|cai\s+|chiec\s+)?(?:khan\s+tang|khan|mu|non)|(?:take\s+off|remove|untie|drop)\s+(?:the\s+|your\s+|that\s+)?(?:mourning\s+)?(?:headband|cloth|hat|cap|helmet|veil))/i,
+    startFrameAlreadyRemovedRe:
+      /\b(?:bareheaded|bare-headed|bare\s+head|without\s+(?:the\s+|her\s+|his\s+|any\s+)?(?:white\s+)?(?:mourning\s+)?(?:headband|cloth|hat|cap|helmet|veil)|no\s+(?:white\s+)?(?:mourning\s+)?(?:headband|hat|cap)|(?:mourning\s+headband|mourning\s+cloth|headband|white\s+cloth|hat|cap|helmet)\s+(?:is\s+|lies\s+|lying\s+|dropped\s+|discarded\s+|crumpled\s+|fallen\s+)?(?:on\s+the\s+(?:floor|ground|table)|discarded|dropped))\b/i,
+    startFrameStillWearingRe:
+      /\b(?:still\s+wearing|wearing\s+(?:a\s+|the\s+|her\s+|his\s+)?(?:white\s+)?(?:mourning\s+)?(?:headband|cloth|hat|cap|helmet)|tied\s+around\s+(?:her|his)\s+forehead|reaching\s+(?:up\s+)?to\s+(?:untie|remove|take\s+off)|begins?\s+to\s+(?:untie|remove|take\s+off))\b/i
+  },
+  {
+    id: 'apron',
+    labelVi: 'tạp dề',
+    dialogueCommandRe:
+      /(?:(?:coi|thao|vut|bo|go)\s+(?:ngay\s+|cai\s+|chiec\s+)?(?:tap\s+de)|(?:take\s+off|remove|untie|drop)\s+(?:the\s+|your\s+|that\s+)?apron)/i,
+    startFrameAlreadyRemovedRe:
+      /\b(?:without\s+(?:the\s+|her\s+|his\s+|any\s+)?apron|no\s+apron|apron\s+(?:is\s+|lies\s+|lying\s+|dropped\s+|discarded\s+|tossed\s+)?(?:on\s+the\s+(?:floor|ground|table|counter|chair)|discarded|dropped))\b/i,
+    startFrameStillWearingRe:
+      /\b(?:still\s+wearing|wearing\s+(?:a\s+|the\s+|her\s+|his\s+)?(?:[a-z-]+\s+)?apron|untying\s+(?:the\s+|her\s+|his\s+)?apron)\b/i
+  },
+  {
+    id: 'wearable_or_handheld',
+    labelVi: 'trang phục / đạo cụ cầm tay',
+    dialogueCommandRe:
+      /(?:(?:coi|thao|vut|bo|dat)\s+(?:ngay\s+|cai\s+|chiec\s+)?(?:ao\s+khoac|nhan|kinh|dien\s+thoai|tui\s+xach|tui|do)|(?:take\s+off|remove|drop|put\s+down|throw\s+away)\s+(?:the\s+|your\s+|that\s+)?(?:coat|jacket|ring|glasses|phone|smartphone|bag))/i,
+    startFrameAlreadyRemovedRe:
+      /\b(?:(?:coat|jacket|ring|glasses|phone|smartphone|bag)\s+(?:is\s+|lies\s+|lying\s+|dropped\s+|discarded\s+|shattered\s+)?(?:on\s+the\s+(?:floor|ground|table)|discarded|dropped))\b/i,
+    startFrameStillWearingRe:
+      /\b(?:still\s+(?:wearing|holding)|wearing\s+(?:a\s+|the\s+|her\s+|his\s+)?(?:coat|jacket|ring|glasses)|holding\s+(?:a\s+|the\s+|her\s+|his\s+)?(?:phone|smartphone|bag))\b/i
+  }
+];
+
+function detectPrematureCausalityResult(params: {
+  spokenLineVi: string;
+  imageBasePromptEn: string;
+}): { labelVi: string } | null {
+  const spokenNorm = stripVietnameseDiacritics(params.spokenLineVi).trim();
+  const imgPrompt = String(params.imageBasePromptEn || '').trim();
+  if (!spokenNorm || !imgPrompt) return null;
+
+  // Bỏ qua câu thoại quá khứ / trách móc hành động đã xảy ra
+  if (CAUSALITY_PAST_REFLECTIVE_RE.test(spokenNorm)) return null;
+
+  for (const group of CAUSALITY_PROP_GROUPS) {
+    if (!group.dialogueCommandRe.test(spokenNorm)) continue;
+    if (group.startFrameStillWearingRe.test(imgPrompt)) continue;
+    if (group.startFrameAlreadyRemovedRe.test(imgPrompt)) {
+      return { labelVi: group.labelVi };
+    }
+  }
+  return null;
+}
+
+const SETUP_WATER_BUCKET_RE =
+  /\b(?:holds?|holding|raises?|raising|lifts?|lifting|hoists?|hoisting|carries?|carrying|tilting|ready\s+to\s+(?:splash|pour|throw|dump))\s+[^.,;]{0,40}\b(?:water\s+bucket|bucket\s+of\s+water|mop\s+bucket|bucket|pail|water\s+basin|basin\s+of\s+water|bowl\s+of\s+water|glass\s+of\s+water|cup\s+of\s+water)\b/i;
+const CONSEQUENCE_WATER_SOAKED_RE =
+  /\b(?:soaked|drenched|dripping\s+wet|wet\s+hair|wet\s+clothes|splashed\s+with\s+water|water\s+dripping|water\s+streaming\s+down)\b/i;
+const EXECUTION_WATER_SPLASH_RE =
+  /\b(?:splashes?|splashing|pours?|pouring|throws?|throwing|dumps?|dumping|hurls?|hurling|flings?|flinging|douses?|dousing|heaves?|heaving|empties?|emptying|swings?\s+(?:the\s+)?(?:bucket|pail|basin)\s+forward)\b/i;
+
+const SETUP_STRIKE_RAISE_RE =
+  /\b(?:raises?|raising|lifts?|lifting|draws?\s+back|cocks?|cocking)\s+(?:(?:his|her|their)\s+)?(?:hand|palm|arm|fist|stick|broom)\b/i;
+const CONSEQUENCE_STRIKE_IMPACT_RE =
+  /\b(?:holding\s+(?:(?:his|her|their)\s+)?cheek|red\s+cheek|slap\s+mark|reeling|staggering\s+back|knocked\s+down|sprawled\s+on\s+the\s+floor|fallen\s+to\s+the\s+floor|clutches?\s+(?:his|her)\s+cheek)\b/i;
+const EXECUTION_STRIKE_RE =
+  /\b(?:slaps?|slapping|strikes?|striking|hits?|hitting|swings?|swinging|shoves?|shoving|pushes?|pushing|lunges?|lunging|smacks?|smacking)\b/i;
+
+const CHARACTER_EXIT_ACTION_RE =
+  /\b(?:leaves?|leaving|walks?\s+out|walking\s+out|steps?\s+out|stepping\s+out|slips?\s+out|slipping\s+out|flees?|fleeing|runs?\s+out|running\s+out|exits?|exiting|storms?\s+out|heads?\s+out|retreats?\s+out|goes?\s+outside|disappears?\s+(?:through|out))\b/i;
+const CHARACTER_EXIT_VI_RE =
+  /(?:^|[\s,.;:!?()/-])(?:ra\s+ngoai|bo\s+di|roi\s+khoi|di\s+ra|chay\s+ra|buoc\s+ra|lui\s+ra|ve\s+phong)(?:$|[\s,.;:!?()/-])/i;
+
+const TIGHT_SOLO_CAMERA_ANGLES = new Set([
+  'closeup_reaction',
+  'close_up',
+  'extreme_closeup',
+  'insert_detail'
+]);
+
+const OPEN_ROOM_CAMERA_ANGLES = new Set([
+  'establishing_wide',
+  'medium_two_shot',
+  'wide',
+  'two_shot',
+  'medium_wide',
+  'full_shot',
+  'group_shot'
+]);
+
+type CameraMovementFamily =
+  | 'static'
+  | 'push_in'
+  | 'pull_out'
+  | 'pan_tilt'
+  | 'handheld'
+  | 'track_orbit'
+  | 'other';
+
+const CAMERA_FAMILY_LABELS_VI: Record<Exclude<CameraMovementFamily, 'other'>, string> = {
+  static: 'Static / Locked tripod',
+  push_in: 'Push-in / Dolly-in / Zoom-in',
+  pull_out: 'Pull-out / Pull-back',
+  pan_tilt: 'Pan / Tilt',
+  handheld: 'Handheld',
+  track_orbit: 'Track / Orbit / Lateral'
+};
+
+const INTENTIONAL_STATIC_NOTE_RE =
+  /\b(?:intentional\s+static|deliberate\s+static|talking\s+head|direct-to-camera|fixed\s+interview)\b/i;
+
+function classifyCameraMovementFamily(cameraMovement: string): CameraMovementFamily {
+  const norm = String(cameraMovement || '').trim().toLowerCase();
+  if (!norm) return 'other';
+  if (/\b(?:push[\s-]?in|dolly[\s-]?in|zoom[\s-]?in|creep(?:ing)?\s+in|slow\s+in)\b/.test(norm)) {
+    return 'push_in';
+  }
+  if (/\b(?:pull[\s-]?out|pull[\s-]?back|dolly[\s-]?out|zoom[\s-]?out|reced(?:e|ing))\b/.test(norm)) {
+    return 'pull_out';
+  }
+  if (/\b(?:handheld|hand[\s-]?held|shoulder[\s-]?cam|breathing\s+handheld|shaky)\b/.test(norm)) {
+    return 'handheld';
+  }
+  if (/\b(?:track(?:ing)?|orbit(?:ing)?|lateral|arc(?:ing)?|slider|crane|follow\s+shot|rack\s+focus)\b/.test(norm)) {
+    return 'track_orbit';
+  }
+  if (/\b(?:pan(?:ning)?|tilt(?:ing)?|whip)\b/.test(norm)) {
+    return 'pan_tilt';
+  }
+  if (/\b(?:static|locked|tripod|still|fixed|stationary|no\s+camera\s+movement|steady\s+shot)\b/.test(norm)) {
+    return 'static';
+  }
+  return 'other';
+}
+
 /**
  * Tầng 2 — Pure TypeScript Production Quality Linter cho Bước 6a (`image_gen`) & 6b (`video_gen`).
  * Tái sử dụng trực tiếp `extractCharacterSidesFromText`, `hasDynamicCameraMovement`, `validateImageVideoPackAlignment`.
@@ -1030,6 +1396,63 @@ export function lintProductionJson(params: {
           });
         }
       }
+
+      // 4. ERROR: RED_SMUDGE_BLOOD_RISK (son đỏ lem dễ bị AI render thành máu miệng)
+      const redSmudge = detectRedSmudgeBloodRisk(basePrompt, visualGoal);
+      if (redSmudge) {
+        issues.push({
+          code: 'RED_SMUDGE_BLOOD_RISK',
+          severity: 'ERROR',
+          step: 'image_gen',
+          shotCode,
+          path: `platform.scene_images[${idx}].base_prompt_en`,
+          messageVi: `Cảnh ${shotCode} mô tả "${redSmudge}" — Muse AI rất dễ hiểu nhầm son đỏ lem thành vết máu chảy quanh miệng.`,
+          fixInstructionEn: `In shot ${shotCode} base_prompt_en, remove "${redSmudge}" and replace with clean or lightly faded lipstick (or wet clinging hair strands) so the model does not render fake blood around the mouth.`
+        });
+      }
+
+      // 5. WARNING: WET_SHEER_FABRIC_RISK (áo trắng/sáng ướt thiếu khóa opaque/non-sheer)
+      const castSheetFor6a = Array.isArray(core.cast_sheet) ? core.cast_sheet : [];
+      const presentCodes = Array.isArray(raw.characters_present)
+        ? raw.characters_present.map((c) => normalizeCharCode(c)).filter(Boolean)
+        : [];
+      const presentOutfits = castSheetFor6a
+        .filter((c) => isPlainObject(c) && presentCodes.includes(normalizeCharCode(c.code)))
+        .map((c) => String((c as Record<string, unknown>).default_outfit_en || '').trim())
+        .filter(Boolean);
+      const sheerGarment = detectWetSheerFabricRisk({
+        basePromptEn: basePrompt,
+        outfitOverrideEn: String(raw.outfit_override_en || '').trim(),
+        presentCharDefaultOutfitsEn: presentOutfits
+      });
+      if (sheerGarment) {
+        issues.push({
+          code: 'WET_SHEER_FABRIC_RISK',
+          severity: 'WARNING',
+          step: 'image_gen',
+          shotCode,
+          path: `platform.scene_images[${idx}].base_prompt_en`,
+          messageVi: `Cảnh ${shotCode} có trang phục sáng màu bị ướt ("${sheerGarment}") nhưng thiếu khóa vải mờ đục ("opaque heavy damp cotton, non-sheer") — dễ bị xuyên thấu.`,
+          fixInstructionEn: `In shot ${shotCode} base_prompt_en, add "opaque heavy damp cotton fabric, non-sheer" to the wet light-colored garment ("${sheerGarment}") to prevent translucency.`
+        });
+      }
+
+      // 6. WARNING: HEAVY_PROP_ONE_HAND_RISK trên 6a
+      const heavyProp6a = detectHeavyPropOneHandRisk(basePrompt);
+      if (heavyProp6a) {
+        issues.push({
+          code: 'HEAVY_PROP_ONE_HAND_RISK',
+          severity: 'WARNING',
+          step: 'image_gen',
+          shotCode,
+          path: `platform.scene_images[${idx}].base_prompt_en`,
+          messageVi:
+            heavyProp6a.reason === 'one_hand_or_overhead'
+              ? `Cảnh ${shotCode} mô tả cầm/giơ vật nặng ("${heavyProp6a.prop}") bằng 1 tay hoặc quá đầu — dễ sai trọng lực.`
+              : `Cảnh ${shotCode} mô tả nâng/cầm vật nặng ("${heavyProp6a.prop}") nhưng chưa khóa rõ cầm bằng hai tay ("both hands").`,
+          fixInstructionEn: `In shot ${shotCode} base_prompt_en, describe holding the heavy "${heavyProp6a.prop}" firmly with both hands at chest or waist level instead of one hand or overhead.`
+        });
+      }
     });
   } else if (agentId === 'video_gen') {
     const sceneClips = Array.isArray(platform.scene_clips) ? platform.scene_clips : [];
@@ -1045,6 +1468,7 @@ export function lintProductionJson(params: {
         idx: number;
         scene: number;
         shotCode: string;
+        locationId: string;
         cameraAngle: string;
         spatialBlocking: string;
         basePromptEn: string;
@@ -1062,6 +1486,7 @@ export function lintProductionJson(params: {
         idx,
         scene: sceneNum,
         shotCode,
+        locationId: String(raw.location_id || '').trim().toUpperCase(),
         cameraAngle: String(raw.camera_angle || '').trim(),
         spatialBlocking: String(raw.spatial_blocking || '').trim(),
         basePromptEn: String(raw.base_prompt_en || raw.prompt_en || '').trim(),
@@ -1271,6 +1696,42 @@ export function lintProductionJson(params: {
             });
           }
         }
+
+        // ERROR: CAUSALITY_PREMATURE_RESULT (thoại ra lệnh tháo/vứt nhưng Start Frame 6a đã tháo sẵn)
+        if (speechMode !== 'silent' && spokenLine) {
+          const premature = detectPrematureCausalityResult({
+            spokenLineVi: spokenLine,
+            imageBasePromptEn: matchedImg.basePromptEn
+          });
+          if (premature) {
+            issues.push({
+              code: 'CAUSALITY_PREMATURE_RESULT',
+              severity: 'ERROR',
+              step: 'video_gen',
+              shotCode,
+              path: `platform.scene_clips[${idx}].spoken_line_vi`,
+              messageVi: `Cảnh ${shotCode} bị ngược trình tự nhân quả: thoại ra lệnh tháo/vứt ${premature.labelVi} nhưng Start Frame Bước 6a đã vẽ sẵn trạng thái tháo xong / nằm dưới sàn.`,
+              fixInstructionEn: `In shot ${shotCode}, Step 6a's locked Start Frame ALREADY shows the ${premature.labelVi} removed/on the floor (you cannot modify Step 6a here). Revise ONLY Step 6b's spoken_line_vi and motion_prompt_en for shot ${shotCode} to match the locked 6a Start Frame—for example, change spoken_line_vi to past-tense/reaction referencing the already-removed item on the floor and align motion_prompt_en accordingly.`
+            });
+          }
+        }
+      }
+
+      // WARNING: HEAVY_PROP_ONE_HAND_RISK trên 6b
+      const heavyProp6b = detectHeavyPropOneHandRisk(motionPrompt);
+      if (heavyProp6b) {
+        issues.push({
+          code: 'HEAVY_PROP_ONE_HAND_RISK',
+          severity: 'WARNING',
+          step: 'video_gen',
+          shotCode,
+          path: `platform.scene_clips[${idx}].motion_prompt_en`,
+          messageVi:
+            heavyProp6b.reason === 'one_hand_or_overhead'
+              ? `Cảnh ${shotCode} mô tả cầm/giơ vật nặng ("${heavyProp6b.prop}") bằng 1 tay hoặc quá đầu — dễ mất trọng lực trên video.`
+              : `Cảnh ${shotCode} mô tả nâng/cầm vật nặng ("${heavyProp6b.prop}") nhưng thiếu khóa cầm hai tay ("both hands").`,
+          fixInstructionEn: `In shot ${shotCode} motion_prompt_en, hold/swing the heavy "${heavyProp6b.prop}" using both hands at chest/waist level instead of one hand or overhead.`
+        });
       }
     });
 
@@ -1334,6 +1795,251 @@ export function lintProductionJson(params: {
           messageVi: `Mô tả giọng đọc (speaking_style_prompt / audio_direction) đang bỏ sót nhân vật có thoại trong scene_clips: ${missingSummaryVi}.`,
           fixInstructionEn: `Update platform.voiceover.speaking_style_prompt and core.audio_direction to explicitly cover voice direction for all speaking characters, especially: ${missingSummaryEn}.`
         });
+      }
+    }
+
+    // 4. ERROR: ACCENT_INCONSISTENCY (nhảy vùng miền trên cùng 1 nhân vật hoặc lệch giọng đơn vùng voiceover)
+    {
+      const speakingStyleRegions = voiceover
+        ? extractVietnameseAccentRegions(String(voiceover.speaking_style_prompt || ''))
+        : [];
+      // Chỉ bật đối chiếu chéo với speaking_style_prompt khi nó khai báo ĐÚNG 1 vùng miền duy nhất
+      const singleGlobalRegion: VietnameseAccentRegion | null =
+        speakingStyleRegions.length === 1 ? speakingStyleRegions[0] : null;
+
+      const speakerRegionsMap = new Map<
+        string,
+        Array<{ region: VietnameseAccentRegion; shotCode: string; idx: number }>
+      >();
+
+      sceneClips.forEach((rawClip, idx) => {
+        if (!isPlainObject(rawClip)) return;
+        const speechMode = String(rawClip.speech_mode || '').trim();
+        if (speechMode === 'silent') return;
+        const sceneNum = Number(rawClip.scene) || idx + 1;
+        const shotCode = normalizeShotCode(rawClip.shot_code, rawClip.shot_id, sceneNum);
+        const speakerCode = normalizeCharCode(rawClip.speaker_code);
+        const deliveryTone = String(rawClip.delivery_tone_en || '').trim();
+        if (!deliveryTone) return;
+
+        const regions = extractVietnameseAccentRegions(deliveryTone);
+        if (regions.length === 0) return;
+
+        if (speakerCode && !isNarratorOrEmptySpeaker(speakerCode)) {
+          const list = speakerRegionsMap.get(speakerCode) || [];
+          for (const r of regions) {
+            list.push({ region: r, shotCode, idx });
+          }
+          speakerRegionsMap.set(speakerCode, list);
+        }
+
+        // Nhánh (b): mâu thuẫn với vùng miền duy nhất trong voiceover.speaking_style_prompt
+        if (singleGlobalRegion) {
+          const conflicting = regions.find((r) => r !== singleGlobalRegion);
+          if (conflicting) {
+            issues.push({
+              code: 'ACCENT_INCONSISTENCY',
+              severity: 'ERROR',
+              step: 'video_gen',
+              shotCode,
+              path: `platform.scene_clips[${idx}].delivery_tone_en`,
+              messageVi: `Cảnh ${shotCode} ghi delivery_tone_en là ${ACCENT_REGION_LABEL_VI[conflicting]}, mâu thuẫn với giọng đơn vùng ${ACCENT_REGION_LABEL_VI[singleGlobalRegion]} trong voiceover.speaking_style_prompt.`,
+              fixInstructionEn: `In shot ${shotCode} delivery_tone_en, align the Vietnamese accent to "${singleGlobalRegion} Vietnamese accent" to match platform.voiceover.speaking_style_prompt.`
+            });
+          }
+        }
+      });
+
+      // Nhánh (a): cùng 1 speaker_code nhảy qua lại >= 2 vùng miền khác nhau
+      for (const [spCode, entries] of speakerRegionsMap.entries()) {
+        const distinct = Array.from(new Set(entries.map((e) => e.region)));
+        if (distinct.length >= 2) {
+          const primaryRegion = entries[0].region;
+          const switched = entries.find((e) => e.region !== primaryRegion) || entries[1];
+          const distinctLabels = distinct.map((r) => ACCENT_REGION_LABEL_VI[r]).join(' ↔ ');
+          issues.push({
+            code: 'ACCENT_INCONSISTENCY',
+            severity: 'ERROR',
+            step: 'video_gen',
+            shotCode: switched.shotCode,
+            path: `platform.scene_clips[${switched.idx}].delivery_tone_en`,
+            messageVi: `Nhân vật ${spCode} bị nhảy vùng miền giữa các cảnh (${distinctLabels}), dễ làm Muse AI đổi giọng đột ngột.`,
+            fixInstructionEn: `Lock ${spCode}'s delivery_tone_en across ALL clips to a single consistent Vietnamese regional accent (e.g., "${primaryRegion} Vietnamese accent") instead of mixing ${distinct.join(' and ')}.`
+          });
+        }
+      }
+    }
+
+    // 5. WARNING: UNRESOLVED_SETUP_ACTION & VANISHING_CHARACTER_RISK (đối chiếu chuỗi cảnh liên tiếp khi có 6a)
+    if (sceneClips.length >= 2) {
+      const orderedClips = sceneClips
+        .map((rawClip, idx) => {
+          if (!isPlainObject(rawClip)) return null;
+          const sceneNum = Number(rawClip.scene) || idx + 1;
+          const shotCode = normalizeShotCode(rawClip.shot_code, rawClip.shot_id, sceneNum);
+          const matchedImg = imageShotByCode.get(shotCode);
+          const locationId =
+            String(rawClip.location_id || '').trim().toUpperCase() ||
+            matchedImg?.locationId ||
+            '';
+          const clipChars = Array.isArray(rawClip.characters_present)
+            ? rawClip.characters_present.map((c) => normalizeCharCode(c)).filter(Boolean)
+            : matchedImg?.charactersPresent || [];
+          return {
+            idx,
+            shotCode,
+            locationId,
+            cameraAngle: matchedImg?.cameraAngle || '',
+            charactersPresent: clipChars,
+            imageBasePromptEn: matchedImg?.basePromptEn || '',
+            motionPromptEn: String(rawClip.motion_prompt_en || '').trim(),
+            spokenLineVi: String(rawClip.spoken_line_vi || '').trim(),
+            cameraMovement: String(rawClip.camera_movement || '').trim()
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+      // 5A. UNRESOLVED_SETUP_ACTION
+      for (let i = 0; i < orderedClips.length - 1; i++) {
+        const cur = orderedClips[i];
+        const next = orderedClips[i + 1];
+        if (!cur.locationId || !next.locationId || cur.locationId !== next.locationId) continue;
+
+        const curCombined = `${cur.imageBasePromptEn} ${cur.motionPromptEn}`;
+        const nextCombined = `${next.imageBasePromptEn} ${next.motionPromptEn}`;
+
+        if (
+          SETUP_WATER_BUCKET_RE.test(curCombined) &&
+          CONSEQUENCE_WATER_SOAKED_RE.test(nextCombined) &&
+          !EXECUTION_WATER_SPLASH_RE.test(cur.motionPromptEn)
+        ) {
+          issues.push({
+            code: 'UNRESOLVED_SETUP_ACTION',
+            severity: 'WARNING',
+            step: 'video_gen',
+            shotCode: cur.shotCode,
+            path: `platform.scene_clips[${cur.idx}].motion_prompt_en`,
+            messageVi: `Cảnh ${cur.shotCode} đang giơ/cầm xô nước và cảnh sau ${next.shotCode} (cùng ${cur.locationId}) đã ướt sũng, nhưng motion_prompt_en của ${cur.shotCode} thiếu động tác thực thi (splashes/pours/throws) để nối Cut-on-Action.`,
+            fixInstructionEn: `In shot ${cur.shotCode} motion_prompt_en, end the beat with an explicit water-splashing execution verb (e.g., "swings the bucket forward and splashes water") so the cut into soaked shot ${next.shotCode} lands naturally.`
+          });
+        } else if (
+          SETUP_STRIKE_RAISE_RE.test(curCombined) &&
+          CONSEQUENCE_STRIKE_IMPACT_RE.test(nextCombined) &&
+          !EXECUTION_STRIKE_RE.test(cur.motionPromptEn)
+        ) {
+          issues.push({
+            code: 'UNRESOLVED_SETUP_ACTION',
+            severity: 'WARNING',
+            step: 'video_gen',
+            shotCode: cur.shotCode,
+            path: `platform.scene_clips[${cur.idx}].motion_prompt_en`,
+            messageVi: `Cảnh ${cur.shotCode} giơ tay/đồ vật chuẩn bị đánh và cảnh sau ${next.shotCode} (cùng ${cur.locationId}) có hậu quả trúng đòn, nhưng motion_prompt_en của ${cur.shotCode} thiếu động từ ra đòn (slaps/swings/strikes).`,
+            fixInstructionEn: `In shot ${cur.shotCode} motion_prompt_en, include the decisive execution motion (e.g., "swings hand forward to slap/strike") at the end of the clip to bridge into impact shot ${next.shotCode}.`
+          });
+        }
+      }
+
+      // 5B. VANISHING_CHARACTER_RISK (theo từng chuỗi liên tiếp cùng location_id; reset khi đổi location_id)
+      let runStart = 0;
+      while (runStart < orderedClips.length) {
+        const loc = orderedClips[runStart].locationId;
+        if (!loc) {
+          runStart += 1;
+          continue;
+        }
+        let runEnd = runStart;
+        while (runEnd + 1 < orderedClips.length && orderedClips[runEnd + 1].locationId === loc) {
+          runEnd += 1;
+        }
+        const run = orderedClips.slice(runStart, runEnd + 1);
+        if (run.length >= 3) {
+          const lastIdxByChar = new Map<string, number>();
+          run.forEach((clip, rIdx) => {
+            for (const ch of clip.charactersPresent) {
+              if (/^CHAR_\d+$/.test(ch)) {
+                lastIdxByChar.set(ch, rIdx);
+              }
+            }
+          });
+
+          for (const [charCode, lastIdx] of lastIdxByChar.entries()) {
+            const remaining = run.slice(lastIdx + 1);
+            if (remaining.length < 2) continue;
+
+            // Chỉ cảnh báo nếu phía sau còn ít nhất 1 góc mở / cảnh >= 2 người để lộ không gian phòng
+            const hasOpenRemainingShot = remaining.some((s) => {
+              if (TIGHT_SOLO_CAMERA_ANGLES.has(s.cameraAngle) && s.charactersPresent.length <= 1) {
+                return false;
+              }
+              if (s.cameraAngle === 'over_the_shoulder' && s.charactersPresent.length <= 1) {
+                return false;
+              }
+              return (
+                OPEN_ROOM_CAMERA_ANGLES.has(s.cameraAngle) ||
+                (s.charactersPresent.length >= 2 && s.cameraAngle !== 'insert_detail')
+              );
+            });
+            if (!hasOpenRemainingShot) continue;
+
+            const lastClip = run[lastIdx];
+            const exitCheckEn = `${lastClip.imageBasePromptEn} ${lastClip.motionPromptEn}`;
+            const exitCheckVi = stripVietnameseDiacritics(lastClip.spokenLineVi);
+            if (CHARACTER_EXIT_ACTION_RE.test(exitCheckEn) || CHARACTER_EXIT_VI_RE.test(exitCheckVi)) {
+              continue;
+            }
+
+            issues.push({
+              code: 'VANISHING_CHARACTER_RISK',
+              severity: 'WARNING',
+              step: 'video_gen',
+              shotCode: lastClip.shotCode,
+              path: `platform.scene_clips[${lastClip.idx}].motion_prompt_en`,
+              messageVi: `Nhân vật ${charCode} xuất hiện lần cuối ở cảnh ${lastClip.shotCode} (${loc}) rồi biến mất hoàn toàn trong ${remaining.length} cảnh mở còn lại cùng bối cảnh mà không có động tác rời khung hình.`,
+              fixInstructionEn: `In shot ${lastClip.shotCode} motion_prompt_en, add a brief exit beat for ${charCode} (e.g., "${charCode} steps back and slips out the doorway") or keep ${charCode} visible in subsequent open-room shots in ${loc}.`
+            });
+          }
+        }
+        runStart = runEnd + 1;
+      }
+
+      // 6. WARNING: CAMERA_MONOTONY_WARNING (>= 4 clip liên tiếp cùng 1 nhóm camera_movement)
+      let camStart = 0;
+      while (camStart < orderedClips.length) {
+        const family = classifyCameraMovementFamily(orderedClips[camStart].cameraMovement);
+        if (family === 'other') {
+          camStart += 1;
+          continue;
+        }
+        let camEnd = camStart;
+        while (
+          camEnd + 1 < orderedClips.length &&
+          classifyCameraMovementFamily(orderedClips[camEnd + 1].cameraMovement) === family
+        ) {
+          camEnd += 1;
+        }
+        const runLen = camEnd - camStart + 1;
+        if (runLen >= 4) {
+          const camRun = orderedClips.slice(camStart, camEnd + 1);
+          const hasIntentionalStatic =
+            family === 'static' &&
+            camRun.some((c) =>
+              INTENTIONAL_STATIC_NOTE_RE.test(`${c.cameraMovement} ${c.motionPromptEn}`)
+            );
+          if (!hasIntentionalStatic) {
+            const firstShot = camRun[0].shotCode;
+            const lastShot = camRun[camRun.length - 1].shotCode;
+            issues.push({
+              code: 'CAMERA_MONOTONY_WARNING',
+              severity: 'WARNING',
+              step: 'video_gen',
+              shotCode: firstShot,
+              path: `platform.scene_clips[${camRun[0].idx}].camera_movement`,
+              messageVi: `${firstShot} → ${lastShot}: ${runLen} cảnh liên tiếp dùng cùng kiểu chuyển động máy (${CAMERA_FAMILY_LABELS_VI[family]}) — nên xen kẽ handheld nhẹ, lateral drift hoặc tripod tĩnh để tăng nhịp điện ảnh.`,
+              fixInstructionEn: `Vary camera_movement across shots ${firstShot}–${lastShot} instead of repeating "${CAMERA_FAMILY_LABELS_VI[family]}" ${runLen} times in a row (alternate between locked tripod, subtle handheld breathing, slow lateral drift, and reserved push-in for climax).`
+            });
+          }
+        }
+        camStart = camEnd + 1;
       }
     }
   }

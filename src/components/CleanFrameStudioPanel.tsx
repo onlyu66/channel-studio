@@ -5,6 +5,8 @@ import {
   Camera,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Code2,
   Columns2,
   Copy,
@@ -24,6 +26,7 @@ import {
   Palette,
   Plus,
   RefreshCw,
+  Scissors,
   ShieldCheck,
   Sparkles,
   Type,
@@ -91,12 +94,18 @@ import {
   extractAutoSyncLocationsFromOutputs,
   mergeChannelLocationsWithSceneBible,
   MUSE_EXPORT_MODE_STORAGE_KEY,
+  MUSE_VOICE_ACCENT_STORAGE_KEY,
   MultiPlatformExportFormat,
   MuseExportMode,
+  MuseVoiceAccent,
   resolveEffectiveClipSpeech,
   resolvePreviousShotAnchor,
   UNIVERSAL_MUSE_WORKFLOW_V2
 } from '../utils/sceneConsistencyEngine';
+import {
+  buildCinematicCutSheetData,
+  buildSubtitlesSrt
+} from '../utils/postProductionCutSheet';
 import {
   buildStyleAnchorLocalKey,
   compressBlobToReferenceBase64,
@@ -321,6 +330,25 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
       // ignore storage errors
     }
   }, [museExportMode]);
+  const [museVoiceAccent, setMuseVoiceAccent] = useState<MuseVoiceAccent>(() => {
+    try {
+      const saved = window.localStorage.getItem(MUSE_VOICE_ACCENT_STORAGE_KEY);
+      if (saved === 'auto' || saved === 'northern' || saved === 'southern' || saved === 'central') {
+        return saved;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 'auto';
+  });
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(MUSE_VOICE_ACCENT_STORAGE_KEY, museVoiceAccent);
+    } catch {
+      // ignore storage errors
+    }
+  }, [museVoiceAccent]);
+  const [showCutSheetPreview, setShowCutSheetPreview] = useState<boolean>(false);
   const [motionAudioMode, setMotionAudioMode] = useState<MotionAudioExportMode>(
     initialUiState.motionAudioMode
   );
@@ -964,12 +992,60 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
     [scriptOutput?.result]
   );
 
-  // 3-Mode External Render Pack (Google Flow & Whisk / Standard / Midjourney & Video AI)
+  const videoOutputMeta = useMemo(() => {
+    const res = effectiveVideoOutputForSync?.result as unknown as Record<string, unknown> | undefined;
+    const platform = (res?.platform as Record<string, unknown> | undefined) || {};
+    const core = (res?.core as Record<string, unknown> | undefined) || {};
+    const voiceover = (platform.voiceover as Record<string, unknown> | undefined) || {};
+    const bgmObj = (platform.background_music as Record<string, unknown> | undefined) || null;
+    const bgmText =
+      typeof platform.background_music === 'string'
+        ? platform.background_music.trim()
+        : bgmObj
+          ? [
+              bgmObj.mood,
+              typeof bgmObj.bpm === 'number' && Number.isFinite(bgmObj.bpm)
+                ? `${bgmObj.bpm} BPM`
+                : '',
+              bgmObj.mood_vi,
+              bgmObj.style_vi,
+              bgmObj.notes_vi,
+              bgmObj.lyria_prompt_en,
+              bgmObj.prompt_en
+            ]
+              .map((v) => (typeof v === 'string' ? v.trim() : ''))
+              .filter(Boolean)
+              .join(' · ')
+          : '';
+    const assemblyText =
+      typeof platform.assembly_notes === 'string'
+        ? platform.assembly_notes.trim()
+        : Array.isArray(platform.assembly_notes)
+          ? platform.assembly_notes
+              .map((v) => String(v || '').trim())
+              .filter(Boolean)
+              .join(' ')
+          : typeof core.audio_direction === 'string'
+            ? core.audio_direction.trim()
+            : '';
+    return {
+      speakingStylePrompt:
+        typeof voiceover.speaking_style_prompt === 'string'
+          ? voiceover.speaking_style_prompt.trim()
+          : '',
+      backgroundMusicVi: bgmText,
+      assemblyNotesVi: assemblyText
+    };
+  }, [effectiveVideoOutputForSync?.result]);
+
+  // 3-Mode External Render Pack (Google Flow & Whisk / Standard / Midjourney & Video AI / Muse AI)
   const multiPlatformPack = useMemo(
     () =>
       buildMultiPlatformExternalRenderPack({
         format: externalExportMode,
         museExportMode,
+        museVoiceAccent,
+        voiceoverSpeakingStylePrompt: videoOutputMeta.speakingStylePrompt,
         motionAudioMode,
         clipSpeechOverrides,
         scriptDialogueLines,
@@ -1010,9 +1086,11 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
       item.topic,
       motionAudioMode,
       museExportMode,
+      museVoiceAccent,
       sceneBible,
       scriptDialogueLines,
       styleLock,
+      videoOutputMeta.speakingStylePrompt,
       visualStyleGuide
     ]
   );
@@ -2376,6 +2454,69 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
     });
   };
 
+  const subtitlesSrtResult = useMemo(
+    () => buildSubtitlesSrt({ shots: effectiveExternalPack.shots }),
+    [effectiveExternalPack.shots]
+  );
+
+  const cinematicCutSheet = useMemo(
+    () =>
+      buildCinematicCutSheetData({
+        topicTitle: item.topic,
+        shots: effectiveExternalPack.shots,
+        backgroundMusicVi: videoOutputMeta.backgroundMusicVi,
+        assemblyNotesVi: videoOutputMeta.assemblyNotesVi
+      }),
+    [
+      effectiveExternalPack.shots,
+      item.topic,
+      videoOutputMeta.assemblyNotesVi,
+      videoOutputMeta.backgroundMusicVi
+    ]
+  );
+
+  const buildTopicFileSlug = () =>
+    String(item.topic || 'prompt-pack')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/đ/gi, 'd')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48) || 'prompt-pack';
+
+  const triggerTextFileDownload = (fileName: string, content: string) => {
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = fileName;
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handleDownloadSubtitlesSrt = () => {
+    if (!subtitlesSrtResult.srtText) return;
+    const fileName = `${buildTopicFileSlug()}-subtitles.srt`;
+    triggerTextFileDownload(fileName, subtitlesSrtResult.srtText);
+    onStatusBanner({
+      type: 'success',
+      text: `Đã tải phụ đề ${fileName} (${subtitlesSrtResult.cueCount} câu thoại · ${subtitlesSrtResult.totalDurationSec}s).`
+    });
+  };
+
+  const handleDownloadCutSheetTxt = () => {
+    if (!cinematicCutSheet.formattedText) return;
+    const fileName = `${buildTopicFileSlug()}-phieu-cat-dung-capcut.txt`;
+    triggerTextFileDownload(fileName, cinematicCutSheet.formattedText);
+    onStatusBanner({
+      type: 'success',
+      text: `Đã tải Phiếu cắt dựng CapCut (${fileName}).`
+    });
+  };
+
   const packShotByFrameId = useMemo(
     () => new Map(effectiveExternalPack.shots.map((s) => [s.frameId, s])),
     [effectiveExternalPack.shots]
@@ -2867,6 +3008,9 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
                 styleLock,
                 continuityNote: frameContinuityNotes[slotKey] || '',
                 audioMode: motionAudioMode,
+                exportFormat: externalExportMode,
+                museVoiceAccent,
+                voiceoverSpeakingStylePrompt: videoOutputMeta.speakingStylePrompt,
                 speechOverride,
                 contentLanguage: channel.profile.contentLanguage,
                 contentGenre: item.contentGenre || channel.profile.contentGenre
@@ -4476,6 +4620,45 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
                     ~{effectiveExternalPack.estimatedTokens.toLocaleString()} tokens
                   </span>
 
+                  {effectiveExternalPack.hasMotionPrompts && (
+                    <>
+                      <button
+                        type="button"
+                        data-testid="external-pack-download-srt-btn"
+                        disabled={subtitlesSrtResult.cueCount === 0}
+                        title={
+                          subtitlesSrtResult.cueCount > 0
+                            ? `Tải file phụ đề .srt chuẩn CapCut (${subtitlesSrtResult.cueCount} câu thoại)`
+                            : 'Chưa có câu thoại nào để xuất .srt'
+                        }
+                        onClick={handleDownloadSubtitlesSrt}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-[#394457] bg-white dark:bg-[#161B22] hover:bg-slate-100 dark:hover:bg-[#252E3D] disabled:opacity-45 disabled:cursor-not-allowed text-slate-800 dark:text-slate-200 text-xs font-semibold whitespace-nowrap shrink-0"
+                      >
+                        <FileText className="w-3.5 h-3.5" />
+                        <span>Tải .srt</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        data-testid="external-pack-copy-cut-sheet-btn"
+                        onClick={async () => {
+                          if (await copyToClipboardSafe(cinematicCutSheet.formattedText)) {
+                            markCopied('modal-cut-sheet');
+                          }
+                        }}
+                        title="Sao chép Phiếu cắt dựng điện ảnh CapCut (Cut-on-Action · J/L-Cut · SFX)"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-amber-300 dark:border-amber-500/45 bg-amber-50/80 dark:bg-amber-500/15 hover:bg-amber-100 dark:hover:bg-amber-500/25 text-amber-900 dark:text-amber-200 text-xs font-semibold whitespace-nowrap shrink-0"
+                      >
+                        {copiedId === 'modal-cut-sheet' ? (
+                          <Check className="w-3.5 h-3.5 text-emerald-600" />
+                        ) : (
+                          <Scissors className="w-3.5 h-3.5" />
+                        )}
+                        <span>{copiedId === 'modal-cut-sheet' ? 'Đã chép!' : 'Phiếu dựng'}</span>
+                      </button>
+                    </>
+                  )}
+
                   <button
                     type="button"
                     data-testid="external-pack-download-txt-btn"
@@ -4512,7 +4695,7 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
 
               {externalExportMode === 'muse_ai' && (
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/80 dark:border-[#2A3240]">
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2.5">
                     <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
                       Chế độ xuất Muse AI:
                     </span>
@@ -4548,10 +4731,26 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
                         Thủ công từng cảnh (Đầy đủ)
                       </button>
                     </div>
+
+                    <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                      <span>Giọng vùng miền:</span>
+                      <select
+                        data-testid="muse-voice-accent-select"
+                        aria-label="Chọn giọng vùng miền Muse AI"
+                        value={museVoiceAccent}
+                        onChange={(e) => setMuseVoiceAccent(e.target.value as MuseVoiceAccent)}
+                        className="px-2 py-1 rounded-md border border-emerald-200 dark:border-emerald-500/40 bg-white dark:bg-[#161B22] text-[11px] font-semibold text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
+                      >
+                        <option value="auto">Tự động</option>
+                        <option value="northern">Giọng Bắc</option>
+                        <option value="southern">Giọng Nam</option>
+                        <option value="central">Giọng Trung</option>
+                      </select>
+                    </label>
                   </div>
                   <span className="text-[11px] text-slate-500 dark:text-[#8B98AB]">
                     {museExportMode === 'agent_workflow'
-                      ? 'Gắn sẵn UNIVERSAL MUSE AI WORKFLOW v2 ở đầu + rút gọn mỗi cảnh sang dòng INHERITED LOCKS (tiết kiệm ~55% token)'
+                      ? 'Gắn sẵn UNIVERSAL MUSE AI WORKFLOW v2.1 ở đầu + rút gọn mỗi cảnh sang dòng INHERITED LOCKS (tiết kiệm ~55% token)'
                       : 'Giữ nguyên đầy đủ CHARACTERS IN FRAME, LOCKED ENVIRONMENT & VISUAL STYLE trên từng cảnh để dán lẻ'}
                   </span>
                 </div>
@@ -5133,6 +5332,117 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
                   ))}
                 </div>
               </div>
+
+              {/* PART 5 (Collapsible): Post-Production CapCut Cut-on-Action & SFX Sheet */}
+              {effectiveExternalPack.hasMotionPrompts && cinematicCutSheet.rows.length > 0 && (
+                <div
+                  data-testid="external-pack-cut-sheet-card"
+                  className="rounded-lg border border-amber-200 dark:border-amber-500/35 bg-amber-50/50 dark:bg-amber-500/10 overflow-hidden"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
+                    <button
+                      type="button"
+                      data-testid="external-pack-cut-sheet-toggle"
+                      aria-expanded={showCutSheetPreview}
+                      onClick={() => setShowCutSheetPreview((prev) => !prev)}
+                      className="inline-flex items-center gap-2 text-left text-xs font-bold uppercase tracking-wider text-amber-900 dark:text-amber-200 hover:underline"
+                    >
+                      <Scissors className="w-3.5 h-3.5 shrink-0" />
+                      <span>
+                        Phiếu Cắt Dựng Điện Ảnh (CapCut Cut-on-Action &amp; SFX ·{' '}
+                        {cinematicCutSheet.rows.length} clip · {cinematicCutSheet.totalDurationSec}s)
+                      </span>
+                      {showCutSheetPreview ? (
+                        <ChevronUp className="w-3.5 h-3.5 shrink-0" />
+                      ) : (
+                        <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                      )}
+                    </button>
+
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        data-testid="cut-sheet-card-copy-btn"
+                        onClick={async () => {
+                          if (await copyToClipboardSafe(cinematicCutSheet.formattedText)) {
+                            markCopied('cut-sheet-card');
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded border border-amber-300 dark:border-amber-500/45 bg-white dark:bg-[#161B22] hover:bg-amber-50 dark:hover:bg-amber-500/20 text-[11px] font-semibold text-amber-900 dark:text-amber-200"
+                      >
+                        {copiedId === 'cut-sheet-card' ? (
+                          <Check className="w-3 h-3 text-emerald-600" />
+                        ) : (
+                          <Copy className="w-3 h-3" />
+                        )}
+                        <span>{copiedId === 'cut-sheet-card' ? 'Đã chép' : 'Chép phiếu'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="cut-sheet-card-download-btn"
+                        onClick={handleDownloadCutSheetTxt}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded border border-amber-300 dark:border-amber-500/45 bg-white dark:bg-[#161B22] hover:bg-amber-50 dark:hover:bg-amber-500/20 text-[11px] font-semibold text-amber-900 dark:text-amber-200"
+                      >
+                        <Download className="w-3 h-3" />
+                        <span>Tải .txt</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {showCutSheetPreview && (
+                    <div className="px-3 pb-3 pt-1 space-y-2 border-t border-amber-200/80 dark:border-amber-500/30 bg-white/80 dark:bg-[#161B22]/90">
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left text-[11px] border-collapse">
+                          <thead>
+                            <tr className="border-b border-slate-200 dark:border-[#2A3240] text-slate-600 dark:text-slate-400">
+                              <th className="py-1.5 pr-2 font-semibold whitespace-nowrap">Cảnh</th>
+                              <th className="py-1.5 pr-2 font-semibold whitespace-nowrap">Mốc</th>
+                              <th className="py-1.5 pr-2 font-semibold whitespace-nowrap">Thoại / Người nói</th>
+                              <th className="py-1.5 font-semibold">Gợi ý cắt nối &amp; SFX</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 dark:divide-[#2A3240]/70">
+                            {cinematicCutSheet.rows.map((row) => (
+                              <tr key={`cut-row-${row.shotCode}`} className="align-top">
+                                <td className="py-1.5 pr-2 font-mono font-bold text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                                  {row.shotCode}
+                                  <span className="ml-1 font-normal text-slate-500">
+                                    ({row.durationSec}s)
+                                  </span>
+                                </td>
+                                <td className="py-1.5 pr-2 font-mono text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                                  {row.startSec}s–{row.endSec}s
+                                </td>
+                                <td className="py-1.5 pr-2 text-slate-800 dark:text-slate-200">
+                                  <div className="font-semibold">{row.speakerLabelVi}</div>
+                                  {row.spokenLineVi && (
+                                    <div className="text-slate-600 dark:text-slate-400 line-clamp-2">
+                                      &ldquo;{row.spokenLineVi}&rdquo;
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="py-1.5 text-slate-700 dark:text-slate-300">
+                                  <div>{row.transitionToNextVi || 'Kết thúc tập — giữ nhịp lắng 0.5s trước khi fade out.'}</div>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                      <div className="rounded-md bg-amber-50/70 dark:bg-amber-500/10 border border-amber-200/70 dark:border-amber-500/25 px-2.5 py-2 text-[11px] text-amber-950 dark:text-amber-100 space-y-1">
+                        <div>
+                          <span className="font-semibold">BGM &amp; Auto-Ducking:</span>{' '}
+                          {cinematicCutSheet.bgmGuidanceVi}
+                        </div>
+                        <div>
+                          <span className="font-semibold">Ghi chú ghép nối:</span>{' '}
+                          {cinematicCutSheet.assemblyNotesVi}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </div>
         </div>

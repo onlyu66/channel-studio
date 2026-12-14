@@ -36,12 +36,20 @@ import {
 } from './characterContinuity';
 import {
   MUSE_EXPORT_MODE_STORAGE_KEY,
+  MUSE_VOICE_ACCENT_STORAGE_KEY,
   MuseExportMode,
-  UNIVERSAL_MUSE_WORKFLOW_V2
+  MuseVoiceAccent,
+  UNIVERSAL_MUSE_WORKFLOW_V2,
+  UNIVERSAL_MUSE_WORKFLOW_V2_1
 } from '../config/museExportTemplates';
 
-export { MUSE_EXPORT_MODE_STORAGE_KEY, UNIVERSAL_MUSE_WORKFLOW_V2 };
-export type { MuseExportMode };
+export {
+  MUSE_EXPORT_MODE_STORAGE_KEY,
+  MUSE_VOICE_ACCENT_STORAGE_KEY,
+  UNIVERSAL_MUSE_WORKFLOW_V2,
+  UNIVERSAL_MUSE_WORKFLOW_V2_1
+};
+export type { MuseExportMode, MuseVoiceAccent };
 
 export type MultiPlatformExportFormat = 'google_flow' | 'standard' | 'midjourney_video' | 'muse_ai';
 
@@ -1647,6 +1655,197 @@ export function hasDynamicCameraMovement(
   );
 }
 
+const MUSE_ACCENT_LABEL_BY_KEY: Record<Exclude<MuseVoiceAccent, 'auto'>, string> = {
+  northern: 'Northern Vietnamese accent',
+  southern: 'Southern Vietnamese accent',
+  central: 'Central Vietnamese accent'
+};
+
+const NEGATED_REGION_EN_RE =
+  /\b(?:not|no|never|without|avoid(?:ing)?)\s+(?:a\s+)?(?:northern|southern|central|north|south|hanoi|saigon|hue)\b[^,.;]*/gi;
+const NEGATED_REGION_VI_RE =
+  /\b(?:khong|khong\s+phai|tranh)\s+(?:giong\s+)?(?:bac|nam|trung|mien\s+bac|mien\s+nam|mien\s+trung)\b[^,.;]*/gi;
+
+function extractSingleRegionFromSpeakingStyle(
+  speakingStylePrompt?: string | null
+): Exclude<MuseVoiceAccent, 'auto'> | null {
+  const raw = String(speakingStylePrompt || '').trim();
+  if (!raw) return null;
+  const cleanedEn = raw.replace(NEGATED_REGION_EN_RE, ' ');
+  const cleanedVi = normalizeLocationLookupKey(cleanedEn).replace(NEGATED_REGION_VI_RE, ' ');
+
+  const found = new Set<Exclude<MuseVoiceAccent, 'auto'>>();
+  if (
+    /\b(?:northern\s+vietnamese|northern\s+accent|north\s+vietnamese|hanoi\s+accent)\b/i.test(cleanedEn) ||
+    /(?:^|\s)(?:giong\s+bac|giong\s+mien\s+bac|mien\s+bac|giong\s+ha\s+noi)(?:$|\s)/i.test(cleanedVi)
+  ) {
+    found.add('northern');
+  }
+  if (
+    /\b(?:southern\s+vietnamese|southern\s+accent|south\s+vietnamese|saigon\s+accent|ho\s+chi\s+minh\s+accent)\b/i.test(cleanedEn) ||
+    /(?:^|\s)(?:giong\s+nam|giong\s+mien\s+nam|mien\s+nam|giong\s+sai\s+gon)(?:$|\s)/i.test(cleanedVi)
+  ) {
+    found.add('southern');
+  }
+  if (
+    /\b(?:central\s+vietnamese|central\s+accent|hue\s+accent|da\s+nang\s+accent)\b/i.test(cleanedEn) ||
+    /(?:^|\s)(?:giong\s+trung|giong\s+mien\s+trung|mien\s+trung|giong\s+hue)(?:$|\s)/i.test(cleanedVi)
+  ) {
+    found.add('central');
+  }
+
+  if (found.size !== 1) return null;
+  return Array.from(found)[0];
+}
+
+/**
+ * Phân giải giọng vùng miền tiếng Việt hiệu lực cho Muse AI theo thứ tự ưu tiên:
+ * 1) Lựa chọn tường minh trên UI (`northern`/`southern`/`central`)
+ * 2) `character.voiceAccentEn` trong Character Bible
+ * 3) Vùng miền DUY NHẤT trích từ `6b.platform.voiceover.speaking_style_prompt`
+ */
+export function resolveEffectiveMuseVoiceAccentEn(params: {
+  museVoiceAccent?: MuseVoiceAccent;
+  characterVoiceAccentEn?: string | null;
+  voiceoverSpeakingStylePrompt?: string | null;
+}): string {
+  const { museVoiceAccent = 'auto', characterVoiceAccentEn, voiceoverSpeakingStylePrompt } = params;
+  if (museVoiceAccent && museVoiceAccent !== 'auto') {
+    return MUSE_ACCENT_LABEL_BY_KEY[museVoiceAccent];
+  }
+
+  const charAccent = stripTrailingPeriod(sanitizeEnglishPromptSegment(characterVoiceAccentEn));
+  if (charAccent) {
+    const lower = charAccent.toLowerCase();
+    if (lower === 'northern') return MUSE_ACCENT_LABEL_BY_KEY.northern;
+    if (lower === 'southern') return MUSE_ACCENT_LABEL_BY_KEY.southern;
+    if (lower === 'central') return MUSE_ACCENT_LABEL_BY_KEY.central;
+    return charAccent;
+  }
+
+  const singleFromVoiceover = extractSingleRegionFromSpeakingStyle(voiceoverSpeakingStylePrompt);
+  if (singleFromVoiceover) {
+    return MUSE_ACCENT_LABEL_BY_KEY[singleFromVoiceover];
+  }
+  return '';
+}
+
+const DUPLICATE_ACCENT_IN_TONE_RE =
+  /\b(?:consistent\s+)?(?:(?:northern|southern|central|north|south|hanoi|saigon|hue|da\s+nang)\s+vietnamese\s+accent|(?:northern|southern|central|hanoi|saigon|hue|vietnamese)\s+accent|(?:northern|southern|central)\s+vietnamese)\b/gi;
+
+/**
+ * Loại bỏ các cụm vùng miền tiếng Việt trùng lặp đã viết sẵn trong `delivery_tone_en`
+ * trước khi bọc vào câu khóa giọng vùng miền Muse AI.
+ */
+export function stripDuplicateAccentFromToneEn(rawTone?: string | null): string {
+  const cleaned = String(rawTone || '')
+    .replace(DUPLICATE_ACCENT_IN_TONE_RE, ' ')
+    .replace(/\b(?:with|in)\s*(?=,|;|$)/gi, ' ')
+    .replace(/\s*,\s*(?:,\s*)+/g, ', ')
+    .replace(/\s+([,;:])/g, '$1')
+    .replace(/([,;:])(?=\S)/g, '$1 ')
+    .replace(/^[\s,;:-]+|[\s,;:-]+$/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  return stripTrailingPeriod(cleaned);
+}
+
+const INCIDENTAL_EXTERIOR_VIEW_RE =
+  /\b(?:open\s+doorway\s+leading\s+to\s+(?:the\s+)?(?:yard|front\s+yard|backyard|courtyard|garden|street|alley|patio|porch|veranda|outside)|doorway\s+(?:leading|opening)\s+(?:out\s+)?to\s+(?:the\s+)?(?:yard|front\s+yard|backyard|courtyard|garden|street|alley|outside)|window\s+(?:overlooking|facing|showing|with\s+(?:a\s+)?view\s+of)\s+(?:the\s+)?(?:yard|front\s+yard|backyard|courtyard|garden|street|alley|park|trees|road|outside)|(?:glimpse|view)\s+of\s+(?:the\s+)?(?:yard|front\s+yard|backyard|courtyard|garden|street|alley|park|outside)|through\s+(?:the\s+)?(?:open\s+)?(?:window|doorway|door|glass)|outside\s+(?:the\s+)?(?:window|doorway|door))\b/gi;
+
+const NEGATED_AUDIO_WEATHER_RE =
+  /\b(?:no|without|zero|never|not)\s+(?:falling\s+water|rain(?:\s+sound)?|rainstorm|birdsong|birds?(?:\s+chirping)?|background\s+music|live\s+music|music|splashing|pouring)\b/gi;
+
+const INTENTIONAL_WEATHER_OR_MUSIC_AUDIO_RE =
+  /\b(?:raining|rainstorm|heavy\s+rain|pouring\s+rain|under\s+the\s+rain|raindrops\s+falling|birdsong|birds?\s+chirping|birds?\s+singing|live\s+music|band\s+playing|loud\s+music|street\s+traffic\s+roaring|thunderstorm)\b/i;
+
+const PRIMARY_INDOOR_RE =
+  /\b(?:living\s+room|dining\s+room|bedroom|kitchen|bathroom|hallway|corridor|office|study|classroom|hospital\s+room|ward|clinic|restaurant\s+interior|cafe\s+interior|shop\s+interior|altar\s+room|ancestral\s+altar|interior|indoor|indoors|inside\s+(?:the\s+)?(?:house|home|room|apartment|flat|shop|cafe|office|hall|villa)|dry\s+ceiling|tiled\s+floor|wooden\s+wall)\b/i;
+const PRIMARY_INDOOR_VI_RE =
+  /(?:^|\s)(?:phong\s+khach|phong\s+ngu|nha\s+bep|trong\s+nha|noi\s+that|ban\s+tho|phong\s+an|van\s+phong|benh\s+vien|cua\s+hang|quan\s+an)(?:$|\s)/i;
+
+const PRIMARY_OUTDOOR_RE =
+  /\b(?:outdoor|outdoors|exterior|open\s+air|street|sidewalk|alleyway|alley|courtyard|front\s+yard|backyard|back\s+yard|garden|park|forest|woods|beach|riverside|riverbank|field|farm|market\s+street|parking\s+lot|rooftop|balcony|porch|veranda|highway|countryside\s+road)\b/i;
+const PRIMARY_OUTDOOR_VI_RE =
+  /(?:^|\s)(?:ngoai\s+troi|san\s+truoc|san\s+sau|con\s+pho|ngo\s+nho|vuon|cong\s+vien|cho\s+ngoai\s+troi|bo\s+song|bai\s+bien|duong\s+pho)(?:$|\s)/i;
+
+/**
+ * Xác định cảnh có nằm trong không gian nội thất tĩnh để khóa Indoor Room Tone cho Muse AI hay không.
+ * Ưu tiên phân loại bối cảnh chính (`LOC_xx`) trước, bỏ qua các cụm phụ nhìn/dẫn ra ngoài
+ * ("open doorway leading to the yard", "window overlooking the street"...).
+ */
+export function isIndoorQuietEnvironment(params: {
+  location?: Pick<SceneBibleEntry, 'id' | 'nameVi' | 'settingDnaEn' | 'lightingTimeEn' | 'keyPropsEn'> | null;
+  frameBasePromptEn?: string | null;
+  motionPromptEn?: string | null;
+}): boolean {
+  const { location, frameBasePromptEn, motionPromptEn } = params;
+  const allIntentText = [
+    location?.settingDnaEn,
+    location?.lightingTimeEn,
+    frameBasePromptEn,
+    motionPromptEn
+  ]
+    .filter(Boolean)
+    .join('. ')
+    .replace(NEGATED_AUDIO_WEATHER_RE, ' ');
+
+  if (INTENTIONAL_WEATHER_OR_MUSIC_AUDIO_RE.test(allIntentText)) {
+    return false;
+  }
+
+  const primaryLocEn = [location?.settingDnaEn, location?.lightingTimeEn]
+    .filter(Boolean)
+    .join('. ')
+    .replace(INCIDENTAL_EXTERIOR_VIEW_RE, ' ');
+  const primaryLocVi = normalizeLocationLookupKey(location?.nameVi || '');
+
+  if (primaryLocEn.trim() || primaryLocVi) {
+    const locIsIndoor =
+      PRIMARY_INDOOR_RE.test(primaryLocEn) || PRIMARY_INDOOR_VI_RE.test(primaryLocVi);
+    const locIsOutdoor =
+      PRIMARY_OUTDOOR_RE.test(primaryLocEn) || PRIMARY_OUTDOOR_VI_RE.test(primaryLocVi);
+
+    if (locIsIndoor) return true;
+    if (locIsOutdoor) return false;
+  }
+
+  const fallbackText = [frameBasePromptEn, motionPromptEn]
+    .filter(Boolean)
+    .join('. ')
+    .replace(INCIDENTAL_EXTERIOR_VIEW_RE, ' ');
+  const fallbackIndoor = PRIMARY_INDOOR_RE.test(fallbackText);
+  const fallbackOutdoor = PRIMARY_OUTDOOR_RE.test(fallbackText);
+  return fallbackIndoor && !fallbackOutdoor;
+}
+
+const WET_STATE_FOR_GUARD_RE =
+  /\b(?:wet\s+(?:hair|clothes|clothing|shirt|blouse|polo|dress|fabric|cotton|shoulders?|face|skin|t-shirt|tee|strands)|soaked|drenched|dripping\s+wet|water-soaked|damp\s+(?:clothes|clothing|shirt|blouse|polo|dress|fabric|cotton|hair))\b/i;
+const ACTIVE_SPLASH_OR_RAIN_RE =
+  /\b(?:splashing|splashes|pouring|pours|dumping|dumps|throwing\s+water|hurling\s+water|raining|rainstorm|heavy\s+rain|shower|under\s+the\s+rain|leaking\s+ceiling|water\s+falling\s+from\s+ceiling)\b/i;
+
+/**
+ * Kích hoạt chốt Static Wetness ("Already wet indoors under a dry ceiling, no falling water or rain.")
+ * khi bối cảnh chính là trong nhà, nhân vật đang ở trạng thái đã ướt sẵn, và KHÔNG có hành động tạt/đổ/mưa rơi chủ đích.
+ */
+export function needsStaticIndoorWetnessGuard(params: {
+  isIndoor: boolean;
+  text: string;
+}): boolean {
+  if (!params.isIndoor) return false;
+  const raw = String(params.text || '').trim();
+  if (!raw) return false;
+  if (/already\s+wet\s+indoors\s+under\s+a\s+dry\s+ceiling/i.test(raw)) return false;
+
+  const cleaned = raw
+    .replace(NEGATED_AUDIO_WEATHER_RE, ' ')
+    .replace(/\b(?:not|no|without)\s+(?:wet|soaked|drenched)\b/gi, ' ');
+
+  if (!WET_STATE_FOR_GUARD_RE.test(cleaned)) return false;
+  if (ACTIVE_SPLASH_OR_RAIN_RE.test(cleaned)) return false;
+  return true;
+}
+
 export function buildSyncedMotionPromptEn(params: {
   frame: CleanSceneFrame;
   matchedCharacters: ChannelCharacter[];
@@ -1659,6 +1858,8 @@ export function buildSyncedMotionPromptEn(params: {
   cameraMovement?: string;
   audioMode?: MotionAudioExportMode;
   exportFormat?: MultiPlatformExportFormat;
+  museVoiceAccent?: MuseVoiceAccent;
+  voiceoverSpeakingStylePrompt?: string | null;
   speechOverride?: ClipSpeechOverride | null;
   contentLanguage?: string | null;
   contentGenre?: string | null;
@@ -1675,6 +1876,8 @@ export function buildSyncedMotionPromptEn(params: {
     cameraMovement,
     audioMode = 'veo3_native_lipsync',
     exportFormat = 'google_flow',
+    museVoiceAccent = 'auto',
+    voiceoverSpeakingStylePrompt = null,
     speechOverride = null,
     contentLanguage,
     contentGenre
@@ -1728,8 +1931,8 @@ export function buildSyncedMotionPromptEn(params: {
   const styleInfo = buildMasterStyleLockBlockEn(styleLock);
   const cleanCont = stripTrailingPeriod(sanitizeEnglishPromptSegment(continuityNote));
 
-  // Chế độ Muse AI Video Motion Prompt chuẩn gọn (40-70 từ/shot):
-  // 1 hành động đơn giản + 1 cảm xúc, giữ nguyên cỡ cảnh & vị trí trái/phải của Start Frame.
+  // Chế độ Muse AI Video Motion Prompt chuẩn gọn:
+  // 1 hành động đơn giản + 1 cảm xúc, Anti-Drift Tripod Lock, khóa giọng vùng miền + Indoor Room Tone + Static Wetness.
   if (exportFormat === 'muse_ai') {
     const safeAction = stripTrailingPeriod(
       existingMotion
@@ -1753,21 +1956,79 @@ export function buildSyncedMotionPromptEn(params: {
         ? `Start from the exact Start Frame framing, keeping left-to-right blocking and ${charCodes} appearance consistent throughout the camera movement.`
         : 'Start from the exact Start Frame framing, keeping left-to-right blocking consistent throughout the camera movement.'
       : charCodes
-        ? `Hold exact Start Frame shot size, left-to-right blocking, and ${charCodes} appearance steadily.`
-        : 'Hold exact Start Frame shot size and left-to-right blocking steadily.';
+        ? `Locked tripod camera with zero unintended zoom or push-in; hold exact Start Frame shot size, left-to-right blocking, and ${charCodes} appearance steadily.`
+        : 'Locked tripod camera with zero unintended zoom or push-in; hold exact Start Frame shot size and left-to-right blocking steadily.';
 
-    let audioClause =
-      'Audio: natural quiet room ambience only, no dialogue, mouths closed or subtle natural reaction.';
+    const isIndoorQuiet = isIndoorQuietEnvironment({
+      location: matchedLocation,
+      frameBasePromptEn: frame.basePromptEn || frame.cleanPrompt,
+      motionPromptEn: safeAction
+    });
+    const combinedWetCheckText = [
+      frame.basePromptEn,
+      frame.cleanPrompt,
+      safeAction,
+      cleanCont
+    ]
+      .filter(Boolean)
+      .join('. ');
+    const needsWetGuard = needsStaticIndoorWetnessGuard({
+      isIndoor: isIndoorQuiet,
+      text: combinedWetCheckText
+    });
+    const staticWetnessClause = needsWetGuard
+      ? 'Already wet indoors under a dry ceiling, no falling water or rain.'
+      : '';
+
+    const indoorSilentRoomTone = needsWetGuard
+      ? 'Quiet indoor room tone only, no dialogue, no birdsong, no background music, mouths closed or subtle natural reaction.'
+      : 'Quiet indoor room tone only, no dialogue, no birdsong, no rain sound, no background music, mouths closed or subtle natural reaction.';
+    const indoorVoRoomTone = needsWetGuard
+      ? 'Quiet indoor room tone only, no dialogue, no birdsong, no background music, all characters keep mouths naturally closed for off-camera narration.'
+      : 'Quiet indoor room tone only, no dialogue, no birdsong, no rain sound, no background music, all characters keep mouths naturally closed for off-camera narration.';
+    const indoorDialogueRoomTone = needsWetGuard
+      ? 'Quiet indoor room tone only, clean dialogue, no birdsong, no background music.'
+      : 'Quiet indoor room tone only, clean dialogue, no birdsong, no rain sound, no background music.';
+
+    let audioClause = isIndoorQuiet
+      ? indoorSilentRoomTone
+      : 'Audio: natural quiet room ambience only, no dialogue, mouths closed or subtle natural reaction.';
+
     if (audioMode === 'veo3_native_lipsync' && speech) {
       const singleLine = enforceSingleSpeakerLine(speech.spokenLineVi);
       if (speech.speechMode === 'on_camera_lipsync' && singleLine) {
         const speakerTag = speech.speakerCode || 'the speaker';
-        const accentSuffix = speakerAccentEn ? `, ${speakerAccentEn}` : '';
         const othersClosedSuffix = hasMultipleCharacters ? ' Others keep mouths closed.' : '';
-        audioClause = `Single speaker ${speakerTag} speaks in ${speech.languageLabelEn}${accentSuffix} (${truncateToWordRange(speech.deliveryToneEn, 6).replace(/\.$/, '')}): "${singleLine}".${othersClosedSuffix}`;
+        const resolvedAccentEn = resolveEffectiveMuseVoiceAccentEn({
+          museVoiceAccent,
+          characterVoiceAccentEn: speakerAccentEn,
+          voiceoverSpeakingStylePrompt
+        });
+        const dedupedTone = stripDuplicateAccentFromToneEn(speech.deliveryToneEn);
+        const compactTone = dedupedTone
+          ? truncateToWordRange(dedupedTone, 6).replace(/\.$/, '')
+          : '';
+
+        let speechSentence: string;
+        if (resolvedAccentEn) {
+          const bracketContent = compactTone
+            ? `consistent voice timbre across shots, ${compactTone}`
+            : 'consistent voice timbre across shots';
+          speechSentence = `Single speaker ${speakerTag} speaks in consistent ${resolvedAccentEn} (${bracketContent}): "${singleLine}".${othersClosedSuffix} Starts speaking promptly with tight natural pacing, no long silent pauses.`;
+        } else {
+          const bracketContent = compactTone
+            ? `consistent ${speech.languageLabelEn} voice accent and timbre across all shots, ${compactTone}`
+            : `consistent ${speech.languageLabelEn} voice accent and timbre across all shots`;
+          speechSentence = `Single speaker ${speakerTag} speaks in ${speech.languageLabelEn} (${bracketContent}): "${singleLine}".${othersClosedSuffix} Starts speaking promptly with tight natural pacing, no long silent pauses.`;
+        }
+
+        audioClause = isIndoorQuiet
+          ? `${speechSentence} ${indoorDialogueRoomTone}`
+          : speechSentence;
       } else if (speech.speechMode === 'off_camera_voiceover') {
-        audioClause =
-          'Natural quiet room ambience only, all characters keep mouths naturally closed for off-camera narration.';
+        audioClause = isIndoorQuiet
+          ? indoorVoRoomTone
+          : 'Natural quiet room ambience only, all characters keep mouths naturally closed for off-camera narration.';
       }
     } else if (audioMode === 'external_dubbing' && speech) {
       if (speech.speechMode === 'on_camera_lipsync' && speech.spokenLineVi) {
@@ -1775,16 +2036,21 @@ export function buildSyncedMotionPromptEn(params: {
         const listenersSuffix = hasMultipleCharacters
           ? '; listeners stay quiet with mouths closed.'
           : '.';
-        audioClause = `${speakerTag} keeps face and mouth unobstructed for external lip-sync${listenersSuffix}`;
+        const baseDubbing = `${speakerTag} keeps face and mouth unobstructed for external lip-sync${listenersSuffix}`;
+        audioClause = isIndoorQuiet
+          ? `${baseDubbing} ${indoorDialogueRoomTone}`
+          : baseDubbing;
       } else {
-        audioClause =
-          'Natural quiet room ambience only, no dialogue, mouths closed for external voiceover.';
+        audioClause = isIndoorQuiet
+          ? indoorVoRoomTone
+          : 'Natural quiet room ambience only, no dialogue, mouths closed for external voiceover.';
       }
     }
 
     const museParts = [
       `${stripTrailingPeriod(compactAction)}.`,
       lockClause,
+      staticWetnessClause,
       audioClause
     ];
     return museParts.filter(Boolean).join(' ').replace(/\.{2,}/g, '.').trim();
@@ -1889,6 +2155,10 @@ export function buildMultiPlatformExternalRenderPack(params: {
   format: MultiPlatformExportFormat;
   /** Chế độ xuất riêng cho Muse AI: 'single_shot' (mặc định đầy đủ tương thích ngược) hoặc 'agent_workflow' (dán 1 cục gọn) */
   museExportMode?: MuseExportMode;
+  /** Khóa giọng vùng miền cho Muse AI (mặc định 'auto' — tự lấy theo Character Bible hoặc speaking_style_prompt 6b) */
+  museVoiceAccent?: MuseVoiceAccent;
+  /** Mô tả giọng đọc từ 6b.platform.voiceover.speaking_style_prompt để tự phân giải vùng miền đơn vùng khi museVoiceAccent === 'auto' */
+  voiceoverSpeakingStylePrompt?: string | null;
   motionAudioMode?: MotionAudioExportMode;
   clipSpeechOverrides?: Record<string, ClipSpeechOverride>;
   scriptDialogueLines?: ScriptDialogueLineEntry[];
@@ -1913,6 +2183,8 @@ export function buildMultiPlatformExternalRenderPack(params: {
     visualStyleGuide,
     format,
     museExportMode = 'single_shot',
+    museVoiceAccent = 'auto',
+    voiceoverSpeakingStylePrompt = null,
     motionAudioMode = format === 'muse_ai'
       ? 'silent_render'
       : format === 'midjourney_video'
@@ -2260,6 +2532,24 @@ export function buildMultiPlatformExternalRenderPack(params: {
       imagePromptEn = `${imagePromptEn} --cref [DÁN_URL_ẢNH_NHÂN_VẬT]${styleInfo.active ? ' --sref [DÁN_URL_STYLE_ANCHOR]' : ''}`;
     } else if (isMuseAi) {
       const extraBlocks: string[] = [];
+      const isIndoorShot = isIndoorQuietEnvironment({
+        location: matchedLocation,
+        frameBasePromptEn: frame.basePromptEn || frame.cleanPrompt,
+        motionPromptEn: frame.videoPrompt?.motionPromptEn
+      });
+      const needsStartFrameWetGuard =
+        frame.kind !== 'cover' &&
+        needsStaticIndoorWetnessGuard({
+          isIndoor: isIndoorShot,
+          text: [frame.basePromptEn, frame.cleanPrompt, cleanContinuityNoteEn]
+            .filter(Boolean)
+            .join('. ')
+        });
+      if (needsStartFrameWetGuard) {
+        extraBlocks.push(
+          'STATIC WETNESS LOCK:\nAlready wet indoors under a dry ceiling, no falling water or rain.'
+        );
+      }
       if (
         !isMuseAgentWorkflow &&
         styleInfo.active &&
@@ -2328,6 +2618,8 @@ export function buildMultiPlatformExternalRenderPack(params: {
       cameraMovement: frame.videoPrompt?.cameraMovement,
       audioMode: motionAudioMode,
       exportFormat: format,
+      museVoiceAccent,
+      voiceoverSpeakingStylePrompt,
       speechOverride,
       contentLanguage,
       contentGenre
@@ -2535,7 +2827,7 @@ export function buildMultiPlatformExternalRenderPack(params: {
   const guideLine =
     format === 'muse_ai'
       ? isMuseAgentWorkflow
-        ? 'Quy trình Muse AI Agent Workflow (Dán 1 cục): Copy toàn bộ gói (đã gắn sẵn UNIVERSAL MUSE AI WORKFLOW v2 ở đầu) hoặc tải file .txt rồi dán thẳng 1 lần vào Muse AI. Agent tự chạy theo từng Gate (PHASE 1 -> PHASE 4); bạn chỉ cần nhắn DUYỆT / TIẾP / SỬA [ID].'
+        ? 'Quy trình Muse AI Agent Workflow (Dán 1 cục): Copy toàn bộ gói (đã gắn sẵn UNIVERSAL MUSE AI WORKFLOW v2.1 ở đầu) hoặc tải file .txt rồi dán thẳng 1 lần vào Muse AI. Agent tự chạy theo từng Gate (PHASE 1 -> PHASE 4); bạn chỉ cần nhắn DUYỆT / TIẾP / SỬA [ID].'
         : hasMotionPrompts
           ? motionAudioMode === 'silent_render'
             ? 'Quy trình Muse AI (Silent Render chuẩn): (1) Render Phần 1 (Nhân vật nền studio trung tính) & Phần 2 (Bối cảnh trống) -> (2) Ở Phần 4, nạp đúng ảnh theo dòng Reference Mapping (Ref 1, Ref 2, Ref 3...) để tạo Start Frame sạch (không cờ Midjourney) -> (3) Dùng Motion Prompt gọn 40–70 từ ở chế độ Silent Render (chỉ giữ ambient phòng nhẹ) rồi ghép giọng vùng miền chuẩn từ Phonic/CapCut.'

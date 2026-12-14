@@ -24,6 +24,7 @@ import { normalizeAndValidateExternalUrl } from './groundingSources';
 import { buildRevisionContextPayload } from './agentRevisionHelper';
 import { extractCharacterSidesFromText } from './sceneConsistencyEngine';
 import {
+  buildCompactNextShotPreview,
   buildImageToVideoHandoffLock,
   stripQualityAuditMetaFromResult
 } from './productionJsonQualityLinter';
@@ -532,7 +533,7 @@ function projectCompactSceneImages(rawSceneImages: unknown): unknown[] {
 function projectCompactSceneImagesForVideoGen(rawSceneImages: unknown): unknown[] {
   if (!Array.isArray(rawSceneImages)) return [];
   return rawSceneImages
-    .map((s) => {
+    .map((s, idx) => {
       if (!s || typeof s !== 'object') return undefined;
       const obj = s as Record<string, unknown>;
       const rawPrompt = String(obj.base_prompt_en || obj.prompt_en || '').trim();
@@ -546,6 +547,10 @@ function projectCompactSceneImagesForVideoGen(rawSceneImages: unknown): unknown[
       for (const [charCode, side] of sidesMap.entries()) {
         characterSidesLock[charCode] = side;
       }
+      const nextShotPreview =
+        idx + 1 < rawSceneImages.length
+          ? buildCompactNextShotPreview(rawSceneImages[idx + 1], idx + 1)
+          : undefined;
       return stripEmptyValues({
         scene: obj.scene,
         shot_code: obj.shot_code,
@@ -560,7 +565,8 @@ function projectCompactSceneImagesForVideoGen(rawSceneImages: unknown): unknown[
         text_position: obj.text_position,
         visual_goal: obj.visual_goal,
         composition_notes: obj.composition_notes,
-        visual_frame_summary_en: summaryEn
+        visual_frame_summary_en: summaryEn,
+        next_shot_preview: nextShotPreview
       });
     })
     .filter(Boolean);

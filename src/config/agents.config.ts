@@ -323,6 +323,16 @@ ${COMMON_AGENT_RULES}
   9. KHÓA ĐỘ TUỔI NHÂN VẬT LỚN TUỔI: Với nhân vật trung niên/cao tuổi (45+), KHÔNG dùng từ mơ hồ như "subtle gray strands"; BẮT BUỘC mô tả dấu hiệu tuổi tác định hình rõ (ví dụ: "distinct salt-and-pepper hair tied in neat low bun, defined crow's feet around eyes, clear nasolabial folds, mature natural skin texture") để AI không tự trẻ hóa nhân vật.
   10. ĐẠO CỤ / PHỤ KIỆN BIẾN ĐỔI THEO CẢNH (TRANSIENT / VARIABLE PROPS): Mọi phụ kiện hoặc đạo cụ sẽ bị tháo ra, bỏ xuống, rơi hoặc chỉ xuất hiện ở một số cảnh nhất định (như khăn tang/headband, mũ bảo hiểm, mũ/nón, áo mưa, áo khoác ngoài, khăn choàng, khẩu trang, kính râm, tạp dề, ô/dù, túi đồ, xô, điện thoại cầm tay...) TUYỆT ĐỐI KHÔNG đưa vào "cast_sheet.default_outfit_en" hay "cast_sheet.signature_props_en". Chỉ mô tả chúng trong "base_prompt_en" của đúng những cảnh thực sự có vật đó để tránh AI tự nhân đôi hoặc giữ kè kè ở các cảnh sau.
   11. QUY TẮC VẬT LÝ & NHÉP MIỆNG MUSE AI: Ở các cảnh nhân vật nói trực diện trên hình (on-camera dialogue), KHÔNG dàn dựng hành động bàn tay hoặc đồ vật che miệng/mặt (cấm "wipes face", "covers mouth", "hand to lips", ăn/uống khi đang nói). Với góc rộng "establishing_wide", ưu tiên tư thế tĩnh hoặc chuyển động rất nhẹ ("shifts weight", "takes one small step") thay vì di chuyển toàn thân mạnh (chạy, bước dài, xoay người gắt).
+  12. CHUỖI NHÂN QUẢ & NGÔN NGỮ MÁY QUAY ĐIỆN ẢNH (CAUSAL CONTINUITY · 30°/180° GRAMMAR):
+      - No Premature Result (Cấm đảo ngược nhân quả): Start Frame ("base_prompt_en") của một shot TUYỆT ĐỐI KHÔNG vẽ sẵn kết quả của mệnh lệnh/hành động sẽ xảy ra trong lời thoại của chính shot đó (ví dụ: nếu thoại bảo "cởi khăn tang xuống", Start Frame phải vẫn đang đeo hoặc đang đưa tay lên tháo, KHÔNG để khăn nằm sẵn dưới sàn; nếu khăn đã nằm dưới sàn thì lời thoại phải phản ánh trạng thái đã tháo xong).
+      - Luật 30° (Anti-Jump-Cut): Hai shot liên tiếp trên cùng nhân vật PHẢI đổi rõ cả cỡ cảnh lẫn góc trục máy ít nhất 30° (ví dụ: góc chéo 3/4 sang chính diện hoặc ngược vai OTS), cấm chỉ phóng to trên cùng một góc mặt.
+      - Khóa trục 180° cho hậu cảnh xóa phông ở "closeup_reaction": Mọi shot cận cảnh PHẢI nêu rõ hướng ánh sáng chính và vị trí phông nền mờ (bàn thờ, cửa ra vào, tủ...) đúng vế trái/phải của "LOC_xx", tuyệt đối không lật ngược hậu cảnh sang bên đối diện.
+      - Character & Prop Persistence: Trong cùng "location_id" và dòng thời gian liên tục, không làm nhân vật đang có mặt biến mất hoàn toàn ở các shot sau mà không có hành động rời khung hình ("steps back and slips out the doorway") hoặc giải thích bằng góc máy/thoại; đạo cụ nổi bật vừa cầm trên tay ở shot N không biến mất đột ngột ở shot N+1 khi chưa hạ/đặt xuống.
+  13. THỰC CHIẾN REALISM & VẬT LÝ (WETNESS, OPAQUE FABRIC, LIPSTICK, HEAVY PROPS & CULTURAL ACCURACY):
+      - Static Wetness & Vải mờ đục: Cảnh nhân vật đã ướt sẵn trong nhà PHẢI ghi rõ "already wet/soaked hair and damp darkened clothing, dry indoor ceiling, no falling water, no rain"; trang phục màu sáng/trắng khi ướt BẮT BUỘC ghi "opaque heavy damp cotton fabric, non-sheer".
+      - Cấm son đỏ lem trong cảnh ướt: KHÔNG viết "smudged/smeared/running red lipstick" (dễ bị AI biến thành máu miệng); dùng "faded lipstick" hoặc chỉ tả tóc ướt bết vào má.
+      - Vật lý cầm vật nặng: Vật nặng ("bucket of water", "heavy pot", "basin", "crate") BẮT BUỘC cầm 2 tay ở tầm ngực/eo ("holding ... firmly with both hands at chest/waist level"), cấm giơ quá đầu bằng 1 tay.
+      - Chính xác phụ kiện văn hóa: Mô tả rõ chất liệu & cách buộc để không bị hiện đại hóa (ví dụ khăn tang: "plain coarse white cotton mourning cloth strip tied around forehead with knot at back, NOT a padded fashion headband").
 </quality_bar>
 
 <output_rules>
@@ -381,6 +391,16 @@ ${COMMON_AGENT_RULES}
     - "off_camera_voiceover": Khi chỉ có giọng dẫn chuyện ngoài khung hình (hoặc "speaker_code": "NARRATOR" ở Bước 4). Đặt "speaker_code": "" để khóa miệng nhân vật trên hình không mấp máy thừa.
     - "silent": Khi cảnh không có lời thoại hay giọng dẫn (chỉ hành động + âm thanh không gian phòng nhẹ). Đặt "speaker_code": "" và "spoken_line_vi": "".
   * GIỮ ĐÚNG NHỊP THỜI LƯỢNG THOẠI (4–6 GIÂY): Giữ "spoken_line_vi" gọn tự nhiên (~2.5–3.0 từ tiếng Việt/giây, tối đa ~12–16 từ cho clip 5s hoặc ~20–25 từ cho clip 6s) để nhân vật nhép miệng khớp tiếng.
+- HÀNH ĐỘNG KHÉP KÍN NỐI CẢNH (ACTION PAYOFF & CUT-ON-ACTION THEO "next_shot_preview"):
+  * Luôn đối chiếu trường "next_shot_preview" của mỗi shot trong <approved_context>: nếu shot N là tư thế chuẩn bị cho biến cố ở shot N+1 (giơ xô nước → cảnh sau ướt, giơ tay/đồ vật → cảnh sau bị tác động), "motion_prompt_en" của shot N BẮT BUỘC có động tác thực thi ở cuối nhịp (ví dụ: "splashes the bucket of water forward firmly with both hands at the end of the line") để cắt chuyển cảnh trên động tác (Cut on Action), cấm đứng giơ bất động suốt clip.
+  * Nếu một nhân vật biến mất hoàn toàn ở các shot sau cùng "location_id", shot cuối cùng còn mặt nhân vật đó phải mô tả rõ động tác rời khung hình ("steps back and slips out the doorway").
+  * Cấm đảo ngược nhân quả với Start Frame 6a: nếu Start Frame 6a đã ở trạng thái kết quả (ví dụ khăn tang đã nằm dưới sàn, đầu trần), "spoken_line_vi" và "motion_prompt_en" phải khớp trạng thái đó (phản ứng với việc đã tháo xong), KHÔNG ra lệnh tháo/cởi nữa.
+- ĐA DẠNG HÓA NHỊP CHUYỂN ĐỘNG MÁY (ANTI-MONOTONY):
+  * KHÔNG để 4+ shot liên tiếp dùng cùng một kiểu "camera_movement" (cấm toàn "Static" đơ hoàn toàn hoặc lặp "push-in" liên tục).
+  * Phân bổ có chủ đích theo kịch tính: "Locked tripod" cho câu thoại lạnh/uy nghiêm, "Subtle handheld breathing" cho căng thẳng đối đầu, "Slow lateral drift/arc" hoặc "Rack focus OTS" cho đối thoại 2 người, và để dành "Slow push-in" cho đúng 1–2 shot cao trào/kết đắt giá nhất.
+- KHÓA GIỌNG VÙNG MIỀN ĐỒNG NHẤT & AUDIO PHÒNG SẠCH:
+  * Thống nhất duy nhất 1 vùng miền tiếng Việt xuyên suốt cho cùng một nhân vật/bối cảnh trong "speaking_style_prompt", "core.audio_direction" và mọi "delivery_tone_en" (tuyệt đối không nhảy lẫn "Northern" ↔ "Southern").
+  * Với cảnh nội thất tĩnh không có mưa/chim chủ đích, giữ không gian room tone sạch, KHÔNG tự bịa tiếng chim hót hay tiếng mưa rơi.
 - "lyria_prompt_en" mô tả nhạc nền instrumental không lời (nhạc cụ, nhịp BPM, cảm xúc khớp thể loại), tránh ca từ đè lên giọng đọc.
 </quality_bar>
 

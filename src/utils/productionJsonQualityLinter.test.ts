@@ -831,3 +831,830 @@ test('Safe Fallback selector rejects degraded or truncated repairs and keeps Aut
   assert.equal(resClean.fallbackUsed, false);
   assert.equal(resClean.selectedLint.errorCount, 0);
 });
+
+// ============================================================================
+// MUSE CINEMATIC CONTINUITY & REALISM UPGRADE — 8 NEW RULES + NEXT_SHOT_PREVIEW
+// ============================================================================
+
+test('buildImageToVideoHandoffLock attaches compact next_shot_preview (<= 100 chars) on non-final shots', () => {
+  const image6a = makeBase6aResult({
+    sceneImages: [
+      {
+        scene: 1,
+        shot_code: '1A',
+        is_scene_anchor: true,
+        camera_angle: 'medium_two_shot',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01', 'CHAR_02'],
+        spatial_blocking: 'CHAR_01 on frame left, CHAR_02 on frame right',
+        base_prompt_en: 'CHAR_01 holds a water bucket firmly with both hands at chest level',
+        overlay_text_vi: '',
+        text_position: 'bottom_safe',
+        visual_goal: 'Giơ xô nước'
+      },
+      {
+        scene: 2,
+        shot_code: '2A',
+        is_scene_anchor: true,
+        camera_angle: 'closeup_reaction',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_02'],
+        spatial_blocking: 'CHAR_02 centered',
+        base_prompt_en:
+          'CHAR_02 soaked with wet hair and damp heavy opaque dark shirt standing bareheaded in the living room',
+        overlay_text_vi: '',
+        text_position: 'bottom_safe',
+        visual_goal: 'Ướt sũng sau cú tạt nước'
+      }
+    ]
+  });
+
+  const lock = buildImageToVideoHandoffLock(image6a);
+  assert.ok(lock);
+  assert.equal(lock.shots.length, 2);
+  assert.ok(lock.shots[0].next_shot_preview);
+  assert.ok((lock.shots[0].next_shot_preview || '').length <= 100);
+  assert.match(lock.shots[0].next_shot_preview || '', /2A/);
+  assert.match(lock.shots[0].next_shot_preview || '', /wet\/soaked/i);
+  assert.equal(lock.shots[1].next_shot_preview, undefined);
+});
+
+test('ERROR RED_SMUDGE_BLOOD_RISK: flags smudged red lipstick in 6a, ignores intentional blood/slap mark, faded lipstick, and negated clauses', () => {
+  const bad6a = makeBase6aResult({
+    sceneImages: [
+      {
+        scene: 1,
+        shot_code: '1A',
+        is_scene_anchor: true,
+        camera_angle: 'closeup_reaction',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01'],
+        base_prompt_en: 'Soaked CHAR_01 with wet hair and smudged red lipstick across her mouth',
+        overlay_text_vi: '',
+        text_position: 'bottom_safe',
+        visual_goal: 'Ướt sũng tủi nhục'
+      },
+      {
+        scene: 2,
+        shot_code: '2A',
+        is_scene_anchor: true,
+        camera_angle: 'closeup_reaction',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01'],
+        // Intentional blood/slap injury -> must NOT flag
+        base_prompt_en: 'CHAR_01 with a split lip, slight blood and smudged red lipstick after the slap mark',
+        overlay_text_vi: '',
+        text_position: 'bottom_safe',
+        visual_goal: 'Bị tát chảy máu khóe miệng'
+      },
+      {
+        scene: 3,
+        shot_code: '3A',
+        is_scene_anchor: true,
+        camera_angle: 'closeup_reaction',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01'],
+        // Faded lipstick & negated smudge -> must NOT flag
+        base_prompt_en: 'CHAR_01 with faded lipstick and no smudged red lipstick, wet strands clinging to cheek',
+        overlay_text_vi: '',
+        text_position: 'bottom_safe',
+        visual_goal: 'Phản ứng bình tĩnh'
+      }
+    ]
+  });
+
+  const lint = lintProductionJson({ agentId: 'image_gen', result: bad6a });
+  const redErrors = lint.errors.filter((e) => e.code === 'RED_SMUDGE_BLOOD_RISK');
+  assert.equal(redErrors.length, 1);
+  assert.equal(redErrors[0].shotCode, '1A');
+});
+
+test('WARNING WET_SHEER_FABRIC_RISK: catches multi-word light garments (white cotton polo shirt, soaked wrinkled white polo, damp white tee) and skips opaque/dark/hair-only', () => {
+  const img6a = makeBase6aResult({
+    castSheet: [
+      {
+        code: 'CHAR_01',
+        name: 'Lan',
+        role_vi: 'Con dâu',
+        visual_dna_en: 'Vietnamese woman late 20s',
+        default_outfit_en: 'white cotton polo shirt and dark trousers',
+        signature_props_en: ''
+      },
+      {
+        code: 'CHAR_02',
+        name: 'Minh',
+        role_vi: 'Chồng',
+        visual_dna_en: 'Vietnamese man 30s',
+        default_outfit_en: 'black linen shirt',
+        signature_props_en: ''
+      }
+    ],
+    sceneImages: [
+      {
+        scene: 1,
+        shot_code: '1A',
+        is_scene_anchor: true,
+        camera_angle: 'medium_two_shot',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01'],
+        // Direct multi-word garment: "soaked wrinkled white polo" -> MUST flag
+        base_prompt_en: 'CHAR_01 stands in a soaked wrinkled white polo indoors.',
+        overlay_text_vi: '',
+        text_position: 'bottom_safe',
+        visual_goal: 'Áo polo trắng ướt'
+      },
+      {
+        scene: 2,
+        shot_code: '2A',
+        is_scene_anchor: true,
+        camera_angle: 'medium_two_shot',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01'],
+        // Inherited cast_sheet "white cotton polo shirt" with wet clothes -> MUST flag
+        base_prompt_en: 'CHAR_01 stands drenched with clinging wet clothes in the living room.',
+        overlay_text_vi: '',
+        text_position: 'bottom_safe',
+        visual_goal: 'Ướt từ cast_sheet'
+      },
+      {
+        scene: 3,
+        shot_code: '3A',
+        is_scene_anchor: true,
+        camera_angle: 'medium_two_shot',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01'],
+        // Direct "damp white t-shirt" -> MUST flag
+        base_prompt_en: 'CHAR_01 wears a damp white t-shirt after the splash.',
+        overlay_text_vi: '',
+        text_position: 'bottom_safe',
+        visual_goal: 'Áo thun trắng ướt'
+      },
+      {
+        scene: 4,
+        shot_code: '4A',
+        is_scene_anchor: true,
+        camera_angle: 'medium_two_shot',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01'],
+        // Has opaque non-sheer guard -> PASS
+        base_prompt_en:
+          'CHAR_01 stands in a soaked white cotton polo shirt, opaque heavy damp cotton fabric, non-sheer.',
+        overlay_text_vi: '',
+        text_position: 'bottom_safe',
+        visual_goal: 'Đã khóa vải mờ đục'
+      },
+      {
+        scene: 5,
+        shot_code: '5A',
+        is_scene_anchor: true,
+        camera_angle: 'closeup_reaction',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01'],
+        // Only wet hair (tight face close-up) -> must NOT falsely join cast_sheet!
+        base_prompt_en: 'Extreme close-up of CHAR_01 eyes with wet hair strands on her cheek.',
+        overlay_text_vi: '',
+        text_position: 'bottom_safe',
+        visual_goal: 'Chỉ ướt tóc'
+      },
+      {
+        scene: 6,
+        shot_code: '6A',
+        is_scene_anchor: true,
+        camera_angle: 'medium_two_shot',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_02'],
+        // Dark shirt soaked -> PASS
+        base_prompt_en: 'CHAR_02 drenched in his black linen shirt.',
+        overlay_text_vi: '',
+        text_position: 'bottom_safe',
+        visual_goal: 'Áo tối màu'
+      }
+    ]
+  });
+
+  const lint = lintProductionJson({ agentId: 'image_gen', result: img6a });
+  const sheerCodes = lint.warnings
+    .filter((w) => w.code === 'WET_SHEER_FABRIC_RISK')
+    .map((w) => w.shotCode);
+  assert.deepEqual(sheerCodes, ['1A', '2A', '3A']);
+});
+
+test('WARNING HEAVY_PROP_ONE_HAND_RISK: flags one-hand / missing-both-hands lift on heavy bucket in 6a & 6b, ignores both hands, static on floor, and empty bucket', () => {
+  const img6a = makeBase6aResult({
+    sceneImages: [
+      {
+        scene: 1,
+        shot_code: '1A',
+        is_scene_anchor: true,
+        camera_angle: 'medium_two_shot',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01'],
+        base_prompt_en: 'CHAR_01 raises a heavy water bucket overhead with one hand.',
+        overlay_text_vi: '',
+        text_position: 'bottom_safe',
+        visual_goal: 'Giơ xô 1 tay'
+      },
+      {
+        scene: 2,
+        shot_code: '2A',
+        is_scene_anchor: true,
+        camera_angle: 'medium_two_shot',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01'],
+        // Safe: both hands at waist level
+        base_prompt_en: 'CHAR_01 holds a water bucket firmly with both hands at waist level.',
+        overlay_text_vi: '',
+        text_position: 'bottom_safe',
+        visual_goal: 'Cầm 2 tay chuẩn'
+      },
+      {
+        scene: 3,
+        shot_code: '3A',
+        is_scene_anchor: true,
+        camera_angle: 'establishing_wide',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01'],
+        // Safe: bucket sits on floor + carries empty plastic bucket
+        base_prompt_en:
+          'A water bucket sits on the tiled floor beside the door; CHAR_01 carries an empty plastic bucket.',
+        overlay_text_vi: '',
+        text_position: 'bottom_safe',
+        visual_goal: 'Xô đặt sàn / xô rỗng'
+      }
+    ]
+  });
+
+  const lint6a = lintProductionJson({ agentId: 'image_gen', result: img6a });
+  const heavy6a = lint6a.warnings.filter((w) => w.code === 'HEAVY_PROP_ONE_HAND_RISK');
+  assert.equal(heavy6a.length, 1);
+  assert.equal(heavy6a[0].shotCode, '1A');
+
+  const vid6b = makeBase6bResult({
+    sceneClips: [
+      {
+        scene: 1,
+        shot_code: '1A',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01'],
+        duration_sec: 5,
+        camera_movement: 'Static',
+        // Missing "both hands"
+        motion_prompt_en: 'CHAR_01 lifts the water bucket sharply toward the doorway.',
+        speech_mode: 'silent',
+        speaker_code: '',
+        delivery_tone_en: '',
+        spoken_line_vi: '',
+        on_screen_caption_vi: ''
+      },
+      {
+        scene: 2,
+        shot_code: '2A',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01'],
+        duration_sec: 5,
+        camera_movement: 'Static',
+        motion_prompt_en: 'CHAR_01 lifts the water bucket with both hands at chest level.',
+        speech_mode: 'silent',
+        speaker_code: '',
+        delivery_tone_en: '',
+        spoken_line_vi: '',
+        on_screen_caption_vi: ''
+      },
+      {
+        scene: 3,
+        shot_code: '3A',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01'],
+        duration_sec: 5,
+        camera_movement: 'Static',
+        motion_prompt_en: 'CHAR_01 kicks the bucket on the floor and steps back.',
+        speech_mode: 'silent',
+        speaker_code: '',
+        delivery_tone_en: '',
+        spoken_line_vi: '',
+        on_screen_caption_vi: ''
+      }
+    ]
+  });
+  const lint6b = lintProductionJson({
+    agentId: 'video_gen',
+    result: vid6b,
+    upstreamImageResult: img6a
+  });
+  const heavy6b = lint6b.warnings.filter((w) => w.code === 'HEAVY_PROP_ONE_HAND_RISK');
+  assert.equal(heavy6b.length, 1);
+  assert.equal(heavy6b[0].shotCode, '1A');
+});
+
+test('ERROR ACCENT_INCONSISTENCY: flags same speaker switching Northern<->Southern and single-region mismatch, allows intentional multi-region cast', () => {
+  const img6a = makeBase6aResult();
+
+  // Case 1: Same CHAR_01 switches Northern -> Southern
+  const flip6b = makeBase6bResult({
+    voiceover: {
+      speaking_style_prompt: 'Giọng Bắc tự nhiên cho cả nam và nữ.'
+    },
+    sceneClips: [
+      {
+        scene: 1,
+        shot_code: '1A',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01', 'CHAR_02'],
+        duration_sec: 5,
+        camera_movement: 'Static',
+        motion_prompt_en: 'CHAR_01 on frame left speaks calmly.',
+        speech_mode: 'on_camera_lipsync',
+        speaker_code: 'CHAR_01',
+        delivery_tone_en: 'Northern Vietnamese accent, calm',
+        spoken_line_vi: 'Anh nghe em nói đã.',
+        on_screen_caption_vi: ''
+      },
+      {
+        scene: 1,
+        shot_code: '1B',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_02'],
+        duration_sec: 5,
+        camera_movement: 'Static',
+        motion_prompt_en: 'CHAR_02 on frame right answers quietly.',
+        speech_mode: 'on_camera_lipsync',
+        speaker_code: 'CHAR_02',
+        delivery_tone_en: 'Southern Vietnamese accent, firm',
+        spoken_line_vi: 'Anh đang nghe đây.',
+        on_screen_caption_vi: ''
+      }
+    ]
+  });
+  const lintFlip = lintProductionJson({
+    agentId: 'video_gen',
+    result: flip6b,
+    upstreamImageResult: img6a
+  });
+  assert.ok(lintFlip.errors.some((e) => e.code === 'ACCENT_INCONSISTENCY' && e.shotCode === '1B'));
+
+  // Case 2: Intentional multi-region cast (mẹ giọng Bắc, con trai giọng Nam) -> each speaker stays consistent -> PASS
+  const multiRegion6b = makeBase6bResult({
+    voiceover: {
+      speaking_style_prompt: 'Lan (CHAR_01) giọng Bắc nhẹ nhàng, Minh (CHAR_02) giọng Nam trầm ấm.'
+    },
+    sceneClips: [
+      {
+        scene: 1,
+        shot_code: '1A',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01', 'CHAR_02'],
+        duration_sec: 5,
+        camera_movement: 'Static',
+        motion_prompt_en: 'CHAR_01 on frame left speaks calmly.',
+        speech_mode: 'on_camera_lipsync',
+        speaker_code: 'CHAR_01',
+        delivery_tone_en: 'Northern Vietnamese accent, calm',
+        spoken_line_vi: 'Anh nghe em nói đã.',
+        on_screen_caption_vi: ''
+      },
+      {
+        scene: 1,
+        shot_code: '1B',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_02'],
+        duration_sec: 5,
+        camera_movement: 'Static',
+        motion_prompt_en: 'CHAR_02 on frame right answers quietly.',
+        speech_mode: 'on_camera_lipsync',
+        speaker_code: 'CHAR_02',
+        delivery_tone_en: 'Southern Vietnamese accent, firm',
+        spoken_line_vi: 'Anh đang nghe đây.',
+        on_screen_caption_vi: ''
+      }
+    ]
+  });
+  const lintMulti = lintProductionJson({
+    agentId: 'video_gen',
+    result: multiRegion6b,
+    upstreamImageResult: img6a
+  });
+  assert.equal(lintMulti.errors.filter((e) => e.code === 'ACCENT_INCONSISTENCY').length, 0);
+});
+
+test('ERROR CAUSALITY_PREMATURE_RESULT: catches removal command when 6a Start Frame is already bareheaded/on floor with 6b-only fixInstructionEn, ignores past-tense and still-wearing 6a', () => {
+  const img6a = makeBase6aResult({
+    sceneImages: [
+      {
+        scene: 1,
+        shot_code: '1A',
+        is_scene_anchor: true,
+        camera_angle: 'medium_two_shot',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01', 'CHAR_02'],
+        base_prompt_en:
+          'CHAR_01 stands bareheaded with the white mourning headband lying on the floor at her feet.',
+        overlay_text_vi: '',
+        text_position: 'bottom_safe',
+        visual_goal: 'Khăn tang đã dưới sàn'
+      },
+      {
+        scene: 2,
+        shot_code: '2A',
+        is_scene_anchor: true,
+        camera_angle: 'medium_two_shot',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01', 'CHAR_02'],
+        base_prompt_en:
+          'CHAR_01 stands bareheaded with the white mourning headband lying on the floor at her feet.',
+        overlay_text_vi: '',
+        text_position: 'bottom_safe',
+        visual_goal: 'Trách móc đã vứt'
+      },
+      {
+        scene: 3,
+        shot_code: '3A',
+        is_scene_anchor: true,
+        camera_angle: 'medium_two_shot',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01', 'CHAR_02'],
+        base_prompt_en:
+          'CHAR_01 is still wearing the coarse white mourning cloth strip tied around her forehead.',
+        overlay_text_vi: '',
+        text_position: 'bottom_safe',
+        visual_goal: 'Vẫn đang đeo khăn tang'
+      }
+    ]
+  });
+
+  const vid6b = makeBase6bResult({
+    sceneClips: [
+      {
+        scene: 1,
+        shot_code: '1A',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01', 'CHAR_02'],
+        duration_sec: 5,
+        camera_movement: 'Static',
+        motion_prompt_en: 'CHAR_02 points sternly at CHAR_01.',
+        speech_mode: 'on_camera_lipsync',
+        speaker_code: 'CHAR_02',
+        delivery_tone_en: 'cold stern tone',
+        // Command while 6a already removed -> ERROR!
+        spoken_line_vi: 'Cởi khăn tang ra ngay!',
+        on_screen_caption_vi: ''
+      },
+      {
+        scene: 2,
+        shot_code: '2A',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01', 'CHAR_02'],
+        duration_sec: 5,
+        camera_movement: 'Static',
+        motion_prompt_en: 'CHAR_02 glares down at the floor.',
+        speech_mode: 'on_camera_lipsync',
+        speaker_code: 'CHAR_02',
+        delivery_tone_en: 'shocked tone',
+        // Past-tense scolding -> PASS!
+        spoken_line_vi: 'Sao mày dám vứt khăn tang xuống đất rồi?',
+        on_screen_caption_vi: ''
+      },
+      {
+        scene: 3,
+        shot_code: '3A',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01', 'CHAR_02'],
+        duration_sec: 5,
+        camera_movement: 'Static',
+        motion_prompt_en: 'CHAR_02 commands while CHAR_01 reaches up.',
+        speech_mode: 'on_camera_lipsync',
+        speaker_code: 'CHAR_02',
+        delivery_tone_en: 'cold stern tone',
+        // 6a still wearing -> PASS!
+        spoken_line_vi: 'Cởi khăn tang ra ngay!',
+        on_screen_caption_vi: ''
+      }
+    ]
+  });
+
+  const lint = lintProductionJson({
+    agentId: 'video_gen',
+    result: vid6b,
+    upstreamImageResult: img6a
+  });
+  const causalityErrors = lint.errors.filter((e) => e.code === 'CAUSALITY_PREMATURE_RESULT');
+  assert.equal(causalityErrors.length, 1);
+  assert.equal(causalityErrors[0].shotCode, '1A');
+  assert.match(causalityErrors[0].fixInstructionEn, /spoken_line_vi/i);
+  assert.match(causalityErrors[0].fixInstructionEn, /motion_prompt_en/i);
+  assert.match(causalityErrors[0].fixInstructionEn, /cannot modify Step 6a/i);
+});
+
+test('WARNING UNRESOLVED_SETUP_ACTION: catches bucket hold -> soaked next shot without splash verb, ignores when splash verb exists or location changes', () => {
+  const img6a = makeBase6aResult({
+    sceneImages: [
+      {
+        scene: 1,
+        shot_code: '1A',
+        is_scene_anchor: true,
+        camera_angle: 'medium_two_shot',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01', 'CHAR_02'],
+        base_prompt_en: 'CHAR_02 holds a water bucket with both hands facing CHAR_01.',
+        overlay_text_vi: '',
+        text_position: 'bottom_safe',
+        visual_goal: 'Cầm xô nước'
+      },
+      {
+        scene: 2,
+        shot_code: '2A',
+        is_scene_anchor: true,
+        camera_angle: 'closeup_reaction',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01'],
+        base_prompt_en: 'CHAR_01 stands soaked and dripping wet in the living room.',
+        overlay_text_vi: '',
+        text_position: 'bottom_safe',
+        visual_goal: 'Ướt sũng'
+      }
+    ]
+  });
+
+  const missingSplash6b = makeBase6bResult({
+    sceneClips: [
+      {
+        scene: 1,
+        shot_code: '1A',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01', 'CHAR_02'],
+        duration_sec: 5,
+        camera_movement: 'Static',
+        motion_prompt_en: 'CHAR_02 glares angrily while gripping the water bucket with both hands.',
+        speech_mode: 'silent',
+        speaker_code: '',
+        delivery_tone_en: '',
+        spoken_line_vi: '',
+        on_screen_caption_vi: ''
+      },
+      {
+        scene: 2,
+        shot_code: '2A',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01'],
+        duration_sec: 5,
+        camera_movement: 'Handheld',
+        motion_prompt_en: 'CHAR_01 shivers in shock with wet hair clinging to her cheek.',
+        speech_mode: 'silent',
+        speaker_code: '',
+        delivery_tone_en: '',
+        spoken_line_vi: '',
+        on_screen_caption_vi: ''
+      }
+    ]
+  });
+
+  const lintMissing = lintProductionJson({
+    agentId: 'video_gen',
+    result: missingSplash6b,
+    upstreamImageResult: img6a
+  });
+  assert.equal(
+    lintMissing.warnings.filter((w) => w.code === 'UNRESOLVED_SETUP_ACTION').length,
+    1
+  );
+
+  // With splash execution verb -> PASS
+  const withSplash6b = makeBase6bResult({
+    sceneClips: [
+      {
+        ...(missingSplash6b.platform.scene_clips as Array<Record<string, unknown>>)[0],
+        motion_prompt_en:
+          'CHAR_02 swings the water bucket forward with both hands and splashes water toward CHAR_01.'
+      },
+      (missingSplash6b.platform.scene_clips as Array<Record<string, unknown>>)[1]
+    ]
+  });
+  const lintWithSplash = lintProductionJson({
+    agentId: 'video_gen',
+    result: withSplash6b,
+    upstreamImageResult: img6a
+  });
+  assert.equal(
+    lintWithSplash.warnings.filter((w) => w.code === 'UNRESOLVED_SETUP_ACTION').length,
+    0
+  );
+});
+
+test('WARNING VANISHING_CHARACTER_RISK: catches unexplained disappearance across >=2 open shots in same LOC, ignores exit verb, LOC switch, and solo close-up endings', () => {
+  const img6a = makeBase6aResult({
+    sceneImages: [
+      {
+        scene: 1,
+        shot_code: '1A',
+        is_scene_anchor: true,
+        camera_angle: 'establishing_wide',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01', 'CHAR_02', 'CHAR_03'],
+        base_prompt_en: 'Three characters standing in living room.',
+        overlay_text_vi: '',
+        text_position: 'bottom_safe',
+        visual_goal: 'Cảnh 1'
+      },
+      {
+        scene: 2,
+        shot_code: '2A',
+        is_scene_anchor: true,
+        camera_angle: 'medium_two_shot',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01', 'CHAR_02'],
+        base_prompt_en: 'CHAR_01 and CHAR_02 arguing in living room.',
+        overlay_text_vi: '',
+        text_position: 'bottom_safe',
+        visual_goal: 'Cảnh 2'
+      },
+      {
+        scene: 3,
+        shot_code: '3A',
+        is_scene_anchor: true,
+        camera_angle: 'establishing_wide',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01', 'CHAR_02'],
+        base_prompt_en: 'Wide view of CHAR_01 and CHAR_02 alone in living room.',
+        overlay_text_vi: '',
+        text_position: 'bottom_safe',
+        visual_goal: 'Cảnh 3'
+      }
+    ]
+  });
+
+  const vanished6b = makeBase6bResult({
+    sceneClips: [
+      {
+        scene: 1,
+        shot_code: '1A',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01', 'CHAR_02', 'CHAR_03'],
+        duration_sec: 5,
+        camera_movement: 'Static',
+        motion_prompt_en: 'CHAR_03 looks down nervously beside the table.',
+        speech_mode: 'silent',
+        speaker_code: '',
+        delivery_tone_en: '',
+        spoken_line_vi: '',
+        on_screen_caption_vi: ''
+      },
+      {
+        scene: 2,
+        shot_code: '2A',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01', 'CHAR_02'],
+        duration_sec: 5,
+        camera_movement: 'Handheld',
+        motion_prompt_en: 'CHAR_01 confronts CHAR_02.',
+        speech_mode: 'silent',
+        speaker_code: '',
+        delivery_tone_en: '',
+        spoken_line_vi: '',
+        on_screen_caption_vi: ''
+      },
+      {
+        scene: 3,
+        shot_code: '3A',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01', 'CHAR_02'],
+        duration_sec: 5,
+        camera_movement: 'Slow push-in',
+        motion_prompt_en: 'CHAR_02 turns away slowly.',
+        speech_mode: 'silent',
+        speaker_code: '',
+        delivery_tone_en: '',
+        spoken_line_vi: '',
+        on_screen_caption_vi: ''
+      }
+    ]
+  });
+
+  const lintVanish = lintProductionJson({
+    agentId: 'video_gen',
+    result: vanished6b,
+    upstreamImageResult: img6a
+  });
+  assert.equal(
+    lintVanish.warnings.filter((w) => w.code === 'VANISHING_CHARACTER_RISK').length,
+    1
+  );
+
+  // With exit beat ("slips out the doorway") -> PASS
+  const exit6b = makeBase6bResult({
+    sceneClips: [
+      {
+        ...(vanished6b.platform.scene_clips as Array<Record<string, unknown>>)[0],
+        motion_prompt_en: 'CHAR_03 steps back quietly and slips out the doorway.'
+      },
+      (vanished6b.platform.scene_clips as Array<Record<string, unknown>>)[1],
+      (vanished6b.platform.scene_clips as Array<Record<string, unknown>>)[2]
+    ]
+  });
+  const lintExit = lintProductionJson({
+    agentId: 'video_gen',
+    result: exit6b,
+    upstreamImageResult: img6a
+  });
+  assert.equal(
+    lintExit.warnings.filter((w) => w.code === 'VANISHING_CHARACTER_RISK').length,
+    0
+  );
+
+  // Solo close-ups remaining -> PASS (no open-room shot reveals empty room)
+  const soloEnding6a = makeBase6aResult({
+    sceneImages: [
+      (img6a.platform.scene_images as Array<Record<string, unknown>>)[0],
+      {
+        scene: 2,
+        shot_code: '2A',
+        is_scene_anchor: true,
+        camera_angle: 'closeup_reaction',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01'],
+        base_prompt_en: 'Close-up of CHAR_01 face.',
+        overlay_text_vi: '',
+        text_position: 'bottom_safe',
+        visual_goal: 'Cận 1'
+      },
+      {
+        scene: 3,
+        shot_code: '3A',
+        is_scene_anchor: true,
+        camera_angle: 'closeup_reaction',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01'],
+        base_prompt_en: 'Tight close-up of CHAR_01 eyes.',
+        overlay_text_vi: '',
+        text_position: 'bottom_safe',
+        visual_goal: 'Cận 2'
+      }
+    ]
+  });
+  const soloEnding6b = makeBase6bResult({
+    sceneClips: [
+      (vanished6b.platform.scene_clips as Array<Record<string, unknown>>)[0],
+      {
+        ...(vanished6b.platform.scene_clips as Array<Record<string, unknown>>)[1],
+        characters_present: ['CHAR_01']
+      },
+      {
+        ...(vanished6b.platform.scene_clips as Array<Record<string, unknown>>)[2],
+        characters_present: ['CHAR_01']
+      }
+    ]
+  });
+  const lintSolo = lintProductionJson({
+    agentId: 'video_gen',
+    result: soloEnding6b,
+    upstreamImageResult: soloEnding6a
+  });
+  assert.equal(
+    lintSolo.warnings.filter((w) => w.code === 'VANISHING_CHARACTER_RISK').length,
+    0
+  );
+});
+
+test('WARNING CAMERA_MONOTONY_WARNING: emits single warning for >=4 consecutive same-family camera movements, ignores varied or <4 runs', () => {
+  const makeClip = (idx: number, cam: string) => ({
+    scene: idx + 1,
+    shot_code: `${idx + 1}A`,
+    location_id: 'LOC_01',
+    characters_present: ['CHAR_01'],
+    duration_sec: 5,
+    camera_movement: cam,
+    motion_prompt_en: 'CHAR_01 breathes calmly.',
+    speech_mode: 'silent',
+    speaker_code: '',
+    delivery_tone_en: '',
+    spoken_line_vi: '',
+    on_screen_caption_vi: ''
+  });
+
+  const mono6b = makeBase6bResult({
+    sceneClips: [
+      makeClip(0, 'Slow push-in'),
+      makeClip(1, 'Very slow push-in'),
+      makeClip(2, 'Gentle dolly in'),
+      makeClip(3, 'Slow zoom in')
+    ]
+  });
+  const lintMono = lintProductionJson({ agentId: 'video_gen', result: mono6b });
+  const monoWarns = lintMono.warnings.filter((w) => w.code === 'CAMERA_MONOTONY_WARNING');
+  assert.equal(monoWarns.length, 1);
+  assert.match(monoWarns[0].messageVi, /1A → 4A/);
+
+  // Varied movements -> 0 warnings
+  const varied6b = makeBase6bResult({
+    sceneClips: [
+      makeClip(0, 'Locked tripod static'),
+      makeClip(1, 'Subtle handheld breathing'),
+      makeClip(2, 'Slow lateral drift'),
+      makeClip(3, 'Slow push-in')
+    ]
+  });
+  const lintVaried = lintProductionJson({ agentId: 'video_gen', result: varied6b });
+  assert.equal(
+    lintVaried.warnings.filter((w) => w.code === 'CAMERA_MONOTONY_WARNING').length,
+    0
+  );
+});
+
