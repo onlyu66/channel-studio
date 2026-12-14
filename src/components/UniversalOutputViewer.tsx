@@ -7,11 +7,13 @@ import {
   ChevronUp,
   Copy,
   ExternalLink,
+  FileJson,
   Globe,
   Layers,
   Search
 } from 'lucide-react';
 import { AgentResultPayload, ContentGenreId, ScriptMode } from '../types/domain';
+import { extractAgentManualImportMeta } from '../utils/agentSyncNoticeHelper';
 import {
   CONTENT_GENRE_PRESETS,
   getScriptPartLabelsForGenre,
@@ -933,7 +935,11 @@ export function UniversalOutputViewer({
     classifySourcesForDisplay(safeSources);
   const validSourcesCount = verifiedSources.length + unverifiedCitedSources.length;
 
-  const coreEntries = Object.entries(safeCore).filter(([, v]) => !isEmptyValue(v));
+  const manualImportMeta = extractAgentManualImportMeta(result ? { result } : null);
+  const INTERNAL_CORE_META_KEYS = new Set(['manual_import_meta', 'manual_edit_meta']);
+  const coreEntries = Object.entries(safeCore).filter(
+    ([key, v]) => !INTERNAL_CORE_META_KEYS.has(key) && !isEmptyValue(v)
+  );
   const platformEntries = Object.entries(safePlatform).filter(([, v]) => !isEmptyValue(v));
   const hasSecondaryMeta =
     safeAssumptions.length > 0 || safeVerifyNext.length > 0 || droppedInvalidCount > 0;
@@ -999,11 +1005,25 @@ export function UniversalOutputViewer({
           data-output-card="core_layer"
           className="space-y-2 transition-all duration-300 scroll-mt-24 rounded-lg"
         >
-          <div className="flex items-center justify-between border-b border-slate-200 dark:border-[#2A3240] pb-1.5">
-            <div className="flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-200">
+          <div className="flex items-center justify-between gap-2 border-b border-slate-200 dark:border-[#2A3240] pb-1.5">
+            <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-200">
               <span>LÕI (Dùng lại được giữa các nền tảng)</span>
               <span aria-hidden="true">·</span>
               <span className="font-normal text-slate-500 dark:text-[#8B98AB]">{coreEntries.length} mục</span>
+              {manualImportMeta && (
+                <span
+                  data-testid="output-manual-import-origin-tag"
+                  title={
+                    manualImportMeta.fileName
+                      ? `Nạp thủ công từ tệp ${manualImportMeta.fileName}`
+                      : 'Nạp thủ công bằng Import JSON'
+                  }
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-medium text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-500/15 border border-indigo-200 dark:border-indigo-500/35 rounded"
+                >
+                  <FileJson className="w-3 h-3 shrink-0" />
+                  <span>Import JSON</span>
+                </span>
+              )}
             </div>
             <CopyBlockButton value={safeCore} label="Lớp LÕI" fieldKey="core_layer" />
           </div>

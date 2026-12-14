@@ -98,17 +98,6 @@ const SCRIPT_DEPENDENT_STEPS: AgentId[] = [
   'post_publisher'
 ];
 
-function getLatestEffectiveOutput(
-  outputs: AgentOutput[],
-  agentId: AgentId,
-  itemId: string | null
-): AgentOutput | undefined {
-  const scoped = outputs
-    .filter((o) => o.agentId === agentId && (o.itemId ?? null) === (itemId ?? null))
-    .sort((a, b) => b.version - a.version);
-  if (scoped.length === 0) return undefined;
-  return scoped.find((o) => o.status === 'approved') || scoped[0];
-}
 
 function getLatestApprovedOutput(
   outputs: AgentOutput[],
@@ -397,9 +386,11 @@ export function auditChannelPipelineConsistency(params: {
 }): PipelineConsistencyReport {
   const { channel, platformProfile, outputs, items } = params;
   const channelOutputs = outputs.filter((o) => o.channelId === channel.id && (o.itemId ?? null) === null);
-  const researchOut = getLatestEffectiveOutput(channelOutputs, 'research', null);
-  const strategyOut = getLatestEffectiveOutput(channelOutputs, 'strategy', null);
-  const plannerOut = getLatestEffectiveOutput(channelOutputs, 'planner', null);
+  // Đánh giá trên PHIÊN BẢN MỚI NHẤT (kể cả awaiting_approval vừa chạy lại kèm ghi chú sửa)
+  // để các lưu ý màu vàng tắt ngay khi bản mới đã khắc phục xong, thay vì kẹt lại trên bản approved cũ.
+  const researchOut = getLatestVersionOutput(channelOutputs, 'research', null);
+  const strategyOut = getLatestVersionOutput(channelOutputs, 'strategy', null);
+  const plannerOut = getLatestVersionOutput(channelOutputs, 'planner', null);
 
   const findings: PipelineConsistencyFinding[] = [];
   const totalChecks = 3;
@@ -591,14 +582,16 @@ export function auditItemProductionConsistency(params: {
     (o) => o.channelId === channel.id && (o.itemId ?? null) === item.id
   );
 
-  const scriptOut = getLatestEffectiveOutput(itemOutputs, 'script', item.id);
-  const packagingOut = getLatestEffectiveOutput(itemOutputs, 'packaging', item.id);
-  const productionOut = getLatestEffectiveOutput(itemOutputs, 'production', item.id);
-  const imageGenOut = getLatestEffectiveOutput(itemOutputs, 'image_gen', item.id);
-  const videoGenOut = getLatestEffectiveOutput(itemOutputs, 'video_gen', item.id);
-  const videoEditOut = getLatestEffectiveOutput(itemOutputs, 'video_edit', item.id);
-  const qaOut = getLatestEffectiveOutput(itemOutputs, 'qa', item.id);
-  const publisherOut = getLatestEffectiveOutput(itemOutputs, 'post_publisher', item.id);
+  // Đánh giá trên PHIÊN BẢN MỚI NHẤT (kể cả awaiting_approval vừa chạy lại kèm ghi chú sửa)
+  // để các lưu ý màu vàng tắt ngay lập tức khi bản mới khắc phục xong vấn đề.
+  const scriptOut = getLatestVersionOutput(itemOutputs, 'script', item.id);
+  const packagingOut = getLatestVersionOutput(itemOutputs, 'packaging', item.id);
+  const productionOut = getLatestVersionOutput(itemOutputs, 'production', item.id);
+  const imageGenOut = getLatestVersionOutput(itemOutputs, 'image_gen', item.id);
+  const videoGenOut = getLatestVersionOutput(itemOutputs, 'video_gen', item.id);
+  const videoEditOut = getLatestVersionOutput(itemOutputs, 'video_edit', item.id);
+  const qaOut = getLatestVersionOutput(itemOutputs, 'qa', item.id);
+  const publisherOut = getLatestVersionOutput(itemOutputs, 'post_publisher', item.id);
 
   const findings: PipelineConsistencyFinding[] = [];
   const totalChecks = 11; // Rules R4..R14
@@ -918,22 +911,38 @@ export function auditItemProductionConsistency(params: {
             ? `Sửa triệt để các lỗi QA yêu cầu: ${requiredFixes.join('; ')}.`
             : 'Chỉnh sửa lại nội dung để đạt chuẩn kiểm duyệt QA (>= 7.0 điểm, không tiêu chí nào < 5).'
       });
-    } else if (publisherOut && qaOut.approvedAt && publisherOut.createdAt) {
-      if (parseTimestampMs(qaOut.approvedAt) > parseTimestampMs(publisherOut.createdAt)) {
-        findings.push({
-          id: 'R11_7b_older_than_qa',
-          ruleCode: 'R11',
-          severity: 'warning',
-          sourceStep: 'qa',
-          targetStep: 'post_publisher',
-          pairLabelVi: '7. QA → 7b. Bài đăng',
-          titleVi: 'Bản bài đăng 7b cũ hơn kết quả QA mới nhất',
-          detailVi: `QA v${qaOut.version} được duyệt sau khi tạo 7b v${publisherOut.version}; các góp ý required_fixes mới chưa được tích hợp.`,
-          suggestedFixNoteVi:
-            requiredFixes.length > 0
-              ? `Chạy lại 7b và áp dụng đầy đủ các góp ý từ QA v${qaOut.version}: ${requiredFixes.join('; ')}.`
-              : `Chạy cập nhật lại 7b theo kết quả QA v${qaOut.version} mới nhất.`
-        });
+    } else if (publisherOut) {
+      const latestApprovedQa = getLatestApprovedOutput(itemOutputs, 'qa', item.id);
+      if (latestApprovedQa) {
+        const recordedQaVer =
+          publisherOut.basedOn && typeof publisherOut.basedOn.qa === 'number'
+            ? publisherOut.basedOn.qa
+            : null;
+        const is7bOlderThanQa =
+          recordedQaVer !== null
+            ? latestApprovedQa.version > recordedQaVer
+            : Boolean(
+                latestApprovedQa.approvedAt &&
+                  publisherOut.createdAt &&
+                  parseTimestampMs(latestApprovedQa.approvedAt) >
+                    parseTimestampMs(publisherOut.createdAt)
+              );
+        if (is7bOlderThanQa) {
+          findings.push({
+            id: 'R11_7b_older_than_qa',
+            ruleCode: 'R11',
+            severity: 'warning',
+            sourceStep: 'qa',
+            targetStep: 'post_publisher',
+            pairLabelVi: '7. QA → 7b. Bài đăng',
+            titleVi: 'Bản bài đăng 7b cũ hơn kết quả QA mới nhất',
+            detailVi: `QA v${latestApprovedQa.version} được duyệt sau khi tạo 7b v${publisherOut.version}; các góp ý required_fixes mới chưa được tích hợp.`,
+            suggestedFixNoteVi:
+              requiredFixes.length > 0
+                ? `Chạy lại 7b và áp dụng đầy đủ các góp ý từ QA v${latestApprovedQa.version}: ${requiredFixes.join('; ')}.`
+                : `Chạy cập nhật lại 7b theo kết quả QA v${latestApprovedQa.version} mới nhất.`
+          });
+        }
       }
     }
   }

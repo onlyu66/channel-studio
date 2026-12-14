@@ -140,7 +140,7 @@ export const OPTIMIZATION_CONSTANTS = {
   /** Ngưỡng cảnh báo % hạn mức token/ngày (Mục 1) */
   DAILY_TOKEN_WARN_RATIO: 0.8,
   /** Phiên bản cấu trúc system instruction phục vụ tính khóa băm dùng lại kết quả (Mục 5) */
-  SYSTEM_INSTRUCTION_VERSION: 'v4-genre-aware'
+  SYSTEM_INSTRUCTION_VERSION: 'v5-muse-3tier'
 } as const;
 
 let currentOptimizationFlags: OptimizationFlags = { ...DEFAULT_OPTIMIZATION_FLAGS };

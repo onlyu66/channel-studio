@@ -86,6 +86,18 @@ import {
   classifyDiscoveredModels,
   recommendModelTiersFromAvailable
 } from '../utils/modelDiscovery';
+import {
+  MAX_AUTO_SURGICAL_REPAIR_PASSES,
+  ProductionAgentStep,
+  ProductionLintIssue,
+  ProductionQualityAuditMeta,
+  attachQualityAuditMetaToResult,
+  autoPatchProductionJson,
+  buildTargetedSurgicalRepairPrompt,
+  lintProductionJson,
+  selectSaferRepairResult,
+  stripQualityAuditMetaFromResult
+} from '../utils/productionJsonQualityLinter';
 
 export interface VerifiedUser {
   uid: string;
@@ -1661,7 +1673,9 @@ export function createApiRouter(options?: {
       channelId = 'default',
       itemId = null,
       contextXml,
-      overrideConfig
+      overrideConfig,
+      upstreamImageGenResult = null,
+      surgicalRepairInput = null
     } = req.body || {};
 
     if (!agentId || !(agentId in DEFAULT_AGENTS_CONFIG)) {
@@ -1673,7 +1687,16 @@ export function createApiRouter(options?: {
       return;
     }
 
-    if (typeof contextXml !== 'string' || !contextXml.trim()) {
+    const isProductionStep = agentId === 'image_gen' || agentId === 'video_gen';
+    const isManualSurgicalRepair = Boolean(
+      isProductionStep &&
+        surgicalRepairInput &&
+        typeof surgicalRepairInput === 'object' &&
+        surgicalRepairInput.currentResult &&
+        typeof surgicalRepairInput.currentResult === 'object'
+    );
+
+    if (!isManualSurgicalRepair && (typeof contextXml !== 'string' || !contextXml.trim())) {
       res.status(400).json({
         error: 'Thiếu dữ liệu ngữ cảnh (contextXml) để gửi cho Agent.',
         errorType: 'EMPTY_CONTEXT',
@@ -1682,10 +1705,12 @@ export function createApiRouter(options?: {
       return;
     }
 
-    if (contextXml.length > runtimeConfig.maxInputChars) {
+    const effectiveContextXml = typeof contextXml === 'string' ? contextXml : '';
+
+    if (effectiveContextXml.length > runtimeConfig.maxInputChars) {
       recordErrorLog(agentId, 'INPUT_TOO_LARGE', 'Vượt quá giới hạn ký tự đầu vào');
       res.status(400).json({
-        error: `Ngữ cảnh đầu vào (${contextXml.length.toLocaleString('vi-VN')} ký tự) vượt quá giới hạn cho phép MAX_INPUT_CHARS (${runtimeConfig.maxInputChars.toLocaleString('vi-VN')} ký tự). Hệ thống không cắt ngầm; vui lòng rút gọn phần ghi chú hoặc dữ liệu đầu vào.`,
+        error: `Ngữ cảnh đầu vào (${effectiveContextXml.length.toLocaleString('vi-VN')} ký tự) vượt quá giới hạn cho phép MAX_INPUT_CHARS (${runtimeConfig.maxInputChars.toLocaleString('vi-VN')} ký tự). Hệ thống không cắt ngầm; vui lòng rút gọn phần ghi chú hoặc dữ liệu đầu vào.`,
         errorType: 'INPUT_TOO_LARGE',
         retryable: false
       });
@@ -2120,207 +2145,218 @@ export function createApiRouter(options?: {
         throw new Error('Đã vượt quá giới hạn số lần thử lại an toàn cho lượt gọi Gemini API.');
       };
 
-      // Lần gọi 1
-      let rawResponse: GeminiGenerateResult;
-      if (runtimeConfig.simulateTruncatedOutput === 'once' || runtimeConfig.simulateTruncatedOutput === 'always') {
-        totalApiAttempts += 1;
-        totalPromptTokens += Math.ceil(contextXml.length / 4);
-        totalOutputTokens += 512;
-        lastFinishReason = 'MAX_TOKENS';
-        lastThinkingParamUsed = effectiveCfg.thinkingLevel;
-        rawResponse = {
-          text: '{"core": {"niche_summary": "Đầu ra bị cắt giữa chừng do MAX_TOKENS',
-          groundingSources: [],
-          finishReason: 'MAX_TOKENS'
-        };
-        if (runtimeConfig.simulateTruncatedOutput === 'once') {
-          runtimeConfig.simulateTruncatedOutput = 'off';
-        }
-      } else if (runtimeConfig.simulateInvalidJson === 'once' || runtimeConfig.simulateInvalidJson === 'always') {
-        totalApiAttempts += 1;
-        totalPromptTokens += Math.ceil(contextXml.length / 4);
-        totalOutputTokens += 64;
-        lastFinishReason = 'STOP';
-        lastThinkingParamUsed = effectiveCfg.thinkingLevel;
-        rawResponse = {
-          text: '{"core": "invalid_json_for_test_T13"}',
-          groundingSources: [],
-          finishReason: 'STOP'
-        };
-        if (runtimeConfig.simulateInvalidJson === 'once') {
-          runtimeConfig.simulateInvalidJson = 'off';
-        }
-      } else {
-        rawResponse = await invokeModelWithSelectiveRetry({
-          promptContents: contextXml,
-          maxOutputTokens: effectiveCfg.maxOutputTokens,
-          thinkingTier: effectiveCfg.thinkingLevel
-        });
-      }
-
-      // Kiểm tra trường hợp bị cắt do MAX_TOKENS (Mục 4 & O5: tách riêng khỏi JSON lỗi)
-      let truncated = isLikelyTruncatedJson(rawResponse.text, rawResponse.finishReason);
+      // Lần gọi 1 (hoặc bỏ qua lượt sinh mới khi chạy chế độ vá thủ công 1 lượt trên JSON hiện có)
+      let validation: ReturnType<typeof parseAndValidateAgentJson>;
+      let locallyRepaired = false;
+      let jsonRetried = false;
       let maxTokensRetried = false;
+      let rawResponse: GeminiGenerateResult = {
+        text: '',
+        groundingSources: [],
+        finishReason: 'STOP'
+      };
 
-      if (truncated && flags.enableTruncatedOutputRecovery) {
-        maxTokensRetried = true;
-        const ceiling = OPTIMIZATION_CONSTANTS.MAX_OUTPUT_TOKENS_CEILING[effectiveCfg.modelKey];
-        const boostedMaxTokens = Math.min(
-          ceiling,
-          Math.round(effectiveCfg.maxOutputTokens * OPTIMIZATION_CONSTANTS.TRUNCATED_TOKEN_MULTIPLIER)
-        );
-        const loweredThinking = lowerThinkingTierByOneStep(effectiveCfg.thinkingLevel);
-
-        if (runtimeConfig.simulateTruncatedOutput === 'always') {
+      if (isManualSurgicalRepair) {
+        const currentRaw = surgicalRepairInput.currentResult as AgentResultPayload;
+        const cleanCurrent = stripQualityAuditMetaFromResult(currentRaw) || currentRaw;
+        validation = { valid: true, data: cleanCurrent };
+      } else {
+        if (runtimeConfig.simulateTruncatedOutput === 'once' || runtimeConfig.simulateTruncatedOutput === 'always') {
           totalApiAttempts += 1;
-          totalPromptTokens += Math.ceil(contextXml.length / 4);
-          totalOutputTokens += 768;
+          totalPromptTokens += Math.ceil(effectiveContextXml.length / 4);
+          totalOutputTokens += 512;
           lastFinishReason = 'MAX_TOKENS';
+          lastThinkingParamUsed = effectiveCfg.thinkingLevel;
           rawResponse = {
-            text: '{"core": {"niche_summary": "Vẫn bị cắt sau khi tăng 1.5x',
+            text: '{"core": {"niche_summary": "Đầu ra bị cắt giữa chừng do MAX_TOKENS',
             groundingSources: [],
             finishReason: 'MAX_TOKENS'
           };
-        } else {
-          rawResponse = await invokeModelWithSelectiveRetry({
-            promptContents: contextXml,
-            maxOutputTokens: boostedMaxTokens,
-            thinkingTier: loweredThinking
-          });
-        }
-        truncated = isLikelyTruncatedJson(rawResponse.text, rawResponse.finishReason);
-      }
-
-      if (truncated) {
-        const durationMs = Date.now() - startTime;
-        recordUsageCall({
-          uid: user.uid,
-          agentId: agentId as AgentId,
-          model: targetModel,
-          thinkingParamUsed: lastThinkingParamUsed,
-          promptTokens: totalPromptTokens,
-          outputTokens: totalOutputTokens,
-          thoughtsTokens: totalThoughtsTokens,
-          cachedTokens: totalCachedTokens,
-          searchQueryCount: totalSearchQueries,
-          latencyMs: durationMs,
-          attempts: totalApiAttempts,
-          finishReason: 'MAX_TOKENS',
-          resultStatus: 'truncated'
-        });
-        const truncatedMsg =
-          'Đầu ra bị cắt giữa chừng do đạt giới hạn độ dài (MAX_TOKENS), không phải lỗi cú pháp JSON thông thường. Hãy bấm Thử lại hoặc thu gọn yêu cầu.';
-        recordErrorLog(agentId, 'OUTPUT_TRUNCATED', 'Đầu ra bị cắt do vượt MAX_TOKENS');
-        finalizeRunRecord({
-          status: 'failed',
-          error: truncatedMsg,
-          errorType: 'OUTPUT_TRUNCATED',
-          retryable: true,
-          durationMs
-        });
-        if (!res.headersSent && !res.destroyed) {
-          res.status(422).json({
-            error: truncatedMsg,
-            errorType: 'OUTPUT_TRUNCATED',
-            resultStatus: 'truncated',
-            maxTokensRetried,
-            retryable: true
-          });
-        }
-        return;
-      }
-
-      // Kiểm tra JSON & sửa cục bộ trước khi gọi lại API (Mục 5)
-      let validation = parseAndValidateAgentJson(rawResponse.text, agentId as AgentId, mode);
-      let locallyRepaired = false;
-
-      if (!validation.valid && flags.enableLocalJsonRepair) {
-        const repairedText = repairMalformedAgentJson(rawResponse.text);
-        if (repairedText !== rawResponse.text) {
-          const repairedValidation = parseAndValidateAgentJson(repairedText, agentId as AgentId, mode);
-          if (repairedValidation.valid) {
-            validation = repairedValidation;
-            locallyRepaired = true;
+          if (runtimeConfig.simulateTruncatedOutput === 'once') {
+            runtimeConfig.simulateTruncatedOutput = 'off';
           }
-        }
-      }
-
-      let jsonRetried = false;
-
-      // Nếu sửa cục bộ vẫn không hợp lệ: tự thử lại 1 lần qua API kèm lỗi kiểm tra schema (Mục 12 & T13)
-      if (!validation.valid) {
-        jsonRetried = true;
-        const retryPrompt = [
-          contextXml,
-          `<schema_validation_error>`,
-          `Phản hồi JSON ở lần thử trước không hợp lệ với lỗi: "${validation.error}".`,
-          `Hãy sửa lại và CHỈ trả về một đối tượng JSON hợp lệ có đầy đủ các trường bắt buộc của ${agentId}.`,
-          `</schema_validation_error>`
-        ].join('\n');
-
-        if (runtimeConfig.simulateInvalidJson === 'always') {
+        } else if (runtimeConfig.simulateInvalidJson === 'once' || runtimeConfig.simulateInvalidJson === 'always') {
           totalApiAttempts += 1;
-          totalPromptTokens += Math.ceil(retryPrompt.length / 4);
+          totalPromptTokens += Math.ceil(effectiveContextXml.length / 4);
           totalOutputTokens += 64;
+          lastFinishReason = 'STOP';
+          lastThinkingParamUsed = effectiveCfg.thinkingLevel;
           rawResponse = {
-            text: '{"core": "still_invalid_json_for_test_T13"}',
+            text: '{"core": "invalid_json_for_test_T13"}',
             groundingSources: [],
             finishReason: 'STOP'
           };
+          if (runtimeConfig.simulateInvalidJson === 'once') {
+            runtimeConfig.simulateInvalidJson = 'off';
+          }
         } else {
           rawResponse = await invokeModelWithSelectiveRetry({
-            promptContents: retryPrompt,
+            promptContents: effectiveContextXml,
             maxOutputTokens: effectiveCfg.maxOutputTokens,
             thinkingTier: effectiveCfg.thinkingLevel
           });
         }
+
+        // Kiểm tra trường hợp bị cắt do MAX_TOKENS (Mục 4 & O5: tách riêng khỏi JSON lỗi)
+        let truncated = isLikelyTruncatedJson(rawResponse.text, rawResponse.finishReason);
+
+        if (truncated && flags.enableTruncatedOutputRecovery) {
+          maxTokensRetried = true;
+          const ceiling = OPTIMIZATION_CONSTANTS.MAX_OUTPUT_TOKENS_CEILING[effectiveCfg.modelKey];
+          const boostedMaxTokens = Math.min(
+            ceiling,
+            Math.round(effectiveCfg.maxOutputTokens * OPTIMIZATION_CONSTANTS.TRUNCATED_TOKEN_MULTIPLIER)
+          );
+          const loweredThinking = lowerThinkingTierByOneStep(effectiveCfg.thinkingLevel);
+
+          if (runtimeConfig.simulateTruncatedOutput === 'always') {
+            totalApiAttempts += 1;
+            totalPromptTokens += Math.ceil(effectiveContextXml.length / 4);
+            totalOutputTokens += 768;
+            lastFinishReason = 'MAX_TOKENS';
+            rawResponse = {
+              text: '{"core": {"niche_summary": "Vẫn bị cắt sau khi tăng 1.5x',
+              groundingSources: [],
+              finishReason: 'MAX_TOKENS'
+            };
+          } else {
+            rawResponse = await invokeModelWithSelectiveRetry({
+              promptContents: effectiveContextXml,
+              maxOutputTokens: boostedMaxTokens,
+              thinkingTier: loweredThinking
+            });
+          }
+          truncated = isLikelyTruncatedJson(rawResponse.text, rawResponse.finishReason);
+        }
+
+        if (truncated) {
+          const durationMs = Date.now() - startTime;
+          recordUsageCall({
+            uid: user.uid,
+            agentId: agentId as AgentId,
+            model: targetModel,
+            thinkingParamUsed: lastThinkingParamUsed,
+            promptTokens: totalPromptTokens,
+            outputTokens: totalOutputTokens,
+            thoughtsTokens: totalThoughtsTokens,
+            cachedTokens: totalCachedTokens,
+            searchQueryCount: totalSearchQueries,
+            latencyMs: durationMs,
+            attempts: totalApiAttempts,
+            finishReason: 'MAX_TOKENS',
+            resultStatus: 'truncated'
+          });
+          const truncatedMsg =
+            'Đầu ra bị cắt giữa chừng do đạt giới hạn độ dài (MAX_TOKENS), không phải lỗi cú pháp JSON thông thường. Hãy bấm Thử lại hoặc thu gọn yêu cầu.';
+          recordErrorLog(agentId, 'OUTPUT_TRUNCATED', 'Đầu ra bị cắt do vượt MAX_TOKENS');
+          finalizeRunRecord({
+            status: 'failed',
+            error: truncatedMsg,
+            errorType: 'OUTPUT_TRUNCATED',
+            retryable: true,
+            durationMs
+          });
+          if (!res.headersSent && !res.destroyed) {
+            res.status(422).json({
+              error: truncatedMsg,
+              errorType: 'OUTPUT_TRUNCATED',
+              resultStatus: 'truncated',
+              maxTokensRetried,
+              retryable: true
+            });
+          }
+          return;
+        }
+
+        // Kiểm tra JSON & sửa cục bộ trước khi gọi lại API (Mục 5)
         validation = parseAndValidateAgentJson(rawResponse.text, agentId as AgentId, mode);
+
         if (!validation.valid && flags.enableLocalJsonRepair) {
-          const repairedRetry = repairMalformedAgentJson(rawResponse.text);
-          const repairedCheck = parseAndValidateAgentJson(repairedRetry, agentId as AgentId, mode);
-          if (repairedCheck.valid) {
-            validation = repairedCheck;
-            locallyRepaired = true;
+          const repairedText = repairMalformedAgentJson(rawResponse.text);
+          if (repairedText !== rawResponse.text) {
+            const repairedValidation = parseAndValidateAgentJson(repairedText, agentId as AgentId, mode);
+            if (repairedValidation.valid) {
+              validation = repairedValidation;
+              locallyRepaired = true;
+            }
           }
         }
-      }
 
-      if (!validation.valid) {
-        const durationMs = Date.now() - startTime;
-        recordUsageCall({
-          uid: user.uid,
-          agentId: agentId as AgentId,
-          model: targetModel,
-          thinkingParamUsed: lastThinkingParamUsed,
-          promptTokens: totalPromptTokens,
-          outputTokens: totalOutputTokens,
-          thoughtsTokens: totalThoughtsTokens,
-          cachedTokens: totalCachedTokens,
-          searchQueryCount: totalSearchQueries,
-          latencyMs: durationMs,
-          attempts: totalApiAttempts,
-          finishReason: lastFinishReason,
-          resultStatus: 'json_error'
-        });
-        const invalidJsonMsg = `Đầu ra JSON từ mô hình không hợp lệ sau khi đã tự động thử lại 1 lần: ${validation.error}`;
-        recordErrorLog(agentId, 'INVALID_JSON', validation.error);
-        finalizeRunRecord({
-          status: 'failed',
-          error: invalidJsonMsg,
-          errorType: 'INVALID_JSON',
-          retryable: true,
-          durationMs
-        });
-        if (!res.headersSent && !res.destroyed) {
-          res.status(422).json({
+        // Nếu sửa cục bộ vẫn không hợp lệ: tự thử lại 1 lần qua API kèm lỗi kiểm tra schema (Mục 12 & T13)
+        if (!validation.valid) {
+          jsonRetried = true;
+          const retryPrompt = [
+            effectiveContextXml,
+            `<schema_validation_error>`,
+            `Phản hồi JSON ở lần thử trước không hợp lệ với lỗi: "${validation.error}".`,
+            `Hãy sửa lại và CHỈ trả về một đối tượng JSON hợp lệ có đầy đủ các trường bắt buộc của ${agentId}.`,
+            `</schema_validation_error>`
+          ].join('\n');
+
+          if (runtimeConfig.simulateInvalidJson === 'always') {
+            totalApiAttempts += 1;
+            totalPromptTokens += Math.ceil(retryPrompt.length / 4);
+            totalOutputTokens += 64;
+            rawResponse = {
+              text: '{"core": "still_invalid_json_for_test_T13"}',
+              groundingSources: [],
+              finishReason: 'STOP'
+            };
+          } else {
+            rawResponse = await invokeModelWithSelectiveRetry({
+              promptContents: retryPrompt,
+              maxOutputTokens: effectiveCfg.maxOutputTokens,
+              thinkingTier: effectiveCfg.thinkingLevel
+            });
+          }
+          validation = parseAndValidateAgentJson(rawResponse.text, agentId as AgentId, mode);
+          if (!validation.valid && flags.enableLocalJsonRepair) {
+            const repairedRetry = repairMalformedAgentJson(rawResponse.text);
+            const repairedCheck = parseAndValidateAgentJson(repairedRetry, agentId as AgentId, mode);
+            if (repairedCheck.valid) {
+              validation = repairedCheck;
+              locallyRepaired = true;
+            }
+          }
+        }
+
+        if (!validation.valid) {
+          const durationMs = Date.now() - startTime;
+          recordUsageCall({
+            uid: user.uid,
+            agentId: agentId as AgentId,
+            model: targetModel,
+            thinkingParamUsed: lastThinkingParamUsed,
+            promptTokens: totalPromptTokens,
+            outputTokens: totalOutputTokens,
+            thoughtsTokens: totalThoughtsTokens,
+            cachedTokens: totalCachedTokens,
+            searchQueryCount: totalSearchQueries,
+            latencyMs: durationMs,
+            attempts: totalApiAttempts,
+            finishReason: lastFinishReason,
+            resultStatus: 'json_error'
+          });
+          const invalidJsonMsg = `Đầu ra JSON từ mô hình không hợp lệ sau khi đã tự động thử lại 1 lần: ${validation.error}`;
+          recordErrorLog(agentId, 'INVALID_JSON', validation.error);
+          finalizeRunRecord({
+            status: 'failed',
             error: invalidJsonMsg,
             errorType: 'INVALID_JSON',
-            resultStatus: 'json_error',
-            jsonRetried: true,
-            retryable: true
+            retryable: true,
+            durationMs
           });
+          if (!res.headersSent && !res.destroyed) {
+            res.status(422).json({
+              error: invalidJsonMsg,
+              errorType: 'INVALID_JSON',
+              resultStatus: 'json_error',
+              jsonRetried: true,
+              retryable: true
+            });
+          }
+          return;
         }
-        return;
       }
 
       // Đối soát nguồn thực tế: ưu tiên tuyệt đối Google Search Grounding, chặn URL giả định/bịa đặt
@@ -2346,6 +2382,139 @@ export function createApiRouter(options?: {
           result: validation.data,
           platformIdOrName: ch?.platformId || 'default'
         });
+      }
+
+      // Tầng 2 & Tầng 3 cho Bước 6a (image_gen) và Bước 6b (video_gen):
+      // Auto-Patch (0 token) -> Production Quality Linter -> Auto Surgical Self-Repair (cứng tối đa 1 lượt + Safe Fallback)
+      let qualityReport: (ProductionQualityAuditMeta & { issues: ProductionLintIssue[] }) | undefined;
+      if (isProductionStep) {
+        const prodStep = agentId as ProductionAgentStep;
+        const cleanUpstream6a =
+          prodStep === 'video_gen' && upstreamImageGenResult && typeof upstreamImageGenResult === 'object'
+            ? stripQualityAuditMetaFromResult(upstreamImageGenResult as AgentResultPayload)
+            : null;
+
+        const basePatch = autoPatchProductionJson(prodStep, validation.data);
+        const originalPatched = basePatch.patchedResult;
+        const originalLint = lintProductionJson({
+          agentId: prodStep,
+          result: originalPatched,
+          upstreamImageResult: cleanUpstream6a
+        });
+
+        let finalResult = originalPatched;
+        let finalLint = originalLint;
+        const mergedAutoPatchNotes = [...basePatch.autoPatchedNotes];
+        let autoRepairedByAi = false;
+        let repairPassesUsed = 0;
+        let repairFallbackUsed = false;
+
+        const includeWarningsInRepair = Boolean(
+          isManualSurgicalRepair && surgicalRepairInput?.includeWarnings
+        );
+        const issuesTriggeringRepair = includeWarningsInRepair
+          ? originalLint.issues
+          : originalLint.errors;
+
+        if (
+          issuesTriggeringRepair.length > 0 &&
+          MAX_AUTO_SURGICAL_REPAIR_PASSES >= 1 &&
+          !abortController.signal.aborted
+        ) {
+          repairPassesUsed = 1;
+          const repairPrompt = buildTargetedSurgicalRepairPrompt({
+            agentId: prodStep,
+            currentResult: originalPatched,
+            issues: issuesTriggeringRepair,
+            upstreamImageResult: cleanUpstream6a,
+            includeWarnings: includeWarningsInRepair
+          });
+
+          try {
+            const repairRaw = await invokeModelWithSelectiveRetry({
+              promptContents: repairPrompt,
+              maxOutputTokens: effectiveCfg.maxOutputTokens,
+              thinkingTier: lowerThinkingTierByOneStep(effectiveCfg.thinkingLevel)
+            });
+
+            const repairTruncated = isLikelyTruncatedJson(repairRaw.text, repairRaw.finishReason);
+            let candidateRepaired: AgentResultPayload | null = null;
+            let candidateLint: ReturnType<typeof lintProductionJson> | null = null;
+            let candidatePatchNotes: string[] = [];
+
+            if (!repairTruncated) {
+              let repairValidation = parseAndValidateAgentJson(repairRaw.text, prodStep, mode);
+              if (!repairValidation.valid && flags.enableLocalJsonRepair) {
+                const fixedRepairText = repairMalformedAgentJson(repairRaw.text);
+                if (fixedRepairText !== repairRaw.text) {
+                  const recheck = parseAndValidateAgentJson(fixedRepairText, prodStep, mode);
+                  if (recheck.valid) {
+                    repairValidation = recheck;
+                  }
+                }
+              }
+
+              if (repairValidation.valid) {
+                const repairedPatch = autoPatchProductionJson(prodStep, repairValidation.data);
+                candidateRepaired = repairedPatch.patchedResult;
+                candidatePatchNotes = repairedPatch.autoPatchedNotes;
+                candidateLint = lintProductionJson({
+                  agentId: prodStep,
+                  result: candidateRepaired,
+                  upstreamImageResult: cleanUpstream6a
+                });
+              }
+            }
+
+            const selection = selectSaferRepairResult({
+              agentId: prodStep,
+              originalResult: originalPatched,
+              originalLint,
+              repairedResult: candidateRepaired,
+              repairedLint: candidateLint,
+              upstreamImageResult: cleanUpstream6a
+            });
+
+            finalResult = selection.selectedResult;
+            finalLint = selection.selectedLint;
+            autoRepairedByAi = selection.usedRepaired;
+            repairFallbackUsed = selection.fallbackUsed;
+
+            if (selection.usedRepaired && candidatePatchNotes.length > 0) {
+              for (const note of candidatePatchNotes) {
+                if (!mergedAutoPatchNotes.includes(note)) {
+                  mergedAutoPatchNotes.push(note);
+                }
+              }
+            }
+          } catch (repairErr) {
+            const repairErrCode = (repairErr as { code?: string })?.code || '';
+            if (repairErrCode === 'ABORTED' || abortController.signal.aborted) {
+              throw repairErr;
+            }
+            // Safe Fallback: bất kỳ lỗi API/timeout/mạng nào ở lượt tự vá đều giữ nguyên bản gốc đã Auto-Patch 0 token
+            finalResult = originalPatched;
+            finalLint = originalLint;
+            autoRepairedByAi = false;
+            repairFallbackUsed = true;
+          }
+        }
+
+        const auditMeta: ProductionQualityAuditMeta = {
+          autoPatchedNotes: mergedAutoPatchNotes,
+          autoRepairedByAi,
+          repairPassesUsed,
+          repairFallbackUsed,
+          remainingErrorCount: finalLint.errorCount,
+          remainingWarningCount: finalLint.warningCount,
+          auditedAt: new Date().toISOString()
+        };
+
+        validation.data = attachQualityAuditMetaToResult(finalResult, auditMeta);
+        qualityReport = {
+          ...auditMeta,
+          issues: finalLint.issues
+        };
       }
 
       const durationMs = Date.now() - startTime;
@@ -2405,6 +2574,7 @@ export function createApiRouter(options?: {
           userDailyTokens: updatedUserTokens,
           dailyTokenLimit: runtimeConfig.dailyTokenLimit,
           dailyTokenWarning80Pct: tokenWarning80Pct,
+          ...(qualityReport ? { qualityReport } : {}),
           result: validation.data
         });
       }

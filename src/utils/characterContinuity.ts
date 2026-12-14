@@ -1236,6 +1236,22 @@ function normalizeBlockingToEnglish(rawBlocking?: string | null, charCodes: stri
  * Tạo prompt chuẩn Ảnh Cơ thể / Toàn thân (Full-Body 3-angle Turnaround Sheet · 16:9)
  * để khóa tỷ lệ chiều cao, vóc dáng, tư thế, trang phục từ đầu đến chân và giày dép.
  */
+const PLACEHOLDER_EMPTY_PROPS_RE =
+  /^(?:none|n\/a|na|null|nil|nothing|no\s+props?|no\s+accessories|no\s+signature\s+props?|-+|—)$/i;
+
+/**
+ * Chuẩn hóa chuỗi đạo cụ đặc trưng của nhân vật và loại bỏ các giá trị rỗng/placeholder như "none", "N/A", "-".
+ */
+export function normalizeMeaningfulPropsEn(props?: string | null): string {
+  const cleaned = stripTrailingPeriod(sanitizeEnglishPromptSegment(props))
+    .replace(/^[,;:\s]+|[,;:\s]+$/g, '')
+    .trim();
+  if (!cleaned || PLACEHOLDER_EMPTY_PROPS_RE.test(cleaned)) {
+    return '';
+  }
+  return cleaned;
+}
+
 export function buildCharacterBodyTurnaroundPromptEn(
   character: Pick<
     ChannelCharacter,
@@ -1253,10 +1269,12 @@ export function buildCharacterBodyTurnaroundPromptEn(
   const rawOutfit = stripTrailingPeriod(
     sanitizeEnglishPromptSegment(spec.defaultOutfitEn) || spec.defaultOutfitEn
   );
-  const rawProps = stripTrailingPeriod(sanitizeEnglishPromptSegment(spec.signaturePropsEn));
+  const rawProps = normalizeMeaningfulPropsEn(spec.signaturePropsEn);
   const cleanDna = museAiMode ? stripFlickerProneMicroAccessories(rawDna) : rawDna;
   const cleanOutfit = museAiMode ? stripFlickerProneMicroAccessories(rawOutfit) : rawOutfit;
-  const cleanProps = museAiMode ? stripFlickerProneMicroAccessories(rawProps) : rawProps;
+  const cleanProps = museAiMode
+    ? normalizeMeaningfulPropsEn(stripFlickerProneMicroAccessories(rawProps))
+    : rawProps;
 
   // Phần 1 (Character Sheet nền xám studio) cố tình TÁCH RỜI ánh sáng Studio trung tính —
   // KHÔNG chèn Channel Visual Style (đèn vàng phòng ăn / ánh sáng TV...) để tránh ám màu lên ảnh gốc nhân vật.
@@ -3472,7 +3490,7 @@ export function buildShotContinuityPlan(params: {
     const spec = resolveConcreteCharacterVisualSpec(ch);
     const cleanDna = sanitizeEnglishPromptSegment(spec.visualDnaEn) || spec.visualDnaEn;
     const cleanOutfit = sanitizeEnglishPromptSegment(spec.defaultOutfitEn);
-    const cleanProps = sanitizeEnglishPromptSegment(spec.signaturePropsEn);
+    const cleanProps = normalizeMeaningfulPropsEn(spec.signaturePropsEn);
     const segments = [cleanDna];
     if (cleanOutfit) segments.push(`wearing ${cleanOutfit}`);
     if (cleanProps) segments.push(`props: ${cleanProps}`);
@@ -4031,10 +4049,12 @@ export function buildCharacterPortraitPromptEn(
   const rawOutfit = stripTrailingPeriod(
     sanitizeEnglishPromptSegment(spec.defaultOutfitEn) || spec.defaultOutfitEn
   );
-  const rawProps = stripTrailingPeriod(sanitizeEnglishPromptSegment(spec.signaturePropsEn));
+  const rawProps = normalizeMeaningfulPropsEn(spec.signaturePropsEn);
   const cleanDna = museAiMode ? stripFlickerProneMicroAccessories(rawDna) : rawDna;
   const cleanOutfit = museAiMode ? stripFlickerProneMicroAccessories(rawOutfit) : rawOutfit;
-  const cleanProps = museAiMode ? stripFlickerProneMicroAccessories(rawProps) : rawProps;
+  const cleanProps = museAiMode
+    ? normalizeMeaningfulPropsEn(stripFlickerProneMicroAccessories(rawProps))
+    : rawProps;
 
   // Tách ánh sáng Studio trung tính cho Ảnh Chân dung Phần 1 — KHÔNG nhúng ánh sáng bối cảnh (Channel Visual Style)
   const parts: string[] = [
@@ -4099,6 +4119,8 @@ export function buildExternalRenderPromptForFrame(params: {
   visualStyleGuide?: string;
   format?: ExternalImagePromptFormat;
   museAiMode?: boolean;
+  /** Khi bật cùng museAiMode: rút gọn từng shot sang dòng INHERITED LOCKS để dán 1 cục vào Muse AI Agent */
+  museCompactAgentMode?: boolean;
   extraRequiredCharacterCodes?: string[];
   /** Danh sách mã nhân vật đã tháo tạp dề ở shot hiện tại hoặc shot trước trong cùng bối cảnh */
   stripApronForCharacterCodes?: string[];
@@ -4115,6 +4137,7 @@ export function buildExternalRenderPromptForFrame(params: {
     visualStyleGuide,
     format = 'standard',
     museAiMode = false,
+    museCompactAgentMode = false,
     extraRequiredCharacterCodes = [],
     stripApronForCharacterCodes = []
   } = params;
@@ -4229,19 +4252,19 @@ export function buildExternalRenderPromptForFrame(params: {
     let cleanOutfit = stripTrailingPeriod(
       overriddenOutfit || sanitizeEnglishPromptSegment(spec.defaultOutfitEn)
     );
-    let cleanProps = stripTrailingPeriod(sanitizeEnglishPromptSegment(spec.signaturePropsEn));
+    let cleanProps = normalizeMeaningfulPropsEn(spec.signaturePropsEn);
 
     // Nếu nhân vật đã tháo/không mặc tạp dề (ở shot hiện tại hoặc shot trước cùng location), strip cụm apron khỏi outfit & props
     if (stripApronSet.has(upperCode) && !overriddenOutfit) {
       cleanOutfit = stripTrailingPeriod(stripApronFromOutfitEn(cleanOutfit));
-      cleanProps = stripTrailingPeriod(stripApronFromOutfitEn(cleanProps));
+      cleanProps = normalizeMeaningfulPropsEn(stripApronFromOutfitEn(cleanProps));
     }
 
     // Chế độ ổn định AI Video (Muse AI): gỡ phụ kiện vi mô dễ nhấp nháy (wristwatch, stud earrings)
     if (museAiMode) {
       cleanDna = stripTrailingPeriod(stripFlickerProneMicroAccessories(cleanDna));
       cleanOutfit = stripTrailingPeriod(stripFlickerProneMicroAccessories(cleanOutfit));
-      cleanProps = stripTrailingPeriod(stripFlickerProneMicroAccessories(cleanProps));
+      cleanProps = normalizeMeaningfulPropsEn(stripFlickerProneMicroAccessories(cleanProps));
     }
 
     const parts = [cleanDna];
@@ -4352,22 +4375,48 @@ export function buildExternalRenderPromptForFrame(params: {
     `SCENE & ACTION (${shotCode} · Aspect Ratio ${aspectRatio}):\n${baseClean}`
   ];
 
-  if (characterSpecs.length > 0) {
-    const charLines = characterSpecs.map((c) => `- ${c.code}: ${c.summary}.`);
-    if (globalOutfitOverride && matchedCharacters.length > 1) {
-      charLines.push(`- Shot Wardrobe State Override: ${globalOutfitOverride}.`);
-    }
-    sections.push(
-      `CHARACTERS IN FRAME (LOCKED IDENTITY & OUTFIT):\n${charLines.join('\n')}`
-    );
-  }
+  const isCompactMuseAgent = museAiMode && museCompactAgentMode;
 
-  if (matchedLocation && locationSegments.length > 0) {
-    const envHeader =
-      museAiMode && isTightShot
-        ? `LIGHTING & BOKEH BACKGROUND (${matchedLocation.id}):`
-        : `LOCKED ENVIRONMENT (${matchedLocation.id}):`;
-    sections.push(`${envHeader}\n${locationSegments.join('. ')}.`);
+  if (isCompactMuseAgent) {
+    const charList =
+      characterSpecs.length > 0 ? characterSpecs.map((c) => c.code).join(', ') : 'None';
+    const locText = matchedLocation
+      ? `${matchedLocation.id} empty plate (PHẦN 2)`
+      : 'As described in SCENE & ACTION';
+    const inheritedSegments: string[] = [
+      `Cast DNA & outfits per PHẦN 1 (${charList}) — overridden by any state/wardrobe change in SCENE & ACTION`,
+      `Environment: ${locText}`,
+      'Style & Lighting: Master Lock (PHẦN 3)'
+    ];
+    const explicitOverrideParts: string[] = [];
+    for (const [code, overrideText] of outfitOverrideByCode.entries()) {
+      explicitOverrideParts.push(`${code}: ${overrideText}`);
+    }
+    if (globalOutfitOverride && explicitOverrideParts.length === 0) {
+      explicitOverrideParts.push(globalOutfitOverride);
+    }
+    if (explicitOverrideParts.length > 0) {
+      inheritedSegments.push(`Shot Wardrobe Override: ${explicitOverrideParts.join('; ')}`);
+    }
+    sections.push(`INHERITED LOCKS: ${inheritedSegments.join(' | ')}.`);
+  } else {
+    if (characterSpecs.length > 0) {
+      const charLines = characterSpecs.map((c) => `- ${c.code}: ${c.summary}.`);
+      if (globalOutfitOverride && matchedCharacters.length > 1) {
+        charLines.push(`- Shot Wardrobe State Override: ${globalOutfitOverride}.`);
+      }
+      sections.push(
+        `CHARACTERS IN FRAME (LOCKED IDENTITY & OUTFIT):\n${charLines.join('\n')}`
+      );
+    }
+
+    if (matchedLocation && locationSegments.length > 0) {
+      const envHeader =
+        museAiMode && isTightShot
+          ? `LIGHTING & BOKEH BACKGROUND (${matchedLocation.id}):`
+          : `LOCKED ENVIRONMENT (${matchedLocation.id}):`;
+      sections.push(`${envHeader}\n${locationSegments.join('. ')}.`);
+    }
   }
 
   const cameraLines: string[] = [];
@@ -4384,7 +4433,11 @@ export function buildExternalRenderPromptForFrame(params: {
     sections.push(`CAMERA & BLOCKING:\n${cameraLines.join('\n')}`);
   }
 
-  if (cleanStyle && !baseClean.toLowerCase().includes(cleanStyle.toLowerCase().slice(0, 24))) {
+  if (
+    !isCompactMuseAgent &&
+    cleanStyle &&
+    !baseClean.toLowerCase().includes(cleanStyle.toLowerCase().slice(0, 24))
+  ) {
     if (cleanStyle) {
       sections.push(`VISUAL STYLE & LIGHTING:\n${cleanStyle}.`);
     }

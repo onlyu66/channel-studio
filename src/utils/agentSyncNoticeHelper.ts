@@ -1,5 +1,6 @@
 import {
   AgentId,
+  AgentManualImportMeta,
   AgentOutput,
   Channel,
   MetricEntry,
@@ -38,6 +39,8 @@ export interface UpstreamChangeReason {
   previousVersion: number | null;
   isManualScriptEdit?: boolean;
   manualScriptSummaryVi?: string;
+  isManualJsonImport?: boolean;
+  manualImportSummaryVi?: string;
 }
 
 export interface AgentUpstreamSyncState {
@@ -46,6 +49,8 @@ export interface AgentUpstreamSyncState {
   includesScriptChange: boolean;
   /** True khi nguyên nhân là Bước 4 được chỉnh sửa thủ công */
   isManualScriptEdit: boolean;
+  /** True khi nguyên nhân ưu tiên đến từ việc người dùng Import JSON thủ công */
+  isManualJsonImport?: boolean;
   /** True khi kênh đã đổi sang nền tảng khác sau khi bản này được tạo */
   platformChanged: boolean;
   /** True khi có bản chụp số liệu mới (chỉ dùng cho 8. Analytics) */
@@ -64,6 +69,48 @@ export interface AgentUpstreamSyncState {
   buttonLabelVi: string;
   /** Ghi chú gợi ý điền sẵn vào khung "Làm lại kèm ghi chú" */
   suggestedSyncNoteVi: string;
+}
+
+/**
+ * Đọc metadata nguồn gốc Import JSON từ `result.core.manual_import_meta` hoặc tiền tố `[Import JSON]` trong `notes`.
+ * Tương thích ngược 100% với toàn bộ bản ghi Firestore cũ (trả `null` nếu không có).
+ */
+export function extractAgentManualImportMeta(
+  output: Partial<Pick<AgentOutput, 'notes' | 'result' | 'createdAt' | 'approvedAt' | 'version'>> | undefined | null
+): AgentManualImportMeta | null {
+  if (!output) return null;
+  const rawCore = output.result?.core;
+  if (rawCore && typeof rawCore === 'object' && !Array.isArray(rawCore)) {
+    const rawMeta = (rawCore as Record<string, unknown>).manual_import_meta;
+    if (rawMeta && typeof rawMeta === 'object' && !Array.isArray(rawMeta)) {
+      const m = rawMeta as Record<string, unknown>;
+      if (m.importedManualJson === true) {
+        return {
+          importedManualJson: true,
+          importedAt: String(m.importedAt || output.approvedAt || output.createdAt || ''),
+          sourceMethod: m.sourceMethod === 'file_upload' ? 'file_upload' : 'paste',
+          ...(typeof m.fileName === 'string' && m.fileName.trim() ? { fileName: m.fileName.trim() } : {}),
+          previousVersion:
+            typeof m.previousVersion === 'number' && Number.isFinite(m.previousVersion)
+              ? m.previousVersion
+              : null,
+          summaryVi: String(m.summaryVi || 'Đã nạp dữ liệu JSON thủ công.')
+        };
+      }
+    }
+  }
+  if (typeof output.notes === 'string' && output.notes.trim().startsWith('[Import JSON]')) {
+    const cleanSummary = output.notes.replace(/^\[Import JSON\]\s*/i, '').trim();
+    return {
+      importedManualJson: true,
+      importedAt: String(output.approvedAt || output.createdAt || ''),
+      sourceMethod: 'paste',
+      previousVersion:
+        typeof output.version === 'number' && output.version > 1 ? output.version - 1 : null,
+      summaryVi: cleanSummary || 'Đã nạp dữ liệu JSON thủ công.'
+    };
+  }
+  return null;
 }
 
 function parseTimestampMs(iso?: string | null): number {
@@ -119,6 +166,7 @@ export function computeAgentUpstreamSyncState(params: {
     needsSync: false,
     includesScriptChange: false,
     isManualScriptEdit: false,
+    isManualJsonImport: false,
     platformChanged: false,
     hasNewerMetrics: false,
     changedUpstreams: [],
@@ -182,13 +230,16 @@ export function computeAgentUpstreamSyncState(params: {
       if (upAgent === 'script') {
         scriptMeta = extractScriptManualEditMeta(latestUp);
       }
+      const importMeta = extractAgentManualImportMeta(latestUp);
       changedUpstreams.push({
         agentId: upAgent,
         labelVi: AGENT_SHORT_LABEL_VI[upAgent],
         currentVersion: latestUp.version,
         previousVersion: recordedVer,
         isManualScriptEdit: Boolean(scriptMeta),
-        manualScriptSummaryVi: scriptMeta?.summaryVi
+        manualScriptSummaryVi: scriptMeta?.summaryVi,
+        isManualJsonImport: Boolean(importMeta),
+        manualImportSummaryVi: importMeta?.summaryVi
       });
     }
   }
@@ -229,6 +280,7 @@ export function computeAgentUpstreamSyncState(params: {
 
   const includesScriptChange = changedUpstreams.some((c) => c.agentId === 'script');
   const isManualScriptEdit = Boolean(manualScriptChange);
+  const isManualJsonImport = Boolean(primaryChange?.isManualJsonImport);
 
   const changedSummaryList = changedUpstreams
     .map((c) =>
@@ -257,7 +309,9 @@ export function computeAgentUpstreamSyncState(params: {
   } else if (changedUpstreams.length > 0 && primaryChange) {
     headlineVi =
       changedUpstreams.length === 1
-        ? `${primaryChange.labelVi} đã lên v${primaryChange.currentVersion} — Cần đồng bộ lại ${targetLabel}`
+        ? primaryChange.isManualJsonImport
+          ? `${primaryChange.labelVi} vừa được Import JSON lên v${primaryChange.currentVersion} — Cần đồng bộ lại ${targetLabel}`
+          : `${primaryChange.labelVi} đã lên v${primaryChange.currentVersion} — Cần đồng bộ lại ${targetLabel}`
         : `${changedUpstreams.length} bước trước đã cập nhật — Cần đồng bộ lại ${targetLabel}`;
     const platformSuffix = platformChanged
       ? ' Ngoài ra, nền tảng đích của kênh cũng đã thay đổi.'
@@ -265,9 +319,14 @@ export function computeAgentUpstreamSyncState(params: {
     const metricSuffix = hasNewerMetrics
       ? ' Ngoài ra, kênh đã có thêm bản chụp số liệu mới.'
       : '';
-    detailVi = `Dữ liệu đầu nguồn đã thay đổi: ${changedSummaryList}. Bản ${targetLabel} v${output.version} hiện đang bám dữ liệu cũ.${platformSuffix}${metricSuffix}`;
+    const importPrefix = primaryChange.isManualJsonImport
+      ? `${primaryChange.labelVi} vừa được cập nhật qua Import JSON (${primaryChange.manualImportSummaryVi || `v${primaryChange.currentVersion}`}). `
+      : '';
+    detailVi = `${importPrefix}Dữ liệu đầu nguồn đã thay đổi: ${changedSummaryList}. Bản ${targetLabel} v${output.version} hiện đang bám dữ liệu cũ.${platformSuffix}${metricSuffix}`;
     buttonLabelVi = `Đồng bộ theo ${primaryChange.labelVi} v${primaryChange.currentVersion}`;
-    suggestedSyncNoteVi = `Đồng bộ lại ${targetLabel} bám sát phiên bản mới nhất của ${changedSummaryList}, đảm bảo thống nhất 100% nội dung và thông số.`;
+    suggestedSyncNoteVi = primaryChange.isManualJsonImport
+      ? `Đồng bộ lại ${targetLabel} bám sát bản Import JSON mới nhất của ${changedSummaryList}, đảm bảo thống nhất 100% nội dung và thông số.`
+      : `Đồng bộ lại ${targetLabel} bám sát phiên bản mới nhất của ${changedSummaryList}, đảm bảo thống nhất 100% nội dung và thông số.`;
   } else if (platformChanged) {
     headlineVi = `Nền tảng kênh đã thay đổi — Cần đồng bộ lại ${targetLabel}`;
     detailVi = `Bản ${targetLabel} v${output.version} được tạo cho nền tảng "${output.platformIdAtCreation}" nhưng kênh hiện dùng "${channel.platformId}".`;
@@ -290,6 +349,7 @@ export function computeAgentUpstreamSyncState(params: {
     needsSync: true,
     includesScriptChange,
     isManualScriptEdit,
+    isManualJsonImport,
     platformChanged,
     hasNewerMetrics,
     changedUpstreams,

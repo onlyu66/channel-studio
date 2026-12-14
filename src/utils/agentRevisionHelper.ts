@@ -74,6 +74,7 @@ function compactValueForRevisionSnapshot(
         key === 'sources' ||
         key === 'contextSent' ||
         key === 'manual_edit_meta' ||
+        key === 'manual_import_meta' ||
         key.toLowerCase().includes('base64') ||
         key.toLowerCase().includes('dataurl')
       ) {

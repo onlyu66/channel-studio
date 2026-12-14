@@ -17,6 +17,7 @@ import {
   Download,
   ExternalLink,
   Eye,
+  FileJson,
   Film,
   Filter,
   GripVertical,
@@ -56,6 +57,8 @@ import {
 } from '../config/contentGenres.config';
 import { useTheme } from './ThemeProvider';
 import { getRechartsThemeTokens } from '../utils/theme';
+import { ProductionQualityBanner } from './ProductionQualityBanner';
+import { ProductionAgentStep } from '../utils/productionJsonQualityLinter';
 import {
   AgentId,
   AgentOutput,
@@ -214,8 +217,20 @@ export interface CalendarAndProductionViewProps {
     notes: string,
     options?: { forceSearch?: boolean; forceFresh?: boolean; baseVersion?: number }
   ) => Promise<void>;
+  onManualSurgicalRepairItemOutput?: (
+    item: CalendarItem,
+    agentId: ProductionAgentStep,
+    baseOutput: AgentOutput
+  ) => Promise<void>;
   onCancelAgent?: (agentId: AgentId, itemId?: string | null) => void;
   onApproveOutput: (output: AgentOutput) => Promise<void>;
+  onOpenImportJson?: (target: {
+    agentId: AgentId;
+    itemId?: string | null;
+    item?: CalendarItem | null;
+    adapterMode?: 'REPURPOSE' | 'MIGRATE';
+    existingOutput?: AgentOutput | null;
+  }) => void;
   onSaveManualScriptEdit?: (params: {
     item: CalendarItem;
     baseOutput: AgentOutput;
@@ -251,8 +266,10 @@ export function CalendarAndProductionView({
   onRebuildPipelineState,
   onSuggestDayIdeas,
   onRunItemAgent,
+  onManualSurgicalRepairItemOutput,
   onCancelAgent,
   onApproveOutput,
+  onOpenImportJson,
   onSaveManualScriptEdit,
   onSaveWinningItem,
   onNavigateTab
@@ -306,7 +323,6 @@ export function CalendarAndProductionView({
   // State cho Xưởng sản xuất từng mục lịch (Phase B)
   const [selectedVersionMap, setSelectedVersionMap] = useState<Record<string, number>>({});
   const runningBaseVersionRef = useRef<Record<string, number>>({});
-  const prevLatestVersionRef = useRef<Record<string, number>>({});
   const [redoNotesMap, setRedoNotesMap] = useState<Record<string, string>>({});
   const [showRedoInputMap, setShowRedoInputMap] = useState<Record<string, boolean>>({});
   const [showJsonMap, setShowJsonMap] = useState<Record<string, boolean>>({});
@@ -501,25 +517,31 @@ export function CalendarAndProductionView({
     return map;
   }, [channelOutputsMemo]);
 
-  // Tự động dọn ghi chú làm lại & thu gọn hộp nhập khi một bước sinh xong phiên bản mới (giữ nguyên nếu lỗi để người dùng bấm Thử lại)
+  // Tự động chọn phiên bản mới nhất vừa sinh, dọn ghi chú làm lại & thu gọn hộp nhập (giữ nguyên nếu lỗi để người dùng bấm Thử lại)
   const itemCompletedVersionRef = useRef<Record<string, number>>({});
   useEffect(() => {
     if (!channelIdSafe) return;
-    const latestMap: Record<string, number> = {};
+    const latestMap: Record<string, { version: number; stepKey: string }> = {};
     for (const out of channelOutputsMemo) {
       if (!out.itemId) continue;
       const nKey = buildChannelScopedNoteKey(channelIdSafe, out.agentId, out.itemId);
-      if ((latestMap[nKey] ?? 0) < out.version) {
-        latestMap[nKey] = out.version;
+      const stepKey = `${out.itemId}:${out.agentId}`;
+      if ((latestMap[nKey]?.version ?? 0) < out.version) {
+        latestMap[nKey] = { version: out.version, stepKey };
       }
     }
     const keysToReset: string[] = [];
-    for (const [nKey, curVer] of Object.entries(latestMap)) {
+    const selectedVersionUpdates: Record<string, number> = {};
+    for (const [nKey, info] of Object.entries(latestMap)) {
       const prevVer = itemCompletedVersionRef.current[nKey];
-      if (prevVer !== undefined && curVer > prevVer) {
+      if (prevVer !== undefined && info.version > prevVer) {
         keysToReset.push(nKey);
+        selectedVersionUpdates[info.stepKey] = info.version;
       }
-      itemCompletedVersionRef.current[nKey] = curVer;
+      itemCompletedVersionRef.current[nKey] = info.version;
+    }
+    if (Object.keys(selectedVersionUpdates).length > 0) {
+      setSelectedVersionMap((prev) => ({ ...prev, ...selectedVersionUpdates }));
     }
     if (keysToReset.length > 0) {
       setRedoNotesMap((prev) => {
@@ -3527,14 +3549,7 @@ export function CalendarAndProductionView({
                       .sort((a, b) => b.version - a.version);
                     const latestVersion = versions[0];
                     const curLatestVer = latestVersion?.version ?? 0;
-                    const prevLatestVer = prevLatestVersionRef.current[stepKey] ?? 0;
-                    if (curLatestVer > prevLatestVer) {
-                      prevLatestVersionRef.current[stepKey] = curLatestVer;
-                    }
-                    const selectedVerNum =
-                      curLatestVer > prevLatestVer && prevLatestVer > 0
-                        ? curLatestVer
-                        : selectedVersionMap[stepKey] || latestVersion?.version;
+                    const selectedVerNum = selectedVersionMap[stepKey] || latestVersion?.version;
                     const displayedOutput =
                       versions.find((v) => v.version === selectedVerNum) || latestVersion;
 
@@ -3674,6 +3689,34 @@ export function CalendarAndProductionView({
                               <Eye className="w-3.5 h-3.5 shrink-0" />
                               <span>Xem ngữ cảnh</span>
                             </button>
+
+                            {onOpenImportJson && (
+                              <button
+                                type="button"
+                                data-testid={`import-item-json-button-${agentId}`}
+                                disabled={isRunning || stepVideoBlocked}
+                                onClick={() =>
+                                  onOpenImportJson({
+                                    agentId,
+                                    itemId: activeItem.id,
+                                    item: activeItem,
+                                    existingOutput: displayedOutput || null
+                                  })
+                                }
+                                aria-label={`Import JSON cho ${cfg.name}`}
+                                title={
+                                  stepVideoBlocked
+                                    ? 'Bước này không áp dụng cho định dạng hiện tại'
+                                    : isRunning
+                                    ? 'Đang chạy ngầm — hãy chờ hoàn tất hoặc hủy trước khi Import JSON'
+                                    : `Nạp trực tiếp JSON chuẩn cho ${cfg.name} (không gọi AI)`
+                                }
+                                className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[32px] text-xs font-medium text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-500/15 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 border border-indigo-200 dark:border-indigo-500/35 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg whitespace-normal sm:whitespace-nowrap shrink-0 transition-colors"
+                              >
+                                <FileJson className="w-3.5 h-3.5 shrink-0" />
+                                <span>Import JSON</span>
+                              </button>
+                            )}
 
                             {agentId === 'script' && displayedOutput && onSaveManualScriptEdit && (
                               <button
@@ -4234,6 +4277,37 @@ export function CalendarAndProductionView({
                             )}
                           </div>
                         )}
+
+                        {/* Kiểm định chất lượng Muse AI cho Bước 6a & 6b (luôn hiện ở mọi chế độ hiển thị) */}
+                        {displayedOutput && (agentId === 'image_gen' || agentId === 'video_gen') && (() => {
+                          const prodStep = agentId as ProductionAgentStep;
+                          let upstreamImgOutput: AgentOutput | null = null;
+                          if (prodStep === 'video_gen') {
+                            const imgCands = channelOutputs
+                              .filter(
+                                (o) =>
+                                  o.agentId === 'image_gen' &&
+                                  (o.itemId ?? null) === activeItem.id
+                              )
+                              .sort((a, b) => b.version - a.version);
+                            upstreamImgOutput =
+                              imgCands.find((o) => o.status === 'approved') || imgCands[0] || null;
+                          }
+                          return (
+                            <ProductionQualityBanner
+                              agentId={prodStep}
+                              output={displayedOutput}
+                              upstreamImageOutput={upstreamImgOutput}
+                              isBusy={isRunning}
+                              onManualSurgicalRepair={
+                                onManualSurgicalRepairItemOutput
+                                  ? (out) =>
+                                      onManualSurgicalRepairItemOutput(activeItem, prodStep, out)
+                                  : undefined
+                              }
+                            />
+                          );
+                        })()}
 
                         {displayedOutput && (!hasMediaStudio || stepViewMode !== 'studio_only') && (
                           <div className="space-y-2 min-w-0">
@@ -4889,6 +4963,13 @@ export interface AnalyticsViewProps {
   ) => Promise<void>;
   onCancelAgent?: (agentId: AgentId, itemId?: string | null) => void;
   onApproveOutput: (output: AgentOutput) => Promise<void>;
+  onOpenImportJson?: (target: {
+    agentId: AgentId;
+    itemId?: string | null;
+    item?: CalendarItem | null;
+    adapterMode?: 'REPURPOSE' | 'MIGRATE';
+    existingOutput?: AgentOutput | null;
+  }) => void;
   onSaveWinningItem: (win: WinningItem) => Promise<void>;
 }
 
@@ -4906,6 +4987,7 @@ export function AnalyticsView({
   onRunAnalyticsAgent,
   onCancelAgent,
   onApproveOutput,
+  onOpenImportJson,
   onSaveWinningItem
 }: AnalyticsViewProps) {
   const { resolvedTheme } = useTheme();
@@ -5486,6 +5568,25 @@ export function AnalyticsView({
               <Eye className="w-3.5 h-3.5" />
               <span>Xem ngữ cảnh</span>
             </button>
+            {onOpenImportJson && (
+              <button
+                type="button"
+                data-testid="import-json-button-analytics"
+                disabled={isRunning}
+                onClick={() =>
+                  onOpenImportJson({
+                    agentId: 'analytics',
+                    itemId: null,
+                    existingOutput: displayedOutput || null
+                  })
+                }
+                aria-label="Import JSON cho 8. Analytics Agent"
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-500/15 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 border border-indigo-200 dark:border-indigo-500/35 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 transition-colors"
+              >
+                <FileJson className="w-3.5 h-3.5" />
+                <span>Import JSON</span>
+              </button>
+            )}
             {isRunning && onCancelAgent && (
               <button
                 type="button"
@@ -5743,6 +5844,13 @@ export interface ConvertAdapterViewProps {
   }) => Promise<void>;
   onCancelAgent?: (agentId: AgentId, itemId?: string | null) => void;
   onApproveOutput: (output: AgentOutput) => Promise<void>;
+  onOpenImportJson?: (target: {
+    agentId: AgentId;
+    itemId?: string | null;
+    item?: CalendarItem | null;
+    adapterMode?: 'REPURPOSE' | 'MIGRATE';
+    existingOutput?: AgentOutput | null;
+  }) => void;
   onCreateMigratedChannelFromAdapter: (params: {
     targetPlatform: PlatformProfile;
     adapterOutput: AgentOutput;
@@ -5763,6 +5871,7 @@ export function ConvertAdapterView({
   onRunAdapterAgent,
   onCancelAgent,
   onApproveOutput,
+  onOpenImportJson,
   onCreateMigratedChannelFromAdapter
 }: ConvertAdapterViewProps) {
   const [adapterMode, setAdapterMode] = useState<'REPURPOSE' | 'MIGRATE'>('REPURPOSE');
@@ -6066,6 +6175,31 @@ export function ConvertAdapterView({
               >
                 <Eye className="w-3.5 h-3.5" />
                 <span>Xem ngữ cảnh</span>
+              </button>
+            )}
+            {onOpenImportJson && (
+              <button
+                type="button"
+                data-testid="import-json-button-adapter"
+                disabled={isRunning}
+                onClick={() => {
+                  const srcItem =
+                    adapterMode === 'REPURPOSE' && sourceItemId
+                      ? channelItems.find((i) => i.id === sourceItemId) ?? null
+                      : null;
+                  onOpenImportJson({
+                    agentId: 'adapter',
+                    adapterMode,
+                    itemId: srcItem?.id ?? null,
+                    item: srcItem,
+                    existingOutput: displayedOutput || null
+                  });
+                }}
+                aria-label={`Import JSON cho 9. Adapter Agent (${adapterMode})`}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-500/15 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 border border-indigo-200 dark:border-indigo-500/35 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 transition-colors"
+              >
+                <FileJson className="w-3.5 h-3.5" />
+                <span>Import JSON</span>
               </button>
             )}
             {isRunning && onCancelAgent && (

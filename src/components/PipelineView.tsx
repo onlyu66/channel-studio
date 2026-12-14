@@ -9,6 +9,7 @@ import {
   Code,
   Copy,
   Eye,
+  FileJson,
   FileText,
   History,
   Image as ImageIcon,
@@ -73,6 +74,13 @@ interface PipelineViewProps {
   ) => Promise<void>;
   onCancelAgent?: (agentId: AgentId, itemId?: string | null) => void;
   onApproveOutput: (output: AgentOutput) => Promise<void>;
+  onOpenImportJson?: (target: {
+    agentId: AgentId;
+    itemId?: string | null;
+    item?: CalendarItem | null;
+    adapterMode?: 'REPURPOSE' | 'MIGRATE';
+    existingOutput?: AgentOutput | null;
+  }) => void;
   onSyncPlannerToCalendar?: (plannerOutput: AgentOutput) => Promise<void>;
   onRebuildPipelineState?: () => Promise<void>;
   onLoadVersionHistory?: (agentId: AgentId, itemId?: string | null) => Promise<void>;
@@ -429,6 +437,7 @@ export function PipelineView({
   onRunAgent,
   onCancelAgent,
   onApproveOutput,
+  onOpenImportJson,
   onSyncPlannerToCalendar,
   onRebuildPipelineState,
   onLoadVersionHistory,
@@ -944,6 +953,31 @@ export function PipelineView({
                         <Eye className="w-3.5 h-3.5 shrink-0" />
                         <span>Xem ngữ cảnh sẽ gửi</span>
                       </button>
+
+                      {onOpenImportJson && (
+                        <button
+                          type="button"
+                          data-testid={`import-json-button-${agentId}`}
+                          disabled={isRunning}
+                          onClick={() =>
+                            onOpenImportJson({
+                              agentId,
+                              itemId: null,
+                              existingOutput: displayedOutput || null
+                            })
+                          }
+                          aria-label={`Import JSON cho ${cfg.name}`}
+                          title={
+                            isRunning
+                              ? 'Đang chạy ngầm — hãy chờ hoàn tất hoặc hủy trước khi Import JSON'
+                              : `Nạp trực tiếp JSON chuẩn cho ${cfg.name} (không gọi AI)`
+                          }
+                          className="flex-1 sm:flex-initial justify-center inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[44px] sm:min-h-[32px] text-xs font-medium text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-500/15 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 border border-indigo-200 dark:border-indigo-500/35 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-normal sm:whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                        >
+                          <FileJson className="w-3.5 h-3.5 shrink-0" />
+                          <span>Import JSON</span>
+                        </button>
+                      )}
 
                       {versions.length > 0 && (
                         <button

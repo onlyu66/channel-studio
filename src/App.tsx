@@ -54,9 +54,20 @@ import {
 } from './utils/activeAgentRuns';
 import { resolvePreviousOutputForRevision } from './utils/agentRevisionHelper';
 import {
+  AGENT_SHORT_LABEL_VI,
   isOutputInApprovalStaleScope,
   resolveApprovalSyncUpdate
 } from './utils/agentSyncNoticeHelper';
+import {
+  ImportAgentOutputParams,
+  attachManualImportMetaToResult,
+  buildManualImportOutputMetadata,
+  selectExcessUnapprovedOutputIds
+} from './utils/agentJsonImportHelper';
+import {
+  ProductionAgentStep,
+  stripQualityAuditMetaFromResult
+} from './utils/productionJsonQualityLinter';
 import {
   DEFAULT_AGENTS_CONFIG,
   SYSTEM_INSTRUCTION_VERSION,
@@ -66,7 +77,10 @@ import {
   OPTIMIZATION_CONSTANTS,
   getOptimizationFlags
 } from './config/optimization.config';
-import { getFirebaseOptimizationFlags } from './config/firebase.config';
+import {
+  FIREBASE_BUDGET_CONSTANTS,
+  getFirebaseOptimizationFlags
+} from './config/firebase.config';
 import {
   clearItemsMediaAssetsForReplan,
   registerChannelCalendarItemsContext
@@ -135,6 +149,10 @@ import {
 } from './services/characterAssetStore';
 import { extractAutoSyncCharactersFromOutputs } from './utils/characterContinuity';
 import { extractAutoSyncLocationsFromOutputs } from './utils/sceneConsistencyEngine';
+import {
+  INITIAL_HYDRATION_FAILSAFE_MS,
+  resolveInitialUiVisibility
+} from './utils/initialHydrationGate';
 import {
   GoogleSessionStatusSnapshot,
   getGoogleSessionStatus,
@@ -208,6 +226,15 @@ import {
 } from './components/Phase2Views';
 import { PipelineView } from './components/PipelineView';
 import { PlatformProfilesView } from './components/PlatformProfilesView';
+import { ImportJsonModal } from './components/ImportJsonModal';
+
+export interface OpenImportJsonTarget {
+  agentId: AgentId;
+  itemId?: string | null;
+  item?: CalendarItem | null;
+  adapterMode?: 'REPURPOSE' | 'MIGRATE';
+  existingOutput?: AgentOutput | null;
+}
 
 declare global {
   interface Window {
@@ -383,6 +410,11 @@ export default function App() {
   const [serverActiveRuns, setServerActiveRuns] = useState<ActiveRunBannerItem[]>([]);
   const [recoveredRunNotice, setRecoveredRunNotice] = useState<string | null>(null);
   const [detachedPollingActive, setDetachedPollingActive] = useState<boolean>(false);
+  const [importJsonTarget, setImportJsonTarget] = useState<OpenImportJsonTarget | null>(null);
+  const [isImportingJson, setIsImportingJson] = useState<boolean>(false);
+  const handleOpenImportJson = useCallback((target: OpenImportJsonTarget) => {
+    setImportJsonTarget(target);
+  }, []);
   const setAgentRunningState = useCallback(
     (key: string, isRunning: boolean, startedAtMs?: number) => {
       setRunningAgents((prev) => {
@@ -738,8 +770,16 @@ export default function App() {
     }
   }, []);
 
-  // Lắng nghe trạng thái đăng nhập Firebase Auth
+  // Lắng nghe trạng thái đăng nhập Firebase Auth (kèm bộ bảo vệ quá hạn để không bao giờ kẹt màn hình chờ)
   useEffect(() => {
+    let settled = false;
+    const failsafeTimer = window.setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        setAuthReady(true);
+      }
+    }, INITIAL_HYDRATION_FAILSAFE_MS);
+
     const unsub = onAuthStateChanged(auth, async (user) => {
       setFirebaseUser(user);
       setForbiddenEmailInfo(null);
@@ -757,6 +797,8 @@ export default function App() {
               email: String(verifyBody.email || user.email || ''),
               message: String(verifyBody.message || 'Tài khoản chưa được cấp quyền')
             });
+            settled = true;
+            window.clearTimeout(failsafeTimer);
             setAuthReady(true);
             return;
           }
@@ -881,10 +923,16 @@ export default function App() {
         );
         await fetchServerStatus();
       }
+      settled = true;
+      window.clearTimeout(failsafeTimer);
       setAuthReady(true);
     });
 
-    return () => unsub();
+    return () => {
+      settled = true;
+      window.clearTimeout(failsafeTimer);
+      unsub();
+    };
   }, [fetchServerStatus]);
 
   const activeChannelsList = useMemo(() => {
@@ -1939,7 +1987,7 @@ export default function App() {
           contextSent: '',
           inputHash: pendingMeta?.inputHash,
           result: doneRun.result as AgentResultPayload,
-          basedOn: computeOutputBasedOnVersions(doneRun.agentId, doneRun.itemId ?? null, approvedOutputs),
+          basedOn: computeOutputBasedOnVersions(doneRun.agentId, doneRun.itemId ?? null, channelOutputs),
           platformIdAtCreation:
             pendingMeta?.platformIdAtCreation || targetChannel?.platformId || activeChannel?.platformId || '',
           createdAt: new Date(doneRun.completedAt || Date.now()).toISOString(),
@@ -2213,7 +2261,7 @@ export default function App() {
         contextSent: existingOutput.contextSent,
         inputHash,
         result: existingOutput.result,
-        basedOn: computeOutputBasedOnVersions(agentId, itemId ?? null, approvedOutputs),
+        basedOn: computeOutputBasedOnVersions(agentId, itemId ?? null, channelOutputs),
         platformIdAtCreation: activeChannel.platformId,
         createdAt: new Date().toISOString(),
         approvedAt: null,
@@ -2432,7 +2480,7 @@ export default function App() {
         contextSent: built.contextXml,
         inputHash,
         result: data.result as AgentResultPayload,
-        basedOn: computeOutputBasedOnVersions(agentId, null, approvedOutputs),
+        basedOn: computeOutputBasedOnVersions(agentId, null, channelOutputs),
         platformIdAtCreation: activeChannel.platformId,
         createdAt: new Date().toISOString(),
         approvedAt: null,
@@ -2594,39 +2642,65 @@ export default function App() {
     getAuthenticatedUid
   ]);
 
-  // Mục 3.2 & 3.3: Duyệt kết quả Agent bằng writeBatch nguyên tử; nếu là Planner thì đồng bộ luôn 30 mục lịch trong cùng 1 batch
-  const handleApproveOutput = async (targetOutput: AgentOutput) => {
+  // Luồng dùng chung cho mọi thao tác duyệt / áp dụng bản approved (Duyệt thủ công, Chỉnh sửa kịch bản thủ công, Import JSON duyệt ngay)
+  const commitApprovedOutputTransition = async (params: {
+    targetOutput: AgentOutput;
+    isNewOutput?: boolean;
+    operationLabel?: string;
+    successNoticeBuilder?: (ctx: {
+      newlyApproved: AgentOutput;
+      affectedDownstreamCount: number;
+    }) => string | null;
+  }) => {
+    const { targetOutput, isNewOutput = false, operationLabel, successNoticeBuilder } = params;
+    const currentOutputs = outputsLatestRef.current;
     const authUid = getAuthenticatedUid();
     const ownerId = authUid || targetOutput.ownerId || 'local';
-    const nowIso = new Date().toISOString();
+    const nowIso = targetOutput.approvedAt || new Date().toISOString();
     const fbFlags = getFirebaseOptimizationFlags();
     const dependentAgents = getDependentAgentsToMarkStale(targetOutput.agentId);
 
-    const channelApprovedBefore = outputs.filter(
+    const channelApprovedBefore = currentOutputs.filter(
       (o) => o.channelId === targetOutput.channelId && o.status === 'approved'
     );
-    const { resolvedBasedOn: basedOn, resolvedPlatformIdAtCreation } =
-      resolveApprovalSyncUpdate({
-        targetOutput,
-        channelApprovedBefore,
-        activePlatformId: activeChannel?.platformId
-      });
+    const approvalSync = resolveApprovalSyncUpdate({
+      targetOutput,
+      channelApprovedBefore,
+      activePlatformId: activeChannel?.platformId
+    });
+    const basedOn =
+      isNewOutput && targetOutput.basedOn
+        ? targetOutput.basedOn
+        : approvalSync.resolvedBasedOn;
+    const resolvedPlatformIdAtCreation =
+      targetOutput.platformIdAtCreation || approvalSync.resolvedPlatformIdAtCreation;
 
-    const updatedOutputs = outputs.map((o) => {
+    const normalizedNewApproved: AgentOutput = {
+      ...targetOutput,
+      ownerId,
+      status: 'approved',
+      approvedAt: nowIso,
+      basedOn,
+      platformIdAtCreation: resolvedPlatformIdAtCreation,
+      schemaVersion: SCHEMA_VERSION
+    };
+
+    const previousApprovedSameAgent = currentOutputs.filter(
+      (o) =>
+        o.channelId === targetOutput.channelId &&
+        (o.itemId ?? null) === (targetOutput.itemId ?? null) &&
+        o.agentId === targetOutput.agentId &&
+        o.status === 'approved' &&
+        o.id !== targetOutput.id
+    );
+
+    const mappedExistingOutputs = currentOutputs.map((o) => {
       if (o.channelId !== targetOutput.channelId) {
         return o;
       }
-      // Bản được chọn chuyển sang approved
-      if (o.id === targetOutput.id) {
-        return {
-          ...o,
-          ownerId,
-          status: 'approved' as const,
-          approvedAt: nowIso,
-          basedOn,
-          platformIdAtCreation: resolvedPlatformIdAtCreation,
-          schemaVersion: SCHEMA_VERSION
-        };
+      // Nếu là bản có sẵn trong danh sách -> chuyển sang approved
+      if (!isNewOutput && o.id === targetOutput.id) {
+        return normalizedNewApproved;
       }
       // Các bản đã duyệt cũ của cùng agentId và cùng phạm vi itemId chuyển về draft để bản mới là bản approved duy nhất
       if (
@@ -2643,30 +2717,40 @@ export default function App() {
       return o;
     });
 
-    const newlyApproved =
-      updatedOutputs.find((o) => o.id === targetOutput.id) || {
-        ...targetOutput,
-        ownerId,
-        status: 'approved' as const,
-        approvedAt: nowIso,
-        basedOn
-      };
+    const alreadyInList = mappedExistingOutputs.some((o) => o.id === normalizedNewApproved.id);
+    const updatedOutputsRaw = alreadyInList
+      ? mappedExistingOutputs
+      : [...mappedExistingOutputs, normalizedNewApproved];
 
-    const previousApprovedSameAgent = outputs.filter(
-      (o) =>
-        o.channelId === targetOutput.channelId &&
-        o.itemId === targetOutput.itemId &&
-        o.agentId === targetOutput.agentId &&
-        o.status === 'approved' &&
-        o.id !== targetOutput.id
-    );
+    // Cắt gọn đồng bộ các bản chưa duyệt dư thừa (> MAX_VERSIONS_PER_AGENT_STEP) ngay trong state bộ nhớ
+    const prunedDraftIds = selectExcessUnapprovedOutputIds({
+      outputs: updatedOutputsRaw,
+      channelId: targetOutput.channelId,
+      agentId: targetOutput.agentId,
+      itemId: targetOutput.itemId ?? null,
+      keepApprovedId: normalizedNewApproved.id,
+      maxUnapproved: FIREBASE_BUDGET_CONSTANTS.MAX_VERSIONS_PER_AGENT_STEP
+    });
+    const prunedDraftIdSet = new Set(prunedDraftIds);
+    const updatedOutputs =
+      prunedDraftIdSet.size > 0
+        ? updatedOutputsRaw.filter((o) => !prunedDraftIdSet.has(o.id))
+        : updatedOutputsRaw;
+
+    const newlyApproved =
+      updatedOutputs.find((o) => o.id === normalizedNewApproved.id) || normalizedNewApproved;
 
     const staleDownstreamOutputs = !fbFlags.enableReadTimeStaleness
-      ? updatedOutputs.filter((o) => {
-          const orig = outputs.find((x) => x.id === o.id);
+      ? mappedExistingOutputs.filter((o) => {
+          const orig = currentOutputs.find((x) => x.id === o.id);
           return orig && orig.status !== o.status && o.status === 'stale';
         })
       : [];
+
+    const affectedDownstreamCount = mappedExistingOutputs.filter((o) => {
+      const orig = currentOutputs.find((x) => x.id === o.id);
+      return Boolean(orig && orig.status !== 'stale' && o.status === 'stale');
+    }).length;
 
     const isPlannerStep =
       targetOutput.agentId === 'planner' && (targetOutput.itemId ?? null) === null;
@@ -2739,12 +2823,12 @@ export default function App() {
       ).catch(() => undefined);
     }
 
-    setOutputs(
-      applyReadTimeStalenessToOutputs(
-        cleanedOutputsAfterApprove,
-        activeChannel?.platformId || 'default'
-      )
+    const nextAllOutputs = applyReadTimeStalenessToOutputs(
+      cleanedOutputsAfterApprove,
+      activeChannel?.platformId || 'default'
     );
+    outputsLatestRef.current = nextAllOutputs;
+    setOutputs(nextAllOutputs);
 
     if (
       (newlyApproved.agentId === 'script' || newlyApproved.agentId === 'image_gen') &&
@@ -2773,13 +2857,21 @@ export default function App() {
       }
     }
 
+    if (successNoticeBuilder) {
+      const notice = successNoticeBuilder({ newlyApproved, affectedDownstreamCount });
+      if (notice) {
+        setRecoveredRunNotice(notice);
+      }
+    }
+
     if (authUid && activeChannel) {
       setFirestoreActiveOperation(
-        targetOutput.agentId === 'research'
-          ? '5. Chạy và duyệt Research'
-          : targetOutput.agentId === 'strategy'
-          ? '6. Chạy và duyệt Strategy'
-          : `Duyệt kết quả ${targetOutput.agentId}`
+        operationLabel ||
+          (targetOutput.agentId === 'research'
+            ? '5. Chạy và duyệt Research'
+            : targetOutput.agentId === 'strategy'
+            ? '6. Chạy và duyệt Strategy'
+            : `Duyệt kết quả ${targetOutput.agentId}`)
       );
       await approveOutputAndSyncStateAtomically({
         uid: authUid,
@@ -2800,13 +2892,23 @@ export default function App() {
               plannerItemIds: mergedPlannerItemIdsAfterApprove
             }
           : undefined,
-        allChannelOutputsAfterApproval: cleanedOutputsAfterApprove.filter(
-          (o) => o.channelId === targetOutput.channelId
+        allChannelOutputsAfterApproval: updatedOutputsRaw.filter(
+          (o) =>
+            o.channelId === targetOutput.channelId &&
+            !(obsoleteItemOutputsOnApprove?.obsoleteOutputIdSet.has(o.id) ?? false)
         ),
         allChannelItems: plannerItemsSync.mergedChannelItems,
         allChannelItemsCount: plannerItemsSync.mergedChannelItems.length
       });
     }
+  };
+
+  // Mục 3.2 & 3.3: Duyệt kết quả Agent bằng writeBatch nguyên tử; nếu là Planner thì đồng bộ luôn 30 mục lịch trong cùng 1 batch
+  const handleApproveOutput = async (targetOutput: AgentOutput) => {
+    await commitApprovedOutputTransition({
+      targetOutput,
+      isNewOutput: false
+    });
   };
 
   // Lưu bản chỉnh sửa kịch bản thủ công (Bước 4) thành phiên bản approved mới v(N+1) và tự động đánh dấu đồng bộ lại 5 → 7b & 9. Adapter
@@ -2822,11 +2924,11 @@ export default function App() {
     const authUid = getAuthenticatedUid();
     const ownerId = authUid || baseOutput.ownerId || 'local';
     const nowIso = new Date().toISOString();
-    const fbFlags = getFirebaseOptimizationFlags();
-    const dependentAgents = getDependentAgentsToMarkStale('script');
+    const currentOutputs = outputsLatestRef.current;
 
-    const channelOutputsBefore = outputs.filter((o) => o.channelId === baseOutput.channelId);
-    const channelApprovedBefore = channelOutputsBefore.filter((o) => o.status === 'approved');
+    const channelOutputsBefore = currentOutputs.filter(
+      (o) => o.channelId === baseOutput.channelId
+    );
     const existingScriptVersions = channelOutputsBefore.filter(
       (o) => o.agentId === 'script' && (o.itemId ?? null) === item.id
     );
@@ -2848,7 +2950,7 @@ export default function App() {
       contextSent: baseOutput.contextSent || '',
       inputHash: baseOutput.inputHash,
       result: nextResult,
-      basedOn: computeOutputBasedOnVersions('script', item.id, channelApprovedBefore),
+      basedOn: computeOutputBasedOnVersions('script', item.id, channelOutputsBefore),
       platformIdAtCreation:
         baseOutput.platformIdAtCreation || activeChannel?.platformId || 'default',
       createdAt: nowIso,
@@ -2856,78 +2958,126 @@ export default function App() {
       schemaVersion: SCHEMA_VERSION
     };
 
-    const previousApprovedSameAgent = outputs.filter(
-      (o) =>
-        o.channelId === baseOutput.channelId &&
-        (o.itemId ?? null) === item.id &&
-        o.agentId === 'script' &&
-        o.status === 'approved'
-    );
-
-    const updatedExisting = outputs.map((o) => {
-      if (o.channelId !== baseOutput.channelId || (o.itemId ?? null) !== item.id) {
-        return o;
-      }
-      if (o.agentId === 'script' && o.status === 'approved') {
-        return { ...o, ownerId, status: 'draft' as const };
-      }
-      if (dependentAgents.includes(o.agentId) && o.status === 'approved') {
-        return { ...o, ownerId, status: 'stale' as const };
-      }
-      return o;
+    await commitApprovedOutputTransition({
+      targetOutput: newScriptOutput,
+      isNewOutput: true,
+      operationLabel: 'Lưu kịch bản chỉnh sửa thủ công (Bước 4)',
+      successNoticeBuilder: ({ affectedDownstreamCount }) =>
+        affectedDownstreamCount > 0
+          ? `Đã lưu kịch bản v${nextVersion}. Đã gắn cảnh báo yêu cầu đồng bộ lại cho ${affectedDownstreamCount} bước phía sau và Media Studio.`
+          : `Đã lưu kịch bản mới v${nextVersion} và áp dụng ngay cho mục lịch "${item.topic}".`
     });
+  };
 
-    const nextAllOutputsRaw = [...updatedExisting, newScriptOutput];
-    const staleDownstreamOutputs = !fbFlags.enableReadTimeStaleness
-      ? updatedExisting.filter((o) => {
-          const orig = outputs.find((x) => x.id === o.id);
-          return orig && orig.status !== o.status && o.status === 'stale';
-        })
-      : [];
+  // Nạp trực tiếp JSON đã chuẩn hóa cho bất kỳ bước Agent nào (không gọi LLM)
+  const handleImportAgentJsonOutput = async (params: ImportAgentOutputParams) => {
+    if (!activeChannel) {
+      throw new Error('Vui lòng chọn một kênh trước khi Import JSON.');
+    }
 
-    const nextAllOutputs = applyReadTimeStalenessToOutputs(
-      nextAllOutputsRaw,
-      activeChannel?.platformId || 'default'
-    );
-    outputsLatestRef.current = nextAllOutputs;
-    setOutputs(nextAllOutputs);
+    setIsImportingJson(true);
+    try {
+      const currentOutputs = outputsLatestRef.current;
+      const channelOutputsBefore = currentOutputs.filter(
+        (o) => o.channelId === activeChannel.id
+      );
+      const authUid = getAuthenticatedUid();
+      const ownerId = authUid || activeChannel.ownerId || 'local';
+      const nowIso = params.importMeta.importedAt || new Date().toISOString();
+      const normalizedItemId = params.itemId ?? null;
 
-    autoSyncCharactersFromItemOutputs({
-      channelId: newScriptOutput.channelId,
-      imageResult: null,
-      scriptResult: newScriptOutput.result as unknown as Record<string, unknown>,
-      imageOutputUpdatedAt: null
-    });
-
-    const affectedDownstreamCount = updatedExisting.filter(
-      (o) =>
-        o.channelId === baseOutput.channelId &&
-        (o.itemId ?? null) === item.id &&
-        dependentAgents.includes(o.agentId) &&
-        o.status === 'stale'
-    ).length;
-
-    setRecoveredRunNotice(
-      affectedDownstreamCount > 0
-        ? `Đã lưu kịch bản v${nextVersion}. Đã gắn cảnh báo yêu cầu đồng bộ lại cho ${affectedDownstreamCount} bước phía sau và Media Studio.`
-        : `Đã lưu kịch bản mới v${nextVersion} và áp dụng ngay cho mục lịch "${item.topic}".`
-    );
-
-    if (authUid && activeChannel) {
-      setFirestoreActiveOperation('Lưu kịch bản chỉnh sửa thủ công (Bước 4)');
-      const channelItems = items.filter((i) => i.channelId === baseOutput.channelId);
-      await approveOutputAndSyncStateAtomically({
-        uid: authUid,
-        channel: activeChannel,
-        approvedOutput: newScriptOutput,
-        previousApprovedSameAgent,
-        staleDownstreamOutputs,
-        allChannelOutputsAfterApproval: nextAllOutputs.filter(
-          (o) => o.channelId === baseOutput.channelId
-        ),
-        allChannelItems: channelItems,
-        allChannelItemsCount: channelItems.length
+      const metaBundle = buildManualImportOutputMetadata({
+        agentId: params.agentId,
+        itemId: normalizedItemId,
+        allChannelOutputs: channelOutputsBefore,
+        normalizedResult: params.normalizedResult,
+        sourceMethod: params.importMeta.sourceMethod,
+        fileName: params.importMeta.fileName,
+        summaryVi: params.importMeta.summaryVi,
+        userNote: params.userNote,
+        importedAtIso: nowIso
       });
+
+      const resultWithMeta = attachManualImportMetaToResult(
+        params.normalizedResult,
+        metaBundle.importMeta
+      );
+
+      const stepLabel =
+        AGENT_SHORT_LABEL_VI[params.agentId] ||
+        DEFAULT_AGENTS_CONFIG[params.agentId]?.name ||
+        params.agentId;
+
+      const newImportedOutput: AgentOutput = {
+        id: `out_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        ownerId,
+        channelId: activeChannel.id,
+        agentId: params.agentId,
+        itemId: normalizedItemId,
+        version: metaBundle.nextVersion,
+        status: params.approveImmediately ? 'approved' : 'awaiting_approval',
+        inherited: false,
+        notes: metaBundle.notes,
+        contextSent: metaBundle.contextSent,
+        inputHash: metaBundle.inputHash,
+        result: resultWithMeta,
+        basedOn: metaBundle.basedOn,
+        platformIdAtCreation: activeChannel.platformId || 'default',
+        createdAt: nowIso,
+        approvedAt: params.approveImmediately ? nowIso : null,
+        schemaVersion: SCHEMA_VERSION
+      };
+
+      if (params.approveImmediately) {
+        await commitApprovedOutputTransition({
+          targetOutput: newImportedOutput,
+          isNewOutput: true,
+          operationLabel: `Import JSON & duyệt ${stepLabel}`,
+          successNoticeBuilder: ({ newlyApproved, affectedDownstreamCount }) =>
+            affectedDownstreamCount > 0
+              ? `Đã Import JSON & duyệt ngay ${stepLabel} v${newlyApproved.version}. Đã gắn cảnh báo đồng bộ cho ${affectedDownstreamCount} bước phụ thuộc phía sau.`
+              : `Đã Import JSON & áp dụng ngay ${stepLabel} v${newlyApproved.version}.`
+        });
+      } else {
+        const mergedRaw = [...currentOutputs, newImportedOutput];
+        const prunedDraftIds = selectExcessUnapprovedOutputIds({
+          outputs: mergedRaw,
+          channelId: activeChannel.id,
+          agentId: params.agentId,
+          itemId: normalizedItemId,
+          keepApprovedId: newImportedOutput.id,
+          maxUnapproved: FIREBASE_BUDGET_CONSTANTS.MAX_VERSIONS_PER_AGENT_STEP
+        });
+        const prunedSet = new Set(prunedDraftIds);
+        const nextOutputsRaw =
+          prunedSet.size > 0 ? mergedRaw.filter((o) => !prunedSet.has(o.id)) : mergedRaw;
+        const nextAllOutputs = applyReadTimeStalenessToOutputs(
+          nextOutputsRaw,
+          activeChannel.platformId || 'default'
+        );
+        outputsLatestRef.current = nextAllOutputs;
+        setOutputs(nextAllOutputs);
+
+        setRecoveredRunNotice(
+          `Đã Import JSON cho ${stepLabel} v${newImportedOutput.version} ở trạng thái Chờ duyệt. Hãy kiểm tra và bấm "Duyệt" khi sẵn sàng.`
+        );
+
+        if (authUid) {
+          setFirestoreActiveOperation(`Import JSON (Chờ duyệt) ${stepLabel}`);
+          const channelItems = items.filter((i) => i.channelId === activeChannel.id);
+          await saveOutputAndSyncStateAtomically({
+            uid: authUid,
+            channel: activeChannel,
+            output: newImportedOutput,
+            allChannelOutputs: mergedRaw.filter((o) => o.channelId === activeChannel.id),
+            allChannelItems: channelItems
+          });
+        }
+      }
+
+      setImportJsonTarget(null);
+    } finally {
+      setIsImportingJson(false);
     }
   };
 
@@ -3188,12 +3338,10 @@ export default function App() {
       plannerItemIds: allPlannerItemIds
     });
 
-    const channelApprovedBefore = outputs.filter(
-      (o) => o.channelId === activeChannel.id && o.status === 'approved'
-    );
+    const channelOutputsBefore = outputs.filter((o) => o.channelId === activeChannel.id);
     const basedOn =
       plannerOutput.basedOn ||
-      computeOutputBasedOnVersions('planner', null, channelApprovedBefore);
+      computeOutputBasedOnVersions('planner', null, channelOutputsBefore);
 
     const approvedPlanner: AgentOutput = {
       ...plannerOutput,
@@ -3480,6 +3628,17 @@ export default function App() {
     let attachedToConcurrentRun = false;
 
     try {
+      let upstreamImageGenResult: AgentResultPayload | null = null;
+      if (agentId === 'video_gen') {
+        const imgCandidates = channelOutputs
+          .filter((o) => o.agentId === 'image_gen' && (o.itemId ?? null) === item.id)
+          .sort((a, b) => b.version - a.version);
+        const refImg = imgCandidates.find((o) => o.status === 'approved') || imgCandidates[0];
+        if (refImg?.result) {
+          upstreamImageGenResult = stripQualityAuditMetaFromResult(refImg.result);
+        }
+      }
+
       const res = await fetchWithFirebaseAuth('/api/agent/run', {
         method: 'POST',
         signal: abortCtrl.signal,
@@ -3489,7 +3648,8 @@ export default function App() {
           channelId: activeChannel.id,
           itemId: item.id,
           contextXml: built.contextXml,
-          overrideConfig: override
+          overrideConfig: override,
+          ...(upstreamImageGenResult ? { upstreamImageGenResult } : {})
         })
       });
 
@@ -3565,7 +3725,7 @@ export default function App() {
         contextSent: built.contextXml,
         inputHash,
         result: data.result as AgentResultPayload,
-        basedOn: computeOutputBasedOnVersions(agentId, item.id, approvedOutputs),
+        basedOn: computeOutputBasedOnVersions(agentId, item.id, channelOutputs),
         platformIdAtCreation: activeChannel.platformId,
         createdAt: new Date().toISOString(),
         approvedAt: null,
@@ -3631,6 +3791,157 @@ export default function App() {
         activeRunAbortRef.current.delete(lockKey);
         setAgentRunningState(stepKey, false);
       }
+    }
+  };
+
+  const handleManualSurgicalRepairItemOutput = async (
+    item: CalendarItem,
+    agentId: ProductionAgentStep,
+    baseOutput: AgentOutput
+  ) => {
+    if (!activeChannel || !activePlatformProfile) return;
+    const stepKey = `${item.id}:${agentId}`;
+    const lockKey = `${activeChannel.id}:${agentId}:${item.id}`;
+    const optFlags = statusData?.optimizationFlags || getOptimizationFlags();
+    if (optFlags.enableDuplicateCallLock && inFlightLocksRef.current.has(lockKey)) {
+      return;
+    }
+
+    const channelOutputs = outputs.filter((o) => o.channelId === activeChannel.id);
+    const baseOverride = agentConfigs.find((a) => a.id === agentId);
+    let upstreamImageGenResult: AgentResultPayload | null = null;
+    if (agentId === 'video_gen') {
+      const imgCandidates = channelOutputs
+        .filter((o) => o.agentId === 'image_gen' && (o.itemId ?? null) === item.id)
+        .sort((a, b) => b.version - a.version);
+      const refImg = imgCandidates.find((o) => o.status === 'approved') || imgCandidates[0];
+      if (refImg?.result) {
+        upstreamImageGenResult = stripQualityAuditMetaFromResult(refImg.result);
+      }
+    }
+
+    inFlightLocksRef.current.add(lockKey);
+    const abortCtrl = new AbortController();
+    activeRunAbortRef.current.set(lockKey, abortCtrl);
+    const runStartedAt = Date.now();
+    setAgentRunningState(stepKey, true, runStartedAt);
+    setAgentErrors((prev) => ({ ...prev, [stepKey]: null }));
+
+    try {
+      const cleanCurrent = stripQualityAuditMetaFromResult(baseOutput.result) || baseOutput.result;
+      const res = await fetchWithFirebaseAuth('/api/agent/run', {
+        method: 'POST',
+        signal: abortCtrl.signal,
+        body: JSON.stringify({
+          agentId,
+          mode: 'standard',
+          channelId: activeChannel.id,
+          itemId: item.id,
+          overrideConfig: baseOverride,
+          ...(upstreamImageGenResult ? { upstreamImageGenResult } : {}),
+          surgicalRepairInput: {
+            currentResult: cleanCurrent,
+            includeWarnings: true
+          }
+        })
+      });
+
+      const data = await safeParseJson(res);
+      if (res.status === 403 || data.code === 'FORBIDDEN_EMAIL') {
+        setForbiddenEmailInfo({
+          email: String(data.email || firebaseUser?.email || ''),
+          message: String(data.message || 'Tài khoản chưa được cấp quyền')
+        });
+        return;
+      }
+
+      if (!res.ok || !data || !data.result || typeof data.result !== 'object') {
+        setAgentErrors((prev) => ({
+          ...prev,
+          [stepKey]: {
+            message: String(data?.error || 'Không thể chạy tự vá bằng AI cho bước này.'),
+            retryable: Boolean(data?.retryable ?? true)
+          }
+        }));
+        void fetchServerStatus();
+        return;
+      }
+
+      const existingVersions = channelOutputs.filter(
+        (o) => o.agentId === agentId && o.itemId === item.id
+      );
+      const nextVersion =
+        existingVersions.length > 0
+          ? Math.max(...existingVersions.map((v) => v.version)) + 1
+          : 1;
+
+      const authUid = getAuthenticatedUid();
+      const newOutput: AgentOutput = {
+        id: `out_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        ownerId: authUid || 'local',
+        channelId: activeChannel.id,
+        agentId,
+        itemId: item.id,
+        version: nextVersion,
+        status: 'awaiting_approval',
+        inherited: false,
+        notes: `[Tự vá AI 1 lượt từ v${baseOutput.version}]`,
+        contextSent: baseOutput.contextSent || '',
+        inputHash: baseOutput.inputHash,
+        result: data.result as AgentResultPayload,
+        basedOn: computeOutputBasedOnVersions(agentId, item.id, channelOutputs),
+        platformIdAtCreation: activeChannel.platformId,
+        createdAt: new Date().toISOString(),
+        approvedAt: null,
+        schemaVersion: SCHEMA_VERSION
+      };
+
+      const nextAllOutputs = [...outputs.filter((o) => o.id !== newOutput.id), newOutput];
+      setOutputs((prev) => [...prev.filter((o) => o.id !== newOutput.id), newOutput]);
+      inFlightLocksRef.current.delete(lockKey);
+      activeRunAbortRef.current.delete(lockKey);
+      setAgentRunningState(stepKey, false);
+
+      if (agentId === 'image_gen') {
+        autoSyncCharactersFromItemOutputs({
+          channelId: activeChannel.id,
+          imageResult: newOutput.result as unknown as Record<string, unknown>,
+          scriptResult: null,
+          imageOutputUpdatedAt: newOutput.createdAt
+        });
+        autoSyncLocationsFromItemOutputs({
+          channelId: activeChannel.id,
+          imageResult: newOutput.result as unknown as Record<string, unknown>,
+          imageOutputUpdatedAt: newOutput.createdAt
+        });
+      }
+
+      if (authUid) {
+        void saveOutputAndSyncStateAtomically({
+          uid: authUid,
+          channel: activeChannel,
+          newOutput,
+          allChannelOutputs: nextAllOutputs.filter((o) => o.channelId === activeChannel.id),
+          allChannelItemsCount: items.filter((i) => i.channelId === activeChannel.id).length
+        }).catch(() => undefined);
+      }
+
+      void fetchServerStatus();
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+      setAgentErrors((prev) => ({
+        ...prev,
+        [stepKey]: {
+          message: err instanceof Error ? err.message : String(err),
+          retryable: true
+        }
+      }));
+    } finally {
+      inFlightLocksRef.current.delete(lockKey);
+      activeRunAbortRef.current.delete(lockKey);
+      setAgentRunningState(stepKey, false);
     }
   };
 
@@ -3818,7 +4129,7 @@ export default function App() {
         contextSent: built.contextXml,
         inputHash,
         result: data.result as AgentResultPayload,
-        basedOn: computeOutputBasedOnVersions('analytics', null, approvedOutputs),
+        basedOn: computeOutputBasedOnVersions('analytics', null, channelOutputs),
         platformIdAtCreation: activeChannel.platformId,
         createdAt: new Date().toISOString(),
         approvedAt: null,
@@ -4063,7 +4374,7 @@ export default function App() {
         contextSent: built.contextXml,
         inputHash,
         result: data.result as AgentResultPayload,
-        basedOn: computeOutputBasedOnVersions('adapter', sourceItem?.id ?? null, approvedOutputs),
+        basedOn: computeOutputBasedOnVersions('adapter', sourceItem?.id ?? null, channelOutputs),
         platformIdAtCreation: activeChannel.platformId,
         createdAt: new Date().toISOString(),
         approvedAt: null,
@@ -4284,11 +4595,20 @@ export default function App() {
   const isGoogleSessionUrgent =
     googleSessionStatus.phase === 'expiring_soon' ||
     googleSessionStatus.phase === 'expired';
+  const initialUi = resolveInitialUiVisibility({
+    authReady,
+    hasFirebaseUser: Boolean(firebaseUser),
+    isLocalBannerDismissed,
+    firestoreMode: firestoreHealthState.mode,
+    unsavedOutputsCount: firestoreHealthState.unsavedOutputsCount,
+    hasLoadedServerStatus: Boolean(statusData),
+    isGoogleSessionUrgent
+  });
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-[#0E1117] text-slate-900 dark:text-slate-100">
-      {/* Banner bắt buộc khi chưa đăng nhập Firebase (Mục 3) — Gọn 1 dòng & có thể ẩn tạm trên màn hình nhỏ */}
-      {!firebaseUser && !isLocalBannerDismissed && (
+      {/* Banner bắt buộc khi chưa đăng nhập Firebase (Mục 3) — Chỉ hiển thị sau khi xác thực xong để tránh nháy đẩy layout lúc mở trang */}
+      {initialUi.showLocalModeBanner && (
         <div
           data-testid="local-mode-banner"
           className="bg-amber-50 dark:bg-amber-500/15 border-b border-amber-200 dark:border-amber-500/35 px-3 sm:px-4 py-1 text-[11px] sm:text-xs text-amber-950 dark:text-amber-200 flex items-center justify-between gap-2 shrink-0"
@@ -4333,8 +4653,7 @@ export default function App() {
       )}
 
       {/* Mục 4: Banner khôi phục khi Firestore gặp sự cố hoặc có kết quả Agent chưa lưu lên đám mây */}
-      {(firestoreHealthState.mode === 'degraded' ||
-        firestoreHealthState.unsavedOutputsCount > 0) && (
+      {initialUi.showFirestoreDegradedBanner && (
         <div
           data-testid="firestore-degraded-banner"
           className="bg-amber-50 dark:bg-amber-500/15 border-b border-amber-300 dark:border-amber-500/45 px-4 py-2 text-xs text-amber-950 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2"
@@ -4419,16 +4738,25 @@ export default function App() {
                     className="h-9 w-full inline-flex items-center gap-1.5 sm:gap-2 px-2 sm:px-2.5 rounded-lg border border-slate-200 dark:border-[#2A3240] bg-slate-50/70 dark:bg-[#1C222D]/70 hover:bg-slate-100/90 dark:hover:bg-[#252E3D]/90 hover:border-slate-300 dark:hover:border-[#475569] text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/30 focus-visible:border-blue-600 min-w-0 cursor-pointer"
                   >
                     <span className="min-w-0 flex-1 flex items-center gap-1.5 truncate">
-                      <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-                        {activeChannel?.name || 'Chưa có kênh'}
-                      </span>
-                      {activePlatformProfile && (
+                      {initialUi.showHeaderChannelInfo ? (
+                        <>
+                          <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                            {activeChannel?.name || 'Chưa có kênh'}
+                          </span>
+                          {activePlatformProfile && (
+                            <span
+                              data-testid="active-platform-label"
+                              className="hidden sm:inline text-[11px] text-slate-500 dark:text-[#8B98AB] truncate"
+                            >
+                              · {activePlatformProfile.name}
+                            </span>
+                          )}
+                        </>
+                      ) : (
                         <span
-                          data-testid="active-platform-label"
-                          className="hidden sm:inline text-[11px] text-slate-500 dark:text-[#8B98AB] truncate"
-                        >
-                          · {activePlatformProfile.name}
-                        </span>
+                          aria-hidden="true"
+                          className="inline-block h-3.5 w-32 rounded bg-slate-200/80 dark:bg-[#2A3240] animate-pulse"
+                        />
                       )}
                     </span>
                     <kbd
@@ -4957,49 +5285,58 @@ export default function App() {
                     setShowAccountMenu(false);
                   }}
                 />
-                <button
-                  type="button"
-                  data-testid="header-gemini-quota-indicator"
-                  data-quota-level={geminiQuotaSummary.level}
-                  onClick={() =>
-                    setActiveTab(activeTab === 'agent_settings' ? 'status' : 'agent_settings')
-                  }
-                  title={`${geminiQuotaSummary.labelVi} — Đã gọi ${geminiQuotaSummary.usedToday}/${geminiQuotaSummary.dailyRunLimit} lượt hôm nay (còn ${geminiQuotaSummary.remainingToday} lượt). Nhấn để mở Cài đặt Agent.`}
-                  className={`hidden sm:inline-flex h-9 items-center gap-2 px-2.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                    geminiQuotaSummary.level === 'critical'
-                      ? 'bg-rose-50 dark:bg-rose-500/15 hover:bg-rose-100 dark:hover:bg-rose-500/25 text-rose-800 dark:text-rose-300 border-rose-200 dark:border-rose-500/35'
-                      : geminiQuotaSummary.level === 'warning'
-                        ? 'bg-amber-50 dark:bg-amber-500/15 hover:bg-amber-100 dark:hover:bg-amber-500/25 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-500/35'
-                        : 'bg-white dark:bg-[#161B22] hover:bg-slate-50 dark:hover:bg-[#1F2631] text-slate-700 dark:text-slate-300 border-slate-200 dark:border-[#2A3240]'
-                  }`}
-                >
-                  <span className="text-[11px] text-slate-500 dark:text-[#8B98AB] hidden xl:inline">Gemini</span>
-                  <span
-                    data-testid="header-gemini-quota-fraction"
-                    className="font-mono tabular-nums font-semibold"
+                {initialUi.showHeaderQuotaBadge ? (
+                  <button
+                    type="button"
+                    data-testid="header-gemini-quota-indicator"
+                    data-quota-level={geminiQuotaSummary.level}
+                    onClick={() =>
+                      setActiveTab(activeTab === 'agent_settings' ? 'status' : 'agent_settings')
+                    }
+                    title={`${geminiQuotaSummary.labelVi} — Đã gọi ${geminiQuotaSummary.usedToday}/${geminiQuotaSummary.dailyRunLimit} lượt hôm nay (còn ${geminiQuotaSummary.remainingToday} lượt). Nhấn để mở Cài đặt Agent.`}
+                    className={`hidden sm:inline-flex h-9 items-center gap-2 px-2.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      geminiQuotaSummary.level === 'critical'
+                        ? 'bg-rose-50 dark:bg-rose-500/15 hover:bg-rose-100 dark:hover:bg-rose-500/25 text-rose-800 dark:text-rose-300 border-rose-200 dark:border-rose-500/35'
+                        : geminiQuotaSummary.level === 'warning'
+                          ? 'bg-amber-50 dark:bg-amber-500/15 hover:bg-amber-100 dark:hover:bg-amber-500/25 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-500/35'
+                          : 'bg-white dark:bg-[#161B22] hover:bg-slate-50 dark:hover:bg-[#1F2631] text-slate-700 dark:text-slate-300 border-slate-200 dark:border-[#2A3240]'
+                    }`}
                   >
-                    {geminiQuotaSummary.usedToday}/{geminiQuotaSummary.dailyRunLimit}
-                  </span>
-                  <span
-                    aria-hidden="true"
-                    className="w-8 h-1.5 bg-slate-100 dark:bg-[#1F2631] rounded-full overflow-hidden shrink-0 hidden md:inline-block"
-                  >
+                    <span className="text-[11px] text-slate-500 dark:text-[#8B98AB] hidden xl:inline">Gemini</span>
                     <span
-                      data-testid="header-gemini-quota-bar"
-                      style={{ width: `${geminiQuotaSummary.barWidthPct}%` }}
-                      className={`block h-full transition-all duration-200 ${
-                        geminiQuotaSummary.level === 'critical'
-                          ? 'bg-rose-600'
-                          : geminiQuotaSummary.level === 'warning'
-                            ? 'bg-amber-500'
-                            : 'bg-blue-600'
-                      }`}
-                    />
-                  </span>
-                </button>
+                      data-testid="header-gemini-quota-fraction"
+                      className="font-mono tabular-nums font-semibold"
+                    >
+                      {geminiQuotaSummary.usedToday}/{geminiQuotaSummary.dailyRunLimit}
+                    </span>
+                    <span
+                      aria-hidden="true"
+                      className="w-8 h-1.5 bg-slate-100 dark:bg-[#1F2631] rounded-full overflow-hidden shrink-0 hidden md:inline-block"
+                    >
+                      <span
+                        data-testid="header-gemini-quota-bar"
+                        style={{ width: `${geminiQuotaSummary.barWidthPct}%` }}
+                        className={`block h-full transition-all duration-200 ${
+                          geminiQuotaSummary.level === 'critical'
+                            ? 'bg-rose-600'
+                            : geminiQuotaSummary.level === 'warning'
+                              ? 'bg-amber-500'
+                              : 'bg-blue-600'
+                        }`}
+                      />
+                    </span>
+                  </button>
+                ) : (
+                  <div
+                    aria-hidden="true"
+                    className="hidden sm:inline-flex h-9 w-[108px] md:w-[144px] items-center justify-center rounded-lg border border-slate-200/80 dark:border-[#2A3240]/80 bg-slate-50/70 dark:bg-[#1C222D]/70 shrink-0"
+                  >
+                    <span className="h-3 w-16 rounded bg-slate-200/80 dark:bg-[#2A3240] animate-pulse" />
+                  </div>
+                )}
 
                 {/* Chỉ hiện nút cảnh báo Google Session trực tiếp trên thanh trên cùng khi sắp/đã hết hạn */}
-                {isGoogleSessionUrgent && (
+                {initialUi.showGoogleSessionUrgentButton && (
                   <button
                     type="button"
                     data-testid="header-refresh-google-session-btn"
@@ -5051,7 +5388,12 @@ export default function App() {
                 )}
 
                 {!authReady ? (
-                  <span className="text-xs text-slate-400 dark:text-slate-500 whitespace-nowrap">Đang tải...</span>
+                  <div
+                    aria-hidden="true"
+                    className="h-9 w-24 sm:w-32 rounded-lg border border-slate-200/80 dark:border-[#2A3240]/80 bg-slate-50/70 dark:bg-[#1C222D]/70 inline-flex items-center justify-center shrink-0"
+                  >
+                    <span className="h-3 w-16 rounded bg-slate-200/80 dark:bg-[#2A3240] animate-pulse" />
+                  </div>
                 ) : firebaseUser ? (
                   <div ref={accountMenuContainerRef} className="relative">
                     <button
@@ -5276,6 +5618,39 @@ export default function App() {
 
         {/* Nội dung chính cuộn theo trang tự nhiên (không có scrollbar lồng nhau) */}
         <main className="flex-1 p-3 sm:p-4 xl:p-6 pb-20 md:pb-10 space-y-4 sm:space-y-5 min-w-0 w-full">
+          {!initialUi.showWorkspaceContent ? (
+            <div
+              data-testid="workspace-initial-hydration-shell"
+              role="status"
+              aria-live="polite"
+              aria-label="Đang đồng bộ không gian làm việc"
+              className="space-y-4"
+            >
+              <div className="bg-white dark:bg-[#161B22] border border-slate-200/90 dark:border-[#2A3240]/90 rounded-xl p-4 sm:p-5 space-y-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="h-5 w-48 rounded bg-slate-200/80 dark:bg-[#2A3240] animate-pulse" />
+                  <div className="h-7 w-28 rounded-lg bg-slate-100 dark:bg-[#1F2631] animate-pulse" />
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 pt-1">
+                  <div className="h-10 rounded-lg bg-slate-100/90 dark:bg-[#1F2631] animate-pulse" />
+                  <div className="h-10 rounded-lg bg-slate-100/90 dark:bg-[#1F2631] animate-pulse" />
+                  <div className="h-10 rounded-lg bg-slate-100/90 dark:bg-[#1F2631] animate-pulse" />
+                  <div className="h-10 rounded-lg bg-slate-100/90 dark:bg-[#1F2631] animate-pulse" />
+                </div>
+              </div>
+              <div className="bg-white dark:bg-[#161B22] border border-slate-200/90 dark:border-[#2A3240]/90 rounded-xl p-5 min-h-[320px] space-y-4">
+                <div className="h-4 w-56 rounded bg-slate-200/75 dark:bg-[#2A3240] animate-pulse" />
+                <div className="h-3 w-full max-w-2xl rounded bg-slate-100 dark:bg-[#1F2631] animate-pulse" />
+                <div className="h-3 w-full max-w-xl rounded bg-slate-100 dark:bg-[#1F2631] animate-pulse" />
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2">
+                  <div className="h-28 rounded-lg bg-slate-50 dark:bg-[#1C222D] border border-slate-100 dark:border-[#252E3D] animate-pulse" />
+                  <div className="h-28 rounded-lg bg-slate-50 dark:bg-[#1C222D] border border-slate-100 dark:border-[#252E3D] animate-pulse" />
+                  <div className="h-28 rounded-lg bg-slate-50 dark:bg-[#1C222D] border border-slate-100 dark:border-[#252E3D] animate-pulse" />
+                </div>
+              </div>
+            </div>
+          ) : (
+            <>
           <ActiveAgentRunsBanner
             runs={bannerRunningItems}
             channels={channels}
@@ -5338,6 +5713,7 @@ export default function App() {
               onRunAgent={handleRunAgent}
               onCancelAgent={handleCancelAgent}
               onApproveOutput={handleApproveOutput}
+              onOpenImportJson={handleOpenImportJson}
               onSyncPlannerToCalendar={handleSyncPlannerToCalendar}
               onRebuildPipelineState={handleRebuildPipelineState}
               onLoadVersionHistory={handleLoadVersionHistory}
@@ -5369,8 +5745,10 @@ export default function App() {
               onRebuildPipelineState={handleRebuildPipelineState}
               onSuggestDayIdeas={handleSuggestDayIdeas}
               onRunItemAgent={handleRunItemAgent}
+              onManualSurgicalRepairItemOutput={handleManualSurgicalRepairItemOutput}
               onCancelAgent={handleCancelAgent}
               onApproveOutput={handleApproveOutput}
+              onOpenImportJson={handleOpenImportJson}
               onSaveManualScriptEdit={handleSaveManualScriptEdit}
               onSaveWinningItem={handleSaveWinningItem}
               onNavigateTab={setActiveTab}
@@ -5402,6 +5780,7 @@ export default function App() {
               onRunAnalyticsAgent={handleRunAnalyticsAgent}
               onCancelAgent={handleCancelAgent}
               onApproveOutput={handleApproveOutput}
+              onOpenImportJson={handleOpenImportJson}
               onSaveWinningItem={handleSaveWinningItem}
             />
           )}
@@ -5420,6 +5799,7 @@ export default function App() {
               onRunAdapterAgent={handleRunAdapterAgent}
               onCancelAgent={handleCancelAgent}
               onApproveOutput={handleApproveOutput}
+              onOpenImportJson={handleOpenImportJson}
               onCreateMigratedChannelFromAdapter={handleCreateMigratedChannelFromAdapter}
               onSaveCalendarItem={handleSaveCalendarItem}
             />
@@ -5543,6 +5923,8 @@ export default function App() {
               onImportBackup={handleImportBackup}
               onClearAllChannelsForTest={handleClearAllChannelsForTest}
             />
+          )}
+            </>
           )}
 
           {/* Dòng nhắc bắt buộc ở mọi trang (Mục 12) */}
@@ -5918,6 +6300,40 @@ export default function App() {
             Đóng
           </button>
         </div>
+      )}
+      {/* Modal Import JSON trực tiếp dùng chung cho mọi Agent (Steps 1 → 9) */}
+      {importJsonTarget && activeChannel && (
+        <ImportJsonModal
+          isOpen={Boolean(importJsonTarget)}
+          agentId={importJsonTarget.agentId}
+          item={
+            importJsonTarget.item ??
+            (importJsonTarget.itemId
+              ? items.find(
+                  (i) => i.channelId === activeChannel.id && i.id === importJsonTarget.itemId
+                ) ?? null
+              : null)
+          }
+          adapterMode={importJsonTarget.adapterMode}
+          channel={activeChannel}
+          platformProfile={activePlatformProfile}
+          existingOutput={importJsonTarget.existingOutput ?? null}
+          allChannelOutputs={outputs.filter((o) => o.channelId === activeChannel.id)}
+          channelItemsCount={items.filter((i) => i.channelId === activeChannel.id).length}
+          hasExistingItemOutputsOrMedia={outputs.some(
+            (o) => o.channelId === activeChannel.id && o.itemId !== null
+          )}
+          channelCharacters={channelCharacters.filter((c) => c.channelId === activeChannel.id)}
+          channelLocations={channelLocations.filter((l) => l.channelId === activeChannel.id)}
+          runningAgents={runningAgents}
+          isSaving={isImportingJson}
+          onClose={() => {
+            if (!isImportingJson) {
+              setImportJsonTarget(null);
+            }
+          }}
+          onApply={handleImportAgentJsonOutput}
+        />
       )}
     </div>
   );

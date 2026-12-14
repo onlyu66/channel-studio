@@ -416,6 +416,15 @@ export interface AgentResultPayload {
   sources: GroundingSource[];
 }
 
+export interface AgentManualImportMeta {
+  importedManualJson: true;
+  importedAt: string;
+  sourceMethod: 'paste' | 'file_upload';
+  fileName?: string;
+  previousVersion: number | null;
+  summaryVi: string;
+}
+
 export type AgentModelTier = 'MODEL_PRO' | 'MODEL_FLASH' | 'MODEL_LITE';
 
 export type ImageModelTier = 'MODEL_IMAGE';

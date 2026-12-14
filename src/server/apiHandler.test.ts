@@ -1567,6 +1567,275 @@ test('Reload recovery (/api/agent/runs & /api/agent/runs/ack): survives HTTP dis
   }
 });
 
+test('3-tier Step 6b pipeline: Auto-Patch 0 token + max 1-pass Auto Surgical Self-Repair + Safe Fallback + manual surgicalRepairInput', async () => {
+  const upstream6a = {
+    core: {
+      visual_style_guide: 'Warm 35mm cinema still',
+      character_consistency_notes: 'Keep CHAR_01 and CHAR_02 consistent',
+      cast_sheet: [
+        {
+          code: 'CHAR_01',
+          name: 'Lan',
+          role_vi: 'Nữ chính',
+          visual_dna_vi: 'Nữ 28 tuổi',
+          visual_dna_en: '28-year-old Vietnamese woman',
+          default_outfit_en: 'cream blouse',
+          signature_props_en: ''
+        },
+        {
+          code: 'CHAR_02',
+          name: 'Minh',
+          role_vi: 'Nam chính',
+          visual_dna_vi: 'Nam 32 tuổi',
+          visual_dna_en: '32-year-old Vietnamese man',
+          default_outfit_en: 'navy shirt',
+          signature_props_en: ''
+        }
+      ],
+      scene_bible: [
+        {
+          id: 'LOC_01',
+          name_vi: 'Phòng khách',
+          setting_dna_en: 'cozy living room',
+          lighting_time_en: 'warm evening tungsten',
+          key_props_en: 'wooden table',
+          color_palette_en: 'warm oak'
+        }
+      ]
+    },
+    platform: {
+      aspect_ratio: '9:16',
+      cover_image: {
+        base_prompt_en: 'Medium shot of CHAR_01 in LOC_01, zero text',
+        overlay_text_vi: 'Tập 1',
+        text_position: 'top_safe',
+        composition_notes: 'Clean top',
+        characters_present: ['CHAR_01'],
+        location_id: 'LOC_01'
+      },
+      scene_images: [
+        {
+          scene: 1,
+          shot_code: '1A',
+          is_scene_anchor: true,
+          camera_angle: 'medium_two_shot',
+          location_id: 'LOC_01',
+          characters_present: ['CHAR_01', 'CHAR_02'],
+          spatial_blocking: 'CHAR_01 on frame left, CHAR_02 on frame right',
+          base_prompt_en: 'Medium two-shot of CHAR_01 on frame left and CHAR_02 on frame right, zero text',
+          overlay_text_vi: 'Mở đầu',
+          text_position: 'bottom_safe',
+          visual_goal: 'Thoại mở đầu'
+        }
+      ]
+    },
+    assumptions: [],
+    verify_next: [],
+    sources: []
+  };
+
+  const flawed6b = {
+    core: {
+      pacing_plan: 'Nhịp 5 giây',
+      audio_direction: 'Giọng nữ và giọng nam tự nhiên'
+    },
+    platform: {
+      voiceover: {
+        voice_preset: 'Kore',
+        speaking_style_prompt: 'Giọng nữ Lan nhẹ nhàng và giọng nam Minh trầm ấm.',
+        clean_text_vi: 'Sai lời thoại cũ',
+        estimated_duration_sec: 99
+      },
+      background_music: {
+        lyria_prompt_en: 'soft acoustic piano underscore, no vocals',
+        bpm: 90,
+        mood: 'ấm áp',
+        ducking_gain: 0.18
+      },
+      scene_clips: [
+        {
+          scene: 1,
+          shot_code: '1A',
+          location_id: 'LOC_01',
+          characters_present: ['CHAR_01', 'CHAR_02'],
+          duration_sec: 5,
+          camera_movement: 'Static locked camera',
+          motion_prompt_en:
+            'Hold exact Start Frame framing. CHAR_01 on frame left wipes face while speaking to CHAR_02 on frame right.',
+          speech_mode: 'on_camera_lipsync',
+          speaker_code: 'CHAR_01',
+          delivery_tone_en: 'calm',
+          spoken_line_vi: 'Anh nghe em nói nhé.',
+          on_screen_caption_vi: 'none'
+        }
+      ],
+      assembly_notes: 'Ghép 1A.'
+    },
+    assumptions: [],
+    verify_next: [],
+    sources: []
+  };
+
+  const repaired6b = {
+    ...flawed6b,
+    platform: {
+      ...flawed6b.platform,
+      scene_clips: [
+        {
+          ...flawed6b.platform.scene_clips[0],
+          motion_prompt_en:
+            'CHAR_01 on frame left nods slightly while speaking calmly toward CHAR_02 on frame right.'
+        }
+      ]
+    }
+  };
+
+  let callCountRepairSuccess = 0;
+  let callCountFallback = 0;
+  let callCountManualRepair = 0;
+  let capturedRepairPrompt = '';
+
+  const srv = await startTestServer({
+    tokenVerifier: mockTokenVerifier,
+    geminiGenerator: async (params) => {
+      if (params.contents.includes('CASE_AUTO_REPAIR_SUCCESS')) {
+        callCountRepairSuccess += 1;
+        return {
+          text: JSON.stringify(flawed6b),
+          groundingSources: [],
+          finishReason: 'STOP'
+        };
+      }
+      if (params.contents.includes('CASE_AUTO_REPAIR_FALLBACK')) {
+        callCountFallback += 1;
+        return {
+          text: JSON.stringify(flawed6b),
+          groundingSources: [],
+          finishReason: 'STOP'
+        };
+      }
+      if (params.contents.includes('<surgical_repair_task>')) {
+        capturedRepairPrompt = params.contents;
+        if (callCountFallback > 0 && callCountManualRepair === 0 && callCountRepairSuccess === 2) {
+          // Simulate failed repair API on fallback case
+          callCountFallback += 1;
+          const err = new Error('400 INVALID_ARGUMENT: simulated repair failure') as Error & { status?: number };
+          err.status = 400;
+          throw err;
+        }
+        if (callCountManualRepair > 0) {
+          callCountManualRepair += 1;
+          return {
+            text: JSON.stringify(repaired6b),
+            groundingSources: [],
+            finishReason: 'STOP'
+          };
+        }
+        callCountRepairSuccess += 1;
+        return {
+          text: JSON.stringify(repaired6b),
+          groundingSources: [],
+          finishReason: 'STOP'
+        };
+      }
+      return { text: validResearchJson, groundingSources: [], finishReason: 'STOP' };
+    }
+  });
+
+  try {
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer valid_allowed_token'
+    };
+
+    // 1. Auto-Patch + 1-pass Auto Surgical Repair succeeds (exactly 2 Gemini calls: 1 run + 1 repair)
+    const res1 = await fetch(`${srv.baseUrl}/api/agent/run`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        agentId: 'video_gen',
+        channelId: 'ch_3tier_1',
+        itemId: 'item_1',
+        contextXml: '<task>CASE_AUTO_REPAIR_SUCCESS</task>',
+        upstreamImageGenResult: upstream6a
+      })
+    });
+    assert.equal(res1.status, 200);
+    const body1 = (await res1.json()) as {
+      ok: boolean;
+      result: { core: { quality_audit_meta?: { autoRepairedByAi: boolean; repairPassesUsed: number; remainingErrorCount: number } }; platform: { voiceover: { clean_text_vi: string; estimated_duration_sec: number }; scene_clips: Array<{ motion_prompt_en: string; on_screen_caption_vi: string }> } };
+      qualityReport: { autoRepairedByAi: boolean; repairPassesUsed: number; remainingErrorCount: number };
+    };
+    assert.equal(body1.ok, true);
+    assert.equal(callCountRepairSuccess, 2);
+    assert.equal(body1.qualityReport.autoRepairedByAi, true);
+    assert.equal(body1.qualityReport.repairPassesUsed, 1);
+    assert.equal(body1.qualityReport.remainingErrorCount, 0);
+    assert.equal(body1.result.platform.voiceover.clean_text_vi, 'Anh nghe em nói nhé.');
+    assert.equal(body1.result.platform.voiceover.estimated_duration_sec, 5);
+    assert.equal(body1.result.platform.scene_clips[0].on_screen_caption_vi, '');
+    assert.equal(capturedRepairPrompt.includes('quality_audit_meta'), false);
+
+    // 2. Safe Fallback: when 1-pass repair throws API error, still returns HTTP 200 with Auto-Patched original
+    const res2 = await fetch(`${srv.baseUrl}/api/agent/run`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        agentId: 'video_gen',
+        channelId: 'ch_3tier_2',
+        itemId: 'item_2',
+        contextXml: '<task>CASE_AUTO_REPAIR_FALLBACK</task>',
+        upstreamImageGenResult: upstream6a
+      })
+    });
+    assert.equal(res2.status, 200);
+    const body2 = (await res2.json()) as {
+      ok: boolean;
+      result: { platform: { voiceover: { clean_text_vi: string; estimated_duration_sec: number }; scene_clips: Array<{ motion_prompt_en: string }> } };
+      qualityReport: { autoRepairedByAi: boolean; repairFallbackUsed: boolean; remainingErrorCount: number };
+    };
+    assert.equal(body2.ok, true);
+    assert.equal(callCountFallback, 2);
+    assert.equal(body2.qualityReport.autoRepairedByAi, false);
+    assert.equal(body2.qualityReport.repairFallbackUsed, true);
+    assert.equal(body2.qualityReport.remainingErrorCount, 1);
+    // Original was still Auto-Patched (0 token)!
+    assert.equal(body2.result.platform.voiceover.clean_text_vi, 'Anh nghe em nói nhé.');
+    assert.equal(body2.result.platform.voiceover.estimated_duration_sec, 5);
+    assert.equal(body2.result.platform.scene_clips[0].motion_prompt_en.includes('Hold exact Start Frame'), false);
+
+    // 3. Manual "Tự vá bằng AI" button (surgicalRepairInput) calls Gemini exactly 1 time
+    callCountManualRepair = 1;
+    const res3 = await fetch(`${srv.baseUrl}/api/agent/run`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        agentId: 'video_gen',
+        channelId: 'ch_3tier_3',
+        itemId: 'item_3',
+        upstreamImageGenResult: upstream6a,
+        surgicalRepairInput: {
+          currentResult: flawed6b,
+          includeWarnings: true
+        }
+      })
+    });
+    assert.equal(res3.status, 200);
+    const body3 = (await res3.json()) as {
+      ok: boolean;
+      qualityReport: { autoRepairedByAi: boolean; repairPassesUsed: number; remainingErrorCount: number };
+    };
+    assert.equal(body3.ok, true);
+    assert.equal(callCountManualRepair, 2); // started at 1 -> incremented once = 1 Gemini call
+    assert.equal(body3.qualityReport.autoRepairedByAi, true);
+    assert.equal(body3.qualityReport.repairPassesUsed, 1);
+    assert.equal(body3.qualityReport.remainingErrorCount, 0);
+  } finally {
+    await srv.close();
+  }
+});
+
+
 
 
 

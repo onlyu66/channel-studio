@@ -279,6 +279,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
   const [autoDuckingGain, setAutoDuckingGain] = useState<number>(
     initialWorkspaceUi.autoDuckingGain
   );
+  const [hasHydratedAssets, setHasHydratedAssets] = useState<boolean>(false);
   const voiceAudioRef = useRef<HTMLAudioElement | null>(null);
   const musicAudioRef = useRef<HTMLAudioElement | null>(null);
   const activeWorkspaceItemKeyRef = useRef<string>(currentWorkspaceItemKey);
@@ -441,6 +442,8 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
       });
     };
 
+    let isCancelled = false;
+    setHasHydratedAssets(false);
     const unsub = subscribeItemMediaAssets(
       channel.id,
       item.id,
@@ -449,9 +452,17 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
         setPreviewUrls(sharedPreviewUrls);
       }
     );
-    void hydrateItemMediaAssetsFromStorage(channel.id, item.id).then(() => {
-      runItemReconcile();
-    });
+    void hydrateItemMediaAssetsFromStorage(channel.id, item.id)
+      .then(() => {
+        if (!isCancelled) {
+          runItemReconcile();
+        }
+      })
+      .finally(() => {
+        if (!isCancelled) {
+          setHasHydratedAssets(true);
+        }
+      });
 
     const handleWindowFocus = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
@@ -463,6 +474,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
     }
 
     return () => {
+      isCancelled = true;
       unsub();
       if (typeof window !== 'undefined') {
         window.removeEventListener('focus', handleWindowFocus);
@@ -2267,7 +2279,7 @@ export const MediaStudioWorkspace: React.FC<MediaStudioWorkspaceProps> = ({
       data-testid={`media-studio-workspace-${activeAgentId}`}
       className="mt-4 border-t border-slate-200/90 dark:border-[#2A3240]/90 pt-4 space-y-4 min-w-0 @container"
     >
-      {studioSyncBanner.show && (
+      {hasHydratedAssets && studioSyncBanner.show && (
         <div
           data-testid={`media-studio-script-sync-banner-${activeAgentId}`}
           data-sync-mode={studioSyncBanner.mode}

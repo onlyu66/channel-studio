@@ -10,6 +10,7 @@ import {
   buildCharacterBodyTurnaroundPromptEn,
   buildCharacterPortraitPromptEn,
   buildExternalRenderPromptForFrame,
+  normalizeMeaningfulPropsEn,
   resolveFramingHintForCharacterCount,
   sanitizeConflictingTvGlowLighting,
   sanitizePhoneScreenUiParadox,
@@ -20,8 +21,13 @@ import {
   syncSceneActionFramingForCharacterCount
 } from './characterContinuity';
 import {
+  buildEmptyLocationPlatePromptEn,
   buildMultiPlatformExternalRenderPack,
   buildSyncedMotionPromptEn,
+  extractCharacterSidesFromText,
+  hasDynamicCameraMovement,
+  stripHumanPortraitClausesForEmptyPlate,
+  UNIVERSAL_MUSE_WORKFLOW_V2,
   validateImageVideoPackAlignment
 } from './sceneConsistencyEngine';
 import { stripRedundantNoTextClauses } from './imagePromptQuality';
@@ -813,5 +819,605 @@ test('Fix 2 & 3: Clause-level Muse AI sanitizers leave zero orphan fragments, re
   assert.doesNotMatch(shot7A.imagePromptEn, /medium two-shot|two-shot framing both/i);
   assert.match(shot7A.imagePromptEn, /medium group shot framing all 3 characters/i);
 });
+
+// GROUP 8: Muse AI 2-Mode Export (agent_workflow vs single_shot) + UNIVERSAL_MUSE_WORKFLOW_V2
+test('Group 8: Muse AI agent_workflow prepends exact UNIVERSAL_MUSE_WORKFLOW_V2 and compacts shots to INHERITED LOCKS while single_shot stays backward-compatible', () => {
+  const imgJson = JSON.stringify({
+    core: {
+      visual_style_guide: 'Naturalistic Vietnamese cinema, 35mm realism, warm tungsten lighting.',
+      scene_bible: [
+        {
+          id: 'LOC_01',
+          name_vi: 'Hành lang chung cư',
+          setting_dna_en: 'Narrow tiled apartment hallway with wooden doors and rain-streaked balcony window.',
+          lighting_time_en: 'Overcast late afternoon corridor fluorescent light',
+          key_props_en: 'shoe rack, metal mailbox',
+          color_palette_en: 'muted slate gray, warm wood brown'
+        }
+      ]
+    },
+    platform: {
+      aspect_ratio: '9:16',
+      cover_prompt_en: 'CHAR_01 and CHAR_02 face each other in tense silence in the rain-soaked hallway.',
+      scene_images: [
+        {
+          scene: 1,
+          shot_code: '1A',
+          camera_angle: 'medium_two_shot',
+          location_id: 'LOC_01',
+          characters_present: ['CHAR_01', 'CHAR_02'],
+          spatial_blocking: 'CHAR_01 on frame left facing right, CHAR_02 on frame right facing left',
+          base_prompt_en: 'Rain-soaked CHAR_01 drops a crumpled envelope while CHAR_02 freezes.'
+        },
+        {
+          scene: 2,
+          shot_code: '2A',
+          camera_angle: 'closeup_reaction',
+          location_id: 'LOC_01',
+          characters_present: ['CHAR_02'],
+          spatial_blocking: 'CHAR_02 on frame right looking left',
+          base_prompt_en: 'Tight reaction on CHAR_02 with trembling eyes.'
+        }
+      ]
+    }
+  });
+
+  const vidJson = JSON.stringify({
+    platform: {
+      scene_clips: [
+        {
+          scene: 1,
+          shot_code: '1A',
+          characters_present: ['CHAR_01', 'CHAR_02'],
+          duration_sec: 5,
+          speech_mode: 'silent',
+          motion_prompt_en: 'CHAR_01 steps forward slightly while rain drips from her hair, CHAR_02 holds her breath.'
+        },
+        {
+          scene: 2,
+          shot_code: '2A',
+          characters_present: ['CHAR_02'],
+          duration_sec: 5,
+          speech_mode: 'silent',
+          motion_prompt_en: 'CHAR_02 blinks slowly as tears well in her eyes.'
+        }
+      ]
+    }
+  });
+
+  const synced = syncImageAndVideoStoryboards(imgJson, vidJson);
+  const chars = [
+    makeChar({ id: 'c1', code: 'CHAR_01', name: 'Mẹ', defaultOutfitEn: 'navy raincoat over gray blouse' }),
+    makeChar({ id: 'c2', code: 'CHAR_02', name: 'Con gái', defaultOutfitEn: 'beige cardigan and jeans' })
+  ];
+  const styleLock = {
+    enabled: true,
+    styleNameVi: 'Điện ảnh thực tế',
+    visualStyleEn: '35mm anamorphic handheld realism',
+    cameraLensEn: '50mm natural depth of field',
+    lightingColorGradeEn: 'overcast cool-warm corridor balance, muted slate and warm tungsten',
+    updatedAt: '2026-06-01T00:00:00.000Z'
+  };
+
+  // Default mode (omitted) stays 'single_shot' for 100% backward compatibility
+  const singlePack = buildMultiPlatformExternalRenderPack({
+    topicTitle: 'Phong bì dưới mưa',
+    frames: synced.frames,
+    characters: chars,
+    sceneBible: synced.imageStatus.ok ? synced.imageStatus.sceneBible : [],
+    styleLock,
+    aspectRatio: '9:16',
+    visualStyleGuide: synced.imageStatus.ok ? synced.imageStatus.visualStyleGuide : '',
+    format: 'muse_ai',
+    chainPreviousShot: true
+  });
+
+  assert.equal(singlePack.museExportMode, 'single_shot');
+  assert.ok(!singlePack.fullText.startsWith(UNIVERSAL_MUSE_WORKFLOW_V2));
+  assert.match(singlePack.sectionTexts.part4Shots, /CHARACTERS IN FRAME \(LOCKED IDENTITY & OUTFIT\):/);
+  assert.match(singlePack.sectionTexts.part4Shots, /MASTER STYLE & COLOR LOCK:/);
+  assert.equal(singlePack.estimatedTokens, Math.round(singlePack.fullText.length / 4));
+
+  // Agent Workflow mode prepends verbatim UNIVERSAL_MUSE_WORKFLOW_V2 & compacts every shot
+  const agentPack = buildMultiPlatformExternalRenderPack({
+    topicTitle: 'Phong bì dưới mưa',
+    frames: synced.frames,
+    characters: chars,
+    sceneBible: synced.imageStatus.ok ? synced.imageStatus.sceneBible : [],
+    styleLock,
+    aspectRatio: '9:16',
+    visualStyleGuide: synced.imageStatus.ok ? synced.imageStatus.visualStyleGuide : '',
+    format: 'muse_ai',
+    museExportMode: 'agent_workflow',
+    chainPreviousShot: true
+  });
+
+  assert.equal(agentPack.museExportMode, 'agent_workflow');
+  assert.ok(agentPack.fullText.startsWith(`${UNIVERSAL_MUSE_WORKFLOW_V2}\n\n`));
+  assert.equal(agentPack.estimatedTokens, Math.round(agentPack.fullText.length / 4));
+
+  // Part 4 in agent_workflow removes repeated character/environment/style dumps and uses INHERITED LOCKS
+  assert.doesNotMatch(agentPack.sectionTexts.part4Shots, /CHARACTERS IN FRAME \(LOCKED IDENTITY & OUTFIT\):/);
+  assert.doesNotMatch(agentPack.sectionTexts.part4Shots, /LOCKED ENVIRONMENT \(/);
+  assert.doesNotMatch(agentPack.sectionTexts.part4Shots, /LIGHTING & BOKEH BACKGROUND \(/);
+  assert.doesNotMatch(agentPack.sectionTexts.part4Shots, /VISUAL STYLE & LIGHTING:/);
+  assert.doesNotMatch(agentPack.sectionTexts.part4Shots, /MASTER STYLE & COLOR LOCK:/);
+
+  for (const shot of agentPack.shots) {
+    assert.match(
+      shot.imagePromptEn,
+      /INHERITED LOCKS: Cast DNA & outfits per PHẦN 1 \([^)]+\) — overridden by any state\/wardrobe change in SCENE & ACTION \| Environment: .+ \| Style & Lighting: Master Lock \(PHẦN 3\)/
+    );
+    assert.match(shot.imagePromptEn, /SCENE & ACTION \(/);
+  }
+  const shot2A = agentPack.shots.find((s) => s.shotCode === '2A');
+  assert.ok(shot2A);
+  assert.match(shot2A.imagePromptEn, /Reference Mapping:/);
+  assert.match(shot2A.imagePromptEn, /CONTINUITY FROM 1A:/);
+  assert.match(agentPack.sectionTexts.part4Shots, /\[MUSE AI VIDEO MOTION PROMPT — SILENT RENDER\]/);
+  // Part 4 alone in agent_workflow is significantly more compact than single_shot
+  assert.ok(agentPack.sectionTexts.part4Shots.length < singlePack.sectionTexts.part4Shots.length);
+});
+
+// GROUP 9: Bug #1 — 45-word clause-boundary truncation for Muse AI motion prompt
+test('Group 9: Muse AI motion prompt preserves up to 45 words and rolls back cleanly to clause boundary when exceeding 45 words', () => {
+  const ch = makeChar({ id: 'c1', code: 'CHAR_01', name: 'Mẹ' });
+  const mediumAction38Words =
+    'CHAR_01 slowly lifts the damp blue notebook from the wooden dining table, pauses to examine the ink smudge on the corner, inhales softly with tired eyes, and sets the ledger down carefully beside the ceramic teacup without rushing.';
+  const longAction55Words =
+    'CHAR_01 slowly lifts the damp blue notebook from the wooden dining table, pauses to examine the ink smudge on the corner, inhales softly with tired eyes, and sets the ledger down carefully beside the ceramic teacup, then glances toward the hallway doorway as distant rain taps gently against the closed glass windowpane outside tonight.';
+
+  const synced = syncImageAndVideoStoryboards(
+    JSON.stringify({
+      platform: {
+        aspect_ratio: '9:16',
+        scene_images: [
+          { scene: 1, shot_code: '1A', characters_present: ['CHAR_01'], base_prompt_en: 'CHAR_01 at table' },
+          { scene: 2, shot_code: '2A', characters_present: ['CHAR_01'], base_prompt_en: 'CHAR_01 at table long' }
+        ]
+      }
+    }),
+    JSON.stringify({
+      platform: {
+        scene_clips: [
+          {
+            scene: 1,
+            shot_code: '1A',
+            characters_present: ['CHAR_01'],
+            duration_sec: 5,
+            speech_mode: 'silent',
+            motion_prompt_en: mediumAction38Words
+          },
+          {
+            scene: 2,
+            shot_code: '2A',
+            characters_present: ['CHAR_01'],
+            duration_sec: 5,
+            speech_mode: 'silent',
+            motion_prompt_en: longAction55Words
+          }
+        ]
+      }
+    })
+  );
+
+  // 38-word action is preserved completely (no 30-word mid-sentence cut!)
+  const motion1A = buildSyncedMotionPromptEn({
+    frame: synced.frames[0],
+    matchedCharacters: [ch],
+    matchedLocation: null,
+    audioMode: 'silent_render',
+    exportFormat: 'muse_ai'
+  });
+  assert.ok(motion1A.includes('beside the ceramic teacup without rushing.'));
+
+  // 55-word action rolls back cleanly to the comma after "ceramic teacup" (well past 60% of the 45-word slice)
+  const motion2A = buildSyncedMotionPromptEn({
+    frame: synced.frames[1],
+    matchedCharacters: [ch],
+    matchedLocation: null,
+    audioMode: 'silent_render',
+    exportFormat: 'muse_ai'
+  });
+  assert.ok(
+    motion2A.includes('beside the ceramic teacup. Hold exact Start Frame'),
+    `Expected clean clause-boundary rollback before Hold exact Start Frame, got:\n${motion2A}`
+  );
+  assert.doesNotMatch(motion2A, /distant rain taps/);
+});
+
+// GROUP 10: Bug #2 — Strip "props: none" & gate single-character mouth lock
+test('Group 10: strips placeholder props like "none" across Part 1 & Part 4, and omits "Others keep mouths closed." on 1-character shots', () => {
+  assert.equal(normalizeMeaningfulPropsEn('none'), '');
+  assert.equal(normalizeMeaningfulPropsEn('None.'), '');
+  assert.equal(normalizeMeaningfulPropsEn('N/A'), '');
+  assert.equal(normalizeMeaningfulPropsEn('no props'), '');
+  assert.equal(normalizeMeaningfulPropsEn('-'), '');
+  assert.equal(normalizeMeaningfulPropsEn('blue market ledger.'), 'blue market ledger');
+
+  const chSolo = makeChar({
+    id: 'c1',
+    code: 'CHAR_01',
+    name: 'Mẹ',
+    signaturePropsEn: 'none',
+    voiceAccentEn: 'Northern Vietnamese accent'
+  });
+  const chTwo = makeChar({
+    id: 'c2',
+    code: 'CHAR_02',
+    name: 'Con dâu',
+    signaturePropsEn: 'None.'
+  });
+
+  const portrait = buildCharacterPortraitPromptEn(chSolo, { museAiMode: true });
+  const body = buildCharacterBodyTurnaroundPromptEn(chSolo, undefined, { museAiMode: true });
+  assert.doesNotMatch(portrait, /Facial \/ Ear \/ Neck Accessories:|none/i);
+  assert.doesNotMatch(body, /Signature Props & Accessories:|none/i);
+
+  const synced = syncImageAndVideoStoryboards(
+    JSON.stringify({
+      platform: {
+        aspect_ratio: '9:16',
+        scene_images: [
+          { scene: 1, shot_code: '1A', characters_present: ['CHAR_01'], base_prompt_en: 'CHAR_01 speaks alone' },
+          { scene: 2, shot_code: '2A', characters_present: ['CHAR_01', 'CHAR_02'], base_prompt_en: 'CHAR_01 speaks to CHAR_02' }
+        ]
+      }
+    }),
+    JSON.stringify({
+      platform: {
+        scene_clips: [
+          {
+            scene: 1,
+            shot_code: '1A',
+            characters_present: ['CHAR_01'],
+            duration_sec: 5,
+            speech_mode: 'on_camera_lipsync',
+            speaker_code: 'CHAR_01',
+            spoken_line_vi: 'Mẹ chỉ muốn hỏi cho rõ thôi.',
+            delivery_tone_en: 'calm firm tone',
+            motion_prompt_en: 'CHAR_01 speaks calmly.'
+          },
+          {
+            scene: 2,
+            shot_code: '2A',
+            characters_present: ['CHAR_01', 'CHAR_02'],
+            duration_sec: 5,
+            speech_mode: 'on_camera_lipsync',
+            speaker_code: 'CHAR_01',
+            spoken_line_vi: 'Con giải thích đi.',
+            delivery_tone_en: 'stern tone',
+            motion_prompt_en: 'CHAR_01 addresses CHAR_02 steadily.'
+          }
+        ]
+      }
+    })
+  );
+
+  const framePromptSolo = buildExternalRenderPromptForFrame({
+    frame: synced.frames[0],
+    characters: [chSolo],
+    aspectRatio: '9:16',
+    museAiMode: true
+  });
+  assert.doesNotMatch(framePromptSolo.promptEn, /props:\s*none/i);
+
+  // 1-character Native Audio & External Dubbing: NO "Others keep mouths closed" / "listeners"
+  const soloNative = buildSyncedMotionPromptEn({
+    frame: synced.frames[0],
+    matchedCharacters: [chSolo],
+    allCharacters: [chSolo, chTwo],
+    matchedLocation: null,
+    audioMode: 'veo3_native_lipsync',
+    exportFormat: 'muse_ai'
+  });
+  assert.doesNotMatch(soloNative, /Others keep mouths closed/i);
+
+  const soloDubbing = buildSyncedMotionPromptEn({
+    frame: synced.frames[0],
+    matchedCharacters: [chSolo],
+    allCharacters: [chSolo, chTwo],
+    matchedLocation: null,
+    audioMode: 'external_dubbing',
+    exportFormat: 'muse_ai'
+  });
+  assert.doesNotMatch(soloDubbing, /listeners stay quiet/i);
+
+  // 2-character Native Audio & External Dubbing: KEEPS "Others keep mouths closed." / "listeners"
+  const duoNative = buildSyncedMotionPromptEn({
+    frame: synced.frames[1],
+    matchedCharacters: [chSolo, chTwo],
+    allCharacters: [chSolo, chTwo],
+    matchedLocation: null,
+    audioMode: 'veo3_native_lipsync',
+    exportFormat: 'muse_ai'
+  });
+  assert.match(duoNative, /Others keep mouths closed\./);
+
+  const duoDubbing = buildSyncedMotionPromptEn({
+    frame: synced.frames[1],
+    matchedCharacters: [chSolo, chTwo],
+    allCharacters: [chSolo, chTwo],
+    matchedLocation: null,
+    audioMode: 'external_dubbing',
+    exportFormat: 'muse_ai'
+  });
+  assert.match(duoDubbing, /listeners stay quiet with mouths closed\./);
+});
+
+// GROUP 11: Bug #3 — Accurate left/right standing extraction (before & after CHAR_xx, gaze stripped, non-crossing)
+test('Group 11: extractCharacterSidesFromText distinguishes standing position (before & after CHAR_xx) from gaze/pointing direction and eliminates false blocking_drift', () => {
+  // After CHAR_xx with opposing gaze direction
+  const afterGaze = extractCharacterSidesFromText('CHAR_01 on frame left facing right');
+  assert.equal(afterGaze.get('CHAR_01'), 'left');
+
+  // Before CHAR_xx with opposing gaze direction
+  const beforeGaze = extractCharacterSidesFromText('On frame left, wet CHAR_01 stands looking slightly toward frame right.');
+  assert.equal(beforeGaze.get('CHAR_01'), 'left');
+
+  // Must NOT bleed CHAR_01's standing side onto a subsequent CHAR_02 without a side
+  const nonCrossing = extractCharacterSidesFromText('CHAR_01 on frame left, CHAR_02 stands quietly.');
+  assert.equal(nonCrossing.get('CHAR_01'), 'left');
+  assert.equal(nonCrossing.get('CHAR_02'), undefined);
+
+  // Both characters with standing sides before CHAR_xx and opposing gaze directions
+  const dualBefore = extractCharacterSidesFromText(
+    'On frame left, wet CHAR_01 points toward frame right while on frame right, CHAR_02 looks left.'
+  );
+  assert.equal(dualBefore.get('CHAR_01'), 'left');
+  assert.equal(dualBefore.get('CHAR_02'), 'right');
+
+  // End-to-end 6a <-> 6b alignment: gaze direction must NOT trigger false blocking_drift,
+  // while an actual standing-side flip MUST still trigger blocking_drift
+  const synced = syncImageAndVideoStoryboards(
+    JSON.stringify({
+      platform: {
+        aspect_ratio: '9:16',
+        scene_images: [
+          {
+            scene: 1,
+            shot_code: '1A',
+            characters_present: ['CHAR_01', 'CHAR_02'],
+            spatial_blocking: 'CHAR_01 on frame left facing right, CHAR_02 on frame right facing left',
+            base_prompt_en: 'Two characters in hallway'
+          },
+          {
+            scene: 2,
+            shot_code: '2A',
+            characters_present: ['CHAR_01'],
+            spatial_blocking: 'On frame left, wet CHAR_01 faces right',
+            base_prompt_en: 'Wet CHAR_01 on left'
+          }
+        ]
+      }
+    }),
+    JSON.stringify({
+      platform: {
+        scene_clips: [
+          {
+            scene: 1,
+            shot_code: '1A',
+            characters_present: ['CHAR_01', 'CHAR_02'],
+            motion_prompt_en: 'On frame left, wet CHAR_01 glances right while CHAR_02 on frame right nods toward frame left.'
+          },
+          {
+            scene: 2,
+            shot_code: '2A',
+            characters_present: ['CHAR_01'],
+            motion_prompt_en: 'On frame right, CHAR_01 steps forward slowly.'
+          }
+        ]
+      }
+    })
+  );
+
+  const alignment = validateImageVideoPackAlignment({ frames: synced.frames });
+  assert.ok(!alignment.issues.some((i) => i.shotCode === '1A' && i.kind === 'blocking_drift'));
+  assert.ok(alignment.issues.some((i) => i.shotCode === '2A' && i.kind === 'blocking_drift'));
+});
+
+// GROUP 12: Bug #4 — Empty Plate PHẦN 2 strips human portrait/expression clauses from style only, preserving "portrait lens" & set architecture/props
+test('Group 12: stripHumanPortraitClausesForEmptyPlate cleans VISUAL STYLE / STYLE & COLOR LOCK in PHẦN 2 while preserving portrait lens and untouched set architecture/props', () => {
+  const cleanedStyle = stripHumanPortraitClausesForEmptyPlate(
+    'Cinematic 35mm realism, shot on 85mm portrait lens, warm tungsten lighting highlighting raw facial expressions and authentic skin texture, close-up portrait framing, natural facial features.'
+  );
+  assert.match(cleanedStyle, /Cinematic 35mm realism/);
+  assert.match(cleanedStyle, /85mm portrait lens/);
+  assert.match(cleanedStyle, /warm tungsten lighting/);
+  assert.doesNotMatch(cleanedStyle, /facial expressions|skin texture|close-up portrait|facial features/i);
+
+  const emptyPlate = buildEmptyLocationPlatePromptEn(
+    {
+      code: 'LOC_01',
+      nameVi: 'Phòng khách',
+      settingDnaEn: 'Vietnamese living room with wooden altar cabinet and tiled floor.',
+      lightingTimeEn: 'Warm 3000K tungsten ceiling lamp',
+      keyPropsEn: 'wooden tea table, vintage framed family portrait on wall',
+      colorPaletteEn: 'warm teak wood, soft cream'
+    },
+    {
+      aspectRatio: '9:16',
+      format: 'muse_ai',
+      visualStyleGuide:
+        'Naturalistic drama look, shot on 50mm portrait lens, warm indoor color grade, raw facial expressions, realistic skin texture, close-up portrait mood.'
+    }
+  );
+
+  // VISUAL STYLE cleaned while keeping "50mm portrait lens"
+  assert.match(emptyPlate, /VISUAL STYLE:\n[^\n]*50mm portrait lens/);
+  assert.doesNotMatch(emptyPlate, /VISUAL STYLE:\n[^\n]*(?:facial expressions|skin texture|close-up portrait)/i);
+  // FIXED SET PROPS untouched (still keeps "framed family portrait on wall")
+  assert.match(emptyPlate, /FIXED SET PROPS:\n[^\n]*vintage framed family portrait on wall/);
+
+  // STYLE & COLOR LOCK also cleaned while preserving portrait lens
+  const emptyPlateWithLock = buildEmptyLocationPlatePromptEn(
+    {
+      code: 'LOC_02',
+      nameVi: 'Hành lang',
+      settingDnaEn: 'Tiled hallway.',
+      lightingTimeEn: 'Overcast daylight',
+      keyPropsEn: 'metal mailbox',
+      colorPaletteEn: 'cool slate'
+    },
+    {
+      aspectRatio: '9:16',
+      format: 'muse_ai',
+      styleLock: {
+        enabled: true,
+        styleNameVi: 'Realistic',
+        visualStyleEn: '35mm realism, emphasizing raw facial expressions and skin pores',
+        cameraLensEn: '85mm portrait lens with natural bokeh',
+        lightingColorGradeEn: 'cool overcast daylight, crisp close-up portrait finish',
+        updatedAt: '2026-06-01T00:00:00.000Z'
+      }
+    }
+  );
+  assert.match(emptyPlateWithLock, /STYLE & COLOR LOCK:\n[^\n]*85mm portrait lens/);
+  assert.doesNotMatch(
+    emptyPlateWithLock,
+    /STYLE & COLOR LOCK:\n[^\n]*(?:facial expressions|skin pores|close-up portrait)/i
+  );
+});
+
+// GROUP 13: Dynamic vs Static camera movement lock clause for Muse AI
+test('Group 13: hasDynamicCameraMovement & Muse AI Start Frame lock clause adapt to dynamic camera motion without false positives on negations or human/prop actions', () => {
+  // Direct helper assertions
+  assert.equal(hasDynamicCameraMovement('Static medium two-shot', 'CHAR_01 nods calmly.'), false);
+  assert.equal(hasDynamicCameraMovement('Locked tripod shot', 'CHAR_01 exhales slowly.'), false);
+  assert.equal(hasDynamicCameraMovement('Very slow push-in close-up', 'CHAR_01 stares in silence.'), true);
+  assert.equal(hasDynamicCameraMovement('Gentle dolly in', ''), true);
+  assert.equal(hasDynamicCameraMovement('Smooth pan right', ''), true);
+  assert.equal(hasDynamicCameraMovement('Handheld follow shot', ''), true);
+  assert.equal(hasDynamicCameraMovement('', 'Camera slowly pans right across the wooden table.'), true);
+  assert.equal(hasDynamicCameraMovement('', 'Slow tracking shot following CHAR_01 down the corridor.'), true);
+  assert.equal(hasDynamicCameraMovement('', 'Subtle push-in as CHAR_01 lowers the ledger.'), true);
+
+  // Negations and static phrases stay false
+  assert.equal(hasDynamicCameraMovement('', 'Camera remains locked, no zoom, CHAR_01 blinks slowly.'), false);
+  assert.equal(hasDynamicCameraMovement('Static', 'No pan or tilt, no camera movement, steady framing.'), false);
+  assert.equal(hasDynamicCameraMovement('No zoom, stationary frame', 'Without dolly or tracking.'), false);
+
+  // Ambiguous action/prop words without camera context stay false
+  assert.equal(hasDynamicCameraMovement('', 'Slight head tilt from CHAR_01 while listening calmly.'), false);
+  assert.equal(hasDynamicCameraMovement('Static', 'CHAR_01 tilts his chin up with quiet pride.'), false);
+  assert.equal(hasDynamicCameraMovement('', 'CHAR_02 holds a pan over the warm kitchen stove.'), false);
+
+  // End-to-end buildSyncedMotionPromptEn (muse_ai) verification for Case 1, Case 2, Case 3 + no-character dynamic shot
+  const ch = makeChar({ id: 'c1', code: 'CHAR_01', name: 'Mẹ chồng' });
+  const ch2 = makeChar({ id: 'c2', code: 'CHAR_02', name: 'Con dâu' });
+  const synced = syncImageAndVideoStoryboards(
+    JSON.stringify({
+      platform: {
+        aspect_ratio: '9:16',
+        scene_images: [
+          { scene: 1, shot_code: '1A', characters_present: ['CHAR_01', 'CHAR_02'], base_prompt_en: 'Two-shot at table' },
+          { scene: 2, shot_code: '2A', characters_present: ['CHAR_01'], base_prompt_en: 'Close-up of CHAR_01' },
+          { scene: 3, shot_code: '3A', characters_present: ['CHAR_01'], base_prompt_en: 'Static reaction of CHAR_01' },
+          { scene: 4, shot_code: '4A', characters_present: [], base_prompt_en: 'Empty table close-up' }
+        ]
+      }
+    }),
+    JSON.stringify({
+      platform: {
+        scene_clips: [
+          {
+            scene: 1,
+            shot_code: '1A',
+            characters_present: ['CHAR_01', 'CHAR_02'],
+            camera_movement: 'Static medium two-shot',
+            speech_mode: 'silent',
+            motion_prompt_en: 'CHAR_01 sets the cup down gently while CHAR_02 listens.'
+          },
+          {
+            scene: 2,
+            shot_code: '2A',
+            characters_present: ['CHAR_01'],
+            camera_movement: 'Very slow push-in close-up',
+            speech_mode: 'silent',
+            motion_prompt_en: 'CHAR_01 holds her gaze with quiet resolve.'
+          },
+          {
+            scene: 3,
+            shot_code: '3A',
+            characters_present: ['CHAR_01'],
+            camera_movement: '',
+            speech_mode: 'silent',
+            motion_prompt_en: 'Camera remains locked with no zoom as CHAR_01 tilts his chin up and holds a pan calmly.'
+          },
+          {
+            scene: 4,
+            shot_code: '4A',
+            characters_present: [],
+            camera_movement: 'Slow pull back',
+            speech_mode: 'silent',
+            motion_prompt_en: 'Steam rises softly from the teacup.'
+          }
+        ]
+      }
+    })
+  );
+
+  // Case 1: Static shot keeps "Hold exact Start Frame shot size..."
+  const staticMotion = buildSyncedMotionPromptEn({
+    frame: synced.frames[0],
+    matchedCharacters: [ch, ch2],
+    matchedLocation: null,
+    audioMode: 'silent_render',
+    exportFormat: 'muse_ai'
+  });
+  assert.ok(
+    staticMotion.includes(
+      'Hold exact Start Frame shot size, left-to-right blocking, and CHAR_01, CHAR_02 appearance steadily.'
+    ),
+    `Expected static lock clause, got:\n${staticMotion}`
+  );
+
+  // Case 2: Dynamic shot from frame.videoPrompt.cameraMovement switches to "Start from the exact Start Frame framing..."
+  const dynamicMotion = buildSyncedMotionPromptEn({
+    frame: synced.frames[1],
+    matchedCharacters: [ch],
+    matchedLocation: null,
+    audioMode: 'silent_render',
+    exportFormat: 'muse_ai'
+  });
+  assert.ok(
+    dynamicMotion.includes(
+      'Start from the exact Start Frame framing, keeping left-to-right blocking and CHAR_01 appearance consistent throughout the camera movement.'
+    ),
+    `Expected dynamic lock clause, got:\n${dynamicMotion}`
+  );
+  assert.doesNotMatch(dynamicMotion, /Hold exact Start Frame shot size/);
+
+  // Case 3: Empty camera_movement + negated zoom + human/prop tilt/pan stays static
+  const negatedMotion = buildSyncedMotionPromptEn({
+    frame: synced.frames[2],
+    matchedCharacters: [ch],
+    matchedLocation: null,
+    audioMode: 'silent_render',
+    exportFormat: 'muse_ai'
+  });
+  assert.ok(
+    negatedMotion.includes(
+      'Hold exact Start Frame shot size, left-to-right blocking, and CHAR_01 appearance steadily.'
+    ),
+    `Expected static lock clause for negated/prop motion, got:\n${negatedMotion}`
+  );
+
+  // Case 4: Dynamic shot with 0 characters + explicit cameraMovement override works cleanly
+  const noCharDynamicMotion = buildSyncedMotionPromptEn({
+    frame: synced.frames[3],
+    matchedCharacters: [],
+    matchedLocation: null,
+    audioMode: 'silent_render',
+    exportFormat: 'muse_ai'
+  });
+  assert.ok(
+    noCharDynamicMotion.includes(
+      'Start from the exact Start Frame framing, keeping left-to-right blocking consistent throughout the camera movement.'
+    )
+  );
+});
+
+
 
 

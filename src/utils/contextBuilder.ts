@@ -22,6 +22,11 @@ import { MANUAL_TOOL_LINKS, SAFE_ZONES, SafeZoneSpec } from '../config/productio
 import { normalizeImageGenResultForStoryboard } from './cleanFrameStoryboard';
 import { normalizeAndValidateExternalUrl } from './groundingSources';
 import { buildRevisionContextPayload } from './agentRevisionHelper';
+import { extractCharacterSidesFromText } from './sceneConsistencyEngine';
+import {
+  buildImageToVideoHandoffLock,
+  stripQualityAuditMetaFromResult
+} from './productionJsonQualityLinter';
 import {
   AgentConfigOverride,
   AgentId,
@@ -532,7 +537,15 @@ function projectCompactSceneImagesForVideoGen(rawSceneImages: unknown): unknown[
       const obj = s as Record<string, unknown>;
       const rawPrompt = String(obj.base_prompt_en || obj.prompt_en || '').trim();
       const summaryEn =
-        rawPrompt.length > 240 ? `${rawPrompt.slice(0, 240).trimEnd()}…` : rawPrompt || undefined;
+        rawPrompt.length > 180 ? `${rawPrompt.slice(0, 180).trimEnd()}…` : rawPrompt || undefined;
+      const spatialBlocking = String(obj.spatial_blocking || '').trim() || undefined;
+      const sidesMap = extractCharacterSidesFromText(
+        [spatialBlocking, rawPrompt].filter(Boolean).join('. ')
+      );
+      const characterSidesLock: Record<string, 'left' | 'right'> = {};
+      for (const [charCode, side] of sidesMap.entries()) {
+        characterSidesLock[charCode] = side;
+      }
       return stripEmptyValues({
         scene: obj.scene,
         shot_code: obj.shot_code,
@@ -540,6 +553,9 @@ function projectCompactSceneImagesForVideoGen(rawSceneImages: unknown): unknown[
         camera_angle: obj.camera_angle,
         location_id: obj.location_id,
         characters_present: obj.characters_present,
+        spatial_blocking: spatialBlocking,
+        character_sides_lock:
+          Object.keys(characterSidesLock).length > 0 ? characterSidesLock : undefined,
         overlay_text_vi: obj.overlay_text_vi,
         text_position: obj.text_position,
         visual_goal: obj.visual_goal,
@@ -565,6 +581,7 @@ function stripHeavyMetaForReview(value: unknown): unknown {
         k === 'sources' ||
         k === 'contextSent' ||
         k === 'manual_edit_meta' ||
+        k === 'quality_audit_meta' ||
         lower.includes('base64') ||
         lower.includes('dataurl')
       ) {
@@ -841,13 +858,25 @@ function projectUpstreamOutputForConsumer(
       );
     }
     if (depId === 'image_gen') {
+      const cleanImageResult = stripQualityAuditMetaFromResult(result) || result;
+      const cleanCore = (cleanImageResult.core || {}) as Record<string, unknown>;
+      const cleanPlatform = (cleanImageResult.platform || {}) as Record<string, unknown>;
+      const fullHandoffLock = buildImageToVideoHandoffLock(cleanImageResult);
+      const compactHandoffHeader = fullHandoffLock
+        ? {
+            total_shots: fullHandoffLock.total_shots,
+            required_shot_codes: fullHandoffLock.required_shot_codes,
+            cast_voice_roster: fullHandoffLock.cast_voice_roster
+          }
+        : undefined;
       return (
         (stripEmptyValues({
-          visual_style_guide: core.visual_style_guide,
-          character_consistency_notes: core.character_consistency_notes,
-          cast_sheet: core.cast_sheet,
-          scene_bible: core.scene_bible,
-          scene_images: projectCompactSceneImagesForVideoGen(platform.scene_images)
+          visual_style_guide: cleanCore.visual_style_guide,
+          character_consistency_notes: cleanCore.character_consistency_notes,
+          cast_sheet: cleanCore.cast_sheet,
+          scene_bible: cleanCore.scene_bible,
+          handoff_lock_6a: compactHandoffHeader,
+          scene_images: projectCompactSceneImagesForVideoGen(cleanPlatform.scene_images)
         }) as Record<string, unknown>) || {}
       );
     }
@@ -1169,12 +1198,18 @@ export function buildAgentContextXml(params: BuildAgentContextParams): {
           approvedContextMap[depId] = projectedDep;
         }
       } else {
+        const cleanDepResult = stripQualityAuditMetaFromResult(matched.result) || matched.result;
+        const handoffLock6a =
+          agentId === 'video_gen' && depId === 'image_gen'
+            ? buildImageToVideoHandoffLock(cleanDepResult)
+            : null;
         approvedContextMap[depId] = {
           version: matched.version,
           approvedAt: matched.approvedAt,
           inherited: matched.inherited,
-          core: matched.result?.core || {},
-          platform: matched.result?.platform || {}
+          core: cleanDepResult?.core || {},
+          platform: cleanDepResult?.platform || {},
+          ...(handoffLock6a ? { handoff_lock_6a: handoffLock6a } : {})
         };
       }
     }
@@ -2744,56 +2779,17 @@ export function findObsoleteItemOutputsForPlannerSync(params: {
 }
 
 /**
- * Bỏ rào markdown nếu có, parse JSON và kiểm tra các trường bắt buộc (Mục 9 & 12).
+ * Chuẩn hóa tương thích cho các tên trường đồng nghĩa / legacy (bước 6a, 6b, 6c, 7b)
+ * và chuẩn hóa alias `shot_id` → `shot_code` để cả luồng LLM lẫn Import JSON dùng chung 1 luật duy nhất.
  */
-export function parseAndValidateAgentJson(
-  rawText: string,
+export function normalizeLegacyAgentResultAliases(
   agentId: AgentId,
-  mode: string = 'standard'
-): { valid: true; data: AgentResultPayload } | { valid: false; error: string } {
-  if (!rawText || !rawText.trim()) {
-    return { valid: false, error: 'Phản hồi từ mô hình trống (không có dữ liệu JSON).' };
-  }
+  rawCore: Record<string, unknown>,
+  rawPlatform: Record<string, unknown>
+): { core: Record<string, unknown>; platform: Record<string, unknown> } {
+  const coreObj: Record<string, unknown> = { ...rawCore };
+  const platformObj: Record<string, unknown> = { ...rawPlatform };
 
-  let cleaned = rawText.trim();
-  // Bỏ rào markdown ```json ... ``` nếu mô hình trả kèm
-  const fenceMatch = cleaned.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
-  if (fenceMatch) {
-    cleaned = fenceMatch[1].trim();
-  } else {
-    const firstBrace = cleaned.indexOf('{');
-    const lastBrace = cleaned.lastIndexOf('}');
-    if (firstBrace !== -1 && lastBrace > firstBrace) {
-      cleaned = cleaned.slice(firstBrace, lastBrace + 1);
-    }
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(cleaned);
-  } catch (err) {
-    return {
-      valid: false,
-      error: `Không thể phân tích cú pháp JSON: ${err instanceof Error ? err.message : String(err)}`
-    };
-  }
-
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return { valid: false, error: 'Đầu ra JSON phải là một đối tượng (Object) ở cấp gốc.' };
-  }
-
-  const obj = parsed as Record<string, unknown>;
-  if (!obj.core || typeof obj.core !== 'object' || Array.isArray(obj.core)) {
-    return { valid: false, error: 'Thiếu trường bắt buộc "core" (phải là một Object).' };
-  }
-  if (!obj.platform || typeof obj.platform !== 'object' || Array.isArray(obj.platform)) {
-    return { valid: false, error: 'Thiếu trường bắt buộc "platform" (phải là một Object).' };
-  }
-
-  const coreObj = { ...(obj.core as Record<string, unknown>) };
-  const platformObj = { ...(obj.platform as Record<string, unknown>) };
-
-  // Chuẩn hóa tương thích cho các trường đồng nghĩa (nếu mô hình trả tên trường thay thế ở bước 6a, 6b, 7b)
   if (agentId === 'image_gen') {
     if (!('visual_style_guide' in coreObj)) {
       const legacyConcept = coreObj.visual_concept || coreObj.style_guide;
@@ -2826,16 +2822,31 @@ export function parseAndValidateAgentJson(
       };
     }
     if (!('scene_images' in platformObj) && scenePromptList.length > 0) {
-      platformObj.scene_images = scenePromptList.map((s, idx) => ({
-        scene: Number(String(s.scene || '').replace(/\D+/g, '')) || idx + 1,
-        ...(s.shot_code ? { shot_code: String(s.shot_code) } : {}),
-        ...(s.location_id ? { location_id: String(s.location_id) } : {}),
-        ...(Array.isArray(s.characters_present) ? { characters_present: s.characters_present } : {}),
-        base_prompt_en: String(s.base_prompt_en || s.prompt_en || ''),
-        overlay_text_vi: String(s.overlay_text_vi || ''),
-        text_position: String(s.text_position || 'top_safe'),
-        visual_goal: String(s.visual_goal || s.purpose || '')
-      }));
+      platformObj.scene_images = scenePromptList.map((s, idx) => {
+        const sceneNum = Number(String(s.scene || '').replace(/\D+/g, '')) || idx + 1;
+        const shotCode = String(s.shot_code || s.shot_id || `${sceneNum}A`).trim();
+        return {
+          scene: sceneNum,
+          shot_code: shotCode,
+          is_scene_anchor: typeof s.is_scene_anchor === 'boolean' ? s.is_scene_anchor : idx === 0,
+          camera_angle: String(s.camera_angle || 'establishing_wide'),
+          location_id: String(s.location_id || 'LOC_01'),
+          characters_present: Array.isArray(s.characters_present) ? s.characters_present : [],
+          base_prompt_en: String(s.base_prompt_en || s.prompt_en || ''),
+          overlay_text_vi: String(s.overlay_text_vi || ''),
+          text_position: String(s.text_position || 'top_safe'),
+          visual_goal: String(s.visual_goal || s.purpose || '')
+        };
+      });
+    } else if (Array.isArray(platformObj.scene_images)) {
+      platformObj.scene_images = (platformObj.scene_images as unknown[]).map((entry) => {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+        const row = entry as Record<string, unknown>;
+        if (!('shot_code' in row) && typeof row.shot_id === 'string' && row.shot_id.trim()) {
+          return { ...row, shot_code: row.shot_id.trim() };
+        }
+        return row;
+      });
     }
   } else if (agentId === 'video_gen') {
     if (!('pacing_plan' in coreObj) && coreObj.editing_rhythm) {
@@ -2868,19 +2879,33 @@ export function parseAndValidateAgentJson(
       ? (platformObj.video_clips as Array<Record<string, unknown>>)
       : [];
     if (!('scene_clips' in platformObj) && vidClips.length > 0) {
-      platformObj.scene_clips = vidClips.map((c, idx) => ({
-        scene: Number(String(c.scene || '').replace(/\D+/g, '')) || idx + 1,
-        ...(c.shot_code ? { shot_code: String(c.shot_code) } : {}),
-        ...(Array.isArray(c.characters_present) ? { characters_present: c.characters_present } : {}),
-        ...(c.speech_mode ? { speech_mode: String(c.speech_mode) } : {}),
-        ...(c.speaker_code ? { speaker_code: String(c.speaker_code) } : {}),
-        ...(c.delivery_tone_en ? { delivery_tone_en: String(c.delivery_tone_en) } : {}),
-        duration_sec: Number(c.duration_sec) || 6,
-        camera_movement: String(c.camera_movement || ''),
-        motion_prompt_en: String(c.motion_prompt_en || ''),
-        spoken_line_vi: String(c.spoken_line_vi || voSegs[idx]?.text_vi || ''),
-        on_screen_caption_vi: String(c.on_screen_caption_vi || voSegs[idx]?.text_vi || '')
-      }));
+      platformObj.scene_clips = vidClips.map((c, idx) => {
+        const sceneNum = Number(String(c.scene || '').replace(/\D+/g, '')) || idx + 1;
+        const shotCode = String(c.shot_code || c.shot_id || `${sceneNum}A`).trim();
+        return {
+          scene: sceneNum,
+          shot_code: shotCode,
+          ...(c.location_id ? { location_id: String(c.location_id) } : {}),
+          characters_present: Array.isArray(c.characters_present) ? c.characters_present : [],
+          duration_sec: Number(c.duration_sec) || 6,
+          camera_movement: String(c.camera_movement || ''),
+          motion_prompt_en: String(c.motion_prompt_en || ''),
+          speech_mode: String(c.speech_mode || 'on_camera_lipsync'),
+          speaker_code: String(c.speaker_code || 'NARRATOR'),
+          delivery_tone_en: String(c.delivery_tone_en || 'natural'),
+          spoken_line_vi: String(c.spoken_line_vi || voSegs[idx]?.text_vi || ''),
+          on_screen_caption_vi: String(c.on_screen_caption_vi || voSegs[idx]?.text_vi || '')
+        };
+      });
+    } else if (Array.isArray(platformObj.scene_clips)) {
+      platformObj.scene_clips = (platformObj.scene_clips as unknown[]).map((entry) => {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+        const row = entry as Record<string, unknown>;
+        if (!('shot_code' in row) && typeof row.shot_id === 'string' && row.shot_id.trim()) {
+          return { ...row, shot_code: row.shot_id.trim() };
+        }
+        return row;
+      });
     }
     if (!('assembly_notes' in platformObj) && Array.isArray(platformObj.assembly_timeline)) {
       platformObj.assembly_notes = (platformObj.assembly_timeline as Array<Record<string, unknown>>)
@@ -2912,7 +2937,7 @@ export function parseAndValidateAgentJson(
           const end = Number((cursor + dur).toFixed(2));
           cursor = end;
           const sceneNum = Number(c.scene) || idx + 1;
-          const shotCode = String(c.shot_code || '').trim() || `${sceneNum}A`;
+          const shotCode = String(c.shot_code || c.shot_id || '').trim() || `${sceneNum}A`;
           return {
             scene: sceneNum,
             shot_code: shotCode,
@@ -2968,6 +2993,62 @@ export function parseAndValidateAgentJson(
       platformObj.pre_publish_checks = platformObj.pre_publish_checklist;
     }
   }
+
+  return { core: coreObj, platform: platformObj };
+}
+
+/**
+ * Bỏ rào markdown nếu có, parse JSON và kiểm tra các trường bắt buộc (Mục 9 & 12).
+ */
+export function parseAndValidateAgentJson(
+  rawText: string,
+  agentId: AgentId,
+  mode: string = 'standard'
+): { valid: true; data: AgentResultPayload } | { valid: false; error: string } {
+  if (!rawText || !rawText.trim()) {
+    return { valid: false, error: 'Phản hồi từ mô hình trống (không có dữ liệu JSON).' };
+  }
+
+  let cleaned = rawText.replace(/^\uFEFF/, '').trim();
+  // Bỏ rào markdown ```json ... ``` nếu mô hình trả kèm
+  const fenceMatch = cleaned.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  if (fenceMatch) {
+    cleaned = fenceMatch[1].trim();
+  } else {
+    const firstBrace = cleaned.indexOf('{');
+    const lastBrace = cleaned.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      cleaned = cleaned.slice(firstBrace, lastBrace + 1);
+    }
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch (err) {
+    return {
+      valid: false,
+      error: `Không thể phân tích cú pháp JSON: ${err instanceof Error ? err.message : String(err)}`
+    };
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { valid: false, error: 'Đầu ra JSON phải là một đối tượng (Object) ở cấp gốc.' };
+  }
+
+  const obj = parsed as Record<string, unknown>;
+  if (!obj.core || typeof obj.core !== 'object' || Array.isArray(obj.core)) {
+    return { valid: false, error: 'Thiếu trường bắt buộc "core" (phải là một Object).' };
+  }
+  if (!obj.platform || typeof obj.platform !== 'object' || Array.isArray(obj.platform)) {
+    return { valid: false, error: 'Thiếu trường bắt buộc "platform" (phải là một Object).' };
+  }
+
+  const { core: coreObj, platform: platformObj } = normalizeLegacyAgentResultAliases(
+    agentId,
+    obj.core as Record<string, unknown>,
+    obj.platform as Record<string, unknown>
+  );
 
   if (mode === 'platform_profile_draft') {
     const requiredDraftKeys = ['channelTypes', 'formats', 'distribution', 'hookGuidelines', 'keyMetrics'];

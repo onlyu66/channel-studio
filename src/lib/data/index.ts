@@ -46,6 +46,7 @@ import {
   selectAutoBackfillPlannerOutput
 } from '../../utils/contextBuilder';
 import { shouldRetryProxyInterceptedResponse } from '../../utils/safeHttpJson';
+import { selectExcessUnapprovedOutputIds } from '../../utils/agentJsonImportHelper';
 import {
   isResponseFromAwakeApiServer,
   isServerWakeupGatedUrl,
@@ -1033,10 +1034,32 @@ export async function approveOutputAndSyncStateAtomically(params: {
     schemaVersion: SCHEMA_VERSION
   });
 
-  const outputsForSummary = [
-    ...updatedOutputs.filter((o) => o.id !== normalizedApprovedOutput.id),
+  const previousApprovedIdSet = new Set(
+    previousApprovedSameStep
+      .filter((prev) => prev.id !== normalizedApprovedOutput.id)
+      .map((prev) => prev.id)
+  );
+
+  const outputsBeforePrune = [
+    ...updatedOutputs
+      .filter((o) => o.id !== normalizedApprovedOutput.id)
+      .map((o) => (previousApprovedIdSet.has(o.id) ? { ...o, status: 'draft' as const } : o)),
     normalizedApprovedOutput
   ];
+
+  // Dọn phiên bản cũ chưa duyệt của cùng (channelId, agentId, itemId) vượt quá MAX_VERSIONS_PER_AGENT_STEP (5),
+  // đảm bảo khi Import JSON hoặc chỉnh sửa thủ công lặp lại nhiều lần (isNewOutput: true) không phình Firestore.
+  const prunedDraftOutputIds = selectExcessUnapprovedOutputIds({
+    outputs: outputsBeforePrune,
+    channelId: channel.id,
+    agentId: normalizedApprovedOutput.agentId,
+    itemId: normalizedApprovedOutput.itemId ?? null,
+    keepApprovedId: normalizedApprovedOutput.id,
+    maxUnapproved: FIREBASE_BUDGET_CONSTANTS.MAX_VERSIONS_PER_AGENT_STEP
+  });
+  const prunedDraftOutputIdSet = new Set(prunedDraftOutputIds);
+
+  const outputsForSummary = outputsBeforePrune.filter((o) => !prunedDraftOutputIdSet.has(o.id));
 
   const { items: dedupedChannelItems, duplicateIdsToDelete: dedupedDups } =
     deduplicateChannelCalendarItems(allChannelItems);
@@ -1105,9 +1128,9 @@ export async function approveOutputAndSyncStateAtomically(params: {
     batch.set(targetRef, normalizedApprovedOutput, { merge: true });
     writeCount += 1;
 
-    // 2. Hạ bản approved cũ của CÙNG bước (cùng agentId & itemId) về draft
+    // 2. Hạ bản approved cũ của CÙNG bước (cùng agentId & itemId) về draft (bỏ qua nếu đã nằm trong danh sách cắt gọn)
     for (const prev of previousApprovedSameStep) {
-      if (prev.id === normalizedApprovedOutput.id) continue;
+      if (prev.id === normalizedApprovedOutput.id || prunedDraftOutputIdSet.has(prev.id)) continue;
       const normalizedPrev: AgentOutput = stripUndefined({
         ...migrateAgentOutputInMemory(prev as Record<string, any>, uid),
         ownerId: uid,
@@ -1120,6 +1143,11 @@ export async function approveOutputAndSyncStateAtomically(params: {
         { merge: true }
       );
       writeCount += 1;
+    }
+
+    // 2b. Xóa các bản nháp cũ dư thừa vượt MAX_VERSIONS_PER_AGENT_STEP trong cùng writeBatch nguyên tử
+    for (const prunedId of prunedDraftOutputIds) {
+      batch.delete(doc(db, `users/${uid}/channels/${channel.id}/outputs/${prunedId}`));
     }
 
     // 3. Nếu đang duyệt Planner kèm danh sách mục lịch 30 ngày cần đồng bộ -> ghi chung trong cùng 1 writeBatch nguyên tử!
@@ -1149,8 +1177,9 @@ export async function approveOutputAndSyncStateAtomically(params: {
 
     await withFirestoreWriteTimeout(batch.commit());
     recordFirestoreWrite(writeCount);
-    if (duplicateIdsToDelete.length > 0) {
-      recordFirestoreDelete(duplicateIdsToDelete.length);
+    const totalBatchDeletes = duplicateIdsToDelete.length + prunedDraftOutputIds.length;
+    if (totalBatchDeletes > 0) {
+      recordFirestoreDelete(totalBatchDeletes);
     }
   } else {
     // Chế độ Baseline (không gộp batch)
@@ -1162,6 +1191,29 @@ export async function approveOutputAndSyncStateAtomically(params: {
       )
     );
     recordFirestoreWrite(1);
+    for (const prev of previousApprovedSameStep) {
+      if (prev.id === normalizedApprovedOutput.id || prunedDraftOutputIdSet.has(prev.id)) continue;
+      const normalizedPrev: AgentOutput = stripUndefined({
+        ...migrateAgentOutputInMemory(prev as Record<string, any>, uid),
+        ownerId: uid,
+        status: 'draft',
+        schemaVersion: SCHEMA_VERSION
+      });
+      await withFirestoreWriteTimeout(
+        setDoc(
+          doc(db, `users/${uid}/channels/${channel.id}/outputs/${prev.id}`),
+          normalizedPrev,
+          { merge: true }
+        )
+      );
+      recordFirestoreWrite(1);
+    }
+    for (const prunedId of prunedDraftOutputIds) {
+      await withFirestoreWriteTimeout(
+        deleteDoc(doc(db, `users/${uid}/channels/${channel.id}/outputs/${prunedId}`))
+      );
+      recordFirestoreDelete(1);
+    }
     for (const item of itemsToSave) {
       const normalizedItem = stripUndefined({
         ...migrateCalendarItemInMemory(item as Record<string, any>, uid),
@@ -1197,6 +1249,7 @@ export async function approveOutputAndSyncStateAtomically(params: {
     });
   }
 
+  removeUnsavedAgentOutput(normalizedApprovedOutput.id);
   markFirestoreHealthy();
   return summary;
 }

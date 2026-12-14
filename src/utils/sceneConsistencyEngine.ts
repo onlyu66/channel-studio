@@ -34,6 +34,14 @@ import {
   stripInteractiveHandheldPropsFromFixedSet,
   stripTrailingPeriod
 } from './characterContinuity';
+import {
+  MUSE_EXPORT_MODE_STORAGE_KEY,
+  MuseExportMode,
+  UNIVERSAL_MUSE_WORKFLOW_V2
+} from '../config/museExportTemplates';
+
+export { MUSE_EXPORT_MODE_STORAGE_KEY, UNIVERSAL_MUSE_WORKFLOW_V2 };
+export type { MuseExportMode };
 
 export type MultiPlatformExportFormat = 'google_flow' | 'standard' | 'midjourney_video' | 'muse_ai';
 
@@ -135,6 +143,7 @@ export interface ImageVideoAlignmentValidation {
 
 export interface MultiPlatformExternalRenderPack {
   format: MultiPlatformExportFormat;
+  museExportMode?: MuseExportMode;
   motionAudioMode: MotionAudioExportMode;
   aspectRatio: SupportedAspectRatio;
   characters: Array<{
@@ -171,6 +180,7 @@ export interface MultiPlatformExternalRenderPack {
     part4Shots: string;
   };
   fullText: string;
+  estimatedTokens: number;
 }
 
 export function normalizeLocationCode(raw?: string | null, fallbackIndex = 1): string {
@@ -560,6 +570,66 @@ export function buildMasterStyleAnchorPromptEn(
   ].join('\n\n');
 }
 
+const HUMAN_PORTRAIT_CLAUSE_RE =
+  /\b(?:facial\s+expressions?|micro[- ]?expressions?|expressions?|skin\s+textures?|skin\s+pores?|skin\s+tones?|close[- ]?up\s+portraits?|facial\s+features?|facial\s+geometry|human\s+faces?|portraits?)\b/i;
+
+const INLINE_HUMAN_PORTRAIT_TAIL_RE =
+  /\s*(?:,?\s*(?:emphasizing|highlighting|capturing|focusing\s+on|preserving|showing|revealing)\s+|(?:\b(?:with|and)\s+))(?:[^,.;]*\b(?:facial\s+expressions?|micro[- ]?expressions?|expressions?|skin\s+textures?|skin\s+pores?|skin\s+tones?|close[- ]?up\s+portraits?|facial\s+features?|facial\s+geometry|human\s+faces?)\b[^,.;]*)/gi;
+
+/**
+ * Lọc bỏ các mệnh đề mô tả gương mặt/biểu cảm/làn da/chân dung rò từ Style Guide toàn cục
+ * khi xuất PHẦN 2 (Empty Location Plate — phòng trống không người).
+ * Chỉ dùng cho VISUAL STYLE / STYLE & COLOR LOCK, tuyệt đối bảo toàn cụm ống kính như "portrait lens".
+ */
+export function stripHumanPortraitClausesForEmptyPlate(text?: string | null): string {
+  const raw = String(text || '').trim();
+  if (!raw) return '';
+
+  const sentences = raw
+    .split(/(?<=[.;])\s+|\r?\n+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const keptSentences: string[] = [];
+  for (const sentence of sentences) {
+    const trailingPunct = /[.;]$/.test(sentence) ? sentence.slice(-1) : '';
+    const body = trailingPunct ? sentence.slice(0, -1).trim() : sentence;
+    const clauses = body
+      .split(',')
+      .map((c) => c.trim())
+      .filter(Boolean);
+
+    const keptClauses: string[] = [];
+    for (const clause of clauses) {
+      // Bảo toàn cụm ống kính "portrait lens" / "portrait focal length" khỏi bộ lọc chân dung
+      const cleanedInline = clause.replace(INLINE_HUMAN_PORTRAIT_TAIL_RE, '').trim();
+      const maskedForCheck = cleanedInline.replace(
+        /\bportrait\s+(?:lens(?:es)?|focal\s+length)\b/gi,
+        'optical_lens_safe'
+      );
+      if (!cleanedInline || HUMAN_PORTRAIT_CLAUSE_RE.test(maskedForCheck)) {
+        continue;
+      }
+      keptClauses.push(cleanedInline.replace(/\s{2,}/g, ' ').trim());
+    }
+
+    if (keptClauses.length > 0) {
+      const joined = keptClauses.join(', ').replace(/[,;:\s]+$/, '').trim();
+      if (joined) {
+        keptSentences.push(`${joined}${trailingPunct}`);
+      }
+    }
+  }
+
+  return stripTrailingPeriod(
+    keptSentences
+      .join(' ')
+      .replace(/\s{2,}/g, ' ')
+      .replace(/\s+([,.;])/g, '$1')
+      .trim()
+  );
+}
+
 /**
  * Sinh Prompt tiếng Anh chuẩn để tạo Ảnh Bối cảnh Trống góc rộng (Empty Establishing Plate)
  * phục vụ cả render in-app lẫn làm Scene Ingredient trên Google Flow / Google Whisk / Midjourney.
@@ -634,9 +704,13 @@ export function buildEmptyLocationPlatePromptEn(
   if (format === 'muse_ai') {
     const museSetting = stripTrailingPeriod(sanitizeConflictingTvGlowLighting(cleanSetting).text);
     const museLighting = stripTrailingPeriod(sanitizeConflictingTvGlowLighting(cleanLighting).text);
-    const museGuide = stripTrailingPeriod(sanitizeConflictingTvGlowLighting(cleanGuide).text);
+    const museGuide = stripHumanPortraitClausesForEmptyPlate(
+      sanitizeConflictingTvGlowLighting(cleanGuide).text
+    );
     const museStyleBlock = styleInfo.active
-      ? stripTrailingPeriod(sanitizeConflictingTvGlowLighting(styleInfo.styleBlockEn).text)
+      ? stripHumanPortraitClausesForEmptyPlate(
+          sanitizeConflictingTvGlowLighting(styleInfo.styleBlockEn).text
+        )
       : '';
     const sections = [
       `EMPTY LOCATION PLATE (${normalizeLocationCode(location.code)} · Aspect Ratio ${aspectRatio}):`,
@@ -646,7 +720,9 @@ export function buildEmptyLocationPlatePromptEn(
       fixedProps ? `FIXED SET PROPS:\n${fixedProps}.` : '',
       cleanPalette ? `COLOR PALETTE:\n${cleanPalette}.` : '',
       styleInfo.active
-        ? `STYLE & COLOR LOCK:\n${museStyleBlock}.`
+        ? museStyleBlock
+          ? `STYLE & COLOR LOCK:\n${museStyleBlock}.`
+          : ''
         : museGuide
           ? `VISUAL STYLE:\n${museGuide}.`
           : '',
@@ -1291,17 +1367,65 @@ export function buildClipDialogueCue(
   };
 }
 
-function extractCharacterSidesFromText(text?: string | null): Map<string, 'left' | 'right'> {
+const GAZE_OR_POINTING_DIRECTION_RE =
+  /\b(?:looking|look|looks|facing|face|faces|glaring|glare|glares|staring|stare|stares|pointing|point|points|angled|turning|turn|turns|glancing|glance|glances|gazing|gaze|gazes|gesturing|gesture|gestures|nodding|nod|nods|leaning|lean|leans|reaching|reach|reaches)\b(?:\s+(?:slightly|sharply|calmly|coldly|softly|slowly|quickly|directly|back|down|up|over|across|away|toward|towards|to|at|into|the|frame|screen|camera)){0,5}\s+\b(?:left|right)\b/gi;
+
+const DIRECTIONAL_PREPOSITION_SIDE_RE =
+  /\b(?:toward|towards|to)\s+(?:the\s+)?(?:frame\s+|screen\s+)?(?:left|right)\b/gi;
+
+const STANDING_SIDE_AFTER_CHAR_RE =
+  /\b(CHAR_\d+)\b(?:(?!\bCHAR_\d+\b)[^,;|]){0,64}\b(?:(?:on\s+(?:the\s+)?(?:frame\s+|screen\s+)?|(?:in\s+(?:the\s+)?)?(?:foreground|midground|background|frame|screen)\s+|at\s+(?:the\s+)?(?:frame\s+|screen\s+)?))?(left|right)\b(?!\s+(?:hand|hands|arm|arms|shoulder|shoulders|cheek|cheeks|eye|eyes|ear|ears|foot|feet|leg|legs|knee|knees|elbow|elbows|wrist|wrists|pocket|pockets|sleeve|sleeves)\b)/gi;
+
+const STANDING_SIDE_BEFORE_CHAR_RE =
+  /\b(?:on\s+(?:the\s+)?(?:frame\s+|screen\s+)?|(?:in\s+(?:the\s+)?)?(?:foreground|midground|background)\s+|at\s+(?:the\s+)?(?:frame\s+|screen\s+)?|(?:frame|screen)\s+)(left|right)\b(?!\s+(?:hand|hands|arm|arms|shoulder|shoulders|cheek|cheeks|eye|eyes|ear|ears|foot|feet|leg|legs|knee|knees|elbow|elbows|wrist|wrists|pocket|pockets|sleeve|sleeves)\b)(?:(?!\bCHAR_\d+\b)[^|]){0,40}\b(CHAR_\d+)\b/gi;
+
+/**
+ * Trích xuất vị trí đứng thực tế (left / right trong khung hình) của từng CHAR_xx
+ * sau khi loại bỏ các cụm hướng nhìn / quay mặt / chỉ tay (facing right, looking left, toward frame right...)
+ * và hỗ trợ cả vị trí đứng đặt trước lẫn sau mã CHAR_xx mà không băng ngang qua CHAR_yy khác.
+ */
+export function extractCharacterSidesFromText(text?: string | null): Map<string, 'left' | 'right'> {
   const result = new Map<string, 'left' | 'right'>();
   const raw = String(text || '');
   if (!raw) return result;
-  const re = /\b(CHAR_\d+)\b[^.;,\n]{0,48}\b(?:on\s+(?:the\s+)?(?:frame\s+|screen\s+)?)?(left|right)\b/gi;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(raw)) !== null) {
-    const code = match[1].toUpperCase();
-    const side = match[2].toLowerCase() as 'left' | 'right';
-    if (!result.has(code)) result.set(code, side);
+
+  const clauses = raw
+    .split(/[.;\n]+|\b(?:while|whereas|meanwhile)\b/i)
+    .map((c) => c.trim())
+    .filter(Boolean);
+
+  for (const clause of clauses) {
+    if (!/\bCHAR_\d+\b/i.test(clause)) continue;
+
+    // 1. Loại bỏ cụm hướng nhìn / quay mặt / chỉ tay trước khi đọc vị trí đứng
+    const cleanedClause = clause
+      .replace(GAZE_OR_POINTING_DIRECTION_RE, ' ')
+      .replace(DIRECTIONAL_PREPOSITION_SIDE_RE, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+
+    // 2. Pass 1: vị trí đứng nằm SAU CHAR_xx (VD: "CHAR_01 on frame left", "CHAR_01 foreground right")
+    //    Thay cụm đã khớp bằng dấu ngăn "|" để Pass 2 không gán nhầm sang CHAR_yy kế bên.
+    const remainingClause = cleanedClause.replace(
+      STANDING_SIDE_AFTER_CHAR_RE,
+      (_full, charCode: string, side: string) => {
+        const code = charCode.toUpperCase();
+        const normalizedSide = side.toLowerCase() as 'left' | 'right';
+        if (!result.has(code)) result.set(code, normalizedSide);
+        return ' | ';
+      }
+    );
+
+    // 3. Pass 2: vị trí đứng nằm TRƯỚC CHAR_xx (VD: "On frame left, wet CHAR_01...")
+    STANDING_SIDE_BEFORE_CHAR_RE.lastIndex = 0;
+    let beforeMatch: RegExpExecArray | null;
+    while ((beforeMatch = STANDING_SIDE_BEFORE_CHAR_RE.exec(remainingClause)) !== null) {
+      const side = beforeMatch[1].toLowerCase() as 'left' | 'right';
+      const code = beforeMatch[2].toUpperCase();
+      if (!result.has(code)) result.set(code, side);
+    }
   }
+
   return result;
 }
 
@@ -1430,13 +1554,30 @@ function enforceSingleSpeakerLine(rawLine: string): string {
   return secondLooksLikeNewSpeaker ? first : lines.join(' ');
 }
 
-function truncateToWordRange(text: string, maxWords: number): string {
+function truncateToWordRange(
+  text: string,
+  maxWords: number,
+  options?: { preferSentenceBoundary?: boolean }
+): string {
   const words = String(text || '')
     .trim()
     .split(/\s+/)
     .filter(Boolean);
   if (words.length <= maxWords) return words.join(' ');
-  return `${words.slice(0, maxWords).join(' ').replace(/[,;:\s]+$/, '')}.`;
+  const sliced = words.slice(0, maxWords).join(' ');
+  if (options?.preferSentenceBoundary) {
+    const minCutIndex = Math.floor(sliced.length * 0.6);
+    const bestCut = Math.max(
+      sliced.lastIndexOf('.'),
+      sliced.lastIndexOf(';'),
+      sliced.lastIndexOf(',')
+    );
+    if (bestCut > minCutIndex) {
+      const rolledBack = sliced.slice(0, bestCut).replace(/[,;:\s.]+$/, '').trim();
+      if (rolledBack) return `${rolledBack}.`;
+    }
+  }
+  return `${sliced.replace(/[,;:\s.]+$/, '')}.`;
 }
 
 function buildMuseReferenceMappingEn(params: {
@@ -1463,6 +1604,49 @@ function buildMuseReferenceMappingEn(params: {
   return refs.length > 0 ? `Reference Mapping: ${refs.join(', ')}` : '';
 }
 
+const NEGATED_CAMERA_MOVEMENT_RE =
+  /\b(?:no|without|zero|avoid|never|not|does\s+not|doesn['’]t|do\s+not|don['’]t)\s+(?:camera\s+)?(?:(?:movement|motion|zoom(?:s|ing)?|pan(?:s|ning)?|tilt(?:s|ing)?|dolly(?:ing)?|track(?:s|ing)?|push[- ]?in|pushes\s+in|pushing\s+in|pull[- ]?(?:out|back)|pulls\s+back|pulling\s+(?:out|back)|orbit(?:s|ing)?|crane(?:s|ing)?|handheld(?:\s+shake)?|follow\s+shot)(?:\s*(?:,|\/|\bor\b|\band\b|\bnor\b)\s*)?)+/gi;
+
+const FULL_CAMERA_MOVEMENT_TERMS_RE =
+  /\b(?:push[- ]?in|pushes\s+in|pushing\s+in|pull[- ]?out|pulling\s+out|pull[- ]?back|pulls\s+back|pulling\s+back|dolly(?:ing)?|pans?|panning|tilts?|tilting|tracks?|tracking|zooms?|zooming|orbits?|orbiting|cranes?|craning|handheld|follow\s+shot)\b/i;
+
+const DIRECT_CAMERA_ONLY_MOTION_RE =
+  /\b(?:push[- ]?in|pushes\s+in|pushing\s+in|pull[- ]?out|pulling\s+out|pull[- ]?back|pulls\s+back|pulling\s+back|dolly(?:ing)?|zooms?|zooming|orbits?|orbiting|handheld|follow\s+shot)\b/i;
+
+const CONTEXTUAL_CAMERA_MOTION_IN_PROMPT_RE =
+  /\b(?:(?:camera|lens|shot|frame)\s+(?:(?:very|slowly|gently|smoothly|subtly|gradually|slightly|steadily)\s+){0,2}(?:pans?|panning|tilts?|tilting|tracks?|tracking|cranes?|craning)|(?:slow|gentle|smooth|subtle|steady|gradual|slight|whip|swish|horizontal|vertical|lateral|sideways|overhead)\s+(?:pans?|panning|tilts?|tilting|tracking|crane)|(?:panning|pan)\s+(?:left|right|across|shot)|(?:tilting|tilt)\s+(?:up|down|shot)|tracking\s+shot|crane\s+(?:shot|up|down))\b/i;
+
+/**
+ * Xác định cảnh 6b có chuyển động máy quay thực sự (push-in, dolly, pan, tilt, zoom, track, pull back, orbit, handheld...)
+ * hay là cảnh tĩnh (static / locked / stationary / phủ định như "no zoom", "no pan").
+ * - Trên `cameraMovement`: nhận diện đầy đủ mọi thuật ngữ chuyển động máy sau khi khử cụm phủ định.
+ * - Trên `motionPrompt`: bắt trực tiếp cụm đặc thù máy quay; các từ dễ trùng hành động/đồ vật (`pan`, `tilt`, `track`, `crane`)
+ *   chỉ tính khi có ngữ cảnh camera/quay phim đi kèm (tránh nhầm "head tilt", "tilts his chin up", "holds a pan").
+ */
+export function hasDynamicCameraMovement(
+  cameraMovement?: string,
+  motionPrompt?: string
+): boolean {
+  const cleanCameraField = String(cameraMovement || '')
+    .replace(NEGATED_CAMERA_MOVEMENT_RE, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  if (cleanCameraField && FULL_CAMERA_MOVEMENT_TERMS_RE.test(cleanCameraField)) {
+    return true;
+  }
+
+  const cleanMotionField = String(motionPrompt || '')
+    .replace(NEGATED_CAMERA_MOVEMENT_RE, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  if (!cleanMotionField) return false;
+
+  return (
+    DIRECT_CAMERA_ONLY_MOTION_RE.test(cleanMotionField) ||
+    CONTEXTUAL_CAMERA_MOTION_IN_PROMPT_RE.test(cleanMotionField)
+  );
+}
+
 export function buildSyncedMotionPromptEn(params: {
   frame: CleanSceneFrame;
   matchedCharacters: ChannelCharacter[];
@@ -1472,6 +1656,7 @@ export function buildSyncedMotionPromptEn(params: {
   matchedLocation: SceneBibleEntry | null;
   styleLock?: ChannelStyleLock | null;
   continuityNote?: string;
+  cameraMovement?: string;
   audioMode?: MotionAudioExportMode;
   exportFormat?: MultiPlatformExportFormat;
   speechOverride?: ClipSpeechOverride | null;
@@ -1487,6 +1672,7 @@ export function buildSyncedMotionPromptEn(params: {
     matchedLocation,
     styleLock,
     continuityNote,
+    cameraMovement,
     audioMode = 'veo3_native_lipsync',
     exportFormat = 'google_flow',
     speechOverride = null,
@@ -1497,6 +1683,7 @@ export function buildSyncedMotionPromptEn(params: {
   // Chỉ sinh Motion Prompt khi khung hình thực sự có dữ liệu chuyển động từ Bước 6b (Video & Audio).
   // Ở Bước 6a (Tạo ảnh) khi chưa chạy Bước 6b, tuyệt đối không tự bịa Motion Prompt từ prompt ảnh.
   if (!frame.videoPrompt) return '';
+  const effectiveCameraMovement = cameraMovement ?? frame.videoPrompt?.cameraMovement ?? '';
   const rawMotionBase = (frame.videoPrompt.motionPromptEn || frame.videoPrompt.cleanMotionPrompt || '')
     .replace(/Clean visual motion only:[\s\S]*$/i, '')
     .trim();
@@ -1552,11 +1739,22 @@ export function buildSyncedMotionPromptEn(params: {
         )
         .replace(/\s{2,}/g, ' ')
     );
-    const compactAction = truncateToWordRange(safeAction, 30);
+    const compactAction = truncateToWordRange(safeAction, 45, { preferSentenceBoundary: true });
     const charCodes = effectiveMotionChars.map((c) => c.code).join(', ');
-    const lockClause = charCodes
-      ? `Hold exact Start Frame shot size, left-to-right blocking, and ${charCodes} appearance steadily.`
-      : 'Hold exact Start Frame shot size and left-to-right blocking steadily.';
+    const hasMultipleCharacters =
+      Math.max(
+        effectiveMotionChars.length,
+        frame.charactersPresent?.length || 0,
+        frame.videoPrompt?.charactersPresent?.length || 0
+      ) > 1;
+    const isDynamicCamera = hasDynamicCameraMovement(effectiveCameraMovement, safeAction);
+    const lockClause = isDynamicCamera
+      ? charCodes
+        ? `Start from the exact Start Frame framing, keeping left-to-right blocking and ${charCodes} appearance consistent throughout the camera movement.`
+        : 'Start from the exact Start Frame framing, keeping left-to-right blocking consistent throughout the camera movement.'
+      : charCodes
+        ? `Hold exact Start Frame shot size, left-to-right blocking, and ${charCodes} appearance steadily.`
+        : 'Hold exact Start Frame shot size and left-to-right blocking steadily.';
 
     let audioClause =
       'Audio: natural quiet room ambience only, no dialogue, mouths closed or subtle natural reaction.';
@@ -1565,7 +1763,8 @@ export function buildSyncedMotionPromptEn(params: {
       if (speech.speechMode === 'on_camera_lipsync' && singleLine) {
         const speakerTag = speech.speakerCode || 'the speaker';
         const accentSuffix = speakerAccentEn ? `, ${speakerAccentEn}` : '';
-        audioClause = `Single speaker ${speakerTag} speaks in ${speech.languageLabelEn}${accentSuffix} (${truncateToWordRange(speech.deliveryToneEn, 6).replace(/\.$/, '')}): "${singleLine}". Others keep mouths closed.`;
+        const othersClosedSuffix = hasMultipleCharacters ? ' Others keep mouths closed.' : '';
+        audioClause = `Single speaker ${speakerTag} speaks in ${speech.languageLabelEn}${accentSuffix} (${truncateToWordRange(speech.deliveryToneEn, 6).replace(/\.$/, '')}): "${singleLine}".${othersClosedSuffix}`;
       } else if (speech.speechMode === 'off_camera_voiceover') {
         audioClause =
           'Natural quiet room ambience only, all characters keep mouths naturally closed for off-camera narration.';
@@ -1573,7 +1772,10 @@ export function buildSyncedMotionPromptEn(params: {
     } else if (audioMode === 'external_dubbing' && speech) {
       if (speech.speechMode === 'on_camera_lipsync' && speech.spokenLineVi) {
         const speakerTag = speech.speakerCode || 'the speaker';
-        audioClause = `${speakerTag} keeps face and mouth unobstructed for external lip-sync; listeners stay quiet with mouths closed.`;
+        const listenersSuffix = hasMultipleCharacters
+          ? '; listeners stay quiet with mouths closed.'
+          : '.';
+        audioClause = `${speakerTag} keeps face and mouth unobstructed for external lip-sync${listenersSuffix}`;
       } else {
         audioClause =
           'Natural quiet room ambience only, no dialogue, mouths closed for external voiceover.';
@@ -1685,6 +1887,8 @@ export function buildMultiPlatformExternalRenderPack(params: {
   aspectRatio: SupportedAspectRatio;
   visualStyleGuide?: string;
   format: MultiPlatformExportFormat;
+  /** Chế độ xuất riêng cho Muse AI: 'single_shot' (mặc định đầy đủ tương thích ngược) hoặc 'agent_workflow' (dán 1 cục gọn) */
+  museExportMode?: MuseExportMode;
   motionAudioMode?: MotionAudioExportMode;
   clipSpeechOverrides?: Record<string, ClipSpeechOverride>;
   scriptDialogueLines?: ScriptDialogueLineEntry[];
@@ -1708,6 +1912,7 @@ export function buildMultiPlatformExternalRenderPack(params: {
     aspectRatio,
     visualStyleGuide,
     format,
+    museExportMode = 'single_shot',
     motionAudioMode = format === 'muse_ai'
       ? 'silent_render'
       : format === 'midjourney_video'
@@ -1724,6 +1929,7 @@ export function buildMultiPlatformExternalRenderPack(params: {
   } = params;
 
   const isMuseAi = format === 'muse_ai';
+  const isMuseAgentWorkflow = isMuseAi && museExportMode === 'agent_workflow';
 
   const { pool: unifiedPool, authoritativeCastCodes } = buildEffectiveCharacterPoolForStoryboard({
     characters,
@@ -2010,6 +2216,7 @@ export function buildMultiPlatformExternalRenderPack(params: {
         styleInfo.active && format !== 'midjourney_video' ? '' : effectiveVisualStyle,
       format: baseCharFormat,
       museAiMode: isMuseAi,
+      museCompactAgentMode: isMuseAgentWorkflow,
       extraRequiredCharacterCodes,
       stripApronForCharacterCodes: Array.from(stripApronCodesForCurrentShot)
     });
@@ -2053,7 +2260,11 @@ export function buildMultiPlatformExternalRenderPack(params: {
       imagePromptEn = `${imagePromptEn} --cref [DÁN_URL_ẢNH_NHÂN_VẬT]${styleInfo.active ? ' --sref [DÁN_URL_STYLE_ANCHOR]' : ''}`;
     } else if (isMuseAi) {
       const extraBlocks: string[] = [];
-      if (styleInfo.active && !imagePromptEn.includes('MASTER STYLE & COLOR LOCK')) {
+      if (
+        !isMuseAgentWorkflow &&
+        styleInfo.active &&
+        !imagePromptEn.includes('MASTER STYLE & COLOR LOCK')
+      ) {
         extraBlocks.push(`MASTER STYLE & COLOR LOCK:\n${effectiveStyleLockBlockEn}`);
       }
       if (prevShotFrame) {
@@ -2114,6 +2325,7 @@ export function buildMultiPlatformExternalRenderPack(params: {
       matchedLocation,
       styleLock,
       continuityNote,
+      cameraMovement: frame.videoPrompt?.cameraMovement,
       audioMode: motionAudioMode,
       exportFormat: format,
       speechOverride,
@@ -2295,13 +2507,15 @@ export function buildMultiPlatformExternalRenderPack(params: {
 
   const formatLabel =
     format === 'muse_ai'
-      ? hasMotionPrompts
-        ? motionAudioMode === 'silent_render'
-          ? 'Muse AI (Image + Video · Silent Render tách voice ngoài)'
-          : motionAudioMode === 'veo3_native_lipsync'
-            ? 'Muse AI (Image + Video · Native Audio)'
-            : 'Muse AI (Image + Video · External Lip-Sync)'
-        : 'Muse AI (Multi-Reference Image · Bước 6a)'
+      ? `${
+          hasMotionPrompts
+            ? motionAudioMode === 'silent_render'
+              ? 'Muse AI (Image + Video · Silent Render tách voice ngoài)'
+              : motionAudioMode === 'veo3_native_lipsync'
+                ? 'Muse AI (Image + Video · Native Audio)'
+                : 'Muse AI (Image + Video · External Lip-Sync)'
+            : 'Muse AI (Multi-Reference Image · Bước 6a)'
+        } · ${isMuseAgentWorkflow ? 'Agent Workflow (Dán 1 cục)' : 'Thủ công từng cảnh (Đầy đủ)'}`
       : format === 'google_flow'
         ? hasMotionPrompts
           ? motionAudioMode === 'silent_render'
@@ -2320,11 +2534,13 @@ export function buildMultiPlatformExternalRenderPack(params: {
 
   const guideLine =
     format === 'muse_ai'
-      ? hasMotionPrompts
-        ? motionAudioMode === 'silent_render'
-          ? 'Quy trình Muse AI (Silent Render chuẩn): (1) Render Phần 1 (Nhân vật nền studio trung tính) & Phần 2 (Bối cảnh trống) -> (2) Ở Phần 4, nạp đúng ảnh theo dòng Reference Mapping (Ref 1, Ref 2, Ref 3...) để tạo Start Frame sạch (không cờ Midjourney) -> (3) Dùng Motion Prompt gọn 40–70 từ ở chế độ Silent Render (chỉ giữ ambient phòng nhẹ) rồi ghép giọng vùng miền chuẩn từ Phonic/CapCut.'
-          : 'Quy trình Muse AI (Image + Video): (1) Render Phần 1 (Nhân vật nền studio) & Phần 2 (Bối cảnh trống) -> (2) Nạp ảnh theo dòng Reference Mapping (Ref 1, Ref 2...) tạo Start Frame -> (3) Đưa Start Frame cùng Motion Prompt gọn 40–70 từ sang Muse Video (khóa nguyên cỡ cảnh & vị trí trái/phải).'
-        : 'Quy trình Muse AI (Bước 6a Tạo ảnh): Render Phần 1 (Nhân vật nền studio) & Phần 2 (Bối cảnh trống) -> nạp đúng ảnh theo dòng Reference Mapping (Ref 1, Ref 2...) ở Phần 4. (Motion Prompt gọn 40–70 từ sẽ tự hiện sau khi chạy Bước 6b.)'
+      ? isMuseAgentWorkflow
+        ? 'Quy trình Muse AI Agent Workflow (Dán 1 cục): Copy toàn bộ gói (đã gắn sẵn UNIVERSAL MUSE AI WORKFLOW v2 ở đầu) hoặc tải file .txt rồi dán thẳng 1 lần vào Muse AI. Agent tự chạy theo từng Gate (PHASE 1 -> PHASE 4); bạn chỉ cần nhắn DUYỆT / TIẾP / SỬA [ID].'
+        : hasMotionPrompts
+          ? motionAudioMode === 'silent_render'
+            ? 'Quy trình Muse AI (Silent Render chuẩn): (1) Render Phần 1 (Nhân vật nền studio trung tính) & Phần 2 (Bối cảnh trống) -> (2) Ở Phần 4, nạp đúng ảnh theo dòng Reference Mapping (Ref 1, Ref 2, Ref 3...) để tạo Start Frame sạch (không cờ Midjourney) -> (3) Dùng Motion Prompt gọn 40–70 từ ở chế độ Silent Render (chỉ giữ ambient phòng nhẹ) rồi ghép giọng vùng miền chuẩn từ Phonic/CapCut.'
+            : 'Quy trình Muse AI (Image + Video): (1) Render Phần 1 (Nhân vật nền studio) & Phần 2 (Bối cảnh trống) -> (2) Nạp ảnh theo dòng Reference Mapping (Ref 1, Ref 2...) tạo Start Frame -> (3) Đưa Start Frame cùng Motion Prompt gọn 40–70 từ sang Muse Video (khóa nguyên cỡ cảnh & vị trí trái/phải).'
+          : 'Quy trình Muse AI (Bước 6a Tạo ảnh): Render Phần 1 (Nhân vật nền studio) & Phần 2 (Bối cảnh trống) -> nạp đúng ảnh theo dòng Reference Mapping (Ref 1, Ref 2...) ở Phần 4. (Motion Prompt gọn 40–70 từ sẽ tự hiện sau khi chạy Bước 6b.)'
       : format === 'google_flow'
         ? hasMotionPrompts
           ? motionAudioMode === 'veo3_native_lipsync'
@@ -2337,7 +2553,7 @@ export function buildMultiPlatformExternalRenderPack(params: {
             : 'Quy trình Midjourney (Bước 6a Tạo ảnh): Tạo trước Nhân vật (Phần 1) & Bối cảnh trống (Phần 2), rồi thay URL vào --cref / --sref ở Phần 4 để render ảnh đồng nhất. (Motion Prompt cho Kling/Runway sẽ tự xuất hiện sau khi chạy Bước 6b Video & Audio.)'
           : 'Quy trình Đa nền tảng: Tạo trước Nhân vật (Phần 1) & Bối cảnh trống (Phần 2), đính kèm làm ảnh tham chiếu cùng Prompt từng khung hình ở Phần 4.';
 
-  const fullText = [
+  const bodyText = [
     '====================================================================',
     `BỘ PROMPT ĐỒNG NHẤT CẢNH TOÀN DIỆN${topicTitle ? ` — ${topicTitle}` : ''}`,
     `Định dạng: ${formatLabel} | Tỉ lệ: ${aspectRatio}`,
@@ -2351,8 +2567,14 @@ export function buildMultiPlatformExternalRenderPack(params: {
     .filter(Boolean)
     .join('\n\n');
 
+  const fullText = isMuseAgentWorkflow
+    ? `${UNIVERSAL_MUSE_WORKFLOW_V2}\n\n${bodyText}`
+    : bodyText;
+  const estimatedTokens = Math.round(fullText.length / 4);
+
   return {
     format,
+    ...(isMuseAi ? { museExportMode } : {}),
     motionAudioMode,
     aspectRatio,
     characters: charEntries,
@@ -2368,7 +2590,8 @@ export function buildMultiPlatformExternalRenderPack(params: {
       part3StyleLock,
       part4Shots
     },
-    fullText
+    fullText,
+    estimatedTokens
   };
 }
 

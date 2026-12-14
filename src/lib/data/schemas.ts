@@ -48,23 +48,29 @@ export function computeOutputBasedOnVersions(
   itemIdOrApprovedOutputs?: string | null | AgentOutput[],
   maybeApprovedOutputs?: AgentOutput[]
 ): UpstreamVersionMap {
-  const approvedOutputs = Array.isArray(itemIdOrApprovedOutputs)
+  const candidateOutputs = Array.isArray(itemIdOrApprovedOutputs)
     ? itemIdOrApprovedOutputs
     : maybeApprovedOutputs || [];
   const itemId = Array.isArray(itemIdOrApprovedOutputs) ? null : itemIdOrApprovedOutputs ?? null;
   const upstreams = UPSTREAM_DEPENDENCIES_BY_AGENT[agentId] || [];
   const basedOn: UpstreamVersionMap = {};
   for (const upAgent of upstreams) {
-    const latestApproved = approvedOutputs
+    const isUpChannelLevel =
+      upAgent === 'research' || upAgent === 'strategy' || upAgent === 'planner';
+    const scoped = candidateOutputs
       .filter(
         (o) =>
           o.agentId === upAgent &&
-          o.status === 'approved' &&
-          (o.itemId === null || o.itemId === itemId)
+          (isUpChannelLevel
+            ? (o.itemId ?? null) === null
+            : (o.itemId ?? null) === itemId)
       )
-      .sort((a, b) => b.version - a.version)[0];
-    if (latestApproved) {
-      basedOn[upAgent] = latestApproved.version;
+      .sort((a, b) => b.version - a.version);
+    const latestApproved = scoped.find((o) => o.status === 'approved');
+    const latestPreviouslyApproved =
+      latestApproved || scoped.find((o) => o.status === 'stale' || Boolean(o.approvedAt));
+    if (latestPreviouslyApproved) {
+      basedOn[upAgent] = latestPreviouslyApproved.version;
     }
   }
   return basedOn;

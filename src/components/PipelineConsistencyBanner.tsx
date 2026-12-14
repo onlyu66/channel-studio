@@ -50,7 +50,7 @@ export const PipelineConsistencyBanner: React.FC<PipelineConsistencyBannerProps>
   const [expanded, setExpanded] = useState<boolean>(
     hasScriptBanner || report.errorCount > 0
   );
-  const urgentSig = `${report.scope}:${report.scriptSyncBanner?.latestScriptVersion ?? 0}:${report.errorCount}`;
+  const urgentSig = `${report.scope}:${report.scriptSyncBanner?.latestScriptVersion ?? 0}:${report.errorCount}:${report.warningCount}`;
   const prevUrgentSigRef = useRef<string>(urgentSig);
 
   useEffect(() => {

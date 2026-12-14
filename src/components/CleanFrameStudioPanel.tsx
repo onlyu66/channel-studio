@@ -90,9 +90,12 @@ import {
   ClipSpeechOverride,
   extractAutoSyncLocationsFromOutputs,
   mergeChannelLocationsWithSceneBible,
+  MUSE_EXPORT_MODE_STORAGE_KEY,
   MultiPlatformExportFormat,
+  MuseExportMode,
   resolveEffectiveClipSpeech,
-  resolvePreviousShotAnchor
+  resolvePreviousShotAnchor,
+  UNIVERSAL_MUSE_WORKFLOW_V2
 } from '../utils/sceneConsistencyEngine';
 import {
   buildStyleAnchorLocalKey,
@@ -300,6 +303,24 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
   const [externalExportMode, setExternalExportMode] = useState<MultiPlatformExportFormat>(
     initialUiState.externalExportMode
   );
+  const [museExportMode, setMuseExportMode] = useState<MuseExportMode>(() => {
+    try {
+      const saved = window.localStorage.getItem(MUSE_EXPORT_MODE_STORAGE_KEY);
+      if (saved === 'single_shot' || saved === 'agent_workflow') {
+        return saved;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 'agent_workflow';
+  });
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(MUSE_EXPORT_MODE_STORAGE_KEY, museExportMode);
+    } catch {
+      // ignore storage errors
+    }
+  }, [museExportMode]);
   const [motionAudioMode, setMotionAudioMode] = useState<MotionAudioExportMode>(
     initialUiState.motionAudioMode
   );
@@ -948,6 +969,7 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
     () =>
       buildMultiPlatformExternalRenderPack({
         format: externalExportMode,
+        museExportMode,
         motionAudioMode,
         clipSpeechOverrides,
         scriptDialogueLines,
@@ -987,6 +1009,7 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
       item.contentGenre,
       item.topic,
       motionAudioMode,
+      museExportMode,
       sceneBible,
       scriptDialogueLines,
       styleLock,
@@ -2296,7 +2319,8 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
     return {
       ...multiPlatformPack,
       shots,
-      fullText
+      fullText,
+      estimatedTokens: Math.round(fullText.length / 4)
     };
   }, [activeExternalTarget, multiPlatformPack, promptOverrides]);
 
@@ -2306,11 +2330,50 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
       formatAllCleanPromptsForCopy(allFrames, effectiveAspectRatio);
     if (await copyToClipboardSafe(text)) {
       markCopied('all-images');
+      const modeLabel =
+        externalExportMode === 'muse_ai'
+          ? `Muse AI (${museExportMode === 'agent_workflow' ? 'Agent Workflow · Dán 1 cục' : 'Thủ công từng cảnh'})`
+          : externalExportMode === 'google_flow'
+            ? 'Google Flow & Whisk'
+            : externalExportMode === 'midjourney_video'
+              ? 'Midjourney & Video AI'
+              : 'Đa nền tảng';
       onStatusBanner({
         type: 'success',
-        text: `Đã sao chép trọn bộ Prompt (${effectiveExternalPack.characters.length} NV · ${effectiveExternalPack.locations.length} bối cảnh · ${effectiveExternalPack.shots.length} khung hình) chế độ ${externalExportMode === 'google_flow' ? 'Google Flow & Whisk' : externalExportMode === 'midjourney_video' ? 'Midjourney & Video AI' : 'Đa nền tảng'}.`
+        text: `Đã sao chép trọn bộ Prompt (${effectiveExternalPack.characters.length} NV · ${effectiveExternalPack.locations.length} bối cảnh · ${effectiveExternalPack.shots.length} khung hình) chế độ ${modeLabel}.`
       });
     }
+  };
+
+  const handleDownloadExternalPack = () => {
+    const text = effectiveExternalPack.fullText;
+    if (!text) return;
+    const rawSlug = String(item.topic || 'prompt-pack')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/đ/gi, 'd')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48);
+    const modeSuffix =
+      externalExportMode === 'muse_ai'
+        ? `muse-ai-${museExportMode === 'agent_workflow' ? 'agent-workflow' : 'single-shot'}`
+        : externalExportMode;
+    const fileName = `${rawSlug || 'prompt-pack'}-${modeSuffix}.txt`;
+    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = fileName;
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    onStatusBanner({
+      type: 'success',
+      text: `Đã tải xuống gói Prompt (${fileName} · ~${effectiveExternalPack.estimatedTokens.toLocaleString()} tokens).`
+    });
   };
 
   const packShotByFrameId = useMemo(
@@ -4404,28 +4467,95 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
                   </button>
                 </div>
 
-                <button
-                  type="button"
-                  data-testid="external-pack-copy-all-btn"
-                  onClick={async () => {
-                    if (await copyToClipboardSafe(effectiveExternalPack.fullText)) {
-                      markCopied('modal-all');
-                    }
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold whitespace-nowrap shrink-0"
-                >
-                  {copiedId === 'modal-all' ? (
-                    <Check className="w-3.5 h-3.5" />
-                  ) : (
-                    <Copy className="w-3.5 h-3.5" />
-                  )}
-                  <span>
-                    {copiedId === 'modal-all'
-                      ? 'Đã chép trọn bộ!'
-                      : `Chép toàn bộ (${effectiveExternalPack.characters.length} NV · ${effectiveExternalPack.locations.length} BC · ${effectiveExternalPack.shots.length} cảnh)`}
+                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                  <span
+                    data-testid="external-pack-token-estimate"
+                    title="Ước lượng dung lượng gói xuất (≈ số ký tự / 4)"
+                    className="px-2 py-1 rounded-md border border-slate-200 dark:border-[#2A3240] bg-white dark:bg-[#161B22] font-mono text-[11px] font-semibold text-slate-600 dark:text-slate-300 whitespace-nowrap"
+                  >
+                    ~{effectiveExternalPack.estimatedTokens.toLocaleString()} tokens
                   </span>
-                </button>
+
+                  <button
+                    type="button"
+                    data-testid="external-pack-download-txt-btn"
+                    onClick={handleDownloadExternalPack}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-[#394457] bg-white dark:bg-[#161B22] hover:bg-slate-100 dark:hover:bg-[#252E3D] text-slate-800 dark:text-slate-200 text-xs font-semibold whitespace-nowrap shrink-0"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Tải .txt</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="external-pack-copy-all-btn"
+                    onClick={async () => {
+                      if (await copyToClipboardSafe(effectiveExternalPack.fullText)) {
+                        markCopied('modal-all');
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold whitespace-nowrap shrink-0"
+                  >
+                    {copiedId === 'modal-all' ? (
+                      <Check className="w-3.5 h-3.5" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {copiedId === 'modal-all'
+                        ? 'Đã chép trọn bộ!'
+                        : `Chép toàn bộ (${effectiveExternalPack.characters.length} NV · ${effectiveExternalPack.locations.length} BC · ${effectiveExternalPack.shots.length} cảnh)`}
+                    </span>
+                  </button>
+                </div>
               </div>
+
+              {externalExportMode === 'muse_ai' && (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/80 dark:border-[#2A3240]">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                      Chế độ xuất Muse AI:
+                    </span>
+                    <div
+                      role="group"
+                      aria-label="Chọn chế độ xuất Muse AI"
+                      className="inline-flex flex-wrap items-center rounded-lg border border-emerald-200 dark:border-emerald-500/40 bg-white dark:bg-[#161B22] p-0.5 gap-0.5"
+                    >
+                      <button
+                        type="button"
+                        aria-pressed={museExportMode === 'agent_workflow'}
+                        data-testid="muse-export-mode-agent_workflow"
+                        onClick={() => setMuseExportMode('agent_workflow')}
+                        className={`px-2.5 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap transition-colors ${
+                          museExportMode === 'agent_workflow'
+                            ? 'bg-emerald-600 text-white'
+                            : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#252E3D]'
+                        }`}
+                      >
+                        Agent Workflow (Dán 1 cục)
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={museExportMode === 'single_shot'}
+                        data-testid="muse-export-mode-single_shot"
+                        onClick={() => setMuseExportMode('single_shot')}
+                        className={`px-2.5 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap transition-colors ${
+                          museExportMode === 'single_shot'
+                            ? 'bg-emerald-600 text-white'
+                            : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#252E3D]'
+                        }`}
+                      >
+                        Thủ công từng cảnh (Đầy đủ)
+                      </button>
+                    </div>
+                  </div>
+                  <span className="text-[11px] text-slate-500 dark:text-[#8B98AB]">
+                    {museExportMode === 'agent_workflow'
+                      ? 'Gắn sẵn UNIVERSAL MUSE AI WORKFLOW v2 ở đầu + rút gọn mỗi cảnh sang dòng INHERITED LOCKS (tiết kiệm ~55% token)'
+                      : 'Giữ nguyên đầy đủ CHARACTERS IN FRAME, LOCKED ENVIRONMENT & VISUAL STYLE trên từng cảnh để dán lẻ'}
+                  </span>
+                </div>
+              )}
 
               {effectiveExternalPack.hasMotionPrompts && (
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/80 dark:border-[#2A3240]">
@@ -4520,9 +4650,11 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
                 <Sparkles className="w-3.5 h-3.5 shrink-0 mt-0.5 text-blue-600 dark:text-blue-400" />
                 <span>
                   {externalExportMode === 'muse_ai'
-                    ? effectiveExternalPack.hasMotionPrompts
-                      ? 'Quy trình Muse AI (Image + Video): (1) Render Phần 1 (Nhân vật nền studio trung tính) & Phần 2 (Bối cảnh trống) → (2) Ở Phần 4 nạp đúng ảnh theo dòng Reference Mapping (Ref 1, Ref 2, Ref 3...) không có cờ Midjourney → (3) Dùng Motion Prompt gọn 40–70 từ ở chế độ Silent Render để tránh nhảy giọng, rồi ghép voice vùng miền ở Phonic/CapCut.'
-                      : 'Quy trình Muse AI (Bước 6a Tạo ảnh): Render Phần 1 (Nhân vật nền studio trung tính) & Phần 2 (Bối cảnh trống) → nạp đúng ảnh theo dòng Reference Mapping (Ref 1, Ref 2...) ở Phần 4. Cảnh cận mặt/cận tay tự động rút gọn bối cảnh thành ánh sáng & bokeh để không loãng trọng số.'
+                    ? museExportMode === 'agent_workflow'
+                      ? 'Quy trình Muse AI Agent Workflow (Dán 1 cục): Bấm "Chép toàn bộ" hoặc "Tải .txt" rồi dán 1 lần duy nhất vào Muse AI. Gói đã gắn sẵn UNIVERSAL MUSE AI WORKFLOW v2 ở đầu, tự chạy theo từng Gate (PHASE 1 → PHASE 4) và bạn chỉ cần nhắn DUYỆT / TIẾP / SỬA [ID].'
+                      : effectiveExternalPack.hasMotionPrompts
+                        ? 'Quy trình Muse AI (Thủ công từng cảnh): (1) Render Phần 1 (Nhân vật nền studio trung tính) & Phần 2 (Bối cảnh trống) → (2) Ở Phần 4 nạp đúng ảnh theo dòng Reference Mapping (Ref 1, Ref 2, Ref 3...) không có cờ Midjourney → (3) Dùng Motion Prompt gọn ở chế độ Silent Render để tránh nhảy giọng, rồi ghép voice vùng miền ở Phonic/CapCut.'
+                        : 'Quy trình Muse AI (Bước 6a · Thủ công từng cảnh): Render Phần 1 (Nhân vật nền studio trung tính) & Phần 2 (Bối cảnh trống) → nạp đúng ảnh theo dòng Reference Mapping (Ref 1, Ref 2...) ở Phần 4. Cảnh cận mặt/cận tay tự động rút gọn bối cảnh thành ánh sáng & bokeh để không loãng trọng số.'
                     : externalExportMode === 'google_flow'
                       ? effectiveExternalPack.hasMotionPrompts
                         ? 'Quy trình Google Flow & Whisk: Tạo trước ảnh Nhân vật (Phần 1) + Ảnh Bối cảnh Trống (Phần 2) + Ảnh Neo Phong cách (Phần 3) làm Ingredients → sang Phần 4 đính kèm đúng các Ingredient theo công thức từng cảnh rồi dán Keyframe & Motion Prompt.'
@@ -4534,6 +4666,41 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
                         : 'Quy trình Đa nền tảng (Gemini Web / ChatGPT / Flux / ImageFX): Mỗi prompt cảnh đã tự nhúng trọn vẹn ngoại hình nhân vật, trang phục, bối cảnh khóa và phong cách toàn tập để dán trực tiếp không cần cài đặt thêm.'}
                 </span>
               </div>
+
+              {externalExportMode === 'muse_ai' && museExportMode === 'agent_workflow' && (
+                <div
+                  data-testid="muse-agent-workflow-header-preview"
+                  className="rounded-lg border border-emerald-200 dark:border-emerald-500/35 bg-emerald-50/50 dark:bg-emerald-500/10 p-3 space-y-2"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h5 className="text-xs font-bold uppercase tracking-wider text-emerald-900 dark:text-emerald-200">
+                      Header · UNIVERSAL MUSE AI WORKFLOW v2 (Tự động gắn ở đầu gói dán 1 cục)
+                    </h5>
+                    <button
+                      type="button"
+                      data-testid="copy-muse-workflow-header"
+                      onClick={async () => {
+                        if (await copyToClipboardSafe(UNIVERSAL_MUSE_WORKFLOW_V2)) {
+                          markCopied('muse-workflow-header');
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-emerald-300 dark:border-emerald-500/45 bg-white dark:bg-[#161B22] hover:bg-emerald-50 dark:hover:bg-emerald-500/20 text-[11px] font-semibold text-emerald-800 dark:text-emerald-200"
+                    >
+                      {copiedId === 'muse-workflow-header' ? (
+                        <Check className="w-3 h-3 text-emerald-600" />
+                      ) : (
+                        <Copy className="w-3 h-3" />
+                      )}
+                      <span>
+                        {copiedId === 'muse-workflow-header' ? 'Đã chép Header' : 'Chép Header'}
+                      </span>
+                    </button>
+                  </div>
+                  <pre className="whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-slate-700 dark:text-slate-300 bg-white/90 dark:bg-[#161B22] border border-emerald-200/80 dark:border-emerald-500/30 rounded p-2.5 max-h-40 overflow-y-auto select-all">
+                    {UNIVERSAL_MUSE_WORKFLOW_V2}
+                  </pre>
+                </div>
+              )}
 
               {/* PART 1: Characters — 2-Part Split (CD + CT) */}
               <div className="space-y-2">
