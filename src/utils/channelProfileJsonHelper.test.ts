@@ -132,6 +132,13 @@ test('buildChannelProfileAiEditPrompt includes channel meta, valid enum lists, c
   assert.match(prompt, /15 đến 300/);
   assert.ok(prompt.includes('"targetDurationCustomSec": 95'));
   assert.ok(prompt.includes(exportChannelProfileToJson(profile)));
+  // Upgraded prompt quality & syntax rules
+  assert.ok(prompt.includes('Markdown (`**`, `#`)'));
+  assert.ok(prompt.includes('`goals90d`, `contentGenreNotes`'));
+  assert.ok(prompt.includes('`targetDurationPreset` với `goals90d`'));
+  assert.ok(prompt.includes('`"auto"`'));
+  assert.ok(prompt.includes("nháy đơn `'...'` hoặc escape `\\\"`"));
+  assert.ok(prompt.includes('vẫn để nguyên `[NHẬP YÊU CẦU TẠI ĐÂY]`'));
   assert.ok(prompt.trim().endsWith('Yêu cầu chỉnh sửa của tôi: [NHẬP YÊU CẦU TẠI ĐÂY]'));
 });
 

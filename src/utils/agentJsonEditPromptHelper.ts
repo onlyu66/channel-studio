@@ -3,15 +3,26 @@ import {
   normalizeContentGenreId
 } from '../config/contentGenres.config';
 import type { EffectiveVideoDurationPolicy } from '../config/durationPresets';
-import type { AgentId, ContentGenreId } from '../types/domain';
+import type {
+  AgentId,
+  Channel,
+  ChannelResources,
+  ChannelStyleLock,
+  ContentGenreId,
+  PlatformProfile
+} from '../types/domain';
 import type { ProductionLintIssue } from './productionJsonQualityLinter';
 
 export interface AgentEditChannelContext {
   name?: string;
   platformName?: string;
   niche?: string;
+  audience?: string;
   contentGenre?: ContentGenreId;
+  contentGenreNotes?: string;
   tone?: string;
+  resourcesSummary?: string;
+  styleLockSummary?: string;
 }
 
 export interface AgentEditItemContext {
@@ -21,12 +32,20 @@ export interface AgentEditItemContext {
   contentGenre?: ContentGenreId;
 }
 
+export interface AgentEditUpstreamRefs {
+  characterCodes?: string[];
+  locationIds?: string[];
+  shotCodes?: string[];
+}
+
 export interface AgentOutputAiEditPromptParams {
   agentId: AgentId;
   agentLabelVi?: string;
   currentResult: unknown;
   channelContext?: AgentEditChannelContext;
   itemContext?: AgentEditItemContext;
+  /** Mã tham chiếu hợp lệ trích từ bước trước (6a -> 6b, 6b -> 6c) */
+  upstreamRefs?: AgentEditUpstreamRefs;
   /** Chế độ hiện hành cho bước 9 (adapter) */
   adapterMode?: 'REPURPOSE' | 'MIGRATE';
   /** Nền tảng đích (dùng cho bước 9 adapter) */
@@ -65,13 +84,20 @@ export const DURATION_RELEVANT_AGENT_IDS: ReadonlySet<AgentId> = new Set<AgentId
   'qa'
 ]);
 
+export const PRODUCTION_STYLE_AGENT_IDS: ReadonlySet<AgentId> = new Set<AgentId>([
+  'production',
+  'image_gen',
+  'video_gen',
+  'video_edit'
+]);
+
 const INTERNAL_CORE_META_KEYS = new Set<string>([
   'quality_audit_meta',
   'manual_import_meta',
   'manual_edit_meta'
 ]);
 
-const MAX_CONTEXT_LINES = 8;
+export const MAX_AGENT_CONTEXT_LINES = 12;
 const DEFAULT_MAX_LINT_ISSUES = 12;
 
 function isPlainObject(val: unknown): val is Record<string, unknown> {
@@ -83,7 +109,140 @@ function cleanText(val: unknown, maxLen = 180): string {
     .replace(/\s+/g, ' ')
     .trim();
   if (!s) return '';
-  return s.length > maxLen ? `${s.slice(0, maxLen - 1).trim()}…` : s;
+  if (s.length <= maxLen) return s;
+  return `${s.slice(0, Math.max(1, maxLen - 1)).trim()}…`;
+}
+
+function dedupeCleanCodes(rawList: unknown[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of rawList) {
+    const code = cleanText(raw, 40);
+    if (!code || seen.has(code)) continue;
+    seen.add(code);
+    out.push(code);
+  }
+  return out;
+}
+
+/**
+ * Tóm gọn nguồn lực & công cụ sản xuất từ `ChannelProfile.resources` (`tools` + `showFace`)
+ * để mọi kênh đều truyền động được ràng buộc sản xuất thực tế.
+ */
+export function formatChannelResourcesSummary(
+  resources?: Partial<ChannelResources> | null
+): string | undefined {
+  if (!resources) return undefined;
+  const parts: string[] = [];
+  const tools = cleanText(resources.tools, 140);
+  if (tools) {
+    parts.push(`Công cụ: ${tools}`);
+  }
+  if (typeof resources.showFace === 'boolean') {
+    parts.push(`Lộ mặt: ${resources.showFace ? 'Có' : 'Không'}`);
+  }
+  if (parts.length === 0) return undefined;
+  return cleanText(parts.join(' | '), 180);
+}
+
+/**
+ * Tóm gọn `Master Style & Color Lock` thành 1 dòng gọn (≤ 250 ký tự).
+ * Chỉ trả về chuỗi khi `styleLock.enabled === true`; nếu đang tắt hoặc trống → `undefined`.
+ */
+export function formatStyleLockSummary(
+  styleLock?: Partial<ChannelStyleLock> | null
+): string | undefined {
+  if (!styleLock || styleLock.enabled !== true) return undefined;
+  const parts: string[] = [];
+  const nameVi = cleanText(styleLock.styleNameVi, 60);
+  const visualEn = cleanText(styleLock.visualStyleEn, 130);
+  const lensEn = cleanText(styleLock.cameraLensEn, 80);
+  const lightEn = cleanText(styleLock.lightingColorGradeEn, 80);
+  if (nameVi) parts.push(nameVi);
+  if (visualEn) parts.push(visualEn);
+  if (lensEn) parts.push(lensEn);
+  if (lightEn) parts.push(lightEn);
+  if (parts.length === 0) return undefined;
+  return cleanText(parts.join(' | '), 250);
+}
+
+/**
+ * Xây dựng `AgentEditChannelContext` chuẩn từ `Channel`, `PlatformProfile` và `styleLock` hiện hành.
+ */
+export function buildChannelContextForAiEdit(
+  channel?: Pick<Channel, 'name' | 'profile'> | null,
+  platformProfile?: Pick<PlatformProfile, 'name'> | null,
+  styleLockOverride?: Partial<ChannelStyleLock> | null
+): AgentEditChannelContext {
+  const profile = channel?.profile;
+  const effectiveStyleLock = styleLockOverride ?? profile?.styleLock ?? null;
+  return {
+    name: channel?.name,
+    platformName: platformProfile?.name,
+    niche: profile?.niche,
+    audience: profile?.audience,
+    contentGenre: profile?.contentGenre,
+    contentGenreNotes: profile?.contentGenreNotes,
+    tone: profile?.tone,
+    resourcesSummary: formatChannelResourcesSummary(profile?.resources),
+    styleLockSummary: formatStyleLockSummary(effectiveStyleLock)
+  };
+}
+
+/**
+ * Trích gọn danh sách mã hợp lệ (`CHAR_xx`, `LOC_xx`, `shot_code`) từ kết quả Bước 6a (`image_gen`)
+ * để bơm vào prompt chỉnh sửa Bước 6b (`video_gen`).
+ */
+export function extractUpstreamRefsFromImageGen(
+  imageGenResult: unknown
+): AgentEditUpstreamRefs | undefined {
+  if (!isPlainObject(imageGenResult)) return undefined;
+  const core = isPlainObject(imageGenResult.core) ? imageGenResult.core : null;
+  const platform = isPlainObject(imageGenResult.platform) ? imageGenResult.platform : null;
+
+  const castList = Array.isArray(core?.cast_sheet) ? core.cast_sheet : [];
+  const characterCodes = dedupeCleanCodes(
+    castList.map((entry) =>
+      isPlainObject(entry) ? entry.character_code ?? entry.code ?? entry.id : ''
+    )
+  );
+
+  const bibleList = Array.isArray(core?.scene_bible) ? core.scene_bible : [];
+  const locationIds = dedupeCleanCodes(
+    bibleList.map((entry) => (isPlainObject(entry) ? entry.location_id ?? entry.id : ''))
+  );
+
+  const sceneImages = Array.isArray(platform?.scene_images) ? platform.scene_images : [];
+  const shotCodes = dedupeCleanCodes(
+    sceneImages.map((entry) => (isPlainObject(entry) ? entry.shot_code : ''))
+  );
+
+  if (characterCodes.length === 0 && locationIds.length === 0 && shotCodes.length === 0) {
+    return undefined;
+  }
+
+  return {
+    ...(characterCodes.length > 0 ? { characterCodes } : {}),
+    ...(locationIds.length > 0 ? { locationIds } : {}),
+    ...(shotCodes.length > 0 ? { shotCodes } : {})
+  };
+}
+
+/**
+ * Trích gọn danh sách `shot_code` hợp lệ từ kết quả Bước 6b (`video_gen`)
+ * để bơm vào prompt chỉnh sửa Bước 6c (`video_edit`).
+ */
+export function extractUpstreamRefsFromVideoGen(
+  videoGenResult: unknown
+): AgentEditUpstreamRefs | undefined {
+  if (!isPlainObject(videoGenResult)) return undefined;
+  const platform = isPlainObject(videoGenResult.platform) ? videoGenResult.platform : null;
+  const clips = Array.isArray(platform?.scene_clips) ? platform.scene_clips : [];
+  const shotCodes = dedupeCleanCodes(
+    clips.map((entry) => (isPlainObject(entry) ? entry.shot_code : ''))
+  );
+  if (shotCodes.length === 0) return undefined;
+  return { shotCodes };
 }
 
 function deepCloneSanitized(value: unknown, depth = 0): unknown {
@@ -142,7 +301,11 @@ export function resolveAdapterModeForPrompt(
       return rawMode;
     }
     const platform = isPlainObject(currentResult.platform) ? currentResult.platform : null;
-    if (platform && isPlainObject(platform.adapted_content) && !isPlainObject(platform.handoff_package)) {
+    if (
+      platform &&
+      isPlainObject(platform.adapted_content) &&
+      !isPlainObject(platform.handoff_package)
+    ) {
       return 'REPURPOSE';
     }
   }
@@ -199,7 +362,45 @@ export function formatEffectiveDurationGuardrail(
 }
 
 /**
- * Xây dựng danh sách ngữ cảnh chỉ-đọc gọn nhẹ (tối đa 8 dòng, tuyệt đối không nhồi contextXml).
+ * Format 1 dòng gọn các mã tham chiếu hợp lệ từ bước trước cho `video_gen` / `video_edit`.
+ * Bỏ qua êm (`null`) nếu bước trước chưa có dữ liệu.
+ */
+export function formatUpstreamRefsLine(
+  agentId: AgentId,
+  upstreamRefs?: AgentEditUpstreamRefs | null
+): string | null {
+  if (!upstreamRefs) return null;
+
+  if (agentId === 'video_gen') {
+    const chars = dedupeCleanCodes(upstreamRefs.characterCodes ?? []);
+    const locs = dedupeCleanCodes(upstreamRefs.locationIds ?? []);
+    const shots = dedupeCleanCodes(upstreamRefs.shotCodes ?? []);
+    const parts: string[] = [];
+    if (chars.length > 0) parts.push(`Nhân vật [${chars.join(', ')}]`);
+    if (locs.length > 0) parts.push(`Bối cảnh [${locs.join(', ')}]`);
+    if (shots.length > 0) parts.push(`Shot [${shots.join(', ')}]`);
+    if (parts.length === 0) return null;
+    return `- Mã tham chiếu hợp lệ từ Bước 6a (KHÔNG bịa mã ngoài danh sách): ${cleanText(
+      parts.join(' | '),
+      360
+    )}`;
+  }
+
+  if (agentId === 'video_edit') {
+    const shots = dedupeCleanCodes(upstreamRefs.shotCodes ?? []);
+    if (shots.length === 0) return null;
+    return `- Mã shot_code hợp lệ từ Bước 6b (khóa khớp 1:1): ${cleanText(
+      `[${shots.join(', ')}]`,
+      320
+    )}`;
+  }
+
+  return null;
+}
+
+/**
+ * Xây dựng danh sách ngữ cảnh chỉ-đọc gọn nhẹ (tối đa 12 dòng, chuẩn hóa 1 dòng mỗi trường,
+ * tuyệt đối không nhồi contextXml).
  */
 export function buildCompactAgentContextLines(params: AgentOutputAiEditPromptParams): string[] {
   const lines: string[] = [];
@@ -236,6 +437,11 @@ export function buildCompactAgentContextLines(params: AgentOutputAiEditPromptPar
     lines.push(`- Ngách: ${niche}`);
   }
 
+  const audience = cleanText(ch?.audience, 180);
+  if (audience) {
+    lines.push(`- Khán giả mục tiêu: ${audience}`);
+  }
+
   if (item) {
     const itemParts: string[] = [];
     const title = cleanText(item.title, 120);
@@ -258,9 +464,26 @@ export function buildCompactAgentContextLines(params: AgentOutputAiEditPromptPar
     }
   }
 
+  const contentGenreNotes = cleanText(ch?.contentGenreNotes, 350);
+  if (contentGenreNotes) {
+    lines.push(`- Quy tắc thể loại & sản xuất của kênh: ${contentGenreNotes}`);
+  }
+
   const tone = cleanText(ch?.tone, 120);
   if (tone) {
     lines.push(`- Giọng điệu: ${tone}`);
+  }
+
+  const resourcesSummary = cleanText(ch?.resourcesSummary, 180);
+  if (resourcesSummary) {
+    lines.push(`- Nguồn lực & công cụ sản xuất: ${resourcesSummary}`);
+  }
+
+  if (PRODUCTION_STYLE_AGENT_IDS.has(params.agentId)) {
+    const styleLockSummary = cleanText(ch?.styleLockSummary, 250);
+    if (styleLockSummary) {
+      lines.push(`- Khóa phong cách (Master Style Lock): ${styleLockSummary}`);
+    }
   }
 
   if (DURATION_RELEVANT_AGENT_IDS.has(params.agentId)) {
@@ -273,7 +496,114 @@ export function buildCompactAgentContextLines(params: AgentOutputAiEditPromptPar
     }
   }
 
-  return lines.slice(0, MAX_CONTEXT_LINES);
+  const upstreamLine = formatUpstreamRefsLine(params.agentId, params.upstreamRefs);
+  if (upstreamLine) {
+    lines.push(upstreamLine);
+  }
+
+  return lines.slice(0, MAX_AGENT_CONTEXT_LINES);
+}
+
+/**
+ * Tự đếm số phần tử của mảng chính theo `agentId` để chèn ràng buộc
+ * chống AI tự ý cắt bớt hoặc gộp ngắn mảng dài.
+ */
+export function detectPrimaryArrayPreservationConstraint(
+  agentId: AgentId,
+  result: unknown,
+  adapterMode?: 'REPURPOSE' | 'MIGRATE'
+): string | null {
+  if (!isPlainObject(result)) return null;
+  const core = isPlainObject(result.core) ? result.core : null;
+  const platform = isPlainObject(result.platform) ? result.platform : null;
+
+  let path: string | null = null;
+  let arr: unknown = null;
+
+  switch (agentId) {
+    case 'research':
+      path = 'core.content_angles';
+      arr = core?.content_angles;
+      break;
+    case 'planner':
+      path = 'platform.calendar';
+      arr = platform?.calendar;
+      break;
+    case 'script':
+      path = 'platform.dialogue_lines';
+      arr = platform?.dialogue_lines;
+      break;
+    case 'production':
+      path = 'platform.shot_list';
+      arr = platform?.shot_list;
+      break;
+    case 'image_gen':
+      path = 'platform.scene_images';
+      arr = platform?.scene_images;
+      break;
+    case 'video_gen':
+      path = 'platform.scene_clips';
+      arr = platform?.scene_clips;
+      break;
+    case 'video_edit':
+      path = 'platform.timeline_cuts';
+      arr = platform?.timeline_cuts;
+      break;
+    case 'adapter':
+      if (adapterMode === 'MIGRATE') {
+        path = 'platform.plan30';
+        arr = platform?.plan30;
+      }
+      break;
+    default:
+      return null;
+  }
+
+  if (!path || !Array.isArray(arr) || arr.length < 1) {
+    return null;
+  }
+
+  return `Giữ đủ toàn bộ ${arr.length} phần tử hiện tại của \`${path}\` — TUYỆT ĐỐI không tự ý cắt bớt hoặc gộp ngắn trừ khi tôi yêu cầu thêm/bớt.`;
+}
+
+/**
+ * Trả về 1–2 dòng tiêu chuẩn chất lượng nội dung ưu tiên theo 4 nhóm Agent.
+ */
+export function buildAgentQualityStandards(
+  agentId: AgentId,
+  hasActiveStyleLock = false
+): string[] {
+  switch (agentId) {
+    case 'research':
+    case 'strategy':
+    case 'planner':
+      return [
+        'Phủ cân bằng các tiểu ngách mục tiêu, chủ động lọc bỏ ý tưởng xung khắc với công cụ/ràng buộc sản xuất của kênh.',
+        'Ưu tiên tình huống cụ thể giàu xung đột hoặc giá trị thực tế, tránh tiêu đề/ý tưởng chung chung.'
+      ];
+    case 'script':
+    case 'packaging':
+      return [
+        'Mở màn mạnh trong 1–3 giây đầu, thoại tự nhiên chuẩn tốc độ đọc tiếng Việt (~2.2–2.8 từ/giây), đúng giọng điệu kênh và tránh văn mẫu sáo rỗng.'
+      ];
+    case 'production':
+    case 'image_gen':
+    case 'video_gen':
+    case 'video_edit':
+      return [
+        hasActiveStyleLock
+          ? 'Bám sát Master Style & Color Lock đang bật của kênh, ưu tiên tính nhất quán nhân vật/bối cảnh và khớp thời lượng/khẩu hình thực tế.'
+          : 'Ưu tiên tính nhất quán nhân vật/bối cảnh xuyên suốt các shot, giữ nhịp chuyển cảnh mượt và khớp thời lượng/khẩu hình thực tế.'
+      ];
+    case 'qa':
+    case 'post_publisher':
+    case 'analytics':
+    case 'adapter':
+    default:
+      return [
+        'Đánh giá thẳng thắn dựa trên bằng chứng cụ thể từ dữ liệu hiện có, đề xuất hành động rõ ràng và đo lường được.'
+      ];
+  }
 }
 
 /**
@@ -428,6 +758,7 @@ export function buildAgentOutputAiEditPrompt(params: AgentOutputAiEditPromptPara
     ? formatEffectiveDurationGuardrail(params.targetDurationPolicy, params.isNonVideoFormat)
     : null;
 
+  const sanitizedResult = sanitizeAgentResultForAiEdit(params.currentResult);
   const contextLines = buildCompactAgentContextLines({
     ...params,
     adapterMode: resolvedAdapterMode
@@ -437,8 +768,20 @@ export function buildAgentOutputAiEditPrompt(params: AgentOutputAiEditPromptPara
     adapterMode: resolvedAdapterMode,
     durationSummary
   });
+  const arrayCountConstraint = detectPrimaryArrayPreservationConstraint(
+    params.agentId,
+    sanitizedResult,
+    resolvedAdapterMode
+  );
+  if (arrayCountConstraint) {
+    guardrails.push(arrayCountConstraint);
+  }
 
-  const sanitizedResult = sanitizeAgentResultForAiEdit(params.currentResult);
+  const hasActiveStyleLock =
+    PRODUCTION_STYLE_AGENT_IDS.has(params.agentId) &&
+    Boolean(cleanText(params.channelContext?.styleLockSummary, 250));
+  const qualityStandards = buildAgentQualityStandards(params.agentId, hasActiveStyleLock);
+
   const jsonText = JSON.stringify(sanitizedResult, null, 2);
 
   const sections: string[] = [
@@ -458,14 +801,23 @@ export function buildAgentOutputAiEditPrompt(params: AgentOutputAiEditPromptPara
     sections.push(lintBlock);
   }
 
+  sections.push(
+    [
+      'TIÊU CHUẨN CHẤT LƯỢNG NỘI DUNG ƯU TIÊN:',
+      ...qualityStandards.map((line) => `- ${line}`)
+    ].join('\n')
+  );
+
   const ruleLines: string[] = [
     'QUY TẮC BẮT BUỘC ĐỂ NHẬP LẠI APP THÀNH CÔNG (IMPORT JSON):',
     '1. BẮT BUỘC trả về TOÀN BỘ JSON ĐẦY ĐỦ (FULL JSON) gồm đủ 5 khóa gốc `core`, `platform`, `assumptions`, `verify_next`, `sources` — TUYỆT ĐỐI KHÔNG trả về bản vá từng phần hay dùng `...` để lược bỏ.',
     '2. Giữ nguyên 100% tên khóa (key) và kiểu dữ liệu (object/array/number/boolean/string) như JSON hiện tại; giữ nguyên các phần tôi không yêu cầu sửa.',
     '3. Không chèn chuỗi base64 media (`data:image/...`, `data:video/...`, `data:audio/...`) và không thêm metadata nội bộ (`quality_audit_meta`, `manual_import_meta`, `manual_edit_meta`).',
-    `4. Ràng buộc riêng của bước \`${params.agentId}\`:`,
+    "4. An toàn cú pháp JSON: mọi lời thoại hoặc trích dẫn nằm bên trong giá trị chuỗi JSON phải dùng nháy đơn `'...'` hoặc escape `\\\"`; TUYỆT ĐỐI không để dấu ngoặc kép `\"` trần gây lỗi `JSON.parse`.",
+    `5. Ràng buộc riêng của bước \`${params.agentId}\`:`,
     ...guardrails.map((line) => `   - ${line}`),
-    '5. Chỉ trả về DUY NHẤT 1 khối mã ```json ... ``` hợp lệ, không kèm giải thích thừa ngoài khối mã.'
+    '6. Đầu ra: mặc định chỉ trả về DUY NHẤT 1 khối mã ```json ... ``` FULL JSON hợp lệ, không kèm lời dẫn thừa; chỉ thêm tóm tắt ngắn 3–5 gạch đầu dòng *bên dưới* khối JSON nếu tôi yêu cầu giải thích.',
+    '7. Nếu dòng cuối vẫn để nguyên `[NHẬP YÊU CẦU TẠI ĐÂY]` (tôi chưa ghi yêu cầu cụ thể), hãy rà nhanh 3–4 điểm yếu chính trong JSON hiện tại và hỏi lại ngắn gọn trước khi xuất JSON.'
   ];
   sections.push(ruleLines.join('\n'));
 

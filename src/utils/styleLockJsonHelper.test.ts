@@ -96,7 +96,25 @@ test('buildStyleLockAiEditPrompt embeds read-only channel context, 6 valid keys,
   }
   assert.equal(prompt.includes('style_anchor_ch_001'), false);
   assert.equal(prompt.includes('drive_file_abc123'), false);
+  assert.equal(prompt.includes('Quy tắc riêng của kênh:'), false);
+  assert.ok(prompt.includes("nháy đơn `'...'` hoặc escape `\\\"`"));
+  assert.ok(prompt.includes('vẫn để nguyên `[NHẬP YÊU CẦU TẠI ĐÂY]`'));
   assert.ok(prompt.trim().endsWith('Yêu cầu chỉnh sửa của tôi: [NHẬP YÊU CẦU TẠI ĐÂY]'));
+
+  // contentGenreNotes nhiều dòng phải được chuẩn hóa thành 1 dòng và cắt gọn <= 250 ký tự
+  const longMultilineNotes = 'Dòng 1: Ưu tiên tông ấm.\nDòng 2: Không neon.\n' + 'Z'.repeat(300);
+  const promptWithNotes = buildStyleLockAiEditPrompt(original, {
+    name: 'Kênh Tài Chính Thực Chiến',
+    platform: 'YouTube Shorts',
+    contentGenreNotes: longMultilineNotes
+  });
+  const notesLine = promptWithNotes
+    .split('\n')
+    .find((line) => line.startsWith('- Quy tắc riêng của kênh: '));
+  assert.ok(notesLine, 'Expected single-line contentGenreNotes bullet in style lock prompt');
+  assert.equal(notesLine.includes('\n'), false);
+  assert.ok(notesLine.includes('Dòng 1: Ưu tiên tông ấm. Dòng 2: Không neon.'));
+  assert.ok(notesLine.length - '- Quy tắc riêng của kênh: '.length <= 250);
 });
 
 test('parseStyleLockImportJson prioritizes markdown code fence over prose containing {braces}, supports balanced fallback, and reports Vietnamese errors', () => {

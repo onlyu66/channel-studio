@@ -62,6 +62,7 @@ import {
 } from '../config/durationPresets';
 import {
   buildAgentOutputAiEditPrompt,
+  buildChannelContextForAiEdit,
   copyTextToClipboardSafe
 } from '../utils/agentJsonEditPromptHelper';
 
@@ -497,13 +498,7 @@ export function PipelineView({
     const promptText = buildAgentOutputAiEditPrompt({
       agentId,
       currentResult: output.result,
-      channelContext: {
-        name: channel?.name,
-        platformName: platformProfile?.name,
-        niche: channel?.profile?.niche,
-        contentGenre: channel?.profile?.contentGenre,
-        tone: channel?.profile?.tone
-      },
+      channelContext: buildChannelContextForAiEdit(channel, platformProfile),
       targetDurationPolicy: durationPolicy,
       isNonVideoFormat: isNonVideo
     });

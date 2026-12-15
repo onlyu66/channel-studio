@@ -37,6 +37,7 @@ export interface StyleLockAiContext {
   platform?: string;
   niche?: string;
   contentGenre?: ContentGenreId;
+  contentGenreNotes?: string;
   tone?: string;
 }
 
@@ -237,17 +238,27 @@ export function buildStyleLockAiEditPrompt(
   const normalizedGenre = normalizeContentGenreId(channelContext?.contentGenre) || 'auto_from_profile';
   const genreLabel = `${CONTENT_GENRE_PRESETS[normalizedGenre].shortLabelVi} (${normalizedGenre})`;
   const toneText = String(channelContext?.tone || '').trim() || '(Chưa khai báo)';
+  const rawGenreNotes = String(channelContext?.contentGenreNotes || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const genreNotesText =
+    rawGenreNotes.length > 250 ? `${rawGenreNotes.slice(0, 249).trim()}…` : rawGenreNotes;
   const currentJson = exportStyleLockToJson(styleLock);
+
+  const contextLines = [
+    `- Tên kênh: ${channelName}`,
+    `- Nền tảng: ${platformName}`,
+    `- Ngách nội dung: ${nicheText}`,
+    `- Thể loại video mặc định: ${genreLabel}`,
+    ...(genreNotesText ? [`- Quy tắc riêng của kênh: ${genreNotesText}`] : []),
+    `- Giọng điệu kênh: ${toneText}`
+  ];
 
   return [
     'Bạn là Giám đốc Hình ảnh (DOP / Art Director). Hãy tinh chỉnh JSON cấu hình Khóa Phong cách & Tông màu toàn tập (Master Style & Color Lock) bên dưới theo yêu cầu ở cuối tin nhắn.',
     '',
     'Ngữ cảnh kênh (chỉ để tham khảo gu hình ảnh, KHÔNG đưa vào JSON trả về):',
-    `- Tên kênh: ${channelName}`,
-    `- Nền tảng: ${platformName}`,
-    `- Ngách nội dung: ${nicheText}`,
-    `- Thể loại video mặc định: ${genreLabel}`,
-    `- Giọng điệu kênh: ${toneText}`,
+    ...contextLines,
     '',
     'QUY TẮC BẮT BUỘC:',
     '1. Giữ nguyên 100% tên 6 key hợp lệ như JSON mẫu: enabled, styleNameVi, visualStyleEn, cameraLensEn, lightingColorGradeEn, negativeStyleEn.',
@@ -257,7 +268,9 @@ export function buildStyleLockAiEditPrompt(
     '   - enabled: boolean (true hoặc false)',
     `   - styleNameVi: Tiếng Việt ngắn gọn, tối đa ${STYLE_LOCK_FIELD_LIMITS.styleNameVi} ký tự`,
     `   - visualStyleEn (≤${STYLE_LOCK_FIELD_LIMITS.visualStyleEn} ký tự), cameraLensEn (≤${STYLE_LOCK_FIELD_LIMITS.cameraLensEn} ký tự), lightingColorGradeEn (≤${STYLE_LOCK_FIELD_LIMITS.lightingColorGradeEn} ký tự), negativeStyleEn (≤${STYLE_LOCK_FIELD_LIMITS.negativeStyleEn} ký tự): mô tả tiếng Anh sắc nét, phân tách cụm từ bằng dấu phẩy để dùng trực tiếp cho Gemini Image / Midjourney / Google Flow.`,
-    '5. Chỉ trả về DUY NHẤT 1 khối mã ```json ... ``` hợp lệ, không kèm giải thích thừa.',
+    '5. An toàn cú pháp JSON: mọi trích dẫn nằm trong giá trị chuỗi JSON phải dùng nháy đơn `\'...\'` hoặc escape `\\"`; TUYỆT ĐỐI không để dấu ngoặc kép `"` trần gây lỗi `JSON.parse`.',
+    '6. Chỉ trả về DUY NHẤT 1 khối mã ```json ... ``` hợp lệ, không kèm giải thích thừa.',
+    '7. Nếu dòng cuối vẫn để nguyên `[NHẬP YÊU CẦU TẠI ĐÂY]` (tôi chưa điền yêu cầu cụ thể), hãy rà nhanh 3–4 điểm cần tối ưu và hỏi lại ngắn gọn trước khi xuất JSON.',
     '',
     'Cấu hình Khóa Phong cách hiện tại:',
     '```json',

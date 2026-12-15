@@ -72,8 +72,12 @@ import {
   ProductionLintIssue
 } from '../utils/productionJsonQualityLinter';
 import {
+  AgentEditUpstreamRefs,
   buildAgentOutputAiEditPrompt,
+  buildChannelContextForAiEdit,
   copyTextToClipboardSafe,
+  extractUpstreamRefsFromImageGen,
+  extractUpstreamRefsFromVideoGen,
   resolveAdapterModeForPrompt
 } from '../utils/agentJsonEditPromptHelper';
 import {
@@ -806,6 +810,8 @@ export function CalendarAndProductionView({
 
   const handleCopyItemAgentAiPrompt = async (agentId: AgentId, output: AgentOutput) => {
     let lintIssues: ProductionLintIssue[] | undefined;
+    let upstreamRefs: AgentEditUpstreamRefs | undefined;
+
     if (agentId === 'image_gen' || agentId === 'video_gen') {
       const prodStep = agentId as ProductionAgentStep;
       let upstreamImgOutput: AgentOutput | null = null;
@@ -817,6 +823,7 @@ export function CalendarAndProductionView({
           .sort((a, b) => b.version - a.version);
         upstreamImgOutput =
           imgCands.find((o) => o.status === 'approved') || imgCands[0] || null;
+        upstreamRefs = extractUpstreamRefsFromImageGen(upstreamImgOutput?.result);
       }
       const lintReport = lintProductionJson({
         agentId: prodStep,
@@ -828,18 +835,21 @@ export function CalendarAndProductionView({
             : null
       });
       lintIssues = lintReport.issues;
+    } else if (agentId === 'video_edit' && activeItem) {
+      const vidCands = channelOutputs
+        .filter(
+          (o) => o.agentId === 'video_gen' && (o.itemId ?? null) === activeItem.id
+        )
+        .sort((a, b) => b.version - a.version);
+      const upstreamVidOutput =
+        vidCands.find((o) => o.status === 'approved') || vidCands[0] || null;
+      upstreamRefs = extractUpstreamRefsFromVideoGen(upstreamVidOutput?.result);
     }
 
     const promptText = buildAgentOutputAiEditPrompt({
       agentId,
       currentResult: output.result,
-      channelContext: {
-        name: channel?.name,
-        platformName: platformProfile?.name,
-        niche: channel?.profile?.niche,
-        contentGenre: channel?.profile?.contentGenre,
-        tone: channel?.profile?.tone
-      },
+      channelContext: buildChannelContextForAiEdit(channel, platformProfile, styleLock),
       itemContext: activeItem
         ? {
             title: activeItem.topic,
@@ -848,6 +858,7 @@ export function CalendarAndProductionView({
             contentGenre: activeItem.contentGenre || channel?.profile?.contentGenre
           }
         : undefined,
+      upstreamRefs,
       lintIssues,
       targetDurationPolicy: activeItemEffectiveDuration,
       isNonVideoFormat: isActiveItemNonVideo
@@ -5352,13 +5363,7 @@ export function AnalyticsView({
     const promptText = buildAgentOutputAiEditPrompt({
       agentId: 'analytics',
       currentResult: output.result,
-      channelContext: {
-        name: channel?.name,
-        platformName: platformProfile?.name,
-        niche: channel?.profile?.niche,
-        contentGenre: channel?.profile?.contentGenre,
-        tone: channel?.profile?.tone
-      }
+      channelContext: buildChannelContextForAiEdit(channel, platformProfile)
     });
     const ok = await copyTextToClipboardSafe(promptText);
     if (ok) {
@@ -6748,13 +6753,7 @@ export function ConvertAdapterView({
                   const promptText = buildAgentOutputAiEditPrompt({
                     agentId: 'adapter',
                     currentResult: displayedOutput.result,
-                    channelContext: {
-                      name: channel.name,
-                      platformName: platformProfile.name,
-                      niche: channel.profile.niche,
-                      contentGenre: channel.profile.contentGenre,
-                      tone: channel.profile.tone
-                    },
+                    channelContext: buildChannelContextForAiEdit(channel, platformProfile),
                     itemContext: matchedSourceItem
                       ? {
                           title: matchedSourceItem.topic,

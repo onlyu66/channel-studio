@@ -5721,6 +5721,7 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
                 platform: channel.platformId,
                 niche: channel.profile?.niche,
                 contentGenre: channel.profile?.contentGenre,
+                contentGenreNotes: channel.profile?.contentGenreNotes,
                 tone: channel.profile?.tone
               }}
               visualStyleGuideFallback={visualStyleGuide}

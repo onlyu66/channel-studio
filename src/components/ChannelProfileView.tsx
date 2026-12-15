@@ -1830,6 +1830,7 @@ export function ChannelProfileView({
               platform: activePlatformObj?.name || editingPlatformId || activeChannel.platformId,
               niche: liveFormProfile.niche,
               contentGenre: liveFormProfile.contentGenre,
+              contentGenreNotes: liveFormProfile.contentGenreNotes,
               tone: liveFormProfile.tone
             }}
             getAuthHeaders={getAuthHeaders}
