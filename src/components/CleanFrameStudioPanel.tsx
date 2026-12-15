@@ -92,15 +92,16 @@ import {
   buildSyncedMotionPromptEn,
   ClipSpeechOverride,
   extractAutoSyncLocationsFromOutputs,
+  getMuseWorkflowTemplate,
   mergeChannelLocationsWithSceneBible,
   MUSE_EXPORT_MODE_STORAGE_KEY,
+  MUSE_INCLUDE_PHASE5_STORAGE_KEY,
   MUSE_VOICE_ACCENT_STORAGE_KEY,
   MultiPlatformExportFormat,
   MuseExportMode,
   MuseVoiceAccent,
   resolveEffectiveClipSpeech,
-  resolvePreviousShotAnchor,
-  UNIVERSAL_MUSE_WORKFLOW_V2
+  resolvePreviousShotAnchor
 } from '../utils/sceneConsistencyEngine';
 import {
   buildCinematicCutSheetData,
@@ -348,7 +349,25 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
       // ignore storage errors
     }
   }, [museVoiceAccent]);
+  const [museIncludePhase5, setMuseIncludePhase5] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem(MUSE_INCLUDE_PHASE5_STORAGE_KEY);
+      if (saved === 'false') return false;
+      if (saved === 'true') return true;
+    } catch {
+      // ignore storage errors
+    }
+    return true;
+  });
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(MUSE_INCLUDE_PHASE5_STORAGE_KEY, String(museIncludePhase5));
+    } catch {
+      // ignore storage errors
+    }
+  }, [museIncludePhase5]);
   const [showCutSheetPreview, setShowCutSheetPreview] = useState<boolean>(false);
+  const [postProdPreviewTab, setPostProdPreviewTab] = useState<'capcut' | 'muse_part5'>('capcut');
   const [motionAudioMode, setMotionAudioMode] = useState<MotionAudioExportMode>(
     initialUiState.motionAudioMode
   );
@@ -1038,12 +1057,35 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
     };
   }, [effectiveVideoOutputForSync?.result]);
 
+  const hasVideo6bForPhase5 = useMemo(
+    () =>
+      Boolean(effectiveVideoOutputForSync) &&
+      allFrames.some(
+        (frame) =>
+          frame.kind !== 'cover' &&
+          frame.sceneNumber !== null &&
+          Boolean(frame.videoPrompt?.motionPromptEn?.trim())
+      ),
+    [allFrames, effectiveVideoOutputForSync]
+  );
+
+  const effectiveHookTitleForPhase5 = useMemo(() => {
+    const coverOverlay = allFrames
+      .find((frame) => frame.kind === 'cover')
+      ?.overlayTextVi?.trim();
+    return coverOverlay || item.topic;
+  }, [allFrames, item.topic]);
+
   // 3-Mode External Render Pack (Google Flow & Whisk / Standard / Midjourney & Video AI / Muse AI)
   const multiPlatformPack = useMemo(
     () =>
       buildMultiPlatformExternalRenderPack({
         format: externalExportMode,
         museExportMode,
+        includeMusePhase5PostSpec: museIncludePhase5 && hasVideo6bForPhase5,
+        backgroundMusic: videoOutputMeta.backgroundMusicVi,
+        assemblyNotes: videoOutputMeta.assemblyNotesVi,
+        hookTitle: effectiveHookTitleForPhase5,
         museVoiceAccent,
         voiceoverSpeakingStylePrompt: videoOutputMeta.speakingStylePrompt,
         motionAudioMode,
@@ -1077,19 +1119,24 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
       displayedLocations,
       effectiveAspectRatio,
       effectiveCharacters,
+      effectiveHookTitleForPhase5,
       externalExportMode,
       frameChainOverrides,
       frameContinuityNotes,
       hasAuthoritativeCastSheet,
+      hasVideo6bForPhase5,
       imageOutputUpdatedAt,
       item.contentGenre,
       item.topic,
       motionAudioMode,
       museExportMode,
+      museIncludePhase5,
       museVoiceAccent,
       sceneBible,
       scriptDialogueLines,
       styleLock,
+      videoOutputMeta.assemblyNotesVi,
+      videoOutputMeta.backgroundMusicVi,
       videoOutputMeta.speakingStylePrompt,
       visualStyleGuide
     ]
@@ -2474,6 +2521,11 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
       videoOutputMeta.backgroundMusicVi
     ]
   );
+
+  const activePostProdTab: 'capcut' | 'muse_part5' =
+    postProdPreviewTab === 'muse_part5' && Boolean(effectiveExternalPack.part5PostProductionSpec)
+      ? 'muse_part5'
+      : 'capcut';
 
   const buildTopicFileSlug = () =>
     String(item.topic || 'prompt-pack')
@@ -4747,10 +4799,40 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
                         <option value="central">Giọng Trung</option>
                       </select>
                     </label>
+
+                    {museExportMode === 'agent_workflow' && (
+                      <label
+                        title={
+                          hasVideo6bForPhase5
+                            ? 'Bật để gắn UNIVERSAL MUSE AI WORKFLOW v2.2 (PHASE 5) và nhúng PHẦN 5 hậu kỳ cuối gói'
+                            : 'Cần dữ liệu Bước 6b để nhúng Phần 5 hậu kỳ'
+                        }
+                        className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-semibold transition-colors ${
+                          !hasVideo6bForPhase5
+                            ? 'border-slate-200 dark:border-[#2A3240] bg-slate-100/80 dark:bg-[#1E2430] text-slate-400 dark:text-slate-500 cursor-not-allowed'
+                            : museIncludePhase5
+                              ? 'border-emerald-300 dark:border-emerald-500/50 bg-emerald-50 dark:bg-emerald-500/15 text-emerald-800 dark:text-emerald-200 cursor-pointer'
+                              : 'border-slate-200 dark:border-[#2A3240] bg-white dark:bg-[#161B22] text-slate-700 dark:text-slate-300 cursor-pointer'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          data-testid="muse-include-phase5-toggle"
+                          aria-label="Tự dựng Phase 5"
+                          disabled={!hasVideo6bForPhase5}
+                          checked={hasVideo6bForPhase5 && museIncludePhase5}
+                          onChange={(e) => setMuseIncludePhase5(e.target.checked)}
+                          className="w-3.5 h-3.5 accent-emerald-600 rounded disabled:cursor-not-allowed"
+                        />
+                        <span>Tự dựng Phase 5</span>
+                      </label>
+                    )}
                   </div>
                   <span className="text-[11px] text-slate-500 dark:text-[#8B98AB]">
                     {museExportMode === 'agent_workflow'
-                      ? 'Gắn sẵn UNIVERSAL MUSE AI WORKFLOW v2.1 ở đầu + rút gọn mỗi cảnh sang dòng INHERITED LOCKS (tiết kiệm ~55% token)'
+                      ? effectiveExternalPack.part5PostProductionSpec
+                        ? 'Gắn sẵn UNIVERSAL MUSE AI WORKFLOW v2.2 (PHASE 1 -> PHASE 5) + rút gọn INHERITED LOCKS + nhúng PHẦN 5 hậu kỳ tự động'
+                        : 'Gắn sẵn UNIVERSAL MUSE AI WORKFLOW v2.1 (PHASE 1 -> PHASE 4) + rút gọn mỗi cảnh sang dòng INHERITED LOCKS (tiết kiệm ~55% token)'
                       : 'Giữ nguyên đầy đủ CHARACTERS IN FRAME, LOCKED ENVIRONMENT & VISUAL STYLE trên từng cảnh để dán lẻ'}
                   </span>
                 </div>
@@ -4850,7 +4932,9 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
                 <span>
                   {externalExportMode === 'muse_ai'
                     ? museExportMode === 'agent_workflow'
-                      ? 'Quy trình Muse AI Agent Workflow (Dán 1 cục): Bấm "Chép toàn bộ" hoặc "Tải .txt" rồi dán 1 lần duy nhất vào Muse AI. Gói đã gắn sẵn UNIVERSAL MUSE AI WORKFLOW v2 ở đầu, tự chạy theo từng Gate (PHASE 1 → PHASE 4) và bạn chỉ cần nhắn DUYỆT / TIẾP / SỬA [ID].'
+                      ? effectiveExternalPack.part5PostProductionSpec
+                        ? 'Quy trình Muse AI Agent Workflow v2.2 (Dán 1 cục · Gồm Hậu kỳ): Bấm "Chép toàn bộ" hoặc "Tải .txt" rồi dán 1 lần duy nhất vào Muse AI. Gói đã gắn sẵn UNIVERSAL MUSE AI WORKFLOW v2.2 (PHASE 1 → PHASE 5) và nhúng PHẦN 5 hậu kỳ cuối INPUT DATA; bạn chỉ cần nhắn DUYỆT / TIẾP / SỬA [ID] / SỬA FINAL: [fix].'
+                        : 'Quy trình Muse AI Agent Workflow v2.1 (Dán 1 cục): Bấm "Chép toàn bộ" hoặc "Tải .txt" rồi dán 1 lần duy nhất vào Muse AI. Gói đã gắn sẵn UNIVERSAL MUSE AI WORKFLOW v2.1 ở đầu, tự chạy theo từng Gate (PHASE 1 → PHASE 4) và bạn chỉ cần nhắn DUYỆT / TIẾP / SỬA [ID].'
                       : effectiveExternalPack.hasMotionPrompts
                         ? 'Quy trình Muse AI (Thủ công từng cảnh): (1) Render Phần 1 (Nhân vật nền studio trung tính) & Phần 2 (Bối cảnh trống) → (2) Ở Phần 4 nạp đúng ảnh theo dòng Reference Mapping (Ref 1, Ref 2, Ref 3...) không có cờ Midjourney → (3) Dùng Motion Prompt gọn ở chế độ Silent Render để tránh nhảy giọng, rồi ghép voice vùng miền ở Phonic/CapCut.'
                         : 'Quy trình Muse AI (Bước 6a · Thủ công từng cảnh): Render Phần 1 (Nhân vật nền studio trung tính) & Phần 2 (Bối cảnh trống) → nạp đúng ảnh theo dòng Reference Mapping (Ref 1, Ref 2...) ở Phần 4. Cảnh cận mặt/cận tay tự động rút gọn bối cảnh thành ánh sáng & bokeh để không loãng trọng số.'
@@ -4866,40 +4950,50 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
                 </span>
               </div>
 
-              {externalExportMode === 'muse_ai' && museExportMode === 'agent_workflow' && (
-                <div
-                  data-testid="muse-agent-workflow-header-preview"
-                  className="rounded-lg border border-emerald-200 dark:border-emerald-500/35 bg-emerald-50/50 dark:bg-emerald-500/10 p-3 space-y-2"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h5 className="text-xs font-bold uppercase tracking-wider text-emerald-900 dark:text-emerald-200">
-                      Header · UNIVERSAL MUSE AI WORKFLOW v2 (Tự động gắn ở đầu gói dán 1 cục)
-                    </h5>
-                    <button
-                      type="button"
-                      data-testid="copy-muse-workflow-header"
-                      onClick={async () => {
-                        if (await copyToClipboardSafe(UNIVERSAL_MUSE_WORKFLOW_V2)) {
-                          markCopied('muse-workflow-header');
-                        }
-                      }}
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-emerald-300 dark:border-emerald-500/45 bg-white dark:bg-[#161B22] hover:bg-emerald-50 dark:hover:bg-emerald-500/20 text-[11px] font-semibold text-emerald-800 dark:text-emerald-200"
+              {externalExportMode === 'muse_ai' &&
+                museExportMode === 'agent_workflow' &&
+                (() => {
+                  const hasPhase5Header = Boolean(effectiveExternalPack.part5PostProductionSpec);
+                  const activeMuseWorkflowHeader = getMuseWorkflowTemplate({
+                    includePhase5: hasPhase5Header
+                  });
+                  return (
+                    <div
+                      data-testid="muse-agent-workflow-header-preview"
+                      className="rounded-lg border border-emerald-200 dark:border-emerald-500/35 bg-emerald-50/50 dark:bg-emerald-500/10 p-3 space-y-2"
                     >
-                      {copiedId === 'muse-workflow-header' ? (
-                        <Check className="w-3 h-3 text-emerald-600" />
-                      ) : (
-                        <Copy className="w-3 h-3" />
-                      )}
-                      <span>
-                        {copiedId === 'muse-workflow-header' ? 'Đã chép Header' : 'Chép Header'}
-                      </span>
-                    </button>
-                  </div>
-                  <pre className="whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-slate-700 dark:text-slate-300 bg-white/90 dark:bg-[#161B22] border border-emerald-200/80 dark:border-emerald-500/30 rounded p-2.5 max-h-40 overflow-y-auto select-all">
-                    {UNIVERSAL_MUSE_WORKFLOW_V2}
-                  </pre>
-                </div>
-              )}
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h5 className="text-xs font-bold uppercase tracking-wider text-emerald-900 dark:text-emerald-200">
+                          {hasPhase5Header
+                            ? 'Header · UNIVERSAL MUSE AI WORKFLOW v2.2 (PHASE 1 → PHASE 5 · Tự động gắn ở đầu gói dán 1 cục)'
+                            : 'Header · UNIVERSAL MUSE AI WORKFLOW v2.1 (PHASE 1 → PHASE 4 · Tự động gắn ở đầu gói dán 1 cục)'}
+                        </h5>
+                        <button
+                          type="button"
+                          data-testid="copy-muse-workflow-header"
+                          onClick={async () => {
+                            if (await copyToClipboardSafe(activeMuseWorkflowHeader)) {
+                              markCopied('muse-workflow-header');
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded border border-emerald-300 dark:border-emerald-500/45 bg-white dark:bg-[#161B22] hover:bg-emerald-50 dark:hover:bg-emerald-500/20 text-[11px] font-semibold text-emerald-800 dark:text-emerald-200"
+                        >
+                          {copiedId === 'muse-workflow-header' ? (
+                            <Check className="w-3 h-3 text-emerald-600" />
+                          ) : (
+                            <Copy className="w-3 h-3" />
+                          )}
+                          <span>
+                            {copiedId === 'muse-workflow-header' ? 'Đã chép Header' : 'Chép Header'}
+                          </span>
+                        </button>
+                      </div>
+                      <pre className="whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-slate-700 dark:text-slate-300 bg-white/90 dark:bg-[#161B22] border border-emerald-200/80 dark:border-emerald-500/30 rounded p-2.5 max-h-40 overflow-y-auto select-all">
+                        {activeMuseWorkflowHeader}
+                      </pre>
+                    </div>
+                  );
+                })()}
 
               {/* PART 1: Characters — 2-Part Split (CD + CT) */}
               <div className="space-y-2">
@@ -5333,7 +5427,7 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
                 </div>
               </div>
 
-              {/* PART 5 (Collapsible): Post-Production CapCut Cut-on-Action & SFX Sheet */}
+              {/* PART 5 (Collapsible): Post-Production Sheet (CapCut Cut-on-Action & SFX | Muse AI Part 5 Spec) */}
               {effectiveExternalPack.hasMotionPrompts && cinematicCutSheet.rows.length > 0 && (
                 <div
                   data-testid="external-pack-cut-sheet-card"
@@ -5350,7 +5444,8 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
                       <Scissors className="w-3.5 h-3.5 shrink-0" />
                       <span>
                         Phiếu Cắt Dựng Điện Ảnh (CapCut Cut-on-Action &amp; SFX ·{' '}
-                        {cinematicCutSheet.rows.length} clip · {cinematicCutSheet.totalDurationSec}s)
+                        {cinematicCutSheet.rows.length} clip · {cinematicCutSheet.totalDurationSec}s
+                        {effectiveExternalPack.part5PostProductionSpec ? ' · + Phần 5 Muse AI' : ''})
                       </span>
                       {showCutSheetPreview ? (
                         <ChevronUp className="w-3.5 h-3.5 shrink-0" />
@@ -5364,7 +5459,12 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
                         type="button"
                         data-testid="cut-sheet-card-copy-btn"
                         onClick={async () => {
-                          if (await copyToClipboardSafe(cinematicCutSheet.formattedText)) {
+                          const content =
+                            activePostProdTab === 'muse_part5' &&
+                            effectiveExternalPack.part5PostProductionSpec
+                              ? effectiveExternalPack.part5PostProductionSpec
+                              : cinematicCutSheet.formattedText;
+                          if (await copyToClipboardSafe(content)) {
                             markCopied('cut-sheet-card');
                           }
                         }}
@@ -5375,7 +5475,13 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
                         ) : (
                           <Copy className="w-3 h-3" />
                         )}
-                        <span>{copiedId === 'cut-sheet-card' ? 'Đã chép' : 'Chép phiếu'}</span>
+                        <span>
+                          {copiedId === 'cut-sheet-card'
+                            ? 'Đã chép'
+                            : activePostProdTab === 'muse_part5'
+                              ? 'Chép Phần 5'
+                              : 'Chép phiếu'}
+                        </span>
                       </button>
                       <button
                         type="button"
@@ -5390,55 +5496,104 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
                   </div>
 
                   {showCutSheetPreview && (
-                    <div className="px-3 pb-3 pt-1 space-y-2 border-t border-amber-200/80 dark:border-amber-500/30 bg-white/80 dark:bg-[#161B22]/90">
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-left text-[11px] border-collapse">
-                          <thead>
-                            <tr className="border-b border-slate-200 dark:border-[#2A3240] text-slate-600 dark:text-slate-400">
-                              <th className="py-1.5 pr-2 font-semibold whitespace-nowrap">Cảnh</th>
-                              <th className="py-1.5 pr-2 font-semibold whitespace-nowrap">Mốc</th>
-                              <th className="py-1.5 pr-2 font-semibold whitespace-nowrap">Thoại / Người nói</th>
-                              <th className="py-1.5 font-semibold">Gợi ý cắt nối &amp; SFX</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-100 dark:divide-[#2A3240]/70">
-                            {cinematicCutSheet.rows.map((row) => (
-                              <tr key={`cut-row-${row.shotCode}`} className="align-top">
-                                <td className="py-1.5 pr-2 font-mono font-bold text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                                  {row.shotCode}
-                                  <span className="ml-1 font-normal text-slate-500">
-                                    ({row.durationSec}s)
-                                  </span>
-                                </td>
-                                <td className="py-1.5 pr-2 font-mono text-slate-600 dark:text-slate-400 whitespace-nowrap">
-                                  {row.startSec}s–{row.endSec}s
-                                </td>
-                                <td className="py-1.5 pr-2 text-slate-800 dark:text-slate-200">
-                                  <div className="font-semibold">{row.speakerLabelVi}</div>
-                                  {row.spokenLineVi && (
-                                    <div className="text-slate-600 dark:text-slate-400 line-clamp-2">
-                                      &ldquo;{row.spokenLineVi}&rdquo;
-                                    </div>
-                                  )}
-                                </td>
-                                <td className="py-1.5 text-slate-700 dark:text-slate-300">
-                                  <div>{row.transitionToNextVi || 'Kết thúc tập — giữ nhịp lắng 0.5s trước khi fade out.'}</div>
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                      <div className="rounded-md bg-amber-50/70 dark:bg-amber-500/10 border border-amber-200/70 dark:border-amber-500/25 px-2.5 py-2 text-[11px] text-amber-950 dark:text-amber-100 space-y-1">
-                        <div>
-                          <span className="font-semibold">BGM &amp; Auto-Ducking:</span>{' '}
-                          {cinematicCutSheet.bgmGuidanceVi}
+                    <div className="px-3 pb-3 pt-2 space-y-2 border-t border-amber-200/80 dark:border-amber-500/30 bg-white/80 dark:bg-[#161B22]/90">
+                      {effectiveExternalPack.part5PostProductionSpec && (
+                        <div
+                          role="tablist"
+                          aria-label="Chọn định dạng xem trước hậu kỳ"
+                          className="inline-flex items-center rounded-lg border border-amber-200 dark:border-amber-500/35 bg-amber-50/70 dark:bg-[#0D1117] p-0.5 gap-0.5"
+                        >
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={activePostProdTab === 'capcut'}
+                            data-testid="post-prod-tab-capcut"
+                            onClick={() => setPostProdPreviewTab('capcut')}
+                            className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors ${
+                              activePostProdTab === 'capcut'
+                                ? 'bg-amber-600 text-white'
+                                : 'text-amber-900 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-500/20'
+                            }`}
+                          >
+                            Phiếu dựng CapCut
+                          </button>
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={activePostProdTab === 'muse_part5'}
+                            data-testid="post-prod-tab-muse-part5"
+                            onClick={() => setPostProdPreviewTab('muse_part5')}
+                            className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors ${
+                              activePostProdTab === 'muse_part5'
+                                ? 'bg-emerald-600 text-white'
+                                : 'text-amber-900 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-500/20'
+                            }`}
+                          >
+                            Phần 5 Muse AI
+                          </button>
                         </div>
-                        <div>
-                          <span className="font-semibold">Ghi chú ghép nối:</span>{' '}
-                          {cinematicCutSheet.assemblyNotesVi}
-                        </div>
-                      </div>
+                      )}
+
+                      {activePostProdTab === 'muse_part5' &&
+                      effectiveExternalPack.part5PostProductionSpec ? (
+                        <pre
+                          data-testid="post-prod-muse-part5-preview"
+                          className="whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed rounded-md border border-emerald-200/80 dark:border-emerald-500/30 bg-emerald-50/40 dark:bg-[#0D1117] text-slate-800 dark:text-slate-200 p-2.5 max-h-72 overflow-y-auto"
+                        >
+                          {effectiveExternalPack.part5PostProductionSpec}
+                        </pre>
+                      ) : (
+                        <>
+                          <div className="overflow-x-auto">
+                            <table className="w-full text-left text-[11px] border-collapse">
+                              <thead>
+                                <tr className="border-b border-slate-200 dark:border-[#2A3240] text-slate-600 dark:text-slate-400">
+                                  <th className="py-1.5 pr-2 font-semibold whitespace-nowrap">Cảnh</th>
+                                  <th className="py-1.5 pr-2 font-semibold whitespace-nowrap">Mốc</th>
+                                  <th className="py-1.5 pr-2 font-semibold whitespace-nowrap">Thoại / Người nói</th>
+                                  <th className="py-1.5 font-semibold">Gợi ý cắt nối &amp; SFX</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-100 dark:divide-[#2A3240]/70">
+                                {cinematicCutSheet.rows.map((row) => (
+                                  <tr key={`cut-row-${row.shotCode}`} className="align-top">
+                                    <td className="py-1.5 pr-2 font-mono font-bold text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                                      {row.shotCode}
+                                      <span className="ml-1 font-normal text-slate-500">
+                                        ({row.durationSec}s)
+                                      </span>
+                                    </td>
+                                    <td className="py-1.5 pr-2 font-mono text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                                      {row.startSec}s–{row.endSec}s
+                                    </td>
+                                    <td className="py-1.5 pr-2 text-slate-800 dark:text-slate-200">
+                                      <div className="font-semibold">{row.speakerLabelVi}</div>
+                                      {row.spokenLineVi && (
+                                        <div className="text-slate-600 dark:text-slate-400 line-clamp-2">
+                                          &ldquo;{row.spokenLineVi}&rdquo;
+                                        </div>
+                                      )}
+                                    </td>
+                                    <td className="py-1.5 text-slate-700 dark:text-slate-300">
+                                      <div>{row.transitionToNextVi || 'Kết thúc tập — giữ nhịp lắng 0.5s trước khi fade out.'}</div>
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                          <div className="rounded-md bg-amber-50/70 dark:bg-amber-500/10 border border-amber-200/70 dark:border-amber-500/25 px-2.5 py-2 text-[11px] text-amber-950 dark:text-amber-100 space-y-1">
+                            <div>
+                              <span className="font-semibold">BGM &amp; Auto-Ducking:</span>{' '}
+                              {cinematicCutSheet.bgmGuidanceVi}
+                            </div>
+                            <div>
+                              <span className="font-semibold">Ghi chú ghép nối:</span>{' '}
+                              {cinematicCutSheet.assemblyNotesVi}
+                            </div>
+                          </div>
+                        </>
+                      )}
                     </div>
                   )}
                 </div>

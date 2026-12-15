@@ -35,19 +35,26 @@ import {
   stripTrailingPeriod
 } from './characterContinuity';
 import {
+  getMuseWorkflowTemplate,
   MUSE_EXPORT_MODE_STORAGE_KEY,
+  MUSE_INCLUDE_PHASE5_STORAGE_KEY,
   MUSE_VOICE_ACCENT_STORAGE_KEY,
   MuseExportMode,
   MuseVoiceAccent,
   UNIVERSAL_MUSE_WORKFLOW_V2,
-  UNIVERSAL_MUSE_WORKFLOW_V2_1
+  UNIVERSAL_MUSE_WORKFLOW_V2_1,
+  UNIVERSAL_MUSE_WORKFLOW_V2_2
 } from '../config/museExportTemplates';
+import { buildMusePart5PostProductionSpec } from './postProductionCutSheet';
 
 export {
+  getMuseWorkflowTemplate,
   MUSE_EXPORT_MODE_STORAGE_KEY,
+  MUSE_INCLUDE_PHASE5_STORAGE_KEY,
   MUSE_VOICE_ACCENT_STORAGE_KEY,
   UNIVERSAL_MUSE_WORKFLOW_V2,
-  UNIVERSAL_MUSE_WORKFLOW_V2_1
+  UNIVERSAL_MUSE_WORKFLOW_V2_1,
+  UNIVERSAL_MUSE_WORKFLOW_V2_2
 };
 export type { MuseExportMode, MuseVoiceAccent };
 
@@ -187,6 +194,8 @@ export interface MultiPlatformExternalRenderPack {
     part3StyleLock: string;
     part4Shots: string;
   };
+  /** Khối PHẦN 5: POST-PRODUCTION SPEC (chỉ có khi muse_ai + agent_workflow + có clip 6b + bật includeMusePhase5PostSpec) */
+  part5PostProductionSpec?: string;
   fullText: string;
   estimatedTokens: number;
 }
@@ -2155,6 +2164,16 @@ export function buildMultiPlatformExternalRenderPack(params: {
   format: MultiPlatformExportFormat;
   /** Chế độ xuất riêng cho Muse AI: 'single_shot' (mặc định đầy đủ tương thích ngược) hoặc 'agent_workflow' (dán 1 cục gọn) */
   museExportMode?: MuseExportMode;
+  /** Bật giao trọn gói hậu kỳ PHASE 5 + PHẦN 5 trong chế độ muse_ai + agent_workflow (mặc định false ở pure function để giữ 100% tương thích ngược) */
+  includeMusePhase5PostSpec?: boolean;
+  /** Thông tin nhạc nền Bước 6b để nhúng vào PHẦN 5: POST-PRODUCTION SPEC */
+  backgroundMusic?: string | null;
+  /** Ghi chú dựng/ghép nối Bước 6b để nhúng vào PHẦN 5: POST-PRODUCTION SPEC */
+  assemblyNotes?: string | null;
+  /** Tiêu đề Hook 3 giây đầu (ưu tiên cover overlay / topicTitle) cho PHẦN 5 */
+  hookTitle?: string | null;
+  /** Tùy chọn Cold Open cho PHẦN 5 (mặc định 'Off') */
+  coldOpenNote?: string | null;
   /** Khóa giọng vùng miền cho Muse AI (mặc định 'auto' — tự lấy theo Character Bible hoặc speaking_style_prompt 6b) */
   museVoiceAccent?: MuseVoiceAccent;
   /** Mô tả giọng đọc từ 6b.platform.voiceover.speaking_style_prompt để tự phân giải vùng miền đơn vùng khi museVoiceAccent === 'auto' */
@@ -2183,6 +2202,11 @@ export function buildMultiPlatformExternalRenderPack(params: {
     visualStyleGuide,
     format,
     museExportMode = 'single_shot',
+    includeMusePhase5PostSpec = false,
+    backgroundMusic = null,
+    assemblyNotes = null,
+    hookTitle,
+    coldOpenNote = null,
     museVoiceAccent = 'auto',
     voiceoverSpeakingStylePrompt = null,
     motionAudioMode = format === 'muse_ai'
@@ -2824,10 +2848,32 @@ export function buildMultiPlatformExternalRenderPack(params: {
             : 'Midjourney (--ar --style raw --no --cref --sref)'
           : 'Đa nền tảng (Gemini Web / ChatGPT / Flux / ImageFX)';
 
+  const hasTimelineVideoClips = shots.some(
+    (s) =>
+      s.sceneNumber !== null &&
+      s.shotCode.trim().toUpperCase() !== 'COVER' &&
+      Boolean(s.motionPromptEn)
+  );
+  const hasPart5 = Boolean(
+    includeMusePhase5PostSpec && isMuseAgentWorkflow && hasTimelineVideoClips
+  );
+  const part5PostProductionSpec = hasPart5
+    ? buildMusePart5PostProductionSpec({
+        aspectRatio,
+        hookTitle: hookTitle !== undefined ? hookTitle : topicTitle,
+        coldOpenNote,
+        shots,
+        backgroundMusic,
+        assemblyNotes
+      })
+    : undefined;
+
   const guideLine =
     format === 'muse_ai'
       ? isMuseAgentWorkflow
-        ? 'Quy trình Muse AI Agent Workflow (Dán 1 cục): Copy toàn bộ gói (đã gắn sẵn UNIVERSAL MUSE AI WORKFLOW v2.1 ở đầu) hoặc tải file .txt rồi dán thẳng 1 lần vào Muse AI. Agent tự chạy theo từng Gate (PHASE 1 -> PHASE 4); bạn chỉ cần nhắn DUYỆT / TIẾP / SỬA [ID].'
+        ? hasPart5
+          ? 'Quy trình Muse AI Agent Workflow (Dán 1 cục · Hậu kỳ tự động Phase 5): Copy toàn bộ gói (đã gắn sẵn UNIVERSAL MUSE AI WORKFLOW v2.2 ở đầu + PHẦN 5 hậu kỳ ở cuối) hoặc tải file .txt rồi dán thẳng 1 lần vào Muse AI. Agent tự chạy theo từng Gate (PHASE 1 -> PHASE 5); bạn chỉ cần nhắn DUYỆT / TIẾP / SỬA [ID] / SỬA FINAL: [fix].'
+          : 'Quy trình Muse AI Agent Workflow (Dán 1 cục): Copy toàn bộ gói (đã gắn sẵn UNIVERSAL MUSE AI WORKFLOW v2.1 ở đầu) hoặc tải file .txt rồi dán thẳng 1 lần vào Muse AI. Agent tự chạy theo từng Gate (PHASE 1 -> PHASE 4); bạn chỉ cần nhắn DUYỆT / TIẾP / SỬA [ID].'
         : hasMotionPrompts
           ? motionAudioMode === 'silent_render'
             ? 'Quy trình Muse AI (Silent Render chuẩn): (1) Render Phần 1 (Nhân vật nền studio trung tính) & Phần 2 (Bối cảnh trống) -> (2) Ở Phần 4, nạp đúng ảnh theo dòng Reference Mapping (Ref 1, Ref 2, Ref 3...) để tạo Start Frame sạch (không cờ Midjourney) -> (3) Dùng Motion Prompt gọn 40–70 từ ở chế độ Silent Render (chỉ giữ ambient phòng nhẹ) rồi ghép giọng vùng miền chuẩn từ Phonic/CapCut.'
@@ -2854,13 +2900,14 @@ export function buildMultiPlatformExternalRenderPack(params: {
     part1Characters,
     part2Locations,
     part3StyleLock,
-    part4Shots
+    part4Shots,
+    part5PostProductionSpec || ''
   ]
     .filter(Boolean)
     .join('\n\n');
 
   const fullText = isMuseAgentWorkflow
-    ? `${UNIVERSAL_MUSE_WORKFLOW_V2}\n\n${bodyText}`
+    ? `${getMuseWorkflowTemplate({ includePhase5: hasPart5 })}\n\n${bodyText}`
     : bodyText;
   const estimatedTokens = Math.round(fullText.length / 4);
 
@@ -2882,6 +2929,7 @@ export function buildMultiPlatformExternalRenderPack(params: {
       part3StyleLock,
       part4Shots
     },
+    ...(part5PostProductionSpec ? { part5PostProductionSpec } : {}),
     fullText,
     estimatedTokens
   };

@@ -3,8 +3,12 @@ import assert from 'node:assert/strict';
 import {
   buildCinematicCutSheetData,
   buildCinematicCutSheetText,
+  buildMusePart5PostProductionSpec,
   buildSubtitlesSrt,
-  formatSrtTimestamp
+  compactHookTitleVi,
+  escapeSubtitleQuotesVi,
+  formatSrtTimestamp,
+  resolveMuseOutputSpec
 } from './postProductionCutSheet';
 import type { MultiPlatformShotEntry } from './sceneConsistencyEngine';
 
@@ -210,4 +214,129 @@ test('buildCinematicCutSheetText detects Cut on Action + SFX, J-Cut, L-Cut, loca
   assert.match(formatted, /PHIẾU CẮT DỰNG ĐIỆN ẢNH CAPCUT/);
   assert.match(formatted, /Tổng thời lượng dự kiến: 23s/);
   assert.match(formatted, /Cello trầm căng thẳng -20dB/);
+});
+
+test('buildMusePart5PostProductionSpec classifies trim tags, skips COVER, forbids J/L-Cut on lip-sync, and formats verbatim subtitles safely without backslash-quotes', () => {
+  const shots: MultiPlatformShotEntry[] = [
+    makeShot({ shotCode: 'COVER', sceneNumber: null, durationSec: 5 }),
+    makeShot({
+      shotCode: '1A',
+      sceneNumber: 1,
+      locationId: 'LOC_01',
+      durationSec: 5,
+      speechMode: 'on_camera_lipsync',
+      speakerCode: 'CHAR_01',
+      spokenLineVi: 'Mẹ bảo "ghi rõ từng đồng",\ncon đã ghi đủ rồi!',
+      motionPromptEn: 'CHAR_01 swings the heavy metal bucket and splashes water forward.'
+    }),
+    makeShot({
+      shotCode: '1B',
+      sceneNumber: 1,
+      locationId: 'LOC_01',
+      durationSec: 5,
+      speechMode: 'on_camera_lipsync',
+      speakerCode: 'CHAR_02',
+      spokenLineVi: 'Cô còn dám cãi tay đôi với tôi à?',
+      motionPromptEn: 'CHAR_02 glares steadily across the table.'
+    }),
+    makeShot({
+      shotCode: '2A',
+      sceneNumber: 2,
+      locationId: 'LOC_02',
+      durationSec: 4,
+      speechMode: 'off_camera_voiceover',
+      speakerCode: null,
+      spokenLineVi: 'Đêm hôm ấy, không ai ngờ mọi chuyện lại rẽ sang hướng khác.',
+      motionPromptEn: 'Slow steady shot of the empty rainy courtyard.'
+    }),
+    makeShot({
+      shotCode: '2B',
+      sceneNumber: 2,
+      locationId: 'LOC_02',
+      durationSec: 4,
+      speechMode: 'silent',
+      motionPromptEn: 'CHAR_01 exhales quietly looking into the distance.'
+    })
+  ];
+
+  const spec = buildMusePart5PostProductionSpec({
+    aspectRatio: '9:16',
+    hookTitle: 'Tập 1: Bát nước lạnh trong phòng khách — sự thật về cuốn sổ chợ khiến cả nhà sững sờ',
+    shots,
+    backgroundMusic: 'Piano trầm căng thẳng 78 BPM',
+    assemblyNotes: 'Cắt sát nhịp hất nước giữa 1A và 1B.'
+  });
+
+  // Output spec & Cold Open default Off
+  assert.match(spec, /OUTPUT SPEC: 1080x1920 \(9:16\) \| 30fps CFR \| 48kHz stereo AAC \| yuv420p \| H\.264\/AAC/);
+  assert.match(spec, /- COLD OPEN: Off/);
+
+  // Hook title compacted cleanly at clause boundary, no ellipsis
+  assert.match(spec, /- HOOK TITLE \(0\.0s–3\.0s\): "Tập 1: Bát nước lạnh trong phòng khách"/);
+  assert.doesNotMatch(spec, /\.\.\./);
+
+  // Skips COVER, matches exact shotCode, classifies all 3 tags, NEVER emits J-Cut / L-Cut
+  assert.doesNotMatch(spec, /\bCOVER\s*\|/);
+  assert.match(spec, /1A \| target 5s \| action_tail \| next: Cut on Action \+ SFX \(water splash impact\)/);
+  assert.match(spec, /1B \| target 5s \| tight_dialogue \| next: clean hard cut \(LOC_01 -> LOC_02\)/);
+  assert.match(spec, /2A \| target 4s \| tight_dialogue \| next: clean cut/);
+  assert.match(spec, /2B \| target 4s \| emotional_hold \| next: end hold \+ fade out/);
+  assert.doesNotMatch(spec, /J-Cut|L-Cut/i);
+
+  // Verbatim subtitles include BOTH on_camera_lipsync & off_camera_voiceover, replace " with ', zero \"
+  assert.match(
+    spec,
+    /1A: "Mẹ bảo 'ghi rõ từng đồng', con đã ghi đủ rồi!"/
+  );
+  assert.match(spec, /1B: "Cô còn dám cãi tay đôi với tôi à\?"/);
+  assert.match(spec, /2A: "Đêm hôm ấy, không ai ngờ mọi chuyện lại rẽ sang hướng khác\."/);
+  assert.doesNotMatch(spec, /\\"/);
+  assert.doesNotMatch(spec, /^\s*2B:/m);
+
+  // Audio mix & BGM + Notes included
+  assert.match(spec, /BGM \(-18dB\.\.-22dB ducked\): Piano trầm căng thẳng 78 BPM \| Notes: Cắt sát nhịp hất nước giữa 1A và 1B\./);
+});
+
+test('buildMusePart5PostProductionSpec handles silent-only episodes, empty hookTitle/BGM/notes fallbacks, compactHookTitleVi, escapeSubtitleQuotesVi, and all 4 aspect ratios', () => {
+  // All 4 AR mappings
+  assert.match(resolveMuseOutputSpec('9:16'), /^1080x1920 \(9:16\)/);
+  assert.match(resolveMuseOutputSpec('16:9'), /^1920x1080 \(16:9\)/);
+  assert.match(resolveMuseOutputSpec('4:5'), /^1080x1350 \(4:5\)/);
+  assert.match(resolveMuseOutputSpec('1:1'), /^1080x1080 \(1:1\)/);
+
+  // Quote sanitization helper never outputs \"
+  assert.equal(
+    escapeSubtitleQuotesVi('Anh nói "không sao đâu"\nnhưng tay run.'),
+    "Anh nói 'không sao đâu' nhưng tay run."
+  );
+  assert.doesNotMatch(escapeSubtitleQuotesVi('"Test"'), /\\"/);
+
+  // Hook title compaction never cuts mid-word or appends ellipsis
+  assert.equal(compactHookTitleVi('   '), '');
+  const compactedNoPunct = compactHookTitleVi(
+    'Một buổi tối yên bình bỗng biến thành cuộc đối đầu nảy lửa giữa hai thế hệ trong căn nhà nhỏ'
+  );
+  assert.ok(compactedNoPunct.split(/\s+/).length <= 12);
+  assert.doesNotMatch(compactedNoPunct, /\.\.\./);
+
+  // Silent-only + empty hookTitle + empty backgroundMusic + empty assemblyNotes fallbacks
+  const silentSpec = buildMusePart5PostProductionSpec({
+    aspectRatio: '16:9',
+    hookTitle: '   ',
+    shots: [
+      makeShot({ shotCode: 'COVER', sceneNumber: null, durationSec: 5 }),
+      makeShot({ shotCode: '1A', sceneNumber: 1, durationSec: 5, speechMode: 'silent' })
+    ],
+    backgroundMusic: '',
+    assemblyNotes: ''
+  });
+
+  assert.match(silentSpec, /OUTPUT SPEC: 1920x1080 \(16:9\)/);
+  assert.match(silentSpec, /- HOOK TITLE \(0\.0s–3\.0s\): None \(skip hook overlay\)/);
+  assert.match(silentSpec, /None \(silent\/visual-only — skip subtitles & \.srt\)/);
+  assert.match(
+    silentSpec,
+    /BGM \(-18dB\.\.-22dB ducked\): Subtle dramatic underscore matching scene mood$/m
+  );
+  assert.doesNotMatch(silentSpec, /\| Notes:/);
 });

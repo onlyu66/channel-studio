@@ -120,69 +120,49 @@ const CUT_ON_ACTION_SPLASH_RE =
 const CUT_ON_ACTION_IMPACT_RE =
   /\b(?:slaps?|slapping|strikes?|striking|hits?|hitting|swings?|shoves?|pushes?|drops?|smashes?|slams?|tears?\s+off|pulls?\s+off|unties?|removes?)\b/i;
 
-function suggestTransitionBetweenShots(
-  cur: MultiPlatformShotEntry,
-  next: MultiPlatformShotEntry
-): string {
-  const curLoc = cur.matchedLocation?.id || '';
-  const nextLoc = next.matchedLocation?.id || '';
+export type MuseShotTrimTag = 'tight_dialogue' | 'action_tail' | 'emotional_hold';
 
-  const curMotion = `${cur.motionPromptEn || ''} ${cur.continuityNote || ''}`;
-  if (CUT_ON_ACTION_SPLASH_RE.test(curMotion)) {
-    return `Cut on Action + SFX (cắt đúng đỉnh động tác hất nước cuối ${cur.shotCode} → vào thẳng ${next.shotCode}, chèn SFX nước tạt/văng 0dB ngay điểm cắt)`;
-  }
-  if (CUT_ON_ACTION_IMPACT_RE.test(curMotion)) {
-    return `Cut on Action + SFX (cắt ngay đỉnh chuyển động của ${cur.shotCode} → nối ${next.shotCode}, chèn SFX tác động/đặt đồ ngay điểm cắt)`;
-  }
+type SharedTransitionKind =
+  | 'splash_action'
+  | 'impact_action'
+  | 'location_cut'
+  | 'dialogue_jcut'
+  | 'reaction_lcut'
+  | 'silent_to_speech_jcut'
+  | 'clean_cut';
 
-  if (curLoc && nextLoc && curLoc !== nextLoc) {
-    return `Hard Cut chuyển bối cảnh (${curLoc} → ${nextLoc}) · có thể kéo L-Cut âm phòng/BGM 0.3s để làm mềm nhịp chuyển`;
-  }
+interface AnalyzedTimelineShot {
+  shotCode: string;
+  label: string;
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+  locationCode: string;
+  speakerLabelVi: string;
+  speechMode: 'on_camera_lipsync' | 'off_camera_voiceover' | 'silent';
+  spokenLineVi: string;
+  trimTag: MuseShotTrimTag;
+  transitionKind: SharedTransitionKind | null;
+  nextShotCode: string | null;
+  nextLocationCode: string | null;
+}
 
-  const curHasSpeech = Boolean(
-    cur.speechSpec && cur.speechSpec.speechMode !== 'silent' && cur.speechSpec.spokenLineVi.trim()
-  );
-  const nextHasSpeech = Boolean(
-    next.speechSpec &&
-      next.speechSpec.speechMode !== 'silent' &&
-      next.speechSpec.spokenLineVi.trim()
-  );
-
-  if (
-    curHasSpeech &&
-    nextHasSpeech &&
-    cur.speechSpec?.speakerCode &&
-    next.speechSpec?.speakerCode &&
-    cur.speechSpec.speakerCode !== next.speechSpec.speakerCode
-  ) {
-    return `J-Cut 0.3s (kéo tiếng thoại đầu cảnh ${next.shotCode} chớm vào trước 0.3s trên mặt phản ứng cuối ${cur.shotCode} để xóa khoảng đơ đối thoại)`;
-  }
-
-  if (curHasSpeech && !nextHasSpeech) {
-    return `L-Cut 0.3s (giữ đuôi âm thanh/hơi thở cuối câu thoại ${cur.shotCode} chảy sang 0.3s đầu khung hình phản ứng ${next.shotCode})`;
-  }
-
-  if (!curHasSpeech && nextHasSpeech) {
-    return `J-Cut 0.25s (mớm âm thoại đầu ${next.shotCode} vào cuối nhịp tĩnh ${cur.shotCode} để giữ nhịp chặt)`;
-  }
-
-  return `Clean Straight Cut (trim sát 0.15s khung hình đơ cuối ${cur.shotCode} và đầu ${next.shotCode})`;
+function cleanSingleLine(raw?: string | null): string {
+  return String(raw || '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
 }
 
 /**
- * Xây dựng dữ liệu & văn bản **Phiếu Cắt Dựng Điện Ảnh (CapCut Cut-on-Action & SFX Sheet)**
- * để copy nhanh hoặc xem trước gọn trong Modal Export.
+ * Helper dùng chung cho cả Phiếu dựng CapCut (`buildCinematicCutSheetData`)
+ * lẫn `PHẦN 5: POST-PRODUCTION SPEC` (`buildMusePart5PostProductionSpec`),
+ * đảm bảo không nhân bản regex/logic phân tích trim & transition.
  */
-export function buildCinematicCutSheetData(params: {
-  topicTitle?: string;
-  shots: MultiPlatformShotEntry[];
-  backgroundMusicVi?: string | null;
-  assemblyNotesVi?: string | null;
-}): CinematicCutSheetData {
-  const sceneShots = (params.shots || []).filter(isTimelineSceneShot);
-  const rows: CutSheetTransitionRow[] = [];
+function analyzeShotTrimAndTransition(shots: MultiPlatformShotEntry[]): AnalyzedTimelineShot[] {
+  const sceneShots = (shots || []).filter(isTimelineSceneShot);
+  const analyzed: AnalyzedTimelineShot[] = [];
   let cursorSec = 0;
-  let spokenCueCount = 0;
 
   sceneShots.forEach((shot, idx) => {
     const dur = getShotDurationSec(shot);
@@ -191,11 +171,7 @@ export function buildCinematicCutSheetData(params: {
     const speech = shot.speechSpec;
     const speechMode = speech?.speechMode || 'silent';
     const spokenLineVi =
-      speech && speechMode !== 'silent'
-        ? String(speech.spokenLineVi || '').replace(/\s+/g, ' ').trim()
-        : '';
-
-    if (spokenLineVi) spokenCueCount += 1;
+      speech && speechMode !== 'silent' ? cleanSingleLine(speech.spokenLineVi) : '';
 
     const speakerLabelVi =
       speechMode === 'on_camera_lipsync'
@@ -208,31 +184,280 @@ export function buildCinematicCutSheetData(params: {
           ? 'Voiceover ngoài hình'
           : 'Im lặng / Phản ứng';
 
-    const trimAdviceVi = spokenLineVi
-      ? 'Trim sát 0.1–0.2s trước từ đầu & sau từ cuối thoại để cắt bỏ khoảng đơ Muse AI.'
-      : 'Trim gọn 0.2s đầu/cuối nếu clip có nhịp chững tĩnh trước khi hành động bắt đầu.';
+    const curMotion = `${shot.motionPromptEn || ''} ${shot.continuityNote || ''}`;
+    const isSplashAction = CUT_ON_ACTION_SPLASH_RE.test(curMotion);
+    const isImpactAction = !isSplashAction && CUT_ON_ACTION_IMPACT_RE.test(curMotion);
+    const isLastShot = idx + 1 >= sceneShots.length;
 
-    const nextShot = idx + 1 < sceneShots.length ? sceneShots[idx + 1] : null;
-    const transitionToNextVi = nextShot ? suggestTransitionBetweenShots(shot, nextShot) : null;
+    const trimTag: MuseShotTrimTag =
+      isSplashAction || isImpactAction
+        ? 'action_tail'
+        : !spokenLineVi || speechMode === 'silent' || isLastShot
+          ? 'emotional_hold'
+          : 'tight_dialogue';
 
-    rows.push({
+    const nextShot = !isLastShot ? sceneShots[idx + 1] : null;
+    const curLoc = shot.matchedLocation?.id || '';
+    const nextLoc = nextShot?.matchedLocation?.id || '';
+
+    let transitionKind: SharedTransitionKind | null = null;
+    if (nextShot) {
+      const curHasSpeech = Boolean(spokenLineVi);
+      const nextSpeech = nextShot.speechSpec;
+      const nextHasSpeech = Boolean(
+        nextSpeech && nextSpeech.speechMode !== 'silent' && cleanSingleLine(nextSpeech.spokenLineVi)
+      );
+
+      if (isSplashAction) {
+        transitionKind = 'splash_action';
+      } else if (isImpactAction) {
+        transitionKind = 'impact_action';
+      } else if (curLoc && nextLoc && curLoc !== nextLoc) {
+        transitionKind = 'location_cut';
+      } else if (
+        curHasSpeech &&
+        nextHasSpeech &&
+        speech?.speakerCode &&
+        nextSpeech?.speakerCode &&
+        speech.speakerCode !== nextSpeech.speakerCode
+      ) {
+        transitionKind = 'dialogue_jcut';
+      } else if (curHasSpeech && !nextHasSpeech) {
+        transitionKind = 'reaction_lcut';
+      } else if (!curHasSpeech && nextHasSpeech) {
+        transitionKind = 'silent_to_speech_jcut';
+      } else {
+        transitionKind = 'clean_cut';
+      }
+    }
+
+    analyzed.push({
       shotCode: shot.shotCode,
       label: shot.label,
       startSec,
       endSec,
       durationSec: dur,
-      locationCode: shot.matchedLocation?.id || 'LOC',
+      locationCode: curLoc || 'LOC',
       speakerLabelVi,
       speechMode,
       spokenLineVi,
-      trimAdviceVi,
-      transitionToNextVi
+      trimTag,
+      transitionKind,
+      nextShotCode: nextShot ? nextShot.shotCode : null,
+      nextLocationCode: nextLoc || null
     });
 
     cursorSec = endSec;
   });
 
-  const totalDurationSec = Math.round(cursorSec * 10) / 10;
+  return analyzed;
+}
+
+function formatCapCutTransitionVi(row: AnalyzedTimelineShot): string | null {
+  if (!row.transitionKind || !row.nextShotCode) return null;
+  switch (row.transitionKind) {
+    case 'splash_action':
+      return `Cut on Action + SFX (cắt đúng đỉnh động tác hất nước cuối ${row.shotCode} → vào thẳng ${row.nextShotCode}, chèn SFX nước tạt/văng 0dB ngay điểm cắt)`;
+    case 'impact_action':
+      return `Cut on Action + SFX (cắt ngay đỉnh chuyển động của ${row.shotCode} → nối ${row.nextShotCode}, chèn SFX tác động/đặt đồ ngay điểm cắt)`;
+    case 'location_cut':
+      return `Hard Cut chuyển bối cảnh (${row.locationCode} → ${row.nextLocationCode || 'LOC'}) · có thể kéo L-Cut âm phòng/BGM 0.3s để làm mềm nhịp chuyển`;
+    case 'dialogue_jcut':
+      return `J-Cut 0.3s (kéo tiếng thoại đầu cảnh ${row.nextShotCode} chớm vào trước 0.3s trên mặt phản ứng cuối ${row.shotCode} để xóa khoảng đơ đối thoại)`;
+    case 'reaction_lcut':
+      return `L-Cut 0.3s (giữ đuôi âm thanh/hơi thở cuối câu thoại ${row.shotCode} chảy sang 0.3s đầu khung hình phản ứng ${row.nextShotCode})`;
+    case 'silent_to_speech_jcut':
+      return `J-Cut 0.25s (mớm âm thoại đầu ${row.nextShotCode} vào cuối nhịp tĩnh ${row.shotCode} để giữ nhịp chặt)`;
+    default:
+      return `Clean Straight Cut (trim sát 0.15s khung hình đơ cuối ${row.shotCode} và đầu ${row.nextShotCode})`;
+  }
+}
+
+function formatMusePhase5NextCut(row: AnalyzedTimelineShot): string {
+  if (!row.transitionKind || !row.nextShotCode) {
+    return 'end hold + fade out';
+  }
+  switch (row.transitionKind) {
+    case 'splash_action':
+      return 'Cut on Action + SFX (water splash impact)';
+    case 'impact_action':
+      return 'Cut on Action + SFX (physical impact / prop sound)';
+    case 'location_cut':
+      return `clean hard cut (${row.locationCode} -> ${row.nextLocationCode || 'LOC'})`;
+    default:
+      // Strict A/V Lip-Sync Lock: NEVER instruct J-Cut / L-Cut for Muse AI auto-edit
+      return 'clean cut';
+  }
+}
+
+/**
+ * Chuẩn hóa chuỗi thoại tiếng Việt đặt trong ngoặc kép cho khối `EXACT SUBTITLE LINES`:
+ * - Gộp xuống dòng/khoảng trắng thừa thành 1 dòng sạch.
+ * - Thay dấu ngoặc kép thẳng `"` bằng dấu nháy đơn `'` (tuyệt đối không dùng `\"`)
+ *   để Muse AI khi đốt phụ đề nguyên văn (`USE VERBATIM`) không in nhầm ký tự `\`.
+ */
+export function escapeSubtitleQuotesVi(line: string): string {
+  return cleanSingleLine(line).replace(/"/g, "'");
+}
+
+/**
+ * Ánh xạ thông số xuất video chuẩn cho Muse AI Phase 5 từ `Project AR`.
+ */
+export function resolveMuseOutputSpec(aspectRatio?: string | null): string {
+  const normalized = String(aspectRatio || '').trim();
+  const resolutionLabel =
+    normalized === '9:16'
+      ? '1080x1920 (9:16)'
+      : normalized === '16:9'
+        ? '1920x1080 (16:9)'
+        : normalized === '4:5'
+          ? '1080x1350 (4:5)'
+          : normalized === '1:1'
+            ? '1080x1080 (1:1)'
+            : normalized
+              ? `>=1080p short-edge matching ${normalized}`
+              : '>=1080p short-edge matching Project AR';
+  return `${resolutionLabel} | 30fps CFR | 48kHz stereo AAC | yuv420p | H.264/AAC`;
+}
+
+/**
+ * Rút gọn tiêu đề Hook 3 giây đầu theo ranh giới dấu câu/mệnh đề (ưu tiên 6–12 từ),
+ * không cắt cụt giữa từ và không gắn `...`. Trả chuỗi rỗng nếu đầu vào rỗng.
+ */
+export function compactHookTitleVi(rawTitle?: string | null): string {
+  const stripped = cleanSingleLine(rawTitle)
+    .replace(/^["'“”‘’]+|["'“”‘’]+$/g, '')
+    .replace(/\.{2,}$/g, '')
+    .trim();
+  if (!stripped) return '';
+
+  const words = stripped.split(/\s+/);
+  if (words.length <= 12) return stripped;
+
+  // Ưu tiên tách tại ranh giới dấu câu mạnh / mệnh đề trong khoảng 5–12 từ
+  const clauseBoundaryRe = /[:—–\-!?.…;,]/;
+  for (let i = Math.min(12, words.length) - 1; i >= 5; i--) {
+    const token = words[i];
+    if (clauseBoundaryRe.test(token)) {
+      const candidate = words
+        .slice(0, i + 1)
+        .join(' ')
+        .replace(/[\s,:;—–\-]+$/g, '')
+        .trim();
+      const candWords = candidate.split(/\s+/).filter(Boolean);
+      if (candWords.length >= 5 && candWords.length <= 12) {
+        return candidate;
+      }
+    }
+  }
+
+  // Fallback: tách tại dấu phân cách đầu tiên (VD "Tập 1: ...") nếu vế sau gọn hơn hoặc lấy 10 từ trọn vẹn
+  const colonIdx = stripped.search(/[:—–\-]/);
+  if (colonIdx > 0 && colonIdx < stripped.length - 1) {
+    const rightSide = stripped.slice(colonIdx + 1).trim();
+    const rightWords = rightSide.split(/\s+/).filter(Boolean);
+    if (rightWords.length >= 5 && rightWords.length <= 12) {
+      return rightSide.replace(/[\s,:;—–\-]+$/g, '').trim();
+    }
+  }
+
+  return words
+    .slice(0, 10)
+    .join(' ')
+    .replace(/[\s,:;—–\-]+$/g, '')
+    .trim();
+}
+
+/**
+ * Sinh khối **`PHẦN 5: POST-PRODUCTION SPEC`** siêu gọn, máy đọc được để nhúng cuối `INPUT DATA`
+ * trong chế độ Muse AI `agent_workflow` v2.2 (tự động dựng hậu kỳ Phase 5).
+ */
+export function buildMusePart5PostProductionSpec(params: {
+  aspectRatio?: string | null;
+  hookTitle?: string | null;
+  coldOpenNote?: string | null;
+  shots: MultiPlatformShotEntry[];
+  backgroundMusic?: string | null;
+  assemblyNotes?: string | null;
+}): string {
+  const analyzedRows = analyzeShotTrimAndTransition(params.shots || []);
+  const outputSpec = resolveMuseOutputSpec(params.aspectRatio);
+  const compactedHook = compactHookTitleVi(params.hookTitle);
+  const hookLine = compactedHook
+    ? `"${escapeSubtitleQuotesVi(compactedHook)}"`
+    : 'None (skip hook overlay)';
+  const coldOpen = cleanSingleLine(params.coldOpenNote) || 'Off';
+
+  const trimPlanLines =
+    analyzedRows.length > 0
+      ? analyzedRows.map(
+          (row) =>
+            `  ${row.shotCode} | target ${row.durationSec}s | ${row.trimTag} | next: ${formatMusePhase5NextCut(row)}`
+        )
+      : ['  None'];
+
+  const subtitleLines = analyzedRows
+    .filter((row) => row.speechMode !== 'silent' && Boolean(row.spokenLineVi))
+    .map((row) => `  ${row.shotCode}: "${escapeSubtitleQuotesVi(row.spokenLineVi)}"`);
+
+  const bgm = cleanSingleLine(params.backgroundMusic) || 'Subtle dramatic underscore matching scene mood';
+  const notes = cleanSingleLine(params.assemblyNotes);
+  const audioMixLine = `Dialogue ~ -16 LUFS + 15-25ms edge fade | Master ~ -14 LUFS | BGM (-18dB..-22dB ducked): ${bgm}${
+    notes ? ` | Notes: ${notes}` : ''
+  }`;
+
+  return [
+    '### PHẦN 5: POST-PRODUCTION SPEC (MUSE AI PHASE 5)',
+    `- OUTPUT SPEC: ${outputSpec}`,
+    `- HOOK TITLE (0.0s–3.0s): ${hookLine}`,
+    `- COLD OPEN: ${coldOpen}`,
+    '- TRIM & TRANSITION PLAN (strict A/V lock, skip COVER):',
+    ...trimPlanLines,
+    '- EXACT SUBTITLE LINES (USE VERBATIM · NO ASR):',
+    ...(subtitleLines.length > 0
+      ? subtitleLines
+      : ['  None (silent/visual-only — skip subtitles & .srt)']),
+    `- AUDIO MIX & BGM: ${audioMixLine}`
+  ].join('\n');
+}
+
+/**
+ * Xây dựng dữ liệu & văn bản **Phiếu Cắt Dựng Điện Ảnh (CapCut Cut-on-Action & SFX Sheet)**
+ * để copy nhanh hoặc xem trước gọn trong Modal Export.
+ */
+export function buildCinematicCutSheetData(params: {
+  topicTitle?: string;
+  shots: MultiPlatformShotEntry[];
+  backgroundMusicVi?: string | null;
+  assemblyNotesVi?: string | null;
+}): CinematicCutSheetData {
+  const analyzedRows = analyzeShotTrimAndTransition(params.shots || []);
+  let spokenCueCount = 0;
+
+  const rows: CutSheetTransitionRow[] = analyzedRows.map((row) => {
+    if (row.spokenLineVi) spokenCueCount += 1;
+
+    const trimAdviceVi = row.spokenLineVi
+      ? 'Trim sát 0.1–0.2s trước từ đầu & sau từ cuối thoại để cắt bỏ khoảng đơ Muse AI.'
+      : 'Trim gọn 0.2s đầu/cuối nếu clip có nhịp chững tĩnh trước khi hành động bắt đầu.';
+
+    return {
+      shotCode: row.shotCode,
+      label: row.label,
+      startSec: row.startSec,
+      endSec: row.endSec,
+      durationSec: row.durationSec,
+      locationCode: row.locationCode,
+      speakerLabelVi: row.speakerLabelVi,
+      speechMode: row.speechMode,
+      spokenLineVi: row.spokenLineVi,
+      trimAdviceVi,
+      transitionToNextVi: formatCapCutTransitionVi(row)
+    };
+  });
+
+  const totalDurationSec =
+    analyzedRows.length > 0 ? analyzedRows[analyzedRows.length - 1].endSec : 0;
   const bgmGuidanceVi =
     String(params.backgroundMusicVi || '').trim() ||
     'Nhạc nền điện ảnh tối giản (piano/cello trầm căng thẳng), đặt âm lượng -20 dB đến -18 dB dưới lớp thoại và bật Auto-Ducking (-4 dB khi có thoại).';

@@ -25,7 +25,7 @@ function startServer() {
     });
   });
   const lazyApiMiddleware = createLazyExpressMiddleware(async () => {
-    const { createApiRouter, createDefaultTokenVerifier } = await import("./apiHandler-U5F34DRQ.js");
+    const { createApiRouter, createDefaultTokenVerifier } = await import("./apiHandler-LWBPYMB4.js");
     const googleVerifier = createDefaultTokenVerifier();
     const compositeVerifier = async (token) => {
       if (token === "local_studio_session") {

@@ -25,14 +25,17 @@ import {
   buildMultiPlatformExternalRenderPack,
   buildSyncedMotionPromptEn,
   extractCharacterSidesFromText,
+  getMuseWorkflowTemplate,
   hasDynamicCameraMovement,
   isIndoorQuietEnvironment,
+  MUSE_INCLUDE_PHASE5_STORAGE_KEY,
   needsStaticIndoorWetnessGuard,
   resolveEffectiveMuseVoiceAccentEn,
   stripDuplicateAccentFromToneEn,
   stripHumanPortraitClausesForEmptyPlate,
   UNIVERSAL_MUSE_WORKFLOW_V2,
   UNIVERSAL_MUSE_WORKFLOW_V2_1,
+  UNIVERSAL_MUSE_WORKFLOW_V2_2,
   validateImageVideoPackAlignment
 } from './sceneConsistencyEngine';
 import { stripRedundantNoTextClauses } from './imagePromptQuality';
@@ -1637,6 +1640,196 @@ test('Group 14: Muse AI v2.1 workflow, voice accent lock (dedup + auto fallback)
     stripDuplicateAccentFromToneEn('angry Northern Vietnamese accent, sharp scolding tone'),
     'angry, sharp scolding tone'
   );
+});
+
+// GROUP 15: Muse AI agent_workflow v2.2 — PHASE 5 + PHẦN 5: POST-PRODUCTION SPEC
+test('Group 15: Muse AI agent_workflow v2.2 integrates PHASE 5 & PHẦN 5 cleanly across all 5 enable/disable/fallback modes with 100% backward compatibility', () => {
+  assert.equal(MUSE_INCLUDE_PHASE5_STORAGE_KEY, 'muse_include_phase5');
+  assert.equal(getMuseWorkflowTemplate(), UNIVERSAL_MUSE_WORKFLOW_V2);
+  assert.equal(getMuseWorkflowTemplate({ includePhase5: false }), UNIVERSAL_MUSE_WORKFLOW_V2);
+  assert.equal(getMuseWorkflowTemplate({ includePhase5: true }), UNIVERSAL_MUSE_WORKFLOW_V2_2);
+  assert.doesNotMatch(UNIVERSAL_MUSE_WORKFLOW_V2, /PHASE 5|SỬA FINAL/i);
+
+  const imgJson = JSON.stringify({
+    core: {
+      visual_style_guide: 'Warm 3000K Vietnamese indoor family drama.',
+      scene_bible: [
+        {
+          id: 'LOC_01',
+          name_vi: 'Phòng khách',
+          setting_dna_en: 'Vietnamese living room indoors with wooden tea table and tiled floor.',
+          lighting_time_en: 'Warm 3000K indoor ceiling light'
+        }
+      ]
+    },
+    platform: {
+      aspect_ratio: '9:16',
+      cover_image: {
+        base_prompt_en: 'Dramatic medium shot of CHAR_01 and CHAR_02 in LOC_01.',
+        overlay_text_vi: 'Bát nước lạnh trong phòng khách',
+        text_position: 'top_safe',
+        composition_notes: 'Chừa khoảng thoáng phía trên'
+      },
+      scene_images: [
+        {
+          scene: 1,
+          shot_code: '1A',
+          location_id: 'LOC_01',
+          characters_present: ['CHAR_01', 'CHAR_02'],
+          spatial_blocking: 'CHAR_01 on frame left, CHAR_02 on frame right',
+          base_prompt_en: 'CHAR_01 holds a heavy metal water bucket with both hands near CHAR_02.'
+        },
+        {
+          scene: 2,
+          shot_code: '2A',
+          location_id: 'LOC_01',
+          characters_present: ['CHAR_02'],
+          spatial_blocking: 'CHAR_02 centered in living room',
+          base_prompt_en: 'CHAR_02 stands drenched indoors staring steadily forward.'
+        }
+      ]
+    }
+  });
+
+  const vidJson = JSON.stringify({
+    platform: {
+      scene_clips: [
+        {
+          scene: 1,
+          shot_code: '1A',
+          location_id: 'LOC_01',
+          characters_present: ['CHAR_01', 'CHAR_02'],
+          duration_sec: 5,
+          camera_movement: 'Static locked tripod',
+          speech_mode: 'on_camera_lipsync',
+          speaker_code: 'CHAR_01',
+          spoken_line_vi: 'Cô còn dám cãi à?',
+          delivery_tone_en: 'sharp scolding tone',
+          motion_prompt_en: 'CHAR_01 swings the heavy bucket with both hands and splashes water toward CHAR_02.'
+        },
+        {
+          scene: 2,
+          shot_code: '2A',
+          location_id: 'LOC_01',
+          characters_present: ['CHAR_02'],
+          duration_sec: 5,
+          camera_movement: 'Very slow push-in',
+          speech_mode: 'on_camera_lipsync',
+          speaker_code: 'CHAR_02',
+          spoken_line_vi: 'Con không làm sai điều gì cả.',
+          delivery_tone_en: 'restrained trembling tone',
+          motion_prompt_en: 'CHAR_02 lifts her chin steadily with quiet resolve.'
+        }
+      ]
+    }
+  });
+
+  const syncedWith6b = syncImageAndVideoStoryboards(imgJson, vidJson);
+  const syncedImageOnly = syncImageAndVideoStoryboards(imgJson, '');
+  const chars = [
+    makeChar({ id: 'c1', code: 'CHAR_01', name: 'Mẹ chồng', voiceAccentEn: 'Northern Vietnamese accent' }),
+    makeChar({ id: 'c2', code: 'CHAR_02', name: 'Con dâu', voiceAccentEn: 'Northern Vietnamese accent' })
+  ];
+  const sceneBible = syncedWith6b.imageStatus.ok ? syncedWith6b.imageStatus.sceneBible : [];
+
+  // 1. agent_workflow + has 6b + includeMusePhase5PostSpec: true -> v2.2 + PHASE 5 + PHẦN 5
+  const packPhase5On = buildMultiPlatformExternalRenderPack({
+    topicTitle: 'Tập 1: Bát nước lạnh trong phòng khách',
+    hookTitle: 'Bát nước lạnh trong phòng khách',
+    backgroundMusic: 'Piano trầm căng thẳng · 78 BPM',
+    assemblyNotes: 'Cắt đúng đỉnh hất nước 1A -> 2A.',
+    frames: syncedWith6b.frames,
+    characters: chars,
+    sceneBible,
+    aspectRatio: '9:16',
+    format: 'muse_ai',
+    museExportMode: 'agent_workflow',
+    motionAudioMode: 'veo3_native_lipsync',
+    includeMusePhase5PostSpec: true
+  });
+
+  assert.ok(packPhase5On.fullText.startsWith(`${UNIVERSAL_MUSE_WORKFLOW_V2_2}\n\n`));
+  assert.match(packPhase5On.fullText, /PHASE 5/);
+  assert.match(packPhase5On.fullText, /FINAL_PUBLISH\.mp4/);
+  assert.match(packPhase5On.fullText, /FINAL_CLEAN_NO_SUB\.mp4/);
+  assert.match(packPhase5On.fullText, /FINAL_SUBTITLES\.srt/);
+  assert.match(packPhase5On.fullText, /Edit Report/);
+  assert.match(packPhase5On.fullText, /Graceful Fallback/);
+  assert.match(packPhase5On.fullText, /30fps CFR/);
+  assert.match(packPhase5On.fullText, /15–25ms/);
+  assert.match(packPhase5On.fullText, /NEVER use `acrossfade`/);
+  assert.match(packPhase5On.fullText, /DejaVu Sans/);
+  assert.match(packPhase5On.fullText, /SỬA FINAL/);
+  assert.match(packPhase5On.fullText, /PHASE 1 -> PHASE 5/);
+  assert.ok(packPhase5On.part5PostProductionSpec, 'Expected part5PostProductionSpec to be populated');
+  assert.ok(
+    packPhase5On.fullText.endsWith(packPhase5On.part5PostProductionSpec),
+    'Expected fullText to end cleanly with exact part5PostProductionSpec'
+  );
+  assert.match(packPhase5On.part5PostProductionSpec, /Piano trầm căng thẳng · 78 BPM/);
+  assert.match(packPhase5On.part5PostProductionSpec, /Cắt đúng đỉnh hất nước 1A -> 2A\./);
+  assert.match(packPhase5On.part5PostProductionSpec, /1A: "Cô còn dám cãi à\?"/);
+  assert.match(packPhase5On.part5PostProductionSpec, /2A: "Con không làm sai điều gì cả\."/);
+  assert.doesNotMatch(packPhase5On.part5PostProductionSpec, /\bCOVER\s*\|/);
+
+  // 2. agent_workflow + has 6b + omitted includeMusePhase5PostSpec (default false) -> 100% backward compatible v2.1
+  const packDefault = buildMultiPlatformExternalRenderPack({
+    topicTitle: 'Tập 1: Bát nước lạnh trong phòng khách',
+    frames: syncedWith6b.frames,
+    characters: chars,
+    sceneBible,
+    aspectRatio: '9:16',
+    format: 'muse_ai',
+    museExportMode: 'agent_workflow'
+  });
+  assert.ok(packDefault.fullText.startsWith(`${UNIVERSAL_MUSE_WORKFLOW_V2}\n\n`));
+  assert.equal(packDefault.part5PostProductionSpec, undefined);
+  assert.match(packDefault.fullText, /PHASE 1 -> PHASE 4/);
+  assert.doesNotMatch(packDefault.fullText, /PHASE 5|PHẦN 5: POST-PRODUCTION SPEC/);
+
+  // 3. agent_workflow + has 6b + includeMusePhase5PostSpec: false -> stops cleanly at GATE 4
+  const packExplicitOff = buildMultiPlatformExternalRenderPack({
+    topicTitle: 'Tập 1: Bát nước lạnh trong phòng khách',
+    frames: syncedWith6b.frames,
+    characters: chars,
+    sceneBible,
+    aspectRatio: '9:16',
+    format: 'muse_ai',
+    museExportMode: 'agent_workflow',
+    includeMusePhase5PostSpec: false
+  });
+  assert.ok(packExplicitOff.fullText.startsWith(`${UNIVERSAL_MUSE_WORKFLOW_V2}\n\n`));
+  assert.equal(packExplicitOff.part5PostProductionSpec, undefined);
+  assert.doesNotMatch(packExplicitOff.fullText, /PHASE 5|PHẦN 5: POST-PRODUCTION SPEC/);
+
+  // 4. agent_workflow + NO 6b clips + includeMusePhase5PostSpec: true -> auto-disables PHASE 5 & never emits empty PHẦN 5
+  const packNo6b = buildMultiPlatformExternalRenderPack({
+    topicTitle: 'Tập 1: Bát nước lạnh trong phòng khách',
+    frames: syncedImageOnly.frames,
+    characters: chars,
+    sceneBible,
+    aspectRatio: '9:16',
+    format: 'muse_ai',
+    museExportMode: 'agent_workflow',
+    includeMusePhase5PostSpec: true
+  });
+  assert.ok(packNo6b.fullText.startsWith(`${UNIVERSAL_MUSE_WORKFLOW_V2}\n\n`));
+  assert.equal(packNo6b.part5PostProductionSpec, undefined);
+  assert.doesNotMatch(packNo6b.fullText, /PHASE 5|PHẦN 5: POST-PRODUCTION SPEC/);
+
+  // 5. single_shot + has 6b + includeMusePhase5PostSpec: true -> NEVER inserts PHASE 5 or PHẦN 5
+  const packSingleShot = buildMultiPlatformExternalRenderPack({
+    topicTitle: 'Tập 1: Bát nước lạnh trong phòng khách',
+    frames: syncedWith6b.frames,
+    characters: chars,
+    sceneBible,
+    aspectRatio: '9:16',
+    format: 'muse_ai',
+    museExportMode: 'single_shot',
+    includeMusePhase5PostSpec: true
+  });
+  assert.equal(packSingleShot.part5PostProductionSpec, undefined);
+  assert.doesNotMatch(packSingleShot.fullText, /UNIVERSAL MUSE AI WORKFLOW|PHASE 5|PHẦN 5: POST-PRODUCTION SPEC/);
 });
 
 
