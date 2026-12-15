@@ -1,15 +1,22 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Archive,
   Check,
+  Copy,
   CopyPlus,
+  Download,
   Edit3,
+  FileJson,
   FolderOpen,
   Plus,
   RotateCcw,
   Save,
+  Sparkles,
   Tag,
-  Trash2
+  Trash2,
+  Upload,
+  X
 } from 'lucide-react';
 import {
   ALL_CONTENT_GENRE_IDS,
@@ -46,6 +53,13 @@ import {
 } from '../types/domain';
 import { createDefaultChannelProfile, formatDateVN } from '../utils/contextBuilder';
 import { getFirestoreMetricsSnapshot } from '../utils/firestoreMetrics';
+import {
+  buildChannelProfileAiEditPrompt,
+  diffChannelProfileImport,
+  exportChannelProfileToJson,
+  mergeChannelProfileImport,
+  parseChannelProfileImportJson
+} from '../utils/channelProfileJsonHelper';
 import { ChannelCharacterBiblePanel } from './ChannelCharacterBiblePanel';
 import { ChannelLocationBiblePanel } from './ChannelLocationBiblePanel';
 
@@ -122,12 +136,19 @@ export function ChannelProfileView({
   const [competitorText, setCompetitorText] = useState('');
   const [signalsText, setSignalsText] = useState('');
   const [savedNotice, setSavedNotice] = useState(false);
+  const [copyFeedback, setCopyFeedback] = useState<'json' | 'prompt' | null>(null);
+  const [showImportModal, setShowImportModal] = useState(false);
+  const [importRawText, setImportRawText] = useState('');
+  const [importAppliedNotice, setImportAppliedNotice] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [showArchived, setShowArchived] = useState(false);
   const [drivePrefixEnabled, setDrivePrefixEnabledState] = useState<boolean>(() =>
     isDriveMetadataPrefixEnabled(activeChannel?.id)
   );
   const autoSaveTimerRef = useRef<number | null>(null);
+  const copyFeedbackTimerRef = useRef<number | null>(null);
+  const importNoticeTimerRef = useRef<number | null>(null);
+  const importFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const clearPendingAutoSave = useCallback(() => {
     if (autoSaveTimerRef.current !== null) {
@@ -137,8 +158,27 @@ export function ChannelProfileView({
   }, []);
 
   useEffect(() => {
-    return () => clearPendingAutoSave();
+    return () => {
+      clearPendingAutoSave();
+      if (copyFeedbackTimerRef.current !== null) {
+        window.clearTimeout(copyFeedbackTimerRef.current);
+      }
+      if (importNoticeTimerRef.current !== null) {
+        window.clearTimeout(importNoticeTimerRef.current);
+      }
+    };
   }, [clearPendingAutoSave]);
+
+  useEffect(() => {
+    if (!showImportModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowImportModal(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showImportModal]);
 
   useEffect(() => {
     setDrivePrefixEnabledState(isDriveMetadataPrefixEnabled(activeChannel?.id));
@@ -192,6 +232,32 @@ export function ChannelProfileView({
     }
   }, [activeChannel?.id, activeChannel?.updatedAt, clearPendingAutoSave]);
 
+  const liveFormProfile = useMemo<ChannelProfile>(() => {
+    const isCustomDuration = profileForm.targetDurationPreset === 'custom';
+    return {
+      ...profileForm,
+      ...(isCustomDuration
+        ? {
+            targetDurationCustomSec: clampCustomDurationSec(
+              customDurationDraft,
+              profileForm.targetDurationCustomSec ?? DEFAULT_CUSTOM_DURATION_SEC
+            )
+          }
+        : {}),
+      competitors: competitorText
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean),
+      scaleConditions: {
+        ...profileForm.scaleConditions,
+        signals: signalsText
+          .split('\n')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      }
+    };
+  }, [profileForm, customDurationDraft, competitorText, signalsText]);
+
   const buildCandidateChannel = useCallback((): Channel | null => {
     if (!activeChannel || !editingName.trim()) return null;
     return {
@@ -199,20 +265,7 @@ export function ChannelProfileView({
       name: editingName.trim(),
       platformId: editingPlatformId,
       channelType: editingChannelType,
-      profile: {
-        ...profileForm,
-        competitors: competitorText
-          .split('\n')
-          .map((s) => s.trim())
-          .filter(Boolean),
-        scaleConditions: {
-          ...profileForm.scaleConditions,
-          signals: signalsText
-            .split('\n')
-            .map((s) => s.trim())
-            .filter(Boolean)
-        }
-      },
+      profile: liveFormProfile,
       updatedAt: new Date().toISOString()
     };
   }, [
@@ -220,9 +273,7 @@ export function ChannelProfileView({
     editingName,
     editingPlatformId,
     editingChannelType,
-    profileForm,
-    competitorText,
-    signalsText
+    liveFormProfile
   ]);
 
   // Mục 3.4: Debounce 1.5s khi người dùng gõ sửa form Hồ sơ kênh (nếu bật enableFormSaveDebounce và chưa vượt ngưỡng 90% ngân sách)
@@ -299,6 +350,142 @@ export function ChannelProfileView({
 
   const activePlatformObj =
     platformProfiles.find((p) => p.id === editingPlatformId) || defaultPlatform;
+
+  const copyToClipboardSafe = useCallback(async (text: string): Promise<boolean> => {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      // Fallback sang execCommand nếu môi trường iframe chặn Clipboard API
+    }
+    try {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.setAttribute('readonly', '');
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(textarea);
+      return ok;
+    } catch {
+      return false;
+    }
+  }, []);
+
+  const flashCopyFeedback = useCallback((kind: 'json' | 'prompt') => {
+    setCopyFeedback(kind);
+    if (copyFeedbackTimerRef.current !== null) {
+      window.clearTimeout(copyFeedbackTimerRef.current);
+    }
+    copyFeedbackTimerRef.current = window.setTimeout(() => {
+      copyFeedbackTimerRef.current = null;
+      setCopyFeedback(null);
+    }, 2000);
+  }, []);
+
+  const handleCopyProfileJson = useCallback(async () => {
+    const json = exportChannelProfileToJson(liveFormProfile);
+    await copyToClipboardSafe(json);
+    flashCopyFeedback('json');
+  }, [liveFormProfile, copyToClipboardSafe, flashCopyFeedback]);
+
+  const handleCopyAiEditPrompt = useCallback(async () => {
+    const promptText = buildChannelProfileAiEditPrompt(liveFormProfile, {
+      name: editingName.trim() || activeChannel?.name || '',
+      platform: activePlatformObj?.name || editingPlatformId || ''
+    });
+    await copyToClipboardSafe(promptText);
+    flashCopyFeedback('prompt');
+  }, [
+    liveFormProfile,
+    editingName,
+    activeChannel?.name,
+    activePlatformObj?.name,
+    editingPlatformId,
+    copyToClipboardSafe,
+    flashCopyFeedback
+  ]);
+
+  const handleDownloadCurrentProfileJson = useCallback(() => {
+    const json = exportChannelProfileToJson(liveFormProfile);
+    const slug = (editingName || activeChannel?.name || 'kenh')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 40) || 'kenh';
+    const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `ho-so-kenh-${slug}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }, [liveFormProfile, editingName, activeChannel?.name]);
+
+  const importPreview = useMemo(() => {
+    if (!showImportModal || !importRawText.trim()) return null;
+    const parsed = parseChannelProfileImportJson(importRawText, {
+      currentPreset: liveFormProfile.targetDurationPreset
+    });
+    const diffs = parsed.ok ? diffChannelProfileImport(liveFormProfile, parsed.patch) : [];
+    return { parsed, diffs };
+  }, [showImportModal, importRawText, liveFormProfile]);
+
+  const handleImportFileChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setImportRawText(reader.result);
+      }
+    };
+    reader.readAsText(file, 'utf-8');
+  }, []);
+
+  const handleApplyImportedProfile = useCallback(() => {
+    if (!importPreview || !importPreview.parsed.ok || importPreview.diffs.length === 0) return;
+    const merged = mergeChannelProfileImport(liveFormProfile, importPreview.parsed.patch);
+    setProfileForm(merged);
+    setCompetitorText((merged.competitors || []).join('\n'));
+    setSignalsText((merged.scaleConditions?.signals || []).join('\n'));
+    setCustomDurationDraft(
+      String(
+        clampCustomDurationSec(
+          merged.targetDurationCustomSec,
+          DEFAULT_CUSTOM_DURATION_SEC
+        )
+      )
+    );
+    const changeCount = importPreview.diffs.length;
+    setShowImportModal(false);
+    setImportRawText('');
+
+    const autoSaveActive =
+      getFirebaseOptimizationFlags().enableFormSaveDebounce &&
+      !getFirestoreMetricsSnapshot().isAutoSavePaused;
+    setImportAppliedNotice(
+      autoSaveActive
+        ? `Đã áp dụng ${changeCount} thay đổi vào biểu mẫu — hệ thống sẽ tự động lưu sau giây lát (hoặc bấm "Lưu Hồ sơ Kênh" ngay).`
+        : `Đã áp dụng ${changeCount} thay đổi vào biểu mẫu — hãy rà soát và bấm "Lưu Hồ sơ Kênh" để lưu.`
+    );
+    if (importNoticeTimerRef.current !== null) {
+      window.clearTimeout(importNoticeTimerRef.current);
+    }
+    importNoticeTimerRef.current = window.setTimeout(() => {
+      importNoticeTimerRef.current = null;
+      setImportAppliedNotice(null);
+    }, 7000);
+  }, [importPreview, liveFormProfile]);
 
   const visibleChannels = channels.filter((c) =>
     showArchived ? true : c.status === 'active'
@@ -739,13 +926,61 @@ export function ChannelProfileView({
                 Thông tin này được đóng gói vào thẻ &lt;channel_profile&gt; khi gửi cho các Agent.
               </p>
             </div>
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2">
               {savedNotice && (
                 <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 dark:text-emerald-300">
                   <Check className="w-4 h-4" />
                   <span>Đã lưu hồ sơ kênh</span>
                 </span>
               )}
+              <button
+                type="button"
+                data-testid="channel-profile-copy-json-btn"
+                onClick={handleCopyProfileJson}
+                title="Copy JSON hồ sơ kênh hiện tại (bao gồm các thay đổi đang nhập)"
+                className="inline-flex items-center gap-1.5 px-2.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-[#1F2631] hover:bg-slate-200 dark:hover:bg-[#2E384A] border border-slate-200 dark:border-[#30394A] rounded-lg transition-colors whitespace-nowrap shrink-0"
+              >
+                {copyFeedback === 'json' ? (
+                  <>
+                    <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                    <span className="text-emerald-700 dark:text-emerald-300">Đã copy</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Copy JSON</span>
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                data-testid="channel-profile-copy-ai-prompt-btn"
+                onClick={handleCopyAiEditPrompt}
+                title="Copy gói Prompt hướng dẫn + JSON hiện tại để dán sang ChatGPT / Claude / Gemini chỉnh sửa"
+                className="inline-flex items-center gap-1.5 px-2.5 py-2 text-xs font-medium text-indigo-700 dark:text-indigo-200 bg-indigo-50 dark:bg-indigo-500/15 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 border border-indigo-200 dark:border-indigo-500/35 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              >
+                {copyFeedback === 'prompt' ? (
+                  <>
+                    <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                    <span className="text-emerald-700 dark:text-emerald-300">Đã copy prompt</span>
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>Copy cho AI sửa</span>
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                data-testid="channel-profile-import-json-btn"
+                onClick={() => setShowImportModal(true)}
+                title="Nhập JSON phản hồi từ AI hoặc tệp .json kèm xem trước thay đổi Cũ → Mới"
+                className="inline-flex items-center gap-1.5 px-2.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-[#161B22] hover:bg-slate-50 dark:hover:bg-[#1F2631] border border-slate-300 dark:border-[#394457] rounded-lg transition-colors whitespace-nowrap shrink-0"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>Import JSON</span>
+              </button>
               <button
                 type="submit"
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-2xs transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/35"
@@ -755,6 +990,26 @@ export function ChannelProfileView({
               </button>
             </div>
           </div>
+
+          {importAppliedNotice && (
+            <div
+              data-testid="channel-profile-import-applied-notice"
+              className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-emerald-200 dark:border-emerald-500/35 bg-emerald-50/80 dark:bg-emerald-500/10 text-xs text-emerald-900 dark:text-emerald-200"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <Check className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                <span>{importAppliedNotice}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setImportAppliedNotice(null)}
+                aria-label="Đóng thông báo"
+                className="p-0.5 text-emerald-700 dark:text-emerald-300 hover:opacity-80"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
 
           {/* Hàng 1: Tên kênh, Nền tảng, Loại kênh, Ngôn ngữ nội dung */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 items-end">
@@ -1572,6 +1827,212 @@ export function ChannelProfileView({
             onSaveStyleLock={onSaveStyleLock}
             getAuthHeaders={getAuthHeaders}
           />
+        </div>
+      )}
+      {/* Modal Import JSON Hồ sơ kênh (Round-Trip) */}
+      {showImportModal && activeChannel && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Import JSON Hồ sơ kênh"
+          data-testid="channel-profile-import-modal"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setShowImportModal(false);
+            }
+          }}
+        >
+          <div className="w-full max-w-3xl max-h-[88vh] bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-2xl shadow-2xl flex flex-col overflow-hidden">
+            <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-slate-200 dark:border-[#2A3240]">
+              <div className="min-w-0">
+                <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                  <FileJson className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                  <span>Import JSON Hồ sơ kênh · {editingName || activeChannel.name}</span>
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-[#8B98AB] mt-0.5">
+                  Dán nguyên phản hồi từ AI ngoài (tự bóc khối JSON) hoặc tải tệp .json. Chỉ gộp các trường hợp lệ, giữ nguyên trường cũ &amp; trường hệ thống.
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Đóng cửa sổ Import JSON"
+                onClick={() => setShowImportModal(false)}
+                className="p-1.5 text-slate-500 dark:text-[#8B98AB] hover:text-slate-900 dark:hover:text-slate-100 rounded-lg hover:bg-slate-100 dark:hover:bg-[#1F2631] transition-colors shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    ref={importFileInputRef}
+                    type="file"
+                    accept=".json,application/json,text/plain"
+                    onChange={handleImportFileChange}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    data-testid="channel-profile-import-file-btn"
+                    onClick={() => importFileInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-[#1F2631] hover:bg-slate-200 dark:hover:bg-[#2E384A] rounded-lg transition-colors"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>Tải tệp .json</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="channel-profile-download-json-btn"
+                    onClick={handleDownloadCurrentProfileJson}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-[#161B22] hover:bg-slate-50 dark:hover:bg-[#1F2631] border border-slate-300 dark:border-[#394457] rounded-lg transition-colors"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Tải .json hiện tại</span>
+                  </button>
+                </div>
+                {importRawText.trim().length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setImportRawText('')}
+                    className="text-xs font-medium text-slate-500 dark:text-[#8B98AB] hover:text-slate-800 dark:hover:text-slate-200"
+                  >
+                    Xóa nội dung
+                  </button>
+                )}
+              </div>
+
+              <div>
+                <textarea
+                  data-testid="channel-profile-import-textarea"
+                  rows={7}
+                  value={importRawText}
+                  onChange={(e) => setImportRawText(e.target.value)}
+                  placeholder='Dán JSON hoặc nguyên câu trả lời có ```json { ... } ``` từ ChatGPT / Claude / Gemini vào đây...'
+                  className="w-full px-3 py-2.5 text-xs font-mono leading-relaxed bg-slate-50 dark:bg-[#0D1117] text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-[#394457] rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-600/35"
+                />
+              </div>
+
+              {importPreview && !importPreview.parsed.ok && (
+                <div
+                  data-testid="channel-profile-import-error"
+                  className="p-3 rounded-xl border border-red-200 dark:border-red-500/35 bg-red-50 dark:bg-red-500/10 text-xs text-red-800 dark:text-red-200 flex items-start gap-2"
+                >
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+                  <span>{importPreview.parsed.errorVi}</span>
+                </div>
+              )}
+
+              {importPreview && importPreview.parsed.ok && (
+                <div className="space-y-3">
+                  {(importPreview.parsed.ignoredUnknownKeys.length > 0 ||
+                    importPreview.parsed.normalizedNotes.length > 0) && (
+                    <div
+                      data-testid="channel-profile-import-warnings"
+                      className="p-3 rounded-xl border border-amber-200 dark:border-amber-500/35 bg-amber-50/75 dark:bg-amber-500/10 text-xs text-amber-900 dark:text-amber-200 space-y-1.5"
+                    >
+                      {importPreview.parsed.ignoredUnknownKeys.length > 0 && (
+                        <div className="flex flex-wrap items-baseline gap-1">
+                          <span className="font-semibold">Đã bảo vệ &amp; bỏ qua key ngoài whitelist:</span>
+                          <span className="font-mono text-[11px]">
+                            {importPreview.parsed.ignoredUnknownKeys.join(', ')}
+                          </span>
+                        </div>
+                      )}
+                      {importPreview.parsed.normalizedNotes.length > 0 && (
+                        <div>
+                          <span className="font-semibold">Tự động chuẩn hóa:</span>
+                          <ul className="list-disc list-inside mt-0.5 space-y-0.5 text-[11px]">
+                            {importPreview.parsed.normalizedNotes.map((note, idx) => (
+                              <li key={idx}>{note}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {importPreview.diffs.length === 0 ? (
+                    <div
+                      data-testid="channel-profile-import-no-diff"
+                      className="p-4 rounded-xl border border-slate-200 dark:border-[#2A3240] bg-slate-50 dark:bg-[#1C222D] text-xs text-slate-600 dark:text-[#8B98AB] text-center"
+                    >
+                      Không có thay đổi nào so với hồ sơ hiện tại.
+                    </div>
+                  ) : (
+                    <div className="border border-slate-200 dark:border-[#2A3240] rounded-xl overflow-hidden">
+                      <div className="px-3.5 py-2 bg-slate-50 dark:bg-[#1C222D] border-b border-slate-200 dark:border-[#2A3240] flex items-center justify-between">
+                        <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                          Xem trước thay đổi (Cũ → Mới)
+                        </span>
+                        <span className="text-[11px] font-medium text-blue-700 dark:text-blue-300">
+                          {importPreview.diffs.length} trường sẽ cập nhật
+                        </span>
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table
+                          data-testid="channel-profile-import-diff-table"
+                          className="w-full text-left border-collapse text-xs"
+                        >
+                          <thead>
+                            <tr className="border-b border-slate-200 dark:border-[#2A3240] text-[11px] text-slate-500 dark:text-[#8B98AB] bg-slate-50/50 dark:bg-[#161B22]">
+                              <th className="py-2 px-3 font-semibold w-1/4">Trường</th>
+                              <th className="py-2 px-3 font-semibold w-[37.5%]">Hiện tại (Cũ)</th>
+                              <th className="py-2 px-3 font-semibold w-[37.5%]">Sau khi áp dụng (Mới)</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 dark:divide-[#212836]">
+                            {importPreview.diffs.map((row) => (
+                              <tr key={row.field} className="align-top">
+                                <td className="py-2 px-3 font-medium text-slate-800 dark:text-slate-200">
+                                  <div>{row.labelVi}</div>
+                                  <div className="font-mono text-[10px] text-slate-400 dark:text-[#6E7C91]">
+                                    {row.field}
+                                  </div>
+                                </td>
+                                <td className="py-2 px-3 text-slate-500 dark:text-[#8B98AB] line-through decoration-slate-300 dark:decoration-slate-600 [overflow-wrap:anywhere]">
+                                  {row.before}
+                                </td>
+                                <td className="py-2 px-3 text-emerald-800 dark:text-emerald-300 bg-emerald-50/40 dark:bg-emerald-500/8 font-medium [overflow-wrap:anywhere]">
+                                  {row.after}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 px-5 py-3.5 border-t border-slate-200 dark:border-[#2A3240] bg-slate-50/70 dark:bg-[#1C222D]/60">
+              <button
+                type="button"
+                onClick={() => setShowImportModal(false)}
+                className="px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] hover:bg-slate-50 dark:hover:bg-[#1F2631] rounded-lg transition-colors"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                data-testid="channel-profile-import-apply-btn"
+                disabled={!importPreview || !importPreview.parsed.ok || importPreview.diffs.length === 0}
+                onClick={handleApplyImportedProfile}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-45 disabled:cursor-not-allowed rounded-lg shadow-2xs transition-colors"
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>
+                  {importPreview && importPreview.parsed.ok && importPreview.diffs.length > 0
+                    ? `Áp dụng vào hồ sơ (${importPreview.diffs.length} thay đổi)`
+                    : 'Áp dụng vào hồ sơ'}
+                </span>
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>
