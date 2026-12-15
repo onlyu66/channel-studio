@@ -1,4 +1,5 @@
 import { ProductionModeId } from '../config/productionModes.config';
+import type { VideoDurationPreset } from '../config/durationPresets';
 
 export const APP_VERSION = '2.3.0-gd3';
 export const SCHEMA_VERSION = 3;
@@ -387,6 +388,10 @@ export interface ChannelProfile {
   resources: ChannelResources;
   competitors: string[];
   scaleConditions: ScaleConditions;
+  /** Thời lượng video mục tiêu mặc định của kênh (để trống = 'auto') */
+  targetDurationPreset?: VideoDurationPreset;
+  /** Mốc giây tùy chỉnh [15..300] khi targetDurationPreset === 'custom' */
+  targetDurationCustomSec?: number;
   /** Bật/tắt quy ước đặt tên thư mục có tiền tố số & trạng thái ('01_', '02_', '03_') trên Google Drive (mặc định: true) */
   enableDriveMetadataPrefix?: boolean;
   /** Khóa Phong cách & Tông màu toàn tập (Master Style & Color Lock) tái sử dụng theo kênh */
@@ -554,6 +559,10 @@ export interface CalendarItem {
   pillar: string;
   /** Ghi đè thể loại video riêng cho bài này (để trống = kế thừa mặc định từ Hồ sơ kênh) */
   contentGenre?: ContentGenreId;
+  /** Ghi đè thời lượng video mục tiêu riêng cho bài này (để trống = kế thừa mặc định từ Hồ sơ kênh) */
+  targetDurationPreset?: VideoDurationPreset;
+  /** Mốc giây tùy chỉnh [15..300] khi targetDurationPreset === 'custom' */
+  targetDurationCustomSec?: number;
   origin: 'planner' | 'adapter' | 'manual';
   status: CalendarItemStatus;
   basedOn?: UpstreamVersionMap;

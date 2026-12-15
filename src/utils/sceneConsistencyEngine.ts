@@ -4,6 +4,7 @@ import {
   ChannelStyleLock,
   VisionContinuityAuditResult
 } from '../types/domain';
+import type { EffectiveVideoDurationPolicy } from '../config/durationPresets';
 import {
   CleanSceneFrame,
   ClipSpeechMode,
@@ -2174,6 +2175,8 @@ export function buildMultiPlatformExternalRenderPack(params: {
   hookTitle?: string | null;
   /** Tùy chọn Cold Open cho PHẦN 5 (mặc định 'Off') */
   coldOpenNote?: string | null;
+  /** Chính sách thời lượng mục tiêu (nếu tường minh sẽ gắn Target post-trim vào PHẦN 5) */
+  targetDurationPolicy?: EffectiveVideoDurationPolicy | null;
   /** Khóa giọng vùng miền cho Muse AI (mặc định 'auto' — tự lấy theo Character Bible hoặc speaking_style_prompt 6b) */
   museVoiceAccent?: MuseVoiceAccent;
   /** Mô tả giọng đọc từ 6b.platform.voiceover.speaking_style_prompt để tự phân giải vùng miền đơn vùng khi museVoiceAccent === 'auto' */
@@ -2207,6 +2210,7 @@ export function buildMultiPlatformExternalRenderPack(params: {
     assemblyNotes = null,
     hookTitle,
     coldOpenNote = null,
+    targetDurationPolicy = null,
     museVoiceAccent = 'auto',
     voiceoverSpeakingStylePrompt = null,
     motionAudioMode = format === 'muse_ai'
@@ -2864,7 +2868,8 @@ export function buildMultiPlatformExternalRenderPack(params: {
         coldOpenNote,
         shots,
         backgroundMusic,
-        assemblyNotes
+        assemblyNotes,
+        targetDurationPolicy
       })
     : undefined;
 

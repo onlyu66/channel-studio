@@ -2825,4 +2825,152 @@ test('MAX_INPUT_CHARS = 60.000, video_gen chiếu gọn scene_images, và previo
   assert.ok(forcedOverflowUnprojected.exceedsLimitReason?.includes('Hãy bật công tắc "Thu gọn ngữ cảnh'));
 });
 
+test('buildAgentContextXml: injects compact <target_duration_policy> for explicit video presets, skips non-video formats & auto, and updates inputHash on duration change', () => {
+  const presets = getPresetPlatformProfiles('u1');
+  const fb = presets.find((p) => p.id === 'facebook')!;
+  const now = '2026-01-01T00:00:00.000Z';
+
+  const makeChannel = (preset?: Channel['profile']['targetDurationPreset'], customSec?: number): Channel => ({
+    id: 'ch_dur',
+    ownerId: 'u1',
+    name: 'Kênh Thời Lượng',
+    channelType: 'primary',
+    status: 'active',
+    platformId: fb.id,
+    profile: {
+      ...createDefaultChannelProfile(),
+      ...(preset ? { targetDurationPreset: preset } : {}),
+      ...(customSec !== undefined ? { targetDurationCustomSec: customSec } : {})
+    },
+    createdAt: now,
+    updatedAt: now
+  });
+
+  const makeItem = (
+    formatId: string,
+    preset?: CalendarItem['targetDurationPreset'],
+    customSec?: number
+  ): CalendarItem => ({
+    id: 'item_dur',
+    ownerId: 'u1',
+    channelId: 'ch_dur',
+    day: 5,
+    pillar: 'Drama',
+    topic: 'Cuộc gọi lúc nửa đêm',
+    formatId,
+    goal: 'engagement',
+    status: 'idea',
+    origin: 'manual',
+    publishedAt: null,
+    publishedUrl: '',
+    ...(preset ? { targetDurationPreset: preset } : {}),
+    ...(customSec !== undefined ? { targetDurationCustomSec: customSec } : {}),
+    createdAt: now,
+    updatedAt: now
+  });
+
+  // 1. Auto / omitted -> NO <target_duration_policy> (100% backward compatible)
+  const autoRes = buildAgentContextXml({
+    agentId: 'script',
+    channel: makeChannel(),
+    platformProfile: fb,
+    approvedOutputs: [],
+    itemId: 'item_dur',
+    calendarItem: makeItem('reels')
+  });
+  assert.ok(!autoRes.contextXml.includes('<target_duration_policy>'));
+  assert.equal(autoRes.sectionLengths.target_duration_policy, undefined);
+
+  // 2. Explicit Channel preset + video format -> injects compact <target_duration_policy> (<= 250 chars) across pipeline agents
+  const fastChannel = makeChannel('fast_25_40');
+  const reelsItem = makeItem('reels');
+  for (const agentId of ['research', 'planner', 'script', 'production', 'image_gen', 'video_gen'] as AgentId[]) {
+    const built = buildAgentContextXml({
+      agentId,
+      channel: fastChannel,
+      platformProfile: fb,
+      approvedOutputs: [],
+      itemId: reelsItem.id,
+      calendarItem: reelsItem
+    });
+    assert.ok(
+      built.contextXml.includes('<target_duration_policy>'),
+      `Expected <target_duration_policy> for agent ${agentId}`
+    );
+    assert.ok(built.contextXml.includes('preset=fast_25_40 | target=25-40s'));
+    assert.ok(
+      built.sectionLengths.target_duration_policy > 0 && built.sectionLengths.target_duration_policy <= 250,
+      `Expected target_duration_policy <= 250 chars, got ${built.sectionLengths.target_duration_policy}`
+    );
+    assert.ok(built.sectionLengths.approved_context < 16000);
+  }
+
+  // 3. Refinement #1: Non-video static formats MUST NOT receive <target_duration_policy> even if Channel has explicit preset
+  for (const nonVideoFormat of ['text_photo', 'carousel_album']) {
+    const staticItem = makeItem(nonVideoFormat);
+    const builtStatic = buildAgentContextXml({
+      agentId: 'script',
+      channel: fastChannel,
+      platformProfile: fb,
+      approvedOutputs: [],
+      itemId: staticItem.id,
+      calendarItem: staticItem
+    });
+    assert.ok(
+      !builtStatic.contextXml.includes('<target_duration_policy>'),
+      `Expected NO <target_duration_policy> for non-video format ${nonVideoFormat}`
+    );
+    assert.equal(builtStatic.sectionLengths.target_duration_policy, undefined);
+  }
+
+  // 4. Item override wins & changing preset or customSec produces distinct contextXml (guarantees inputHash refresh)
+  const custom45 = buildAgentContextXml({
+    agentId: 'script',
+    channel: fastChannel,
+    platformProfile: fb,
+    approvedOutputs: [],
+    itemId: 'item_dur',
+    calendarItem: makeItem('reels', 'custom', 45)
+  });
+  const custom150 = buildAgentContextXml({
+    agentId: 'script',
+    channel: fastChannel,
+    platformProfile: fb,
+    approvedOutputs: [],
+    itemId: 'item_dur',
+    calendarItem: makeItem('reels', 'custom', 150)
+  });
+  assert.ok(custom45.contextXml.includes('preset=custom'));
+  assert.ok(custom45.contextXml.includes('(~45s)'));
+  assert.ok(custom150.contextXml.includes('(~150s)'));
+  assert.ok(custom150.contextXml.includes('CHAR_xx/LOC_xx'));
+  assert.notEqual(custom45.contextXml, custom150.contextXml);
+  assert.notEqual(
+    computeAgentInputHash({
+      agentId: 'script',
+      model: 'gemini-2.5-flash',
+      temperature: 0.7,
+      canonicalContext: custom45.contextXml
+    }),
+    computeAgentInputHash({
+      agentId: 'script',
+      model: 'gemini-2.5-flash',
+      temperature: 0.7,
+      canonicalContext: custom150.contextXml
+    })
+  );
+
+  // 5. Item override = 'auto' suppresses Channel default preset
+  const itemAutoOverride = buildAgentContextXml({
+    agentId: 'script',
+    channel: fastChannel,
+    platformProfile: fb,
+    approvedOutputs: [],
+    itemId: 'item_dur',
+    calendarItem: makeItem('reels', 'auto')
+  });
+  assert.ok(!itemAutoOverride.contextXml.includes('<target_duration_policy>'));
+});
+
+
 

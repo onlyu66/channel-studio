@@ -55,6 +55,14 @@ import {
   EXPLICIT_CONTENT_GENRE_IDS,
   resolveEffectiveContentGenre
 } from '../config/contentGenres.config';
+import {
+  DEFAULT_CUSTOM_DURATION_SEC,
+  VIDEO_DURATION_PRESET_LIST,
+  VideoDurationPreset,
+  clampCustomDurationSec,
+  isNonVideoContentFormat,
+  resolveEffectiveVideoDurationPolicy
+} from '../config/durationPresets';
 import { useTheme } from './ThemeProvider';
 import { getRechartsThemeTokens } from '../utils/theme';
 import { ProductionQualityBanner } from './ProductionQualityBanner';
@@ -748,6 +756,52 @@ export function CalendarAndProductionView({
     () => resolveEffectiveContentGenre({ channel, calendarItem: activeItem }),
     [channel, activeItem]
   );
+  const channelDefaultDuration = useMemo(
+    () =>
+      resolveEffectiveVideoDurationPolicy({
+        channelPreset: channel.profile.targetDurationPreset,
+        channelCustomSec: channel.profile.targetDurationCustomSec
+      }),
+    [channel.profile.targetDurationPreset, channel.profile.targetDurationCustomSec]
+  );
+  const activeItemEffectiveDuration = useMemo(
+    () =>
+      resolveEffectiveVideoDurationPolicy({
+        channelPreset: channel.profile.targetDurationPreset,
+        channelCustomSec: channel.profile.targetDurationCustomSec,
+        itemPreset: activeItem?.targetDurationPreset,
+        itemCustomSec: activeItem?.targetDurationCustomSec
+      }),
+    [
+      channel.profile.targetDurationPreset,
+      channel.profile.targetDurationCustomSec,
+      activeItem?.targetDurationPreset,
+      activeItem?.targetDurationCustomSec
+    ]
+  );
+  const isActiveItemNonVideo = useMemo(
+    () => Boolean(activeItem && isNonVideoContentFormat(activeItem.formatId, platformProfile)),
+    [activeItem, platformProfile]
+  );
+  const [itemDurationCustomDraft, setItemDurationCustomDraft] = useState<string>(
+    String(DEFAULT_CUSTOM_DURATION_SEC)
+  );
+  useEffect(() => {
+    if (!activeItem) return;
+    const baseSec =
+      activeItem.targetDurationPreset === 'custom'
+        ? clampCustomDurationSec(activeItem.targetDurationCustomSec, DEFAULT_CUSTOM_DURATION_SEC)
+        : clampCustomDurationSec(
+            activeItemEffectiveDuration.targetSec,
+            DEFAULT_CUSTOM_DURATION_SEC
+          );
+    setItemDurationCustomDraft(String(baseSec));
+  }, [
+    activeItem?.id,
+    activeItem?.targetDurationPreset,
+    activeItem?.targetDurationCustomSec,
+    activeItemEffectiveDuration.targetSec
+  ]);
   const activeItemOutputsForMedia = activeItem
     ? itemOutputsByIdMap.get(activeItem.id) || EMPTY_AGENT_OUTPUTS
     : EMPTY_AGENT_OUTPUTS;
@@ -1125,6 +1179,66 @@ export function CalendarAndProductionView({
           updatedAt: nowIso
         };
     await onSaveCalendarItem(updated);
+  };
+
+  const handleItemDurationPresetChange = async (
+    item: CalendarItem,
+    nextPreset: VideoDurationPreset | ''
+  ) => {
+    const nowIso = new Date().toISOString();
+    const {
+      targetDurationPreset: _removedPreset,
+      targetDurationCustomSec: _removedCustomSec,
+      ...restItem
+    } = item;
+    if (!nextPreset) {
+      await onSaveCalendarItem({
+        ...restItem,
+        updatedAt: nowIso
+      });
+      return;
+    }
+    if (nextPreset === 'custom') {
+      const currentEffective = resolveEffectiveVideoDurationPolicy({
+        channelPreset: channel.profile.targetDurationPreset,
+        channelCustomSec: channel.profile.targetDurationCustomSec,
+        itemPreset: item.targetDurationPreset,
+        itemCustomSec: item.targetDurationCustomSec
+      });
+      const initialSec = clampCustomDurationSec(
+        item.targetDurationCustomSec ?? currentEffective.targetSec ?? DEFAULT_CUSTOM_DURATION_SEC
+      );
+      setItemDurationCustomDraft(String(initialSec));
+      await onSaveCalendarItem({
+        ...restItem,
+        targetDurationPreset: 'custom',
+        targetDurationCustomSec: initialSec,
+        updatedAt: nowIso
+      });
+      return;
+    }
+    await onSaveCalendarItem({
+      ...restItem,
+      targetDurationPreset: nextPreset,
+      updatedAt: nowIso
+    });
+  };
+
+  const handleCommitItemCustomDuration = async (item: CalendarItem) => {
+    const clamped = clampCustomDurationSec(
+      itemDurationCustomDraft,
+      item.targetDurationCustomSec ?? DEFAULT_CUSTOM_DURATION_SEC
+    );
+    setItemDurationCustomDraft(String(clamped));
+    if (item.targetDurationPreset === 'custom' && item.targetDurationCustomSec === clamped) {
+      return;
+    }
+    await onSaveCalendarItem({
+      ...item,
+      targetDurationPreset: 'custom',
+      targetDurationCustomSec: clamped,
+      updatedAt: new Date().toISOString()
+    });
   };
 
   const handleQuickSaveToWinning = async (item: CalendarItem) => {
@@ -3206,6 +3320,64 @@ export function CalendarAndProductionView({
                       ))}
                     </select>
                   </label>
+                  <span aria-hidden="true">·</span>
+                  <label className="inline-flex items-center gap-1.5 min-w-0">
+                    <span className="text-slate-500 dark:text-[#8B98AB] shrink-0">Thời lượng:</span>
+                    <select
+                      data-testid="drawer-item-duration-select"
+                      aria-label="Thời lượng video mục tiêu của bài này"
+                      title={
+                        isActiveItemNonVideo
+                          ? 'Định dạng bài tĩnh phi-video — hệ thống không áp đặt chính sách thời lượng video.'
+                          : activeItemEffectiveDuration.isExplicit
+                            ? `${activeItemEffectiveDuration.labelVi} (${activeItemEffectiveDuration.minSec}–${activeItemEffectiveDuration.maxSec}s · ${activeItemEffectiveDuration.recommendedShotsMin}–${activeItemEffectiveDuration.recommendedShotsMax} cảnh · ${activeItemEffectiveDuration.dialogueWordsMin}–${activeItemEffectiveDuration.dialogueWordsMax} từ VI)`
+                            : activeItemEffectiveDuration.pacingGuidanceVi
+                      }
+                      value={activeItem.targetDurationPreset || ''}
+                      onChange={(e) =>
+                        void handleItemDurationPresetChange(
+                          activeItem,
+                          e.target.value as VideoDurationPreset | ''
+                        )
+                      }
+                      className={`h-6 px-2 text-[11px] font-medium rounded-md border bg-white dark:bg-[#161B22] focus:outline-none focus:ring-2 focus:ring-blue-600/35 max-w-[205px] truncate transition-colors ${
+                        activeItem.targetDurationPreset !== undefined
+                          ? 'border-amber-400 dark:border-amber-500/60 text-amber-800 dark:text-amber-300 bg-amber-50/40 dark:bg-amber-500/10'
+                          : 'border-slate-200 dark:border-[#2A3240] text-slate-700 dark:text-slate-200 hover:border-slate-300 dark:hover:border-[#394457]'
+                      }`}
+                    >
+                      <option value="">
+                        Theo kênh: {channelDefaultDuration.shortLabelVi}
+                      </option>
+                      {VIDEO_DURATION_PRESET_LIST.map((preset) => (
+                        <option key={preset.id} value={preset.id}>
+                          Riêng bài: {preset.labelVi}
+                        </option>
+                      ))}
+                    </select>
+                    {activeItem.targetDurationPreset === 'custom' && (
+                      <span className="inline-flex items-center gap-1 shrink-0">
+                        <input
+                          data-testid="drawer-item-duration-custom-input"
+                          type="text"
+                          inputMode="numeric"
+                          aria-label="Số giây tùy chỉnh cho bài này (15 đến 300)"
+                          value={itemDurationCustomDraft}
+                          onChange={(e) => setItemDurationCustomDraft(e.target.value)}
+                          onBlur={() => void handleCommitItemCustomDuration(activeItem)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              void handleCommitItemCustomDuration(activeItem);
+                              e.currentTarget.blur();
+                            }
+                          }}
+                          className="w-16 h-6 px-1.5 text-[11px] font-medium tabular-nums text-center rounded-md border border-amber-400 dark:border-amber-500/60 bg-white dark:bg-[#161B22] text-amber-900 dark:text-amber-200 focus:outline-none focus:ring-2 focus:ring-blue-600/35"
+                        />
+                        <span className="text-[11px] text-slate-500 dark:text-[#8B98AB]">s</span>
+                      </span>
+                    )}
+                  </label>
                   {activeItemOriginMeta && (
                     <>
                       <span aria-hidden="true" className="hidden sm:inline">·</span>
@@ -4298,6 +4470,11 @@ export function CalendarAndProductionView({
                               agentId={prodStep}
                               output={displayedOutput}
                               upstreamImageOutput={upstreamImgOutput}
+                              targetDurationPolicy={
+                                prodStep === 'video_gen' && !isActiveItemNonVideo
+                                  ? activeItemEffectiveDuration
+                                  : null
+                              }
                               isBusy={isRunning}
                               onManualSurgicalRepair={
                                 onManualSurgicalRepairItemOutput

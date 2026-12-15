@@ -12,6 +12,7 @@ import {
   Wrench
 } from 'lucide-react';
 import { AgentOutput } from '../types/domain';
+import type { EffectiveVideoDurationPolicy } from '../config/durationPresets';
 import {
   ProductionAgentStep,
   buildTargetedSurgicalRepairPrompt,
@@ -23,6 +24,7 @@ export interface ProductionQualityBannerProps {
   agentId: ProductionAgentStep;
   output: AgentOutput;
   upstreamImageOutput?: AgentOutput | null;
+  targetDurationPolicy?: EffectiveVideoDurationPolicy | null;
   isBusy?: boolean;
   onManualSurgicalRepair?: (output: AgentOutput) => Promise<void> | void;
 }
@@ -31,6 +33,7 @@ export function ProductionQualityBanner({
   agentId,
   output,
   upstreamImageOutput = null,
+  targetDurationPolicy = null,
   isBusy = false,
   onManualSurgicalRepair
 }: ProductionQualityBannerProps) {
@@ -42,9 +45,10 @@ export function ProductionQualityBanner({
       lintProductionJson({
         agentId,
         result: output.result,
-        upstreamImageResult: agentId === 'video_gen' ? upstreamImageOutput?.result ?? null : null
+        upstreamImageResult: agentId === 'video_gen' ? upstreamImageOutput?.result ?? null : null,
+        targetDurationPolicy: agentId === 'video_gen' ? targetDurationPolicy : null
       }),
-    [agentId, output.result, upstreamImageOutput?.result]
+    [agentId, output.result, targetDurationPolicy, upstreamImageOutput?.result]
   );
 
   const auditMeta = useMemo(() => extractQualityAuditMeta(output.result), [output.result]);

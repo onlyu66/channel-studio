@@ -223,7 +223,9 @@ service cloud.firestore {
       return data is map
         && data.keys().hasOnly([
           'id', 'ownerId', 'channelId', 'day', 'topic',
-          'formatId', 'goal', 'pillar', 'contentGenre', 'origin', 'status',
+          'formatId', 'goal', 'pillar', 'contentGenre',
+          'targetDurationPreset', 'targetDurationCustomSec',
+          'origin', 'status',
           'basedOn', 'platformIdAtCreation', 'publishedAt', 'publishedUrl',
           'createdAt', 'updatedAt', 'schemaVersion'
         ])
@@ -240,6 +242,10 @@ service cloud.firestore {
           'short_film_drama', 'tips_howto', 'storytelling_doc',
           'product_review', 'vlog_lifestyle', 'auto_from_profile'
         ]))
+        && (!('targetDurationPreset' in data) || data.targetDurationPreset == null || (data.targetDurationPreset is string && data.targetDurationPreset.size() <= 32 && data.targetDurationPreset in [
+          'auto', 'fast_25_40', 'standard_45_75', 'deep_75_120', 'series_2_3m', 'custom'
+        ]))
+        && (!('targetDurationCustomSec' in data) || data.targetDurationCustomSec == null || (data.targetDurationCustomSec is number && data.targetDurationCustomSec >= 15 && data.targetDurationCustomSec <= 300))
         && (!('origin' in data) || data.origin in ['planner', 'adapter', 'manual'])
         && data.status in ['idea', 'in_progress', 'ready', 'published']
         && (!('basedOn' in data) || data.basedOn == null || data.basedOn is map)

@@ -39,6 +39,7 @@ import {
   updateOptimizationFlags
 } from '../config/optimization.config';
 import { DEFAULT_PRICING_CONFIG, PricingConfig } from '../config/pricing.config';
+import { sanitizeIncomingDurationPolicy } from '../config/durationPresets';
 import {
   APP_VERSION,
   AgentId,
@@ -1675,7 +1676,8 @@ export function createApiRouter(options?: {
       contextXml,
       overrideConfig,
       upstreamImageGenResult = null,
-      surgicalRepairInput = null
+      surgicalRepairInput = null,
+      targetDurationPolicy = null
     } = req.body || {};
 
     if (!agentId || !(agentId in DEFAULT_AGENTS_CONFIG)) {
@@ -2393,13 +2395,16 @@ export function createApiRouter(options?: {
           prodStep === 'video_gen' && upstreamImageGenResult && typeof upstreamImageGenResult === 'object'
             ? stripQualityAuditMetaFromResult(upstreamImageGenResult as AgentResultPayload)
             : null;
+        const sanitizedDurationPolicy =
+          prodStep === 'video_gen' ? sanitizeIncomingDurationPolicy(targetDurationPolicy) : null;
 
         const basePatch = autoPatchProductionJson(prodStep, validation.data);
         const originalPatched = basePatch.patchedResult;
         const originalLint = lintProductionJson({
           agentId: prodStep,
           result: originalPatched,
-          upstreamImageResult: cleanUpstream6a
+          upstreamImageResult: cleanUpstream6a,
+          targetDurationPolicy: sanitizedDurationPolicy
         });
 
         let finalResult = originalPatched;
@@ -2461,7 +2466,8 @@ export function createApiRouter(options?: {
                 candidateLint = lintProductionJson({
                   agentId: prodStep,
                   result: candidateRepaired,
-                  upstreamImageResult: cleanUpstream6a
+                  upstreamImageResult: cleanUpstream6a,
+                  targetDurationPolicy: sanitizedDurationPolicy
                 });
               }
             }

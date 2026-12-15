@@ -10,6 +10,7 @@ import {
   formatSrtTimestamp,
   resolveMuseOutputSpec
 } from './postProductionCutSheet';
+import { resolveEffectiveVideoDurationPolicy } from '../config/durationPresets';
 import type { MultiPlatformShotEntry } from './sceneConsistencyEngine';
 
 function makeShot(overrides: Partial<MultiPlatformShotEntry> & {
@@ -340,3 +341,53 @@ test('buildMusePart5PostProductionSpec handles silent-only episodes, empty hookT
   );
   assert.doesNotMatch(silentSpec, /\| Notes:/);
 });
+
+test('buildMusePart5PostProductionSpec appends Target post-trim when explicit (plus split note for multi-part) and stays byte-for-byte identical when auto/omitted', () => {
+  const baseParams = {
+    aspectRatio: '9:16' as const,
+    hookTitle: 'Bí mật bữa cơm tối',
+    shots: [
+      makeShot({ shotCode: '1A', sceneNumber: 1, durationSec: 5, speechMode: 'on_camera_lipsync', spokenLineVi: 'Mẹ nghe con nói đã.' }),
+      makeShot({ shotCode: '2A', sceneNumber: 2, durationSec: 5, speechMode: 'silent' })
+    ],
+    backgroundMusic: 'Piano trầm',
+    assemblyNotes: ''
+  };
+
+  // 1. Omitted vs auto -> byte-for-byte identical, no Target post-trim suffix
+  const specOmitted = buildMusePart5PostProductionSpec(baseParams);
+  const specAuto = buildMusePart5PostProductionSpec({
+    ...baseParams,
+    targetDurationPolicy: resolveEffectiveVideoDurationPolicy({})
+  });
+  assert.equal(specAuto, specOmitted);
+  assert.doesNotMatch(specOmitted, /Target post-trim:/);
+
+  // 2. Explicit fast_25_40 -> appends | Target post-trim: 25–40s
+  const specFast = buildMusePart5PostProductionSpec({
+    ...baseParams,
+    targetDurationPolicy: resolveEffectiveVideoDurationPolicy({ channelPreset: 'fast_25_40' })
+  });
+  assert.match(
+    specFast,
+    /- OUTPUT SPEC: 1080x1920 \(9:16\) \| 30fps CFR \| 48kHz stereo AAC \| yuv420p \| H\.264\/AAC \| Target post-trim: 25–40s$/m
+  );
+  assert.doesNotMatch(specFast, /split 2–3 parts/);
+
+  // 3. Explicit series_2_3m and custom 150s -> appends (split 2–3 parts)
+  const specSeries = buildMusePart5PostProductionSpec({
+    ...baseParams,
+    targetDurationPolicy: resolveEffectiveVideoDurationPolicy({ channelPreset: 'series_2_3m' })
+  });
+  assert.match(specSeries, /Target post-trim: 120–180s \(split 2–3 parts\)/);
+
+  const specCustom150 = buildMusePart5PostProductionSpec({
+    ...baseParams,
+    targetDurationPolicy: resolveEffectiveVideoDurationPolicy({
+      channelPreset: 'custom',
+      channelCustomSec: 150
+    })
+  });
+  assert.match(specCustom150, /Target post-trim: 128–173s \(split 2–3 parts\)/);
+});
+

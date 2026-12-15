@@ -10,6 +10,7 @@ import {
   selectSaferRepairResult,
   stripQualityAuditMetaFromResult
 } from './productionJsonQualityLinter';
+import { resolveEffectiveVideoDurationPolicy } from '../config/durationPresets';
 
 function makeBase6aResult(overrides?: {
   castSheet?: Array<Record<string, unknown>>;
@@ -1657,4 +1658,102 @@ test('WARNING CAMERA_MONOTONY_WARNING: emits single warning for >=4 consecutive 
     0
   );
 });
+
+test('WARNING DURATION_TARGET_DRIFT: emits soft WARNING only (never ERROR) when >35% AND >10s off target, zero false positives for within-band / auto / multi-part', () => {
+  const makeClipsWithTotalSec = (durations: number[]) =>
+    durations.map((dur, idx) => ({
+      scene: idx + 1,
+      shot_code: `${idx + 1}A`,
+      location_id: 'LOC_01',
+      characters_present: ['CHAR_01'],
+      duration_sec: dur,
+      camera_movement: idx % 2 === 0 ? 'Locked tripod static' : 'Subtle handheld breathing',
+      motion_prompt_en: 'CHAR_01 breathes steadily.',
+      speech_mode: 'silent',
+      speaker_code: '',
+      delivery_tone_en: '',
+      spoken_line_vi: '',
+      on_screen_caption_vi: ''
+    }));
+
+  const standardPolicy = resolveEffectiveVideoDurationPolicy({ channelPreset: 'standard_45_75' });
+  const fastPolicy = resolveEffectiveVideoDurationPolicy({ channelPreset: 'fast_25_40' });
+  const autoPolicy = resolveEffectiveVideoDurationPolicy({});
+  const seriesPolicy = resolveEffectiveVideoDurationPolicy({ channelPreset: 'series_2_3m' });
+  const custom150Policy = resolveEffectiveVideoDurationPolicy({
+    channelPreset: 'custom',
+    channelCustomSec: 150
+  });
+
+  // 1. Underflow: total 25s vs standard_45_75 (45–75s) -> drift 20s (>10s) and 20/45 = 44.4% (>35%) => WARNING only
+  const short6b = makeBase6bResult({ sceneClips: makeClipsWithTotalSec([5, 5, 5, 5, 5]) });
+  const lintUnder = lintProductionJson({
+    agentId: 'video_gen',
+    result: short6b,
+    targetDurationPolicy: standardPolicy
+  });
+  const underDrifts = lintUnder.warnings.filter((w) => w.code === 'DURATION_TARGET_DRIFT');
+  assert.equal(underDrifts.length, 1);
+  assert.equal(underDrifts[0].severity, 'WARNING');
+  assert.equal(lintUnder.errors.filter((e) => e.code === 'DURATION_TARGET_DRIFT').length, 0);
+  assert.equal(lintUnder.passed, true);
+  assert.match(underDrifts[0].messageVi, /25s/);
+  assert.match(underDrifts[0].messageVi, /45–75s/);
+
+  // 2. Overflow: total 65s vs fast_25_40 (25–40s) -> drift 25s (>10s) and 25/40 = 62.5% (>35%) => WARNING only
+  const long6b = makeBase6bResult({
+    sceneClips: makeClipsWithTotalSec([6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 5])
+  });
+  const lintOver = lintProductionJson({
+    agentId: 'video_gen',
+    result: long6b,
+    targetDurationPolicy: fastPolicy
+  });
+  const overDrifts = lintOver.warnings.filter((w) => w.code === 'DURATION_TARGET_DRIFT');
+  assert.equal(overDrifts.length, 1);
+  assert.equal(overDrifts[0].severity, 'WARNING');
+  assert.equal(lintOver.errors.filter((e) => e.code === 'DURATION_TARGET_DRIFT').length, 0);
+  assert.equal(lintOver.passed, true);
+
+  // 3. Mild drift <= 10s (total 48s vs fast_25_40 25–40s: diff 8s <= 10s) -> 0 warnings
+  const mildOver6b = makeBase6bResult({
+    sceneClips: makeClipsWithTotalSec([6, 6, 6, 6, 6, 6, 6, 6])
+  });
+  assert.equal(
+    lintProductionJson({
+      agentId: 'video_gen',
+      result: mildOver6b,
+      targetDurationPolicy: fastPolicy
+    }).warnings.filter((w) => w.code === 'DURATION_TARGET_DRIFT').length,
+    0
+  );
+
+  // 4. Mild % drift <= 35% (total 33s vs standard_45_75 45–75s: diff 12s > 10s, but 12/45 = 26.7% <= 35%) -> 0 warnings
+  const mildPct6b = makeBase6bResult({
+    sceneClips: makeClipsWithTotalSec([6, 6, 6, 5, 5, 5])
+  });
+  assert.equal(
+    lintProductionJson({
+      agentId: 'video_gen',
+      result: mildPct6b,
+      targetDurationPolicy: standardPolicy
+    }).warnings.filter((w) => w.code === 'DURATION_TARGET_DRIFT').length,
+    0
+  );
+
+  // 5. Omitted policy, 'auto', 'series_2_3m', and 'custom' >= 120s (multi-part) -> 0 warnings
+  for (const policy of [undefined, null, autoPolicy, seriesPolicy, custom150Policy]) {
+    const res = lintProductionJson({
+      agentId: 'video_gen',
+      result: short6b,
+      targetDurationPolicy: policy
+    });
+    assert.equal(
+      res.warnings.filter((w) => w.code === 'DURATION_TARGET_DRIFT').length,
+      0,
+      `Expected 0 DURATION_TARGET_DRIFT warnings for policy ${policy?.preset ?? 'none'}`
+    );
+  }
+});
+
 

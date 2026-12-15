@@ -38,6 +38,7 @@ import {
   UNIVERSAL_MUSE_WORKFLOW_V2_2,
   validateImageVideoPackAlignment
 } from './sceneConsistencyEngine';
+import { resolveEffectiveVideoDurationPolicy } from '../config/durationPresets';
 import { stripRedundantNoTextClauses } from './imagePromptQuality';
 import { buildChannelVoiceCast } from './phonicDialogueStudio';
 import { buildAgentContextXml } from './contextBuilder';
@@ -1831,6 +1832,80 @@ test('Group 15: Muse AI agent_workflow v2.2 integrates PHASE 5 & PHẦN 5 cleanl
   assert.equal(packSingleShot.part5PostProductionSpec, undefined);
   assert.doesNotMatch(packSingleShot.fullText, /UNIVERSAL MUSE AI WORKFLOW|PHASE 5|PHẦN 5: POST-PRODUCTION SPEC/);
 });
+
+test('buildMultiPlatformExternalRenderPack forwards targetDurationPolicy into Muse Part 5 and stays identical when auto/omitted', () => {
+  const imgJson = JSON.stringify({
+    core: {
+      scene_bible: [
+        { id: 'LOC_01', name_vi: 'Phòng khách', setting_dna_en: 'Quiet indoor living room.' }
+      ]
+    },
+    platform: {
+      scene_images: [
+        {
+          scene: 1,
+          shot_code: '1A',
+          location_id: 'LOC_01',
+          characters_present: ['CHAR_01'],
+          prompt_en: 'Medium close-up of CHAR_01 speaking calmly.'
+        }
+      ]
+    }
+  });
+  const vidJson = JSON.stringify({
+    platform: {
+      scene_clips: [
+        {
+          scene: 1,
+          shot_code: '1A',
+          location_id: 'LOC_01',
+          characters_present: ['CHAR_01'],
+          duration_sec: 5,
+          speech_mode: 'on_camera_lipsync',
+          speaker_code: 'CHAR_01',
+          spoken_line_vi: 'Chuyện này dừng lại ở đây thôi.',
+          delivery_tone_en: 'calm resolute tone',
+          motion_prompt_en: 'CHAR_01 speaks calmly.'
+        }
+      ]
+    }
+  });
+
+  const synced = syncImageAndVideoStoryboards(imgJson, vidJson);
+  const chars = [
+    makeChar({ id: 'c1', code: 'CHAR_01', name: 'Mẹ chồng', voiceAccentEn: 'Northern Vietnamese accent' })
+  ];
+  const sceneBible = synced.imageStatus.ok ? synced.imageStatus.sceneBible : [];
+
+  const commonParams = {
+    topicTitle: 'Tập test thời lượng',
+    hookTitle: 'Chuyện này dừng lại ở đây',
+    frames: synced.frames,
+    characters: chars,
+    sceneBible,
+    aspectRatio: '9:16' as const,
+    format: 'muse_ai' as const,
+    museExportMode: 'agent_workflow' as const,
+    includeMusePhase5PostSpec: true
+  };
+
+  const packOmitted = buildMultiPlatformExternalRenderPack(commonParams);
+  const packAuto = buildMultiPlatformExternalRenderPack({
+    ...commonParams,
+    targetDurationPolicy: resolveEffectiveVideoDurationPolicy({})
+  });
+  assert.equal(packAuto.fullText, packOmitted.fullText);
+  assert.doesNotMatch(packOmitted.fullText, /Target post-trim:/);
+
+  const packFast = buildMultiPlatformExternalRenderPack({
+    ...commonParams,
+    targetDurationPolicy: resolveEffectiveVideoDurationPolicy({ channelPreset: 'fast_25_40' })
+  });
+  assert.ok(packFast.part5PostProductionSpec);
+  assert.match(packFast.part5PostProductionSpec, /Target post-trim: 25–40s/);
+  assert.match(packFast.fullText, /Target post-trim: 25–40s/);
+});
+
 
 
 

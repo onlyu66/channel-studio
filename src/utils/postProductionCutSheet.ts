@@ -1,4 +1,5 @@
 import type { MultiPlatformShotEntry } from './sceneConsistencyEngine';
+import type { EffectiveVideoDurationPolicy } from '../config/durationPresets';
 
 export interface SubtitlesSrtResult {
   srtText: string;
@@ -379,9 +380,18 @@ export function buildMusePart5PostProductionSpec(params: {
   shots: MultiPlatformShotEntry[];
   backgroundMusic?: string | null;
   assemblyNotes?: string | null;
+  targetDurationPolicy?: EffectiveVideoDurationPolicy | null;
 }): string {
   const analyzedRows = analyzeShotTrimAndTransition(params.shots || []);
-  const outputSpec = resolveMuseOutputSpec(params.aspectRatio);
+  const baseOutputSpec = resolveMuseOutputSpec(params.aspectRatio);
+  const durPolicy = params.targetDurationPolicy;
+  const targetPostTrimSuffix =
+    durPolicy && durPolicy.isExplicit && durPolicy.minSec !== null && durPolicy.maxSec !== null
+      ? ` | Target post-trim: ${durPolicy.minSec}–${durPolicy.maxSec}s${
+          durPolicy.shouldRecommendMultiPart ? ' (split 2–3 parts)' : ''
+        }`
+      : '';
+  const outputSpec = `${baseOutputSpec}${targetPostTrimSuffix}`;
   const compactedHook = compactHookTitleVi(params.hookTitle);
   const hookLine = compactedHook
     ? `"${escapeSubtitleQuotesVi(compactedHook)}"`

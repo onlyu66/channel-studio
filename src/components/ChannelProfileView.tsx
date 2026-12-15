@@ -18,6 +18,13 @@ import {
   normalizeContentGenreId
 } from '../config/contentGenres.config';
 import {
+  DEFAULT_CUSTOM_DURATION_SEC,
+  VIDEO_DURATION_PRESET_LIST,
+  VideoDurationPreset,
+  clampCustomDurationSec,
+  resolveEffectiveVideoDurationPolicy
+} from '../config/durationPresets';
+import {
   FIREBASE_OPTIMIZATION_CONSTANTS,
   getFirebaseOptimizationFlags
 } from '../config/firebase.config';
@@ -57,7 +64,13 @@ interface ChannelProfileViewProps {
   onSaveStyleLock?: (styleLock: ChannelStyleLock) => Promise<void>;
   getAuthHeaders?: () => Promise<Record<string, string>>;
   onSelectChannel: (channelId: string) => void;
-  onCreateChannel: (params: { name: string; platformId: string; channelType: string }) => Promise<void>;
+  onCreateChannel: (params: {
+    name: string;
+    platformId: string;
+    channelType: string;
+    targetDurationPreset?: VideoDurationPreset;
+    targetDurationCustomSec?: number;
+  }) => Promise<void>;
   onUpdateChannel: (channel: Channel) => Promise<void>;
   onDuplicateChannel: (channel: Channel) => Promise<void>;
   onToggleArchiveChannel: (channel: Channel) => Promise<void>;
@@ -93,12 +106,19 @@ export function ChannelProfileView({
   const [newChannelType, setNewChannelType] = useState(
     defaultPlatform?.channelTypes[0] || ''
   );
+  const [newDurationPreset, setNewDurationPreset] = useState<VideoDurationPreset>('auto');
+  const [newDurationCustomDraft, setNewDurationCustomDraft] = useState<string>(
+    String(DEFAULT_CUSTOM_DURATION_SEC)
+  );
   const [showCreateForm, setShowCreateForm] = useState(false);
 
   const [editingName, setEditingName] = useState('');
   const [editingPlatformId, setEditingPlatformId] = useState('');
   const [editingChannelType, setEditingChannelType] = useState('');
   const [profileForm, setProfileForm] = useState<ChannelProfile>(createDefaultChannelProfile());
+  const [customDurationDraft, setCustomDurationDraft] = useState<string>(
+    String(DEFAULT_CUSTOM_DURATION_SEC)
+  );
   const [competitorText, setCompetitorText] = useState('');
   const [signalsText, setSignalsText] = useState('');
   const [savedNotice, setSavedNotice] = useState(false);
@@ -153,6 +173,14 @@ export function ChannelProfileView({
       setEditingPlatformId(activeChannel.platformId);
       setEditingChannelType(activeChannel.channelType);
       setProfileForm(activeChannel.profile);
+      setCustomDurationDraft(
+        String(
+          clampCustomDurationSec(
+            activeChannel.profile.targetDurationCustomSec,
+            DEFAULT_CUSTOM_DURATION_SEC
+          )
+        )
+      );
       setCompetitorText((activeChannel.profile.competitors || []).join('\n'));
       setSignalsText((activeChannel.profile.scaleConditions?.signals || []).join('\n'));
       if (typeof activeChannel.profile.enableDriveMetadataPrefix === 'boolean') {
@@ -234,12 +262,24 @@ export function ChannelProfileView({
     if (!newName.trim()) return;
     const plat = platformProfiles.find((p) => p.id === newPlatformId) || defaultPlatform;
     if (!plat) return;
+    const clampedCustom =
+      newDurationPreset === 'custom'
+        ? clampCustomDurationSec(newDurationCustomDraft, DEFAULT_CUSTOM_DURATION_SEC)
+        : undefined;
     await onCreateChannel({
       name: newName.trim(),
       platformId: plat.id,
-      channelType: newChannelType || plat.channelTypes[0] || 'Kênh tiêu chuẩn'
+      channelType: newChannelType || plat.channelTypes[0] || 'Kênh tiêu chuẩn',
+      ...(newDurationPreset !== 'auto'
+        ? {
+            targetDurationPreset: newDurationPreset,
+            ...(clampedCustom !== undefined ? { targetDurationCustomSec: clampedCustom } : {})
+          }
+        : {})
     });
     setNewName('');
+    setNewDurationPreset('auto');
+    setNewDurationCustomDraft(String(DEFAULT_CUSTOM_DURATION_SEC));
     setShowCreateForm(false);
   };
 
@@ -356,7 +396,76 @@ export function ChannelProfileView({
                 )}
               </select>
             </div>
-            <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <div className="min-w-0">
+              <label htmlFor="new-channel-duration" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Thời lượng video mặc định
+              </label>
+              <div className="flex items-center gap-1.5 min-w-0">
+                <select
+                  id="new-channel-duration"
+                  data-testid="new-channel-duration-select"
+                  value={newDurationPreset}
+                  onChange={(e) => {
+                    const next = e.target.value as VideoDurationPreset;
+                    setNewDurationPreset(next);
+                    if (next === 'custom') {
+                      const prevPolicy = resolveEffectiveVideoDurationPolicy({
+                        channelPreset: newDurationPreset,
+                        channelCustomSec: newDurationCustomDraft
+                      });
+                      setNewDurationCustomDraft(
+                        String(prevPolicy.targetSec ?? DEFAULT_CUSTOM_DURATION_SEC)
+                      );
+                    }
+                  }}
+                  className="flex-1 min-h-[42px] sm:min-h-[38px] min-w-0 max-w-full px-2.5 py-2 text-sm bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900 truncate"
+                >
+                  {VIDEO_DURATION_PRESET_LIST.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.labelVi}
+                    </option>
+                  ))}
+                </select>
+                {newDurationPreset === 'custom' && (
+                  <div className="inline-flex items-center gap-1 shrink-0">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      aria-label="Số giây tùy chỉnh cho kênh mới"
+                      value={newDurationCustomDraft}
+                      onChange={(e) => setNewDurationCustomDraft(e.target.value)}
+                      onBlur={() =>
+                        setNewDurationCustomDraft(
+                          String(
+                            clampCustomDurationSec(
+                              newDurationCustomDraft,
+                              DEFAULT_CUSTOM_DURATION_SEC
+                            )
+                          )
+                        )
+                      }
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          setNewDurationCustomDraft(
+                            String(
+                              clampCustomDurationSec(
+                                newDurationCustomDraft,
+                                DEFAULT_CUSTOM_DURATION_SEC
+                              )
+                            )
+                          );
+                          e.currentTarget.blur();
+                        }
+                      }}
+                      className="w-16 min-h-[42px] sm:min-h-[38px] px-2 py-2 text-sm tabular-nums bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg text-center"
+                    />
+                    <span className="text-xs text-slate-500 dark:text-[#8B98AB]">s</span>
+                  </div>
+                )}
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 min-w-0 sm:col-span-2 lg:col-span-4 justify-end">
               <button
                 type="submit"
                 className="flex-1 sm:flex-initial min-h-[42px] sm:min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors whitespace-nowrap shrink-0"
@@ -932,6 +1041,144 @@ export function ChannelProfileView({
                     className="w-full px-3 py-2 text-sm bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900"
                   />
                 </div>
+              </div>
+            );
+          })()}
+
+          {/* Hàng 3b: Thời lượng video mặc định của kênh (Tầng 1 — đồng bộ xuyên suốt 12 Agent & Muse AI) */}
+          {(() => {
+            const selectedDurationPreset: VideoDurationPreset =
+              profileForm.targetDurationPreset || 'auto';
+            const channelDurationPolicy = resolveEffectiveVideoDurationPolicy({
+              channelPreset: selectedDurationPreset,
+              channelCustomSec: profileForm.targetDurationCustomSec
+            });
+
+            const handleChannelDurationPresetChange = (nextPreset: VideoDurationPreset) => {
+              if (nextPreset === 'custom') {
+                const initialSec = clampCustomDurationSec(
+                  profileForm.targetDurationCustomSec ??
+                    channelDurationPolicy.targetSec ??
+                    DEFAULT_CUSTOM_DURATION_SEC
+                );
+                setCustomDurationDraft(String(initialSec));
+                setProfileForm((prev) => ({
+                  ...prev,
+                  targetDurationPreset: 'custom',
+                  targetDurationCustomSec: initialSec
+                }));
+                return;
+              }
+              setProfileForm((prev) => {
+                const { targetDurationCustomSec: _dropSec, ...rest } = prev;
+                if (nextPreset === 'auto') {
+                  const { targetDurationPreset: _dropPreset, ...cleanRest } = rest;
+                  return cleanRest;
+                }
+                return {
+                  ...rest,
+                  targetDurationPreset: nextPreset
+                };
+              });
+            };
+
+            const commitChannelCustomDuration = () => {
+              const clamped = clampCustomDurationSec(
+                customDurationDraft,
+                profileForm.targetDurationCustomSec ?? DEFAULT_CUSTOM_DURATION_SEC
+              );
+              setCustomDurationDraft(String(clamped));
+              setProfileForm((prev) =>
+                prev.targetDurationPreset === 'custom' && prev.targetDurationCustomSec === clamped
+                  ? prev
+                  : {
+                      ...prev,
+                      targetDurationPreset: 'custom',
+                      targetDurationCustomSec: clamped
+                    }
+              );
+            };
+
+            return (
+              <div
+                data-testid="channel-target-duration-section"
+                className="pt-2 border-t border-slate-100 dark:border-[#212836] space-y-2"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <label
+                      htmlFor="edit-channel-duration-preset"
+                      className="block text-xs font-semibold text-slate-800 dark:text-slate-200"
+                    >
+                      Thời lượng video mặc định
+                    </label>
+                    <p className="text-[11px] text-slate-500 dark:text-[#8B98AB] mt-0.5">
+                      Áp dụng mặc định cho mọi bài video của kênh (có thể ghi đè riêng trên từng tập trong Lịch nội dung).
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <select
+                      id="edit-channel-duration-preset"
+                      data-testid="channel-duration-preset-select"
+                      value={selectedDurationPreset}
+                      onChange={(e) =>
+                        handleChannelDurationPresetChange(e.target.value as VideoDurationPreset)
+                      }
+                      className="min-h-[38px] px-3 py-1.5 text-sm bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/35 text-slate-800 dark:text-slate-100"
+                    >
+                      {VIDEO_DURATION_PRESET_LIST.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.labelVi}
+                        </option>
+                      ))}
+                    </select>
+                    {selectedDurationPreset === 'custom' && (
+                      <div className="inline-flex items-center gap-1.5">
+                        <input
+                          id="edit-channel-duration-custom"
+                          data-testid="channel-duration-custom-input"
+                          type="text"
+                          inputMode="numeric"
+                          aria-label="Thời lượng tùy chỉnh tính bằng giây (15 đến 300)"
+                          placeholder="60"
+                          value={customDurationDraft}
+                          onChange={(e) => setCustomDurationDraft(e.target.value)}
+                          onBlur={commitChannelCustomDuration}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              commitChannelCustomDuration();
+                              e.currentTarget.blur();
+                            }
+                          }}
+                          className="w-20 min-h-[38px] px-2.5 py-1.5 text-sm tabular-nums text-center bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/35"
+                        />
+                        <span className="text-xs text-slate-500 dark:text-[#8B98AB]">giây (15–300)</span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+                <p
+                  data-testid="channel-duration-hint"
+                  className="text-[11px] text-slate-600 dark:text-[#8B98AB] leading-relaxed"
+                >
+                  {channelDurationPolicy.isExplicit ? (
+                    <>
+                      <span className="font-medium text-slate-700 dark:text-slate-300">
+                        Mục tiêu {channelDurationPolicy.minSec}–{channelDurationPolicy.maxSec}s
+                      </span>
+                      {' · '}
+                      Gợi ý {channelDurationPolicy.recommendedShotsMin}–{channelDurationPolicy.recommendedShotsMax} cảnh
+                      {' · '}
+                      Thoại VI {channelDurationPolicy.dialogueWordsMin}–{channelDurationPolicy.dialogueWordsMax} từ
+                      {channelDurationPolicy.shouldRecommendMultiPart
+                        ? ' · Khuyến nghị tách 2–3 phần ngắn dùng chung CHAR_xx/LOC_xx.'
+                        : '.'}
+                    </>
+                  ) : (
+                    channelDurationPolicy.pacingGuidanceVi
+                  )}
+                </p>
               </div>
             );
           })()}

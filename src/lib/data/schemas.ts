@@ -1,6 +1,10 @@
 import { FIREBASE_BUDGET_CONSTANTS, getFirebaseOptimizationFlags } from '../../config/firebase.config';
 import { normalizeContentGenreId } from '../../config/contentGenres.config';
 import {
+  normalizeVideoDurationPreset,
+  parseCustomDurationSecOrUndefined
+} from '../../config/durationPresets';
+import {
   AgentConfigOverride,
   AgentId,
   AgentOutput,
@@ -443,6 +447,18 @@ export function migrateChannelInMemory(raw: Record<string, any>, fallbackOwnerId
   const rawProfile = raw.profile && typeof raw.profile === 'object' ? raw.profile : {};
   const nowIso = new Date().toISOString();
   const normalizedChannelGenre = normalizeContentGenreId(rawProfile.contentGenre);
+  const normalizedChannelDurationPreset = normalizeVideoDurationPreset(
+    rawProfile.targetDurationPreset
+  );
+  const normalizedChannelDurationCustomSec =
+    normalizedChannelDurationPreset === 'custom'
+      ? parseCustomDurationSecOrUndefined(rawProfile.targetDurationCustomSec)
+      : undefined;
+  const {
+    targetDurationPreset: _dropRawPreset,
+    targetDurationCustomSec: _dropRawCustomSec,
+    ...restRawProfile
+  } = rawProfile;
 
   return {
     id: String(raw.id || ''),
@@ -454,10 +470,16 @@ export function migrateChannelInMemory(raw: Record<string, any>, fallbackOwnerId
     ...(raw.parentChannelId ? { parentChannelId: String(raw.parentChannelId) } : {}),
     profile: {
       ...defaultProfile,
-      ...rawProfile,
+      ...restRawProfile,
       ...(normalizedChannelGenre ? { contentGenre: normalizedChannelGenre } : {}),
       ...(typeof rawProfile.contentGenreNotes === 'string'
         ? { contentGenreNotes: rawProfile.contentGenreNotes.slice(0, 600) }
+        : {}),
+      ...(normalizedChannelDurationPreset
+        ? { targetDurationPreset: normalizedChannelDurationPreset }
+        : {}),
+      ...(normalizedChannelDurationCustomSec !== undefined
+        ? { targetDurationCustomSec: normalizedChannelDurationCustomSec }
         : {}),
       resources: {
         ...defaultProfile.resources,
@@ -520,6 +542,11 @@ export function migrateCalendarItemInMemory(
 ): CalendarItem {
   const nowIso = new Date().toISOString();
   const normalizedItemGenre = normalizeContentGenreId(raw.contentGenre);
+  const normalizedItemDurationPreset = normalizeVideoDurationPreset(raw.targetDurationPreset);
+  const normalizedItemDurationCustomSec =
+    normalizedItemDurationPreset === 'custom'
+      ? parseCustomDurationSecOrUndefined(raw.targetDurationCustomSec)
+      : undefined;
   return {
     id: String(raw.id || ''),
     ownerId: String(raw.ownerId || fallbackOwnerId),
@@ -531,6 +558,12 @@ export function migrateCalendarItemInMemory(
     pillar: String(raw.pillar || ''),
     ...(normalizedItemGenre && normalizedItemGenre !== 'auto_from_profile'
       ? { contentGenre: normalizedItemGenre }
+      : {}),
+    ...(normalizedItemDurationPreset
+      ? { targetDurationPreset: normalizedItemDurationPreset }
+      : {}),
+    ...(normalizedItemDurationCustomSec !== undefined
+      ? { targetDurationCustomSec: normalizedItemDurationCustomSec }
       : {}),
     origin:
       raw.origin === 'adapter'

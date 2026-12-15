@@ -3,6 +3,11 @@ import {
   buildContentGenreBlueprintForAgent,
   normalizeContentGenreId
 } from '../config/contentGenres.config';
+import {
+  buildTargetDurationPolicyXmlLine,
+  isNonVideoContentFormat,
+  resolveEffectiveVideoDurationPolicy
+} from '../config/durationPresets';
 import { CONTEXT_PROJECTION_CONFIG } from '../config/context.config';
 import {
   OptimizationFlags,
@@ -1559,6 +1564,35 @@ export function buildAgentContextXml(params: BuildAgentContextParams): {
   });
   const genreBlueprintStr = genreBlueprintObj ? serializeBlock(genreBlueprintObj) : '';
 
+  const DURATION_POLICY_ELIGIBLE_AGENTS = new Set<AgentId>([
+    'research',
+    'strategy',
+    'planner',
+    'script',
+    'packaging',
+    'production',
+    'image_gen',
+    'video_gen',
+    'video_edit',
+    'qa',
+    'adapter'
+  ]);
+  const effectiveDurationPolicy = resolveEffectiveVideoDurationPolicy({
+    channelPreset: channel?.profile?.targetDurationPreset,
+    channelCustomSec: channel?.profile?.targetDurationCustomSec,
+    itemPreset: calendarItem?.targetDurationPreset,
+    itemCustomSec: calendarItem?.targetDurationCustomSec
+  });
+  const skipDurationForNonVideo = Boolean(
+    calendarItem && isNonVideoContentFormat(calendarItem.formatId, platformProfile)
+  );
+  const targetDurationPolicyStr =
+    effectiveDurationPolicy.isExplicit &&
+    !skipDurationForNonVideo &&
+    DURATION_POLICY_ELIGIBLE_AGENTS.has(agentId)
+      ? buildTargetDurationPolicyXmlLine(effectiveDurationPolicy)
+      : '';
+
   const sectionLengths: Record<string, number> = {
     platform_profile: platformStr.length,
     channel_profile: channelStr.length,
@@ -1567,6 +1601,9 @@ export function buildAgentContextXml(params: BuildAgentContextParams): {
   };
   if (genreBlueprintStr) {
     sectionLengths.content_genre_blueprint = genreBlueprintStr.length;
+  }
+  if (targetDurationPolicyStr) {
+    sectionLengths.target_duration_policy = targetDurationPolicyStr.length;
   }
   if (channelCharactersStr) {
     sectionLengths.channel_characters = channelCharactersStr.length;
@@ -1588,7 +1625,7 @@ export function buildAgentContextXml(params: BuildAgentContextParams): {
   ];
 
   // Mục 3: Thứ tự cố định để tận dụng Implicit Cache:
-  // <platform_profile> -> <channel_profile> -> <content_genre_blueprint> (nếu có) -> <channel_characters> -> <channel_locations> -> <channel_style_lock> -> <approved_context> -> <task>
+  // <platform_profile> -> <channel_profile> -> <content_genre_blueprint> (nếu có) -> <target_duration_policy> (nếu có) -> <channel_characters> -> <channel_locations> -> <channel_style_lock> -> <approved_context> -> <task>
   if (usePrefixOrdering) {
     prefixSections.push(
       `<platform_profile>`,
@@ -1603,6 +1640,13 @@ export function buildAgentContextXml(params: BuildAgentContextParams): {
         `<content_genre_blueprint>`,
         genreBlueprintStr,
         `</content_genre_blueprint>`
+      );
+    }
+    if (targetDurationPolicyStr) {
+      prefixSections.push(
+        `<target_duration_policy>`,
+        targetDurationPolicyStr,
+        `</target_duration_policy>`
       );
     }
     if (channelCharactersStr) {
@@ -1648,6 +1692,13 @@ export function buildAgentContextXml(params: BuildAgentContextParams): {
         `<content_genre_blueprint>`,
         genreBlueprintStr,
         `</content_genre_blueprint>`
+      );
+    }
+    if (targetDurationPolicyStr) {
+      prefixSections.push(
+        `<target_duration_policy>`,
+        targetDurationPolicyStr,
+        `</target_duration_policy>`
       );
     }
     if (channelCharactersStr) {

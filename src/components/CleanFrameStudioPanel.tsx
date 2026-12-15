@@ -107,6 +107,7 @@ import {
   buildCinematicCutSheetData,
   buildSubtitlesSrt
 } from '../utils/postProductionCutSheet';
+import { resolveEffectiveVideoDurationPolicy } from '../config/durationPresets';
 import {
   buildStyleAnchorLocalKey,
   compressBlobToReferenceBase64,
@@ -1076,6 +1077,22 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
     return coverOverlay || item.topic;
   }, [allFrames, item.topic]);
 
+  const effectiveDurationPolicy = useMemo(
+    () =>
+      resolveEffectiveVideoDurationPolicy({
+        channelPreset: channel.profile.targetDurationPreset,
+        channelCustomSec: channel.profile.targetDurationCustomSec,
+        itemPreset: item.targetDurationPreset,
+        itemCustomSec: item.targetDurationCustomSec
+      }),
+    [
+      channel.profile.targetDurationCustomSec,
+      channel.profile.targetDurationPreset,
+      item.targetDurationCustomSec,
+      item.targetDurationPreset
+    ]
+  );
+
   // 3-Mode External Render Pack (Google Flow & Whisk / Standard / Midjourney & Video AI / Muse AI)
   const multiPlatformPack = useMemo(
     () =>
@@ -1086,6 +1103,7 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
         backgroundMusic: videoOutputMeta.backgroundMusicVi,
         assemblyNotes: videoOutputMeta.assemblyNotesVi,
         hookTitle: effectiveHookTitleForPhase5,
+        targetDurationPolicy: effectiveDurationPolicy,
         museVoiceAccent,
         voiceoverSpeakingStylePrompt: videoOutputMeta.speakingStylePrompt,
         motionAudioMode,
@@ -1119,6 +1137,7 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
       displayedLocations,
       effectiveAspectRatio,
       effectiveCharacters,
+      effectiveDurationPolicy,
       effectiveHookTitleForPhase5,
       externalExportMode,
       frameChainOverrides,
@@ -1151,6 +1170,7 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
     () =>
       buildMultiPlatformExternalRenderPack({
         format: externalPromptFormat === 'midjourney' ? 'midjourney_video' : 'standard',
+        targetDurationPolicy: effectiveDurationPolicy,
         motionAudioMode,
         clipSpeechOverrides,
         scriptDialogueLines,
@@ -1182,6 +1202,7 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
       displayedLocations,
       effectiveAspectRatio,
       effectiveCharacters,
+      effectiveDurationPolicy,
       externalPromptFormat,
       frameChainOverrides,
       frameContinuityNotes,
@@ -1201,6 +1222,7 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
     () =>
       buildMultiPlatformExternalRenderPack({
         format: 'midjourney_video',
+        targetDurationPolicy: effectiveDurationPolicy,
         motionAudioMode,
         clipSpeechOverrides,
         scriptDialogueLines,
@@ -1232,6 +1254,7 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
       displayedLocations,
       effectiveAspectRatio,
       effectiveCharacters,
+      effectiveDurationPolicy,
       frameChainOverrides,
       frameContinuityNotes,
       hasAuthoritativeCastSheet,

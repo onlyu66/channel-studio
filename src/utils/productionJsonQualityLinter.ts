@@ -1,4 +1,5 @@
 import { AgentResultPayload } from '../types/domain';
+import type { EffectiveVideoDurationPolicy } from '../config/durationPresets';
 import {
   CleanSceneFrame,
   syncImageAndVideoStoryboards
@@ -30,7 +31,8 @@ export type ProductionLintCode =
   | 'CAUSALITY_PREMATURE_RESULT'
   | 'UNRESOLVED_SETUP_ACTION'
   | 'VANISHING_CHARACTER_RISK'
-  | 'CAMERA_MONOTONY_WARNING';
+  | 'CAMERA_MONOTONY_WARNING'
+  | 'DURATION_TARGET_DRIFT';
 
 export interface ProductionLintIssue {
   code: ProductionLintCode;
@@ -1346,8 +1348,9 @@ export function lintProductionJson(params: {
   agentId: ProductionAgentStep;
   result: AgentResultPayload;
   upstreamImageResult?: AgentResultPayload | null;
+  targetDurationPolicy?: EffectiveVideoDurationPolicy | null;
 }): ProductionLintResult {
-  const { agentId, result, upstreamImageResult = null } = params;
+  const { agentId, result, upstreamImageResult = null, targetDurationPolicy = null } = params;
   const issues: ProductionLintIssue[] = [];
   const core = isPlainObject(result.core) ? result.core : {};
   const platform = isPlainObject(result.platform) ? result.platform : {};
@@ -2040,6 +2043,51 @@ export function lintProductionJson(params: {
           }
         }
         camStart = camEnd + 1;
+      }
+    }
+
+    // 7. WARNING (mềm duy nhất, KHÔNG ERROR & KHÔNG kích hoạt Auto Surgical Self-Repair): DURATION_TARGET_DRIFT
+    if (
+      targetDurationPolicy &&
+      targetDurationPolicy.isExplicit &&
+      !targetDurationPolicy.shouldRecommendMultiPart &&
+      targetDurationPolicy.minSec !== null &&
+      targetDurationPolicy.maxSec !== null
+    ) {
+      const clipsArr = Array.isArray(platform.scene_clips) ? platform.scene_clips : [];
+      const clipDurationSum = clipsArr.reduce<number>((acc, rawClip) => {
+        if (!isPlainObject(rawClip)) return acc;
+        const d = Number(rawClip.duration_sec);
+        return Number.isFinite(d) && d > 0 ? acc + d : acc;
+      }, 0);
+      const voiceoverObj = isPlainObject(platform.voiceover) ? platform.voiceover : {};
+      const voDuration = Number(voiceoverObj.estimated_duration_sec);
+      const actualSec =
+        clipDurationSum > 0
+          ? Math.round(clipDurationSum)
+          : Number.isFinite(voDuration) && voDuration > 0
+            ? Math.round(voDuration)
+            : 0;
+
+      if (actualSec > 0) {
+        const { minSec, maxSec, labelVi } = targetDurationPolicy;
+        const underDiff = minSec - actualSec;
+        const overDiff = actualSec - maxSec;
+        const isTooShort = underDiff > 10 && underDiff / minSec > 0.35;
+        const isTooLong = overDiff > 10 && overDiff / maxSec > 0.35;
+
+        if (isTooShort || isTooLong) {
+          const directionVi = isTooShort ? 'ngắn hơn' : 'dài hơn';
+          const directionEn = isTooShort ? 'shorter than' : 'longer than';
+          issues.push({
+            code: 'DURATION_TARGET_DRIFT',
+            severity: 'WARNING',
+            step: 'video_gen',
+            path: 'platform.scene_clips',
+            messageVi: `Tổng thời lượng ước tính bước 6b (~${actualSec}s) đang ${directionVi} đáng kể so với mốc mục tiêu "${labelVi}" (${minSec}–${maxSec}s). Bạn vẫn có thể duyệt hoặc chỉnh lại nhịp thoại/số cảnh nếu muốn sát mốc hơn.`,
+            fixInstructionEn: `Adjust clip durations and pacing gently so total video duration (~${actualSec}s, currently ${directionEn} target ${minSec}-${maxSec}s) stays closer to ${minSec}-${maxSec}s without breaking dialogue flow or 6a shot count.`
+          });
+        }
       }
     }
   }

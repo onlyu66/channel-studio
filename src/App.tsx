@@ -78,6 +78,14 @@ import {
   getOptimizationFlags
 } from './config/optimization.config';
 import {
+  DEFAULT_CUSTOM_DURATION_SEC,
+  VIDEO_DURATION_PRESET_LIST,
+  VideoDurationPreset,
+  clampCustomDurationSec,
+  isNonVideoContentFormat,
+  resolveEffectiveVideoDurationPolicy
+} from './config/durationPresets';
+import {
   FIREBASE_BUDGET_CONSTANTS,
   getFirebaseOptimizationFlags
 } from './config/firebase.config';
@@ -489,6 +497,10 @@ export default function App() {
   const [showQuickCreateModal, setShowQuickCreateModal] = useState(false);
   const [quickChannelName, setQuickChannelName] = useState('');
   const [quickPlatformId, setQuickPlatformId] = useState('');
+  const [quickDurationPreset, setQuickDurationPreset] = useState<VideoDurationPreset>('auto');
+  const [quickDurationCustomDraft, setQuickDurationCustomDraft] = useState<string>(
+    String(DEFAULT_CUSTOM_DURATION_SEC)
+  );
   const {
     inputValue: channelSearchQuery,
     debouncedQuery: debouncedChannelSearchQuery,
@@ -1610,10 +1622,28 @@ export default function App() {
     name: string;
     platformId: string;
     channelType: string;
+    targetDurationPreset?: VideoDurationPreset;
+    targetDurationCustomSec?: number;
   }) => {
     const authUid = getAuthenticatedUid();
     const ownerId = authUid || 'local';
     const nowIso = new Date().toISOString();
+    const baseProfile = createDefaultChannelProfile();
+    const nextProfile =
+      params.targetDurationPreset && params.targetDurationPreset !== 'auto'
+        ? {
+            ...baseProfile,
+            targetDurationPreset: params.targetDurationPreset,
+            ...(params.targetDurationPreset === 'custom'
+              ? {
+                  targetDurationCustomSec: clampCustomDurationSec(
+                    params.targetDurationCustomSec,
+                    DEFAULT_CUSTOM_DURATION_SEC
+                  )
+                }
+              : {})
+          }
+        : baseProfile;
     const newCh: Channel = {
       id: `ch_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
       ownerId,
@@ -1621,7 +1651,7 @@ export default function App() {
       platformId: params.platformId,
       channelType: params.channelType,
       status: 'active',
-      profile: createDefaultChannelProfile(),
+      profile: nextProfile,
       createdAt: nowIso,
       updatedAt: nowIso,
       schemaVersion: SCHEMA_VERSION
@@ -3638,6 +3668,15 @@ export default function App() {
           upstreamImageGenResult = stripQualityAuditMetaFromResult(refImg.result);
         }
       }
+      const itemDurationPolicy =
+        agentId === 'video_gen' && !isNonVideoContentFormat(item.formatId, activePlatformProfile)
+          ? resolveEffectiveVideoDurationPolicy({
+              channelPreset: activeChannel.profile.targetDurationPreset,
+              channelCustomSec: activeChannel.profile.targetDurationCustomSec,
+              itemPreset: item.targetDurationPreset,
+              itemCustomSec: item.targetDurationCustomSec
+            })
+          : null;
 
       const res = await fetchWithFirebaseAuth('/api/agent/run', {
         method: 'POST',
@@ -3649,7 +3688,8 @@ export default function App() {
           itemId: item.id,
           contextXml: built.contextXml,
           overrideConfig: override,
-          ...(upstreamImageGenResult ? { upstreamImageGenResult } : {})
+          ...(upstreamImageGenResult ? { upstreamImageGenResult } : {}),
+          ...(itemDurationPolicy?.isExplicit ? { targetDurationPolicy: itemDurationPolicy } : {})
         })
       });
 
@@ -3829,6 +3869,15 @@ export default function App() {
 
     try {
       const cleanCurrent = stripQualityAuditMetaFromResult(baseOutput.result) || baseOutput.result;
+      const repairDurationPolicy =
+        agentId === 'video_gen' && !isNonVideoContentFormat(item.formatId, activePlatformProfile)
+          ? resolveEffectiveVideoDurationPolicy({
+              channelPreset: activeChannel.profile.targetDurationPreset,
+              channelCustomSec: activeChannel.profile.targetDurationCustomSec,
+              itemPreset: item.targetDurationPreset,
+              itemCustomSec: item.targetDurationCustomSec
+            })
+          : null;
       const res = await fetchWithFirebaseAuth('/api/agent/run', {
         method: 'POST',
         signal: abortCtrl.signal,
@@ -3839,6 +3888,9 @@ export default function App() {
           itemId: item.id,
           overrideConfig: baseOverride,
           ...(upstreamImageGenResult ? { upstreamImageGenResult } : {}),
+          ...(repairDurationPolicy?.isExplicit
+            ? { targetDurationPolicy: repairDurationPolicy }
+            : {}),
           surgicalRepairInput: {
             currentResult: cleanCurrent,
             includeWarnings: true
@@ -6144,11 +6196,25 @@ export default function App() {
                 platformProfiles.find((p) => p.isDefault) ||
                 platformProfiles[0];
               if (!plat) return;
+              const clampedQuickCustom =
+                quickDurationPreset === 'custom'
+                  ? clampCustomDurationSec(quickDurationCustomDraft, DEFAULT_CUSTOM_DURATION_SEC)
+                  : undefined;
               await handleCreateChannel({
                 name: quickChannelName.trim(),
                 platformId: plat.id,
-                channelType: plat.channelTypes[0] || 'Kênh tiêu chuẩn'
+                channelType: plat.channelTypes[0] || 'Kênh tiêu chuẩn',
+                ...(quickDurationPreset !== 'auto'
+                  ? {
+                      targetDurationPreset: quickDurationPreset,
+                      ...(clampedQuickCustom !== undefined
+                        ? { targetDurationCustomSec: clampedQuickCustom }
+                        : {})
+                    }
+                  : {})
               });
+              setQuickDurationPreset('auto');
+              setQuickDurationCustomDraft(String(DEFAULT_CUSTOM_DURATION_SEC));
               setShowQuickCreateModal(false);
             }}
             className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-xl max-w-md w-full p-5 space-y-4 shadow-xl"
@@ -6184,6 +6250,75 @@ export default function App() {
                   </option>
                 ))}
               </select>
+            </div>
+            <div>
+              <label htmlFor="quick-channel-duration" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Thời lượng video mặc định
+              </label>
+              <div className="flex items-center gap-2">
+                <select
+                  id="quick-channel-duration"
+                  data-testid="quick-channel-duration-select"
+                  value={quickDurationPreset}
+                  onChange={(e) => {
+                    const next = e.target.value as VideoDurationPreset;
+                    setQuickDurationPreset(next);
+                    if (next === 'custom') {
+                      const prevPolicy = resolveEffectiveVideoDurationPolicy({
+                        channelPreset: quickDurationPreset,
+                        channelCustomSec: quickDurationCustomDraft
+                      });
+                      setQuickDurationCustomDraft(
+                        String(prevPolicy.targetSec ?? DEFAULT_CUSTOM_DURATION_SEC)
+                      );
+                    }
+                  }}
+                  className="flex-1 min-h-[42px] sm:min-h-[38px] min-w-0 max-w-full px-3 py-2 text-sm bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900 truncate"
+                >
+                  {VIDEO_DURATION_PRESET_LIST.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.labelVi}
+                    </option>
+                  ))}
+                </select>
+                {quickDurationPreset === 'custom' && (
+                  <div className="inline-flex items-center gap-1 shrink-0">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      aria-label="Số giây tùy chỉnh"
+                      value={quickDurationCustomDraft}
+                      onChange={(e) => setQuickDurationCustomDraft(e.target.value)}
+                      onBlur={() =>
+                        setQuickDurationCustomDraft(
+                          String(
+                            clampCustomDurationSec(
+                              quickDurationCustomDraft,
+                              DEFAULT_CUSTOM_DURATION_SEC
+                            )
+                          )
+                        )
+                      }
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          setQuickDurationCustomDraft(
+                            String(
+                              clampCustomDurationSec(
+                                quickDurationCustomDraft,
+                                DEFAULT_CUSTOM_DURATION_SEC
+                              )
+                            )
+                          );
+                          e.currentTarget.blur();
+                        }
+                      }}
+                      className="w-16 min-h-[42px] sm:min-h-[38px] px-2 py-2 text-sm tabular-nums text-center bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg"
+                    />
+                    <span className="text-xs text-slate-500 dark:text-[#8B98AB]">s</span>
+                  </div>
+                )}
+              </div>
             </div>
             <div className="flex items-center justify-end gap-2 pt-2">
               <button

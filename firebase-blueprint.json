@@ -64,6 +64,22 @@
             "auto_from_profile"
           ]
         },
+        "targetDurationPreset": {
+          "type": "string",
+          "maxLength": 32,
+          "enum": [
+            "auto",
+            "fast_25_40",
+            "standard_45_75",
+            "deep_75_120",
+            "series_2_3m",
+            "custom"
+          ]
+        },
+        "targetDurationCustomSec": {
+          "type": "number",
+          "description": "Custom target video duration in seconds (15 to 300) when targetDurationPreset is custom."
+        },
         "origin": { "type": "string", "enum": ["planner", "adapter", "manual"] },
         "status": { "type": "string", "enum": ["idea", "in_progress", "ready", "published"] },
         "publishedAt": { "type": "string", "maxLength": 64 },
