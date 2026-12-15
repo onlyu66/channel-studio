@@ -5716,6 +5716,13 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
               onDeleteLocation={onDeleteLocation}
               styleLock={styleLock}
               onSaveStyleLock={onSaveStyleLock}
+              channelContext={{
+                name: channel.name,
+                platform: channel.platformId,
+                niche: channel.profile?.niche,
+                contentGenre: channel.profile?.contentGenre,
+                tone: channel.profile?.tone
+              }}
               visualStyleGuideFallback={visualStyleGuide}
               aspectRatio={effectiveAspectRatio}
               allowGeminiImageApi={allowGeminiImageApi}

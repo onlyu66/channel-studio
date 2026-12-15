@@ -336,7 +336,7 @@ function formatJsonSyntaxErrorVi(err: unknown, source: string): string {
  * 2. Parse trực tiếp chuỗi gốc nếu không có code fence.
  * 3. Fallback tìm cặp `{ ... }` cân bằng (tôn trọng string & escape) khi không có code fence hợp lệ.
  */
-function extractJsonObjectWithPriority(rawText: string):
+export function extractJsonObjectWithPriority(rawText: string):
   | { ok: true; value: Record<string, unknown> }
   | { ok: false; errorVi: string } {
   let text = String(rawText || '').replace(/^\uFEFF/, '');

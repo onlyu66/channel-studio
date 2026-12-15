@@ -1825,6 +1825,13 @@ export function ChannelProfileView({
             onDeleteLocation={onDeleteLocation}
             styleLock={styleLock}
             onSaveStyleLock={onSaveStyleLock}
+            channelContext={{
+              name: editingName.trim() || activeChannel.name,
+              platform: activePlatformObj?.name || editingPlatformId || activeChannel.platformId,
+              niche: liveFormProfile.niche,
+              contentGenre: liveFormProfile.contentGenre,
+              tone: liveFormProfile.tone
+            }}
             getAuthHeaders={getAuthHeaders}
           />
         </div>

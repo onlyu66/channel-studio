@@ -1,7 +1,11 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
+  AlertTriangle,
   Check,
   Copy,
+  Download,
+  FileJson,
   Image as ImageIcon,
   Layers,
   Loader2,
@@ -32,6 +36,14 @@ import {
   buildMasterStyleAnchorPromptEn,
   normalizeLocationCode
 } from '../utils/sceneConsistencyEngine';
+import {
+  StyleLockAiContext,
+  buildStyleLockAiEditPrompt,
+  diffStyleLockImport,
+  exportStyleLockToJson,
+  mergeStyleLockImport,
+  parseStyleLockImportJson
+} from '../utils/styleLockJsonHelper';
 
 interface ChannelLocationBiblePanelProps {
   channelId: string;
@@ -41,6 +53,7 @@ interface ChannelLocationBiblePanelProps {
   onDeleteLocation: (locationId: string) => Promise<void>;
   styleLock: ChannelStyleLock | null;
   onSaveStyleLock: (styleLock: ChannelStyleLock) => Promise<void>;
+  channelContext?: StyleLockAiContext;
   visualStyleGuideFallback?: string;
   aspectRatio?: SupportedAspectRatio;
   allowGeminiImageApi?: boolean;
@@ -80,6 +93,7 @@ export const ChannelLocationBiblePanel: React.FC<ChannelLocationBiblePanelProps>
   onDeleteLocation,
   styleLock,
   onSaveStyleLock,
+  channelContext,
   visualStyleGuideFallback = '',
   aspectRatio = '16:9',
   allowGeminiImageApi = false,
@@ -114,8 +128,17 @@ export const ChannelLocationBiblePanel: React.FC<ChannelLocationBiblePanelProps>
   const [savingStyle, setSavingStyle] = useState(false);
   const [generatingStyleAnchor, setGeneratingStyleAnchor] = useState(false);
 
+  // Round-Trip JSON state cho Khóa Phong cách & Tông màu toàn tập
+  const [styleCopyFeedback, setStyleCopyFeedback] = useState<'json' | 'prompt' | null>(null);
+  const [showStyleImportModal, setShowStyleImportModal] = useState(false);
+  const [styleImportRawText, setStyleImportRawText] = useState('');
+  const [styleImportAppliedNotice, setStyleImportAppliedNotice] = useState<string | null>(null);
+
   const plateInputRef = useRef<HTMLInputElement | null>(null);
   const styleAnchorInputRef = useRef<HTMLInputElement | null>(null);
+  const styleImportFileInputRef = useRef<HTMLInputElement | null>(null);
+  const styleCopyTimerRef = useRef<number | null>(null);
+  const styleNoticeTimerRef = useRef<number | null>(null);
   const pendingUploadLocRef = useRef<ChannelLocation | null>(null);
 
   useEffect(() => {
@@ -204,13 +227,163 @@ export const ChannelLocationBiblePanel: React.FC<ChannelLocationBiblePanelProps>
     setEditingLocationId(null);
   };
 
-  const handleCopyText = async (text: string, key: string, successMsg: string) => {
+  const copyToClipboardSafe = useCallback(async (text: string): Promise<boolean> => {
     try {
-      await navigator.clipboard.writeText(text);
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      // Fallback bên dưới cho môi trường iframe
+    }
+    try {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.setAttribute('readonly', 'true');
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      textarea.style.pointerEvents = 'none';
+      document.body.appendChild(textarea);
+      textarea.select();
+      const copied = document.execCommand('copy');
+      document.body.removeChild(textarea);
+      return copied;
+    } catch {
+      return false;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!showStyleImportModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setShowStyleImportModal(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showStyleImportModal]);
+
+  useEffect(() => {
+    return () => {
+      if (styleCopyTimerRef.current !== null) {
+        window.clearTimeout(styleCopyTimerRef.current);
+      }
+      if (styleNoticeTimerRef.current !== null) {
+        window.clearTimeout(styleNoticeTimerRef.current);
+      }
+    };
+  }, []);
+
+  const flashStyleCopyFeedback = useCallback((kind: 'json' | 'prompt') => {
+    setStyleCopyFeedback(kind);
+    if (styleCopyTimerRef.current !== null) {
+      window.clearTimeout(styleCopyTimerRef.current);
+    }
+    styleCopyTimerRef.current = window.setTimeout(() => {
+      styleCopyTimerRef.current = null;
+      setStyleCopyFeedback(null);
+    }, 2000);
+  }, []);
+
+  const handleCopyStyleLockJson = useCallback(async () => {
+    const json = exportStyleLockToJson(styleDraft);
+    const ok = await copyToClipboardSafe(json);
+    if (ok) {
+      flashStyleCopyFeedback('json');
+      onToast?.('Đã sao chép JSON Khóa Phong cách & Tông màu (đã lọc bỏ ảnh/Drive).', 'success');
+    } else {
+      onToast?.('Không thể sao chép vào khay nhớ tạm.', 'error');
+    }
+  }, [styleDraft, copyToClipboardSafe, flashStyleCopyFeedback, onToast]);
+
+  const handleCopyStyleLockAiPrompt = useCallback(async () => {
+    const promptText = buildStyleLockAiEditPrompt(styleDraft, channelContext);
+    const ok = await copyToClipboardSafe(promptText);
+    if (ok) {
+      flashStyleCopyFeedback('prompt');
+      onToast?.('Đã sao chép Prompt + JSON Khóa Phong cách để dán sang AI ngoài.', 'success');
+    } else {
+      onToast?.('Không thể sao chép vào khay nhớ tạm.', 'error');
+    }
+  }, [styleDraft, channelContext, copyToClipboardSafe, flashStyleCopyFeedback, onToast]);
+
+  const handleDownloadCurrentStyleLockJson = useCallback(() => {
+    const json = exportStyleLockToJson(styleDraft);
+    const rawSlugSource = channelContext?.name || styleDraft.styleNameVi || 'style-lock';
+    const slug =
+      rawSlugSource
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 40) || 'style-lock';
+    const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `style-lock-${slug}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }, [styleDraft, channelContext?.name]);
+
+  const styleImportPreview = useMemo(() => {
+    if (!showStyleImportModal || !styleImportRawText.trim()) return null;
+    const parsed = parseStyleLockImportJson(styleImportRawText);
+    const diffs = parsed.ok ? diffStyleLockImport(styleDraft, parsed.patch) : [];
+    return { parsed, diffs };
+  }, [showStyleImportModal, styleImportRawText, styleDraft]);
+
+  const handleStyleImportFileChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setStyleImportRawText(reader.result);
+      }
+    };
+    reader.readAsText(file, 'utf-8');
+  }, []);
+
+  const handleApplyImportedStyleLock = useCallback(() => {
+    if (!styleImportPreview || !styleImportPreview.parsed.ok || styleImportPreview.diffs.length === 0) {
+      return;
+    }
+    const merged = mergeStyleLockImport(styleDraft, styleImportPreview.parsed.patch);
+    const changeCount = styleImportPreview.diffs.length;
+    setStyleDraft(merged);
+    setShowStyleImportModal(false);
+    setStyleImportRawText('');
+
+    setStyleImportAppliedNotice(
+      `Đã áp dụng ${changeCount} thay đổi vào biểu mẫu Khóa Phong cách (đã bảo toàn Ảnh Neo & trường cũ) — hãy kiểm tra lại và bấm "Lưu Khóa Phong cách & Tông màu".`
+    );
+    if (styleNoticeTimerRef.current !== null) {
+      window.clearTimeout(styleNoticeTimerRef.current);
+    }
+    styleNoticeTimerRef.current = window.setTimeout(() => {
+      styleNoticeTimerRef.current = null;
+      setStyleImportAppliedNotice(null);
+    }, 8000);
+    onToast?.(
+      `Đã điền ${changeCount} thay đổi vào biểu mẫu Khóa Phong cách — bấm "Lưu Khóa Phong cách & Tông màu" để lưu.`,
+      'info'
+    );
+  }, [styleImportPreview, styleDraft, onToast]);
+
+  const handleCopyText = async (text: string, key: string, successMsg: string) => {
+    const ok = await copyToClipboardSafe(text);
+    if (ok) {
       setCopiedId(key);
       setTimeout(() => setCopiedId((prev) => (prev === key ? null : prev)), 1800);
       onToast?.(successMsg, 'success');
-    } catch {
+    } else {
       onToast?.('Không thể sao chép vào khay nhớ tạm.', 'error');
     }
   };
@@ -960,20 +1133,96 @@ export const ChannelLocationBiblePanel: React.FC<ChannelLocationBiblePanelProps>
             </p>
           </div>
 
-          <button
-            type="button"
-            data-testid="style-lock-toggle"
-            onClick={handleToggleStyleLockQuick}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium border transition-colors whitespace-nowrap ${
-              styleDraft.enabled
-                ? 'border-emerald-300 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-500/15 text-emerald-800 dark:text-emerald-300'
-                : 'border-slate-200 dark:border-[#2B3342] bg-slate-50 dark:bg-[#0D1017] text-slate-600 dark:text-slate-300'
-            }`}
-          >
-            {styleDraft.enabled ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
-            {styleDraft.enabled ? 'Đang khóa toàn tập' : 'Đang tắt — Bấm để bật'}
-          </button>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              data-testid="style-lock-copy-json-btn"
+              onClick={handleCopyStyleLockJson}
+              title="Sao chép JSON Khóa Phong cách hiện tại (chỉ gồm 6 trường phong cách, không gồm Ảnh Neo/Drive)"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-[#2B3342] bg-white dark:bg-[#1C2230] hover:bg-slate-50 dark:hover:bg-[#232A3B] px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap"
+            >
+              {styleCopyFeedback === 'json' ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  <span className="text-emerald-700 dark:text-emerald-400">Đã copy</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>Copy JSON</span>
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              data-testid="style-lock-copy-ai-prompt-btn"
+              onClick={handleCopyStyleLockAiPrompt}
+              title="Sao chép Prompt hướng dẫn + ngữ cảnh kênh + JSON hiện tại để dán sang AI ngoài tinh chỉnh"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 dark:border-indigo-500/35 bg-indigo-50/70 dark:bg-indigo-500/10 hover:bg-indigo-100/80 dark:hover:bg-indigo-500/20 px-2.5 py-1.5 text-xs font-medium text-indigo-700 dark:text-indigo-300 transition-colors whitespace-nowrap"
+            >
+              {styleCopyFeedback === 'prompt' ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  <span className="text-emerald-700 dark:text-emerald-400">Đã copy prompt</span>
+                </>
+              ) : (
+                <>
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Copy cho AI sửa</span>
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              data-testid="style-lock-import-json-btn"
+              onClick={() => {
+                setStyleImportRawText('');
+                setShowStyleImportModal(true);
+              }}
+              title="Dán phản hồi JSON từ AI ngoài hoặc tải tệp .json kèm bảng xem trước thay đổi"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-[#2B3342] bg-white dark:bg-[#1C2230] hover:bg-slate-50 dark:hover:bg-[#232A3B] px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>Import JSON</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="style-lock-toggle"
+              onClick={handleToggleStyleLockQuick}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium border transition-colors whitespace-nowrap ${
+                styleDraft.enabled
+                  ? 'border-emerald-300 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-500/15 text-emerald-800 dark:text-emerald-300'
+                  : 'border-slate-200 dark:border-[#2B3342] bg-slate-50 dark:bg-[#0D1017] text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              {styleDraft.enabled ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+              {styleDraft.enabled ? 'Đang khóa toàn tập' : 'Đang tắt — Bấm để bật'}
+            </button>
+          </div>
         </div>
+
+        {styleImportAppliedNotice && (
+          <div
+            data-testid="style-lock-import-applied-notice"
+            className="mt-3 flex items-center justify-between gap-2 rounded-lg border border-emerald-200 dark:border-emerald-500/35 bg-emerald-50 dark:bg-emerald-500/10 px-3 py-2 text-xs text-emerald-800 dark:text-emerald-300"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <Check className="w-3.5 h-3.5 shrink-0" />
+              <span>{styleImportAppliedNotice}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setStyleImportAppliedNotice(null)}
+              aria-label="Đóng thông báo áp dụng JSON Khóa Phong cách"
+              className="p-0.5 text-emerald-700/70 hover:text-emerald-900 dark:text-emerald-300/70 dark:hover:text-emerald-100 rounded"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
         <form onSubmit={handleSaveStyleLockSubmit} className="mt-4 grid grid-cols-1 lg:grid-cols-3 gap-5">
           <div className="space-y-2.5">
@@ -1136,6 +1385,7 @@ export const ChannelLocationBiblePanel: React.FC<ChannelLocationBiblePanelProps>
               </label>
               <input
                 type="text"
+                data-testid="style-lock-negative-en-input"
                 value={styleDraft.negativeStyleEn}
                 onChange={(e) => setStyleDraft((prev) => ({ ...prev, negativeStyleEn: e.target.value }))}
                 placeholder="anime, cartoon, 3D CGI plastic skin, oversaturated neon"
@@ -1157,6 +1407,233 @@ export const ChannelLocationBiblePanel: React.FC<ChannelLocationBiblePanelProps>
           </div>
         </form>
       </section>
+
+      {/* Modal Import JSON cho Khóa Phong cách & Tông màu toàn tập */}
+      {showStyleImportModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Import JSON Khóa Phong cách & Tông màu"
+          data-testid="style-lock-import-modal"
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-900/55 p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setShowStyleImportModal(false);
+            }
+          }}
+        >
+          <div
+            className="w-full max-w-3xl max-h-[88vh] bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] rounded-2xl shadow-2xl flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-slate-200 dark:border-[#2A3240]">
+              <div className="min-w-0">
+                <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                  <FileJson className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                  <span>
+                    Import JSON Khóa Phong cách
+                    {channelContext?.name ? ` · ${channelContext.name}` : ''}
+                  </span>
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-[#8B98AB] mt-0.5">
+                  Dán nguyên phản hồi từ AI ngoài (tự bóc khối JSON) hoặc tải tệp .json. Chỉ gộp 6 trường phong cách hợp lệ, bảo toàn 100% Ảnh Neo, Google Drive &amp; trường cũ.
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Đóng cửa sổ Import JSON Khóa Phong cách"
+                onClick={() => setShowStyleImportModal(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#252E3D]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    ref={styleImportFileInputRef}
+                    type="file"
+                    accept=".json,application/json,text/plain"
+                    onChange={handleStyleImportFileChange}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    data-testid="style-lock-import-file-btn"
+                    onClick={() => styleImportFileInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-[#2A3240] bg-white dark:bg-[#1C2230] hover:bg-slate-50 dark:hover:bg-[#232A3B] px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    Tải tệp .json
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="style-lock-download-json-btn"
+                    onClick={handleDownloadCurrentStyleLockJson}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-[#2A3240] bg-white dark:bg-[#1C2230] hover:bg-slate-50 dark:hover:bg-[#232A3B] px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Tải .json hiện tại
+                  </button>
+                </div>
+
+                {styleImportRawText.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => setStyleImportRawText('')}
+                    className="text-xs text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200"
+                  >
+                    Xóa nội dung
+                  </button>
+                )}
+              </div>
+
+              <div>
+                <textarea
+                  rows={6}
+                  data-testid="style-lock-import-textarea"
+                  value={styleImportRawText}
+                  onChange={(e) => setStyleImportRawText(e.target.value)}
+                  placeholder={'Dán JSON hoặc nguyên đoạn trả lời từ ChatGPT / Claude / Gemini (có thể bọc ```json ... ``` hoặc { "styleLock": { ... } })...'}
+                  className="w-full rounded-xl border border-slate-200 dark:border-[#2A3240] bg-slate-50/70 dark:bg-[#0D1017] px-3 py-2.5 font-mono text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+                />
+              </div>
+
+              {styleImportPreview && !styleImportPreview.parsed.ok && (
+                <div
+                  data-testid="style-lock-import-error"
+                  className="flex items-start gap-2 rounded-xl border border-rose-200 dark:border-rose-500/35 bg-rose-50 dark:bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300"
+                >
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{styleImportPreview.parsed.errorVi}</span>
+                </div>
+              )}
+
+              {styleImportPreview &&
+                styleImportPreview.parsed.ok &&
+                (styleImportPreview.parsed.ignoredUnknownKeys.length > 0 ||
+                  styleImportPreview.parsed.normalizedNotes.length > 0) && (
+                  <div
+                    data-testid="style-lock-import-warnings"
+                    className="rounded-xl border border-amber-200 dark:border-amber-500/35 bg-amber-50/80 dark:bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200 space-y-1.5"
+                  >
+                    {styleImportPreview.parsed.ignoredUnknownKeys.length > 0 && (
+                      <div className="flex items-start gap-2">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                        <span>
+                          <strong className="font-semibold">
+                            Đã bảo vệ &amp; bỏ qua key Ảnh/Drive/ngoài whitelist:
+                          </strong>{' '}
+                          <span className="font-mono text-[11px]">
+                            {styleImportPreview.parsed.ignoredUnknownKeys.join(', ')}
+                          </span>
+                        </span>
+                      </div>
+                    )}
+                    {styleImportPreview.parsed.normalizedNotes.length > 0 && (
+                      <div>
+                        <p className="font-semibold">Tự động chuẩn hóa:</p>
+                        <ul className="list-disc pl-5 mt-0.5 space-y-0.5 text-[11px]">
+                          {styleImportPreview.parsed.normalizedNotes.map((note, idx) => (
+                            <li key={idx}>{note}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+              {styleImportPreview && styleImportPreview.parsed.ok && (
+                <div>
+                  {styleImportPreview.diffs.length > 0 ? (
+                    <div className="rounded-xl border border-slate-200 dark:border-[#2A3240] overflow-hidden">
+                      <div className="flex items-center justify-between px-3.5 py-2 bg-slate-50 dark:bg-[#0D1017] border-b border-slate-200 dark:border-[#2A3240]">
+                        <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                          Xem trước thay đổi (Cũ → Mới)
+                        </span>
+                        <span className="text-xs font-medium text-indigo-600 dark:text-indigo-400">
+                          {styleImportPreview.diffs.length} trường sẽ cập nhật
+                        </span>
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table
+                          data-testid="style-lock-import-diff-table"
+                          className="w-full text-left text-xs border-collapse"
+                        >
+                          <thead>
+                            <tr className="border-b border-slate-200 dark:border-[#2A3240] text-[11px] text-slate-500 dark:text-slate-400">
+                              <th className="py-2 px-3 font-medium w-[26%]">Trường</th>
+                              <th className="py-2 px-3 font-medium w-[37%]">Hiện tại (Cũ)</th>
+                              <th className="py-2 px-3 font-medium w-[37%]">Sau khi áp dụng (Mới)</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 dark:divide-[#222938]">
+                            {styleImportPreview.diffs.map((row) => (
+                              <tr key={row.field} className="align-top">
+                                <td className="py-2 px-3">
+                                  <div className="font-medium text-slate-800 dark:text-slate-200">
+                                    {row.labelVi}
+                                  </div>
+                                  <div className="font-mono text-[10px] text-slate-400 dark:text-slate-500">
+                                    {row.field}
+                                  </div>
+                                </td>
+                                <td className="py-2 px-3 text-slate-500 dark:text-slate-400 break-words">
+                                  {row.before}
+                                </td>
+                                <td className="py-2 px-3 text-emerald-700 dark:text-emerald-400 font-medium break-words">
+                                  {row.after}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  ) : (
+                    <div
+                      data-testid="style-lock-import-no-diff"
+                      className="rounded-xl border border-slate-200 dark:border-[#2A3240] bg-slate-50/70 dark:bg-[#0D1017] px-3.5 py-3 text-xs text-slate-600 dark:text-slate-400"
+                    >
+                      JSON hợp lệ nhưng không có trường phong cách nào thay đổi so với biểu mẫu hiện tại.
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 px-5 py-3.5 border-t border-slate-200 dark:border-[#2A3240] bg-slate-50/60 dark:bg-[#11151C]">
+              <button
+                type="button"
+                onClick={() => setShowStyleImportModal(false)}
+                className="rounded-lg border border-slate-200 dark:border-[#2A3240] bg-white dark:bg-[#1C2230] hover:bg-slate-50 dark:hover:bg-[#232A3B] px-3.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                data-testid="style-lock-import-apply-btn"
+                disabled={
+                  !styleImportPreview ||
+                  !styleImportPreview.parsed.ok ||
+                  styleImportPreview.diffs.length === 0
+                }
+                onClick={handleApplyImportedStyleLock}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-45 disabled:cursor-not-allowed text-white px-4 py-1.5 text-xs font-medium transition-colors"
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>
+                  {styleImportPreview?.parsed.ok && styleImportPreview.diffs.length > 0
+                    ? `Áp dụng vào Khóa Phong cách (${styleImportPreview.diffs.length} thay đổi)`
+                    : 'Áp dụng vào Khóa Phong cách'}
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

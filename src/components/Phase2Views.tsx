@@ -66,7 +66,16 @@ import {
 import { useTheme } from './ThemeProvider';
 import { getRechartsThemeTokens } from '../utils/theme';
 import { ProductionQualityBanner } from './ProductionQualityBanner';
-import { ProductionAgentStep } from '../utils/productionJsonQualityLinter';
+import {
+  lintProductionJson,
+  ProductionAgentStep,
+  ProductionLintIssue
+} from '../utils/productionJsonQualityLinter';
+import {
+  buildAgentOutputAiEditPrompt,
+  copyTextToClipboardSafe,
+  resolveAdapterModeForPrompt
+} from '../utils/agentJsonEditPromptHelper';
 import {
   AgentId,
   AgentOutput,
@@ -338,6 +347,17 @@ export function CalendarAndProductionView({
   const [savingManualScript, setSavingManualScript] = useState<boolean>(false);
   const [activeItemMediaAssets, setActiveItemMediaAssets] = useState<DriveMediaAsset[]>([]);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copiedAiPromptId, setCopiedAiPromptId] = useState<string | null>(null);
+  const [aiCopyError, setAiCopyError] = useState<string | null>(null);
+  const copiedAiPromptTimerRef = useRef<number | null>(null);
+  const aiCopyErrorTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copiedAiPromptTimerRef.current) window.clearTimeout(copiedAiPromptTimerRef.current);
+      if (aiCopyErrorTimerRef.current) window.clearTimeout(aiCopyErrorTimerRef.current);
+    };
+  }, []);
   const [contextModalData, setContextModalData] = useState<{
     title: string;
     contextXml: string;
@@ -783,6 +803,74 @@ export function CalendarAndProductionView({
     () => Boolean(activeItem && isNonVideoContentFormat(activeItem.formatId, platformProfile)),
     [activeItem, platformProfile]
   );
+
+  const handleCopyItemAgentAiPrompt = async (agentId: AgentId, output: AgentOutput) => {
+    let lintIssues: ProductionLintIssue[] | undefined;
+    if (agentId === 'image_gen' || agentId === 'video_gen') {
+      const prodStep = agentId as ProductionAgentStep;
+      let upstreamImgOutput: AgentOutput | null = null;
+      if (prodStep === 'video_gen' && activeItem) {
+        const imgCands = channelOutputs
+          .filter(
+            (o) => o.agentId === 'image_gen' && (o.itemId ?? null) === activeItem.id
+          )
+          .sort((a, b) => b.version - a.version);
+        upstreamImgOutput =
+          imgCands.find((o) => o.status === 'approved') || imgCands[0] || null;
+      }
+      const lintReport = lintProductionJson({
+        agentId: prodStep,
+        result: output.result,
+        upstreamImageResult: upstreamImgOutput?.result ?? null,
+        targetDurationPolicy:
+          prodStep === 'video_gen' && !isActiveItemNonVideo
+            ? activeItemEffectiveDuration
+            : null
+      });
+      lintIssues = lintReport.issues;
+    }
+
+    const promptText = buildAgentOutputAiEditPrompt({
+      agentId,
+      currentResult: output.result,
+      channelContext: {
+        name: channel?.name,
+        platformName: platformProfile?.name,
+        niche: channel?.profile?.niche,
+        contentGenre: channel?.profile?.contentGenre,
+        tone: channel?.profile?.tone
+      },
+      itemContext: activeItem
+        ? {
+            title: activeItem.topic,
+            formatId: activeItem.formatId,
+            goal: activeItem.goal,
+            contentGenre: activeItem.contentGenre || channel?.profile?.contentGenre
+          }
+        : undefined,
+      lintIssues,
+      targetDurationPolicy: activeItemEffectiveDuration,
+      isNonVideoFormat: isActiveItemNonVideo
+    });
+
+    const ok = await copyTextToClipboardSafe(promptText);
+    if (ok) {
+      setAiCopyError(null);
+      setCopiedAiPromptId(output.id);
+      if (copiedAiPromptTimerRef.current) window.clearTimeout(copiedAiPromptTimerRef.current);
+      copiedAiPromptTimerRef.current = window.setTimeout(() => {
+        setCopiedAiPromptId(null);
+      }, 2000);
+    } else {
+      setAiCopyError(
+        'Không thể tự động sao chép prompt vào clipboard. Hãy cấp quyền clipboard hoặc mở "Xem JSON" để sao chép thủ công.'
+      );
+      if (aiCopyErrorTimerRef.current) window.clearTimeout(aiCopyErrorTimerRef.current);
+      aiCopyErrorTimerRef.current = window.setTimeout(() => {
+        setAiCopyError(null);
+      }, 4000);
+    }
+  };
   const [itemDurationCustomDraft, setItemDurationCustomDraft] = useState<string>(
     String(DEFAULT_CUSTOM_DURATION_SEC)
   );
@@ -4423,7 +4511,31 @@ export function CalendarAndProductionView({
                               </div>
                             </div>
                             {stepViewMode === 'studio_only' && (
-                              <div className="flex items-center gap-1.5 shrink-0">
+                              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  data-testid={`studio-only-copy-ai-edit-prompt-btn-${agentId}`}
+                                  onClick={() =>
+                                    void handleCopyItemAgentAiPrompt(agentId, displayedOutput)
+                                  }
+                                  title="Sao chép Prompt hướng dẫn + JSON hiện tại (kèm lỗi kiểm định nếu có) để đưa sang AI ngoài chỉnh sửa"
+                                  className={`inline-flex items-center gap-1 px-2.5 py-0.5 min-h-[30px] sm:min-h-[26px] text-[11px] font-medium rounded-md border transition-colors whitespace-nowrap ${
+                                    copiedAiPromptId === displayedOutput.id
+                                      ? 'text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-500/15 border-emerald-300 dark:border-emerald-500/40'
+                                      : 'text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-500/15 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 border-indigo-200 dark:border-indigo-500/35'
+                                  }`}
+                                >
+                                  {copiedAiPromptId === displayedOutput.id ? (
+                                    <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                                  ) : (
+                                    <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                                  )}
+                                  <span>
+                                    {copiedAiPromptId === displayedOutput.id
+                                      ? 'Đã copy prompt'
+                                      : 'Copy cho AI sửa'}
+                                  </span>
+                                </button>
                                 {displayedOutput.status !== 'approved' ? (
                                   <button
                                     type="button"
@@ -4564,12 +4676,14 @@ export function CalendarAndProductionView({
 
                                 <button
                                   type="button"
-                                  onClick={() => {
-                                    navigator.clipboard?.writeText(
+                                  onClick={async () => {
+                                    const ok = await copyTextToClipboardSafe(
                                       JSON.stringify(displayedOutput.result, null, 2)
                                     );
-                                    setCopiedId(displayedOutput.id);
-                                    setTimeout(() => setCopiedId(null), 1500);
+                                    if (ok) {
+                                      setCopiedId(displayedOutput.id);
+                                      setTimeout(() => setCopiedId(null), 1500);
+                                    }
                                   }}
                                   className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[30px] text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-[#161B22] border border-slate-200 dark:border-[#2A3240] hover:bg-slate-100 dark:hover:bg-[#252E3D] rounded"
                                 >
@@ -4579,6 +4693,31 @@ export function CalendarAndProductionView({
                                     <Copy className="w-3.5 h-3.5 shrink-0" />
                                   )}
                                   <span>Copy JSON</span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  data-testid={`agent-copy-ai-edit-prompt-btn-${agentId}`}
+                                  onClick={() =>
+                                    void handleCopyItemAgentAiPrompt(agentId, displayedOutput)
+                                  }
+                                  title="Sao chép Prompt hướng dẫn + JSON hiện tại để gửi sang AI ngoài chỉnh sửa rồi dán lại vào Import JSON"
+                                  className={`col-span-2 sm:col-span-1 justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[30px] text-xs font-medium rounded border transition-colors whitespace-nowrap ${
+                                    copiedAiPromptId === displayedOutput.id
+                                      ? 'text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-500/15 border-emerald-300 dark:border-emerald-500/40'
+                                      : 'text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-500/15 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 border-indigo-200 dark:border-indigo-500/35'
+                                  }`}
+                                >
+                                  {copiedAiPromptId === displayedOutput.id ? (
+                                    <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                                  ) : (
+                                    <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                                  )}
+                                  <span>
+                                    {copiedAiPromptId === displayedOutput.id
+                                      ? 'Đã copy prompt'
+                                      : 'Copy cho AI sửa'}
+                                  </span>
                                 </button>
 
                                 {displayedOutput.status !== 'approved' ? (
@@ -4605,6 +4744,15 @@ export function CalendarAndProductionView({
                                 )}
                               </div>
                             </div>
+
+                            {aiCopyError && (
+                              <div
+                                role="alert"
+                                className="px-3 py-2 rounded-lg bg-red-50 dark:bg-red-500/15 border border-red-200 dark:border-red-500/35 text-[11px] text-red-800 dark:text-red-200"
+                              >
+                                {aiCopyError}
+                              </div>
+                            )}
 
                             {displayedOutput.notes && (
                               <div
@@ -5176,6 +5324,10 @@ export function AnalyticsView({
   const [agentNotes, setAgentNotes] = useState('');
   const [selectedVer, setSelectedVer] = useState<number | null>(null);
   const [showRawJson, setShowRawJson] = useState(false);
+  const [copiedAiPromptId, setCopiedAiPromptId] = useState<string | null>(null);
+  const [aiCopyError, setAiCopyError] = useState<string | null>(null);
+  const copiedAiPromptTimerRef = useRef<number | null>(null);
+  const aiCopyErrorTimerRef = useRef<number | null>(null);
   const [contextModalData, setContextModalData] = useState<{
     title: string;
     contextXml: string;
@@ -5188,6 +5340,44 @@ export function AnalyticsView({
     setSelectedVer(null);
     analyticsPrevLatestVerRef.current = 0;
   }, [channel?.id]);
+
+  useEffect(() => {
+    return () => {
+      if (copiedAiPromptTimerRef.current) window.clearTimeout(copiedAiPromptTimerRef.current);
+      if (aiCopyErrorTimerRef.current) window.clearTimeout(aiCopyErrorTimerRef.current);
+    };
+  }, []);
+
+  const handleCopyAnalyticsAiPrompt = async (output: AgentOutput) => {
+    const promptText = buildAgentOutputAiEditPrompt({
+      agentId: 'analytics',
+      currentResult: output.result,
+      channelContext: {
+        name: channel?.name,
+        platformName: platformProfile?.name,
+        niche: channel?.profile?.niche,
+        contentGenre: channel?.profile?.contentGenre,
+        tone: channel?.profile?.tone
+      }
+    });
+    const ok = await copyTextToClipboardSafe(promptText);
+    if (ok) {
+      setAiCopyError(null);
+      setCopiedAiPromptId(output.id);
+      if (copiedAiPromptTimerRef.current) window.clearTimeout(copiedAiPromptTimerRef.current);
+      copiedAiPromptTimerRef.current = window.setTimeout(() => {
+        setCopiedAiPromptId(null);
+      }, 2000);
+    } else {
+      setAiCopyError(
+        'Không thể tự động sao chép prompt vào clipboard. Hãy cấp quyền clipboard hoặc mở "Xem JSON" để sao chép thủ công.'
+      );
+      if (aiCopyErrorTimerRef.current) window.clearTimeout(aiCopyErrorTimerRef.current);
+      aiCopyErrorTimerRef.current = window.setTimeout(() => {
+        setAiCopyError(null);
+      }, 4000);
+    }
+  };
 
   if (!channel || !platformProfile) {
     return (
@@ -5927,13 +6117,35 @@ export function AnalyticsView({
                   </button>
                 ))}
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={() => setShowRawJson((prev) => !prev)}
                   className="px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded"
                 >
                   {showRawJson ? 'Ẩn JSON' : 'Xem JSON'}
+                </button>
+                <button
+                  type="button"
+                  data-testid="agent-copy-ai-edit-prompt-btn-analytics"
+                  onClick={() => void handleCopyAnalyticsAiPrompt(displayedOutput)}
+                  title="Sao chép Prompt hướng dẫn + JSON báo cáo Analytics để đưa sang AI ngoài chỉnh sửa rồi dán lại vào Import JSON"
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded border transition-colors whitespace-nowrap ${
+                    copiedAiPromptId === displayedOutput.id
+                      ? 'text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-500/15 border-emerald-300 dark:border-emerald-500/40'
+                      : 'text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-500/15 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 border-indigo-200 dark:border-indigo-500/35'
+                  }`}
+                >
+                  {copiedAiPromptId === displayedOutput.id ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span>
+                    {copiedAiPromptId === displayedOutput.id
+                      ? 'Đã copy prompt'
+                      : 'Copy cho AI sửa'}
+                  </span>
                 </button>
                 {displayedOutput.status !== 'approved' && (
                   <button
@@ -5946,6 +6158,15 @@ export function AnalyticsView({
                 )}
               </div>
             </div>
+
+            {aiCopyError && (
+              <div
+                role="alert"
+                className="px-3 py-2 rounded-lg bg-red-50 dark:bg-red-500/15 border border-red-200 dark:border-red-500/35 text-[11px] text-red-800 dark:text-red-200"
+              >
+                {aiCopyError}
+              </div>
+            )}
 
             {displayedOutput.notes && (
               <div
@@ -6060,6 +6281,10 @@ export function ConvertAdapterView({
   const [notes, setNotes] = useState('');
   const [selectedVer, setSelectedVer] = useState<number | null>(null);
   const [showRawJson, setShowRawJson] = useState(false);
+  const [copiedAiPromptId, setCopiedAiPromptId] = useState<string | null>(null);
+  const [aiCopyError, setAiCopyError] = useState<string | null>(null);
+  const copiedAiPromptTimerRef = useRef<number | null>(null);
+  const aiCopyErrorTimerRef = useRef<number | null>(null);
   const [actionBanner, setActionBanner] = useState<string | null>(null);
   const [contextModalData, setContextModalData] = useState<{
     title: string;
@@ -6074,6 +6299,13 @@ export function ConvertAdapterView({
     setSelectedVer(null);
     adapterPrevLatestVerRef.current = 0;
   }, [channel?.id]);
+
+  useEffect(() => {
+    return () => {
+      if (copiedAiPromptTimerRef.current) window.clearTimeout(copiedAiPromptTimerRef.current);
+      if (aiCopyErrorTimerRef.current) window.clearTimeout(aiCopyErrorTimerRef.current);
+    };
+  }, []);
 
   const channelItems = useMemo(
     () => (channel ? items.filter((i) => i.channelId === channel.id) : []),
@@ -6483,6 +6715,99 @@ export function ConvertAdapterView({
                 {showRawJson ? 'Ẩn JSON' : 'Xem JSON'}
               </button>
 
+              <button
+                type="button"
+                data-testid="agent-copy-ai-edit-prompt-btn-adapter"
+                onClick={async () => {
+                  const resObj = displayedOutput.result as unknown as
+                    | Record<string, unknown>
+                    | undefined;
+                  const coreObj =
+                    resObj && typeof resObj.core === 'object' && resObj.core !== null
+                      ? (resObj.core as Record<string, unknown>)
+                      : null;
+                  const platObj =
+                    resObj && typeof resObj.platform === 'object' && resObj.platform !== null
+                      ? (resObj.platform as Record<string, unknown>)
+                      : null;
+                  const hasExplicitOutputMode =
+                    String(coreObj?.mode || '').trim().toUpperCase() === 'REPURPOSE' ||
+                    String(coreObj?.mode || '').trim().toUpperCase() === 'MIGRATE' ||
+                    (platObj &&
+                      (typeof platObj.adapted_content === 'object' ||
+                        typeof platObj.handoff_package === 'object'));
+                  const resolvedMode = hasExplicitOutputMode
+                    ? resolveAdapterModeForPrompt(undefined, displayedOutput.result)
+                    : adapterMode;
+                  const matchedSourceItem =
+                    resolvedMode === 'REPURPOSE'
+                      ? channelItems.find(
+                          (item) => item.id === (displayedOutput.itemId || sourceItemId)
+                        )
+                      : undefined;
+                  const promptText = buildAgentOutputAiEditPrompt({
+                    agentId: 'adapter',
+                    currentResult: displayedOutput.result,
+                    channelContext: {
+                      name: channel.name,
+                      platformName: platformProfile.name,
+                      niche: channel.profile.niche,
+                      contentGenre: channel.profile.contentGenre,
+                      tone: channel.profile.tone
+                    },
+                    itemContext: matchedSourceItem
+                      ? {
+                          title: matchedSourceItem.topic,
+                          formatId: matchedSourceItem.formatId,
+                          goal: matchedSourceItem.goal,
+                          contentGenre:
+                            matchedSourceItem.contentGenre || channel.profile.contentGenre
+                        }
+                      : undefined,
+                    adapterMode: resolvedMode,
+                    targetPlatformName: targetPlatform?.name
+                  });
+                  const ok = await copyTextToClipboardSafe(promptText);
+                  if (ok) {
+                    setAiCopyError(null);
+                    setCopiedAiPromptId(displayedOutput.id);
+                    if (copiedAiPromptTimerRef.current) {
+                      window.clearTimeout(copiedAiPromptTimerRef.current);
+                    }
+                    copiedAiPromptTimerRef.current = window.setTimeout(() => {
+                      setCopiedAiPromptId(null);
+                    }, 2000);
+                  } else {
+                    setAiCopyError(
+                      'Không thể tự động sao chép prompt vào clipboard. Hãy cấp quyền clipboard hoặc mở "Xem JSON" để sao chép thủ công.'
+                    );
+                    if (aiCopyErrorTimerRef.current) {
+                      window.clearTimeout(aiCopyErrorTimerRef.current);
+                    }
+                    aiCopyErrorTimerRef.current = window.setTimeout(() => {
+                      setAiCopyError(null);
+                    }, 4000);
+                  }
+                }}
+                title="Sao chép Prompt hướng dẫn + JSON gói Chuyển đổi nền tảng để gửi sang AI ngoài chỉnh sửa rồi dán lại vào Import JSON"
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
+                  copiedAiPromptId === displayedOutput.id
+                    ? 'text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-500/15 border-emerald-300 dark:border-emerald-500/40'
+                    : 'text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-500/15 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 border-indigo-200 dark:border-indigo-500/35'
+                }`}
+              >
+                {copiedAiPromptId === displayedOutput.id ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>
+                  {copiedAiPromptId === displayedOutput.id
+                    ? 'Đã copy prompt'
+                    : 'Copy cho AI sửa'}
+                </span>
+              </button>
+
               {displayedOutput.status !== 'approved' && (
                 <button
                   type="button"
@@ -6511,6 +6836,15 @@ export function ConvertAdapterView({
               </button>
             </div>
           </div>
+
+          {aiCopyError && (
+            <div
+              role="alert"
+              className="px-3 py-2 rounded-lg bg-red-50 dark:bg-red-500/15 border border-red-200 dark:border-red-500/35 text-[11px] text-red-800 dark:text-red-200"
+            >
+              {aiCopyError}
+            </div>
+          )}
 
           {displayedOutput.notes && (
             <div

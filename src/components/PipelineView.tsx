@@ -56,6 +56,14 @@ import {
   resolveEffectiveRunNotes
 } from '../utils/agentRevisionHelper';
 import { computeAgentUpstreamSyncState } from '../utils/agentSyncNoticeHelper';
+import {
+  isNonVideoContentFormat,
+  resolveEffectiveVideoDurationPolicy
+} from '../config/durationPresets';
+import {
+  buildAgentOutputAiEditPrompt,
+  copyTextToClipboardSafe
+} from '../utils/agentJsonEditPromptHelper';
 
 interface PipelineViewProps {
   channel?: Channel;
@@ -450,6 +458,10 @@ export function PipelineView({
   const [showRedoInputMap, setShowRedoInputMap] = useState<Record<string, boolean>>({});
   const [showJsonMap, setShowJsonMap] = useState<Record<string, boolean>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copiedAiPromptId, setCopiedAiPromptId] = useState<string | null>(null);
+  const [aiCopyError, setAiCopyError] = useState<string | null>(null);
+  const copiedAiPromptTimerRef = React.useRef<number | null>(null);
+  const aiCopyErrorTimerRef = React.useRef<number | null>(null);
   const [clockNowMs, setClockNowMs] = useState<number>(() => Date.now());
   const [approvingAgentId, setApprovingAgentId] = useState<AgentId | null>(null);
   const [syncingPlanner, setSyncingPlanner] = useState(false);
@@ -465,6 +477,54 @@ export function PipelineView({
   const [showQuickNavSection, setShowQuickNavSection] = useState<boolean>(false);
   const runningBaseVersionRef = React.useRef<Record<string, number>>({});
   const prevLatestVersionRef = React.useRef<Record<string, number>>({});
+
+  useEffect(() => {
+    return () => {
+      if (copiedAiPromptTimerRef.current) window.clearTimeout(copiedAiPromptTimerRef.current);
+      if (aiCopyErrorTimerRef.current) window.clearTimeout(aiCopyErrorTimerRef.current);
+    };
+  }, []);
+
+  const handleCopyAiEditPrompt = async (agentId: AgentId, output: AgentOutput) => {
+    const isNonVideo = isNonVideoContentFormat(undefined, platformProfile);
+    const durationPolicy =
+      agentId === 'planner' && channel
+        ? resolveEffectiveVideoDurationPolicy({
+            channelPreset: channel.profile.targetDurationPreset,
+            channelCustomSec: channel.profile.targetDurationCustomSec
+          })
+        : null;
+    const promptText = buildAgentOutputAiEditPrompt({
+      agentId,
+      currentResult: output.result,
+      channelContext: {
+        name: channel?.name,
+        platformName: platformProfile?.name,
+        niche: channel?.profile?.niche,
+        contentGenre: channel?.profile?.contentGenre,
+        tone: channel?.profile?.tone
+      },
+      targetDurationPolicy: durationPolicy,
+      isNonVideoFormat: isNonVideo
+    });
+    const ok = await copyTextToClipboardSafe(promptText);
+    if (ok) {
+      setAiCopyError(null);
+      setCopiedAiPromptId(output.id);
+      if (copiedAiPromptTimerRef.current) window.clearTimeout(copiedAiPromptTimerRef.current);
+      copiedAiPromptTimerRef.current = window.setTimeout(() => {
+        setCopiedAiPromptId(null);
+      }, 2000);
+    } else {
+      setAiCopyError(
+        'Không thể tự động sao chép prompt vào clipboard. Hãy cấp quyền clipboard hoặc mở "Xem JSON" để sao chép thủ công.'
+      );
+      if (aiCopyErrorTimerRef.current) window.clearTimeout(aiCopyErrorTimerRef.current);
+      aiCopyErrorTimerRef.current = window.setTimeout(() => {
+        setAiCopyError(null);
+      }, 4000);
+    }
+  };
 
   const rawChannelOutputs = useMemo(
     () =>
@@ -1411,14 +1471,16 @@ export function PipelineView({
 
                       <button
                         type="button"
-                        onClick={() => {
-                          navigator.clipboard?.writeText(
+                        onClick={async () => {
+                          const ok = await copyTextToClipboardSafe(
                             JSON.stringify(displayedOutput.result, null, 2)
                           );
-                          setCopiedId(displayedOutput.id);
-                          setTimeout(() => setCopiedId(null), 1500);
+                          if (ok) {
+                            setCopiedId(displayedOutput.id);
+                            setTimeout(() => setCopiedId(null), 1500);
+                          }
                         }}
-                        className="col-span-2 sm:col-span-1 w-full sm:w-auto justify-center inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[44px] sm:min-h-[34px] text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] hover:bg-slate-100 dark:hover:bg-[#252E3D] rounded-lg whitespace-normal sm:whitespace-nowrap shrink-0"
+                        className="w-full sm:w-auto justify-center inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[44px] sm:min-h-[34px] text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] hover:bg-slate-100 dark:hover:bg-[#252E3D] rounded-lg whitespace-normal sm:whitespace-nowrap shrink-0"
                       >
                         {copiedId === displayedOutput.id ? (
                           <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
@@ -1426,6 +1488,29 @@ export function PipelineView({
                           <Copy className="w-3.5 h-3.5 shrink-0" />
                         )}
                         <span>Copy JSON</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        data-testid={`agent-copy-ai-edit-prompt-btn-${agentId}`}
+                        onClick={() => void handleCopyAiEditPrompt(agentId, displayedOutput)}
+                        title="Sao chép Prompt hướng dẫn + JSON hiện tại để gửi sang AI ngoài chỉnh sửa rồi dán lại vào Import JSON"
+                        className={`w-full sm:w-auto justify-center inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[44px] sm:min-h-[34px] text-xs font-medium rounded-lg border transition-colors whitespace-normal sm:whitespace-nowrap shrink-0 ${
+                          copiedAiPromptId === displayedOutput.id
+                            ? 'text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-500/15 border-emerald-300 dark:border-emerald-500/40'
+                            : 'text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-500/15 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 border-indigo-200 dark:border-indigo-500/35'
+                        }`}
+                      >
+                        {copiedAiPromptId === displayedOutput.id ? (
+                          <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                        ) : (
+                          <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                        )}
+                        <span>
+                          {copiedAiPromptId === displayedOutput.id
+                            ? 'Đã copy prompt'
+                            : 'Copy cho AI sửa'}
+                        </span>
                       </button>
 
                       {displayedOutput.status !== 'approved' ? (
@@ -1499,6 +1584,15 @@ export function PipelineView({
                       )}
                     </div>
                   </div>
+
+                  {aiCopyError && (
+                    <div
+                      role="alert"
+                      className="px-3 py-2 rounded-lg bg-red-50 dark:bg-red-500/15 border border-red-200 dark:border-red-500/35 text-[11px] text-red-800 dark:text-red-200"
+                    >
+                      {aiCopyError}
+                    </div>
+                  )}
 
                   {/* Trình hiển thị JSON thô (nếu bật) hoặc Trình hiển thị chung hiển thị tự nhiên theo trang */}
                   {showRawJson ? (
