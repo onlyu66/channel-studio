@@ -6,6 +6,7 @@ import {
   autoPatchProductionJson,
   buildImageToVideoHandoffLock,
   buildTargetedSurgicalRepairPrompt,
+  extractStyleLockSummaryForRepair,
   lintProductionJson,
   selectSaferRepairResult,
   stripQualityAuditMetaFromResult
@@ -1756,4 +1757,80 @@ test('WARNING DURATION_TARGET_DRIFT: emits soft WARNING only (never ERROR) when 
   }
 });
 
+test('v8 Auto-Repair prompt includes JSON quote safety, clean language rules, and active Master Style Lock summary', () => {
+  const base6a = makeBase6aResult();
+  const issues = [
+    {
+      code: 'LIPSYNC_OCCLUSION' as const,
+      severity: 'ERROR' as const,
+      step: 'image_gen' as const,
+      shotCode: '1A',
+      path: 'platform.scene_images[0].base_prompt_en',
+      messageVi: 'Tay che miệng',
+      fixInstructionEn: 'Keep hands away from mouth while speaking.'
+    }
+  ];
 
+  // Without styleLockSummary -> backward compatible, still includes JSON quote safety & clean language rules
+  const promptNoLock = buildTargetedSurgicalRepairPrompt({
+    agentId: 'image_gen',
+    currentResult: base6a,
+    issues
+  });
+  assert.match(promptNoLock, /JSON Quote Safety/);
+  assert.match(promptNoLock, /'\.\.\.'/);
+  assert.match(promptNoLock, /\\"/);
+  assert.match(promptNoLock, /100% English/);
+  assert.match(promptNoLock, /18-30 words, strictly <= 38 words/);
+  assert.ok(!promptNoLock.includes('<channel_style_lock_summary>'));
+
+  // With styleLockSummary -> injects <channel_style_lock_summary> & preservation rule
+  const styleSummary = 'Style: Điện ảnh ấm | Visual Style: 35mm realistic cinema | Lighting/Color: warm 3200K';
+  const promptWithLock = buildTargetedSurgicalRepairPrompt({
+    agentId: 'image_gen',
+    currentResult: base6a,
+    issues,
+    styleLockSummary: styleSummary
+  });
+  assert.ok(promptWithLock.includes('<channel_style_lock_summary>'));
+  assert.ok(promptWithLock.includes(styleSummary));
+  assert.match(promptWithLock, /Master Style Lock/);
+
+  // extractStyleLockSummaryForRepair extracts from <channel_style_lock> XML block
+  const xmlWithLock = `<channel_profile>{}</channel_profile>\n<channel_style_lock>\n{"style_name_vi":"Phim ấm","visual_style_en":"35mm natural film","camera_lens_en":"50mm prime"}\n</channel_style_lock>`;
+  const extractedFromXml = extractStyleLockSummaryForRepair({ contextXml: xmlWithLock });
+  assert.ok(extractedFromXml);
+  assert.ok(extractedFromXml.includes('Phim ấm'));
+  assert.ok(extractedFromXml.includes('35mm natural film'));
+  assert.ok(extractedFromXml.includes('50mm prime'));
+
+  // Falls back to enabled styleLock object when XML has no tag
+  const extractedFromObj = extractStyleLockSummaryForRepair({
+    contextXml: '<channel_profile>{}</channel_profile>',
+    styleLock: {
+      enabled: true,
+      styleNameVi: 'Sạch hiện đại',
+      visualStyleEn: 'Clean daylight documentary',
+      cameraLensEn: '35mm',
+      lightingColorGradeEn: 'neutral daylight',
+      negativeStyleEn: 'no neon',
+      updatedAt: '2026-01-01T00:00:00Z'
+    }
+  });
+  assert.ok(extractedFromObj);
+  assert.ok(extractedFromObj.includes('Clean daylight documentary'));
+
+  // Returns undefined when styleLock is disabled or missing
+  assert.equal(
+    extractStyleLockSummaryForRepair({
+      contextXml: '<channel_profile>{}</channel_profile>',
+      styleLock: {
+        enabled: false,
+        styleNameVi: 'Tắt',
+        visualStyleEn: 'Should not leak',
+        updatedAt: '2026-01-01T00:00:00Z'
+      }
+    }),
+    undefined
+  );
+});

@@ -139,8 +139,10 @@ export const OPTIMIZATION_CONSTANTS = {
   DEFAULT_DAILY_TOKEN_LIMIT: 500000,
   /** Ngưỡng cảnh báo % hạn mức token/ngày (Mục 1) */
   DAILY_TOKEN_WARN_RATIO: 0.8,
+  /** Ngưỡng ký tự tối đa cho riêng khối <approved_context> để không bao giờ gây phình/cắt cụt tầng ràng buộc cứng */
+  MAX_APPROVED_CONTEXT_CHARS: 16000,
   /** Phiên bản cấu trúc system instruction phục vụ tính khóa băm dùng lại kết quả (Mục 5) */
-  SYSTEM_INSTRUCTION_VERSION: 'v7-duration-aware'
+  SYSTEM_INSTRUCTION_VERSION: 'v8-precision-craft'
 } as const;
 
 let currentOptimizationFlags: OptimizationFlags = { ...DEFAULT_OPTIMIZATION_FLAGS };

@@ -95,6 +95,7 @@ import {
   attachQualityAuditMetaToResult,
   autoPatchProductionJson,
   buildTargetedSurgicalRepairPrompt,
+  extractStyleLockSummaryForRepair,
   lintProductionJson,
   selectSaferRepairResult,
   stripQualityAuditMetaFromResult
@@ -2427,12 +2428,19 @@ export function createApiRouter(options?: {
           !abortController.signal.aborted
         ) {
           repairPassesUsed = 1;
+          const wsForRepair = getOrCreateSearchWorkspace(user.uid);
+          const chForRepair = wsForRepair.channels.find((c) => c.id === channelId);
+          const styleLockSummary = extractStyleLockSummaryForRepair({
+            contextXml: effectiveContextXml,
+            styleLock: chForRepair?.profile?.styleLock || null
+          });
           const repairPrompt = buildTargetedSurgicalRepairPrompt({
             agentId: prodStep,
             currentResult: originalPatched,
             issues: issuesTriggeringRepair,
             upstreamImageResult: cleanUpstream6a,
-            includeWarnings: includeWarningsInRepair
+            includeWarnings: includeWarningsInRepair,
+            ...(styleLockSummary ? { styleLockSummary } : {})
           });
 
           try {

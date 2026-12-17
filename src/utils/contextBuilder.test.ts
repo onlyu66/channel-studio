@@ -10,6 +10,7 @@ import {
   buildDayIdeaSuggestionTaskPrompt,
   buildGoalFulfillmentChartData,
   canRunAgentStep,
+  compactApprovedContextToBudget,
   computeAgentProcessingProgress,
   computeChannelHoverMetadata,
   computeElapsedSecondsFromStart,
@@ -2971,6 +2972,343 @@ test('buildAgentContextXml: injects compact <target_duration_policy> for explici
   });
   assert.ok(!itemAutoOverride.contextXml.includes('<target_duration_policy>'));
 });
+
+test('v8 context protection: compactApprovedContextToBudget is pure, immutable, deterministic, and guarantees valid JSON <= 16000 even for huge short-item arrays', () => {
+  // 1. Immutability & Determinism on large multi-shot payload
+  const hugeUpstream: Record<string, unknown> = {
+    script: {
+      core: { key_message: 'Thông điệp cốt lõi' },
+      platform: {
+        script: {
+          hook: 'Mở đầu rất dài '.repeat(220),
+          main: 'Thân bài chi tiết nhiều tình huống '.repeat(400),
+          climax: 'Cao trào căng thẳng '.repeat(200)
+        },
+        voiceover_clean: 'Lời thoại xuyên suốt tập dài '.repeat(450)
+      }
+    },
+    image_gen: {
+      core: {
+        visual_style_guide: 'Warm cinematic 35mm film aesthetic '.repeat(30),
+        cast_sheet: [{ code: 'CHAR_01', name: 'Lan', visual_dna_en: '30yo woman' }]
+      },
+      platform: {
+        scene_images: Array.from({ length: 25 }, (_, i) => ({
+          scene: i + 1,
+          shot_code: `${i + 1}A`,
+          location_id: 'LOC_01',
+          characters_present: ['CHAR_01'],
+          visual_frame_summary_en: `Detailed cinematic frame description for shot ${i + 1} `.repeat(15),
+          visual_goal: `Mục tiêu cảnh ${i + 1} `.repeat(12)
+        }))
+      }
+    },
+    handoff_lock_6a: {
+      required_shot_codes: Array.from({ length: 25 }, (_, i) => `${i + 1}A`),
+      character_sides_lock: { LOC_01: 'CHAR_01 frame left' }
+    }
+  };
+
+  const originalSnapshot = JSON.parse(JSON.stringify(hugeUpstream));
+  const rawSerialized = canonicalJsonStringify(hugeUpstream, false);
+  assert.ok(rawSerialized.length > 24000, `Expected raw > 24000 chars, got ${rawSerialized.length}`);
+
+  const compactedA = compactApprovedContextToBudget(hugeUpstream, 16000);
+  const compactedB = compactApprovedContextToBudget(hugeUpstream, 16000);
+
+  // Pure & Immutable: original object must not be mutated at all
+  assert.deepStrictEqual(hugeUpstream, originalSnapshot);
+  // Deterministic: byte-for-byte identical across calls
+  assert.equal(compactedA, compactedB);
+  assert.ok(compactedA.length <= 16000, `Expected <= 16000 chars, got ${compactedA.length}`);
+
+  const parsedA = JSON.parse(compactedA) as Record<string, unknown>;
+  assert.ok(parsedA.handoff_lock_6a, 'Expected handoff_lock_6a preserved');
+  assert.deepStrictEqual(
+    (parsedA.handoff_lock_6a as { required_shot_codes: string[] }).required_shot_codes,
+    Array.from({ length: 25 }, (_, i) => `${i + 1}A`)
+  );
+
+  // 2. Hard Budget Fallback: array with hundreds of short items (> 25,000 chars) still outputs valid JSON <= 16000
+  const manyShortItems: Record<string, unknown> = {
+    research: {
+      core: {
+        audience_pain_points: Array.from({ length: 1200 }, (_, i) => `p_${i}`),
+        content_angles: Array.from({ length: 800 }, (_, i) => ({
+          title: `Góc ${i}`,
+          why_it_works: `Lý do ${i}`,
+          suggested_format_id: 'reels'
+        }))
+      }
+    }
+  };
+  const manyShortSnapshot = JSON.parse(JSON.stringify(manyShortItems));
+  const rawShortLen = canonicalJsonStringify(manyShortItems, false).length;
+  assert.ok(rawShortLen > 25000, `Expected raw short-item array > 25000 chars, got ${rawShortLen}`);
+
+  const compactedShortA = compactApprovedContextToBudget(manyShortItems, 16000);
+  const compactedShortB = compactApprovedContextToBudget(manyShortItems, 16000);
+
+  assert.deepStrictEqual(manyShortItems, manyShortSnapshot);
+  assert.equal(compactedShortA, compactedShortB);
+  assert.ok(
+    compactedShortA.length <= 16000,
+    `Expected fallback valid JSON <= 16000 chars, got ${compactedShortA.length}`
+  );
+  const parsedShort = JSON.parse(compactedShortA);
+  assert.equal(typeof parsedShort, 'object');
+  assert.ok(parsedShort !== null);
+});
+
+test('v8 context projection & anti-truncation: preserves hard-constraint blocks 100%, delivers resources to research/image_gen/qa and styleLock to production/image_gen/video_gen/video_edit/qa', () => {
+  const fb = getPresetPlatformProfiles().find((p) => p.id === 'facebook')!;
+  const hardGenreNotes = 'HARD_CONSTRAINT_GENRE_NOTE_MUST_NEVER_BE_TRUNCATED_XYZ987';
+  const hardVisualStyle = 'HARD_STYLE_LOCK_35MM_NATURAL_CINEMA_NEVER_TRUNCATE_ABC123';
+  const channel: Channel = {
+    id: 'ch_v8_guard',
+    ownerId: 'u1',
+    name: 'Kênh Test v8',
+    platformId: 'facebook',
+    channelType: 'Fanpage',
+    status: 'active',
+    profile: {
+      ...createDefaultChannelProfile(),
+      niche: 'Nhánh A: Gia đình; Nhánh B: Công sở',
+      audience: 'Người đi làm 25-40 tuổi',
+      tone: 'Đời thực, tiết chế',
+      contentGenre: 'short_film_drama',
+      contentGenreNotes: hardGenreNotes,
+      targetDurationPreset: 'standard_45_75',
+      resources: {
+        showFace: false,
+        tools: 'CleanFrame + Muse AI + CapCut',
+        hoursPerWeek: 8,
+        adBudget: '0đ'
+      },
+      styleLock: {
+        enabled: true,
+        styleNameVi: 'Điện ảnh đời thực ấm',
+        visualStyleEn: hardVisualStyle,
+        cameraLensEn: '35mm anamorphic',
+        lightingColorGradeEn: 'warm 3200K natural indoor light',
+        negativeStyleEn: 'no neon, no cartoon',
+        updatedAt: '2026-01-01T00:00:00Z'
+      }
+    },
+    createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-01T00:00:00Z'
+  };
+
+  const reelsItem: CalendarItem = {
+    id: 'item_v8_1',
+    ownerId: 'u1',
+    channelId: channel.id,
+    day: 1,
+    topic: 'Tập mở màn nhiều cảnh',
+    pillar: 'Trụ cột 1',
+    goal: 'tiếp cận',
+    formatId: 'reels',
+    status: 'idea',
+    origin: 'planner',
+    publishedAt: null,
+    publishedUrl: '',
+    createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-01T00:00:00Z'
+  };
+
+  // 1. resources delivered to research, image_gen, qa under default Context Projection
+  for (const agentId of ['research', 'image_gen', 'qa'] as AgentId[]) {
+    const built = buildAgentContextXml({
+      agentId,
+      channel,
+      platformProfile: fb,
+      approvedOutputs: [],
+      itemId: agentId === 'research' ? null : reelsItem.id,
+      calendarItem: agentId === 'research' ? undefined : reelsItem
+    });
+    assert.ok(
+      built.contextXml.includes('CleanFrame + Muse AI + CapCut'),
+      `Expected resources delivered to ${agentId}`
+    );
+  }
+
+  // 2. <channel_style_lock> delivered to production, image_gen, video_gen, video_edit, qa when enabled === true
+  for (const agentId of ['production', 'image_gen', 'video_gen', 'video_edit', 'qa'] as AgentId[]) {
+    const built = buildAgentContextXml({
+      agentId,
+      channel,
+      platformProfile: fb,
+      approvedOutputs: [],
+      itemId: reelsItem.id,
+      calendarItem: reelsItem
+    });
+    assert.ok(
+      built.contextXml.includes('<channel_style_lock>') && built.contextXml.includes(hardVisualStyle),
+      `Expected <channel_style_lock> delivered to ${agentId} when enabled=true`
+    );
+  }
+
+  // Disabled styleLock -> NOT injected
+  const disabledChannel: Channel = {
+    ...channel,
+    profile: {
+      ...channel.profile,
+      styleLock: { ...channel.profile.styleLock!, enabled: false }
+    }
+  };
+  for (const agentId of ['production', 'image_gen', 'video_gen', 'video_edit', 'qa'] as AgentId[]) {
+    const built = buildAgentContextXml({
+      agentId,
+      channel: disabledChannel,
+      platformProfile: fb,
+      approvedOutputs: [],
+      itemId: reelsItem.id,
+      calendarItem: reelsItem
+    });
+    assert.ok(
+      !built.contextXml.includes('<channel_style_lock>'),
+      `Expected NO <channel_style_lock> for ${agentId} when enabled=false`
+    );
+  }
+
+  // 3. Anti-truncation end-to-end in buildAgentContextXml when upstream image_gen + script > 24,000 chars
+  const longScriptOutput: AgentOutput = {
+    id: 'out_script_long',
+    ownerId: 'u1',
+    channelId: channel.id,
+    itemId: reelsItem.id,
+    agentId: 'script',
+    version: 1,
+    status: 'approved',
+    result: {
+      core: { key_message: 'Thông điệp chính', content_genre: 'short_film_drama', script_mode: 'dialogue_screenplay' },
+      platform: {
+        script: {
+          hook: 'Mở đầu kịch tính '.repeat(180),
+          problem: 'Vấn đề căng thẳng '.repeat(220),
+          main: 'Diễn biến chi tiết '.repeat(350),
+          climax: 'Cao trào '.repeat(180),
+          cta: 'Dư âm kết'
+        },
+        dialogue_lines: Array.from({ length: 12 }, (_, i) => ({
+          scene_no: i + 1,
+          speaker_code: 'CHAR_01',
+          speaker_name: 'Lan',
+          emotion_tone: 'bình tĩnh',
+          stage_direction: 'nhìn thẳng',
+          line_vi: `Câu thoại số ${i + 1} rất tự nhiên`
+        })),
+        voiceover_clean: 'Toàn bộ lời thoại sạch '.repeat(350),
+        on_screen_captions: ['Phụ đề 1', 'Phụ đề 2']
+      },
+      assumptions: [],
+      verify_next: [],
+      sources: []
+    },
+    inherited: false,
+    notes: '',
+    approvedAt: '2026-01-01T00:00:00Z',
+    createdAt: '2026-01-01T00:00:00Z'
+  };
+
+  const longImageOutput: AgentOutput = {
+    id: 'out_img_long',
+    ownerId: 'u1',
+    channelId: channel.id,
+    itemId: reelsItem.id,
+    agentId: 'image_gen',
+    version: 1,
+    status: 'approved',
+    result: {
+      core: {
+        visual_style_guide: 'Warm cinematic lighting '.repeat(25),
+        character_consistency_notes: 'Keep CHAR_01 locked '.repeat(25),
+        cast_sheet: [
+          {
+            code: 'CHAR_01',
+            name: 'Lan',
+            role_vi: 'Nhân vật chính',
+            visual_dna_vi: 'Nữ 30 tuổi',
+            visual_dna_en: '30yo Vietnamese woman',
+            default_outfit_en: 'cream blouse',
+            signature_props_en: ''
+          }
+        ],
+        scene_bible: [
+          {
+            id: 'LOC_01',
+            name_vi: 'Phòng khách',
+            setting_dna_en: 'modest living room',
+            lighting_time_en: 'warm tungsten',
+            key_props_en: 'wooden table',
+            color_palette_en: 'warm amber'
+          }
+        ]
+      },
+      platform: {
+        aspect_ratio: '9:16',
+        scene_images: Array.from({ length: 24 }, (_, i) => ({
+          scene: i + 1,
+          shot_code: `${i + 1}A`,
+          is_scene_anchor: true,
+          camera_angle: 'medium_two_shot',
+          location_id: 'LOC_01',
+          characters_present: ['CHAR_01'],
+          spatial_blocking: 'CHAR_01 on frame left',
+          base_prompt_en: `Medium shot of CHAR_01 seated at table in LOC_01 scene ${i + 1} `.repeat(14),
+          visual_frame_summary_en: `Frame summary for shot ${i + 1} `.repeat(14),
+          overlay_text_vi: `Cảnh ${i + 1}`,
+          text_position: 'bottom_safe',
+          visual_goal: `Mục tiêu hình ảnh cảnh ${i + 1} `.repeat(12),
+          composition_notes: `Ghi chú bố cục cảnh ${i + 1} `.repeat(10)
+        }))
+      },
+      assumptions: [],
+      verify_next: [],
+      sources: []
+    },
+    inherited: false,
+    notes: '',
+    approvedAt: '2026-01-01T00:00:00Z',
+    createdAt: '2026-01-01T00:00:00Z'
+  };
+
+  const builtVideoGenA = buildAgentContextXml({
+    agentId: 'video_gen',
+    channel,
+    platformProfile: fb,
+    approvedOutputs: [longScriptOutput, longImageOutput],
+    itemId: reelsItem.id,
+    calendarItem: reelsItem
+  });
+  const builtVideoGenB = buildAgentContextXml({
+    agentId: 'video_gen',
+    channel,
+    platformProfile: fb,
+    approvedOutputs: [longScriptOutput, longImageOutput],
+    itemId: reelsItem.id,
+    calendarItem: reelsItem
+  });
+
+  // approved_context capped <= 16000, canonicalPrefix stays byte-stable
+  assert.ok(
+    builtVideoGenA.sectionLengths.approved_context <= 16000,
+    `Expected approved_context <= 16000, got ${builtVideoGenA.sectionLengths.approved_context}`
+  );
+  assert.equal(builtVideoGenA.canonicalPrefix, builtVideoGenB.canonicalPrefix);
+
+  // Structural handoff lock preserved
+  assert.ok(builtVideoGenA.contextXml.includes('handoff_lock_6a'));
+  assert.ok(builtVideoGenA.contextXml.includes('required_shot_codes'));
+
+  // All hard-constraint blocks 100% intact (zero characters truncated)
+  assert.ok(builtVideoGenA.contextXml.includes(hardGenreNotes));
+  assert.ok(builtVideoGenA.contextXml.includes('CleanFrame + Muse AI + CapCut'));
+  assert.ok(builtVideoGenA.contextXml.includes(hardVisualStyle));
+  assert.ok(builtVideoGenA.contextXml.includes('<target_duration_policy>'));
+  assert.ok(builtVideoGenA.contextXml.includes('preset=standard_45_75'));
+});
+
 
 
 

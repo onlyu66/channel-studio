@@ -1017,11 +1017,436 @@ export interface BuildAgentContextParams {
   optimizationFlags?: Partial<OptimizationFlags>;
 }
 
+const APPROVED_CTX_TIER1_PROSE_KEYS = new Set<string>([
+  'winning_library',
+  'assembly_notes',
+  'visual_frame_summary_en',
+  'script',
+  'positioning',
+  'audience_persona',
+  'tone_guide',
+  'niche_summary',
+  'rationale',
+  'edit_strategy',
+  'audio_mastering_plan',
+  'nle_export_notes',
+  'voiceover_clean'
+]);
+
+const APPROVED_CTX_TIER2_SECONDARY_KEYS = new Set<string>([
+  'visual_goal',
+  'composition_notes',
+  'audience_pain_points',
+  'why_it_works',
+  'story_beats',
+  'evidence',
+  'caption_options',
+  'checklist',
+  'batch_plan',
+  'music_notes',
+  'pacing_plan',
+  'audio_direction',
+  'character_consistency_notes',
+  'visual_style_guide',
+  'on_screen_captions',
+  'hooks',
+  'format_trends',
+  'competitors',
+  'start_frame_action_props_en',
+  'next_shot_preview',
+  'setting_dna_vi',
+  'visual_dna_vi'
+]);
+
+const APPROVED_CTX_EXACT_ID_KEYS = new Set<string>([
+  'id',
+  'code',
+  'shot_code',
+  'location_id',
+  'speaker_code',
+  'speech_mode',
+  'format_id',
+  'idea_id',
+  'required_shot_codes',
+  'characters_present',
+  'camera_angle',
+  'content_genre',
+  'script_mode',
+  'aspect_ratio'
+]);
+
+const APPROVED_CTX_PROTECTED_STRUCTURAL_KEYS = new Set<string>([
+  'handoff_lock_6a',
+  'required_shot_codes',
+  'cast_sheet',
+  'scene_bible',
+  'shot_code',
+  'location_id',
+  'characters_present',
+  'spatial_blocking',
+  'dialogue_lines',
+  'pillars',
+  'format_mix'
+]);
+
+function truncateApprovedCtxString(value: string, maxLen: number): string {
+  if (maxLen <= 0) return '';
+  if (value.length <= maxLen) return value;
+  if (maxLen <= 1) return value.slice(0, maxLen);
+  return `${value.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+function cloneJsonImmutable(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => cloneJsonImmutable(item));
+  }
+  if (value && typeof value === 'object') {
+    const src = value as Record<string, unknown>;
+    const copy: Record<string, unknown> = {};
+    for (const key of Object.keys(src)) {
+      copy[key] = cloneJsonImmutable(src[key]);
+    }
+    return copy;
+  }
+  return value;
+}
+
+function mapStringsByRule(
+  value: unknown,
+  parentKey: string | null,
+  inTargetSubtree: boolean,
+  rule: {
+    targetKeys: Set<string> | 'all_non_id';
+    maxLen: number;
+    skipExactIds: boolean;
+    capWinningLibraryTo?: number;
+  }
+): unknown {
+  if (typeof value === 'string') {
+    if (rule.skipExactIds && parentKey && APPROVED_CTX_EXACT_ID_KEYS.has(parentKey)) {
+      return value;
+    }
+    const shouldClamp =
+      rule.targetKeys === 'all_non_id' ||
+      inTargetSubtree ||
+      Boolean(parentKey && rule.targetKeys.has(parentKey));
+    return shouldClamp ? truncateApprovedCtxString(value, rule.maxLen) : value;
+  }
+
+  if (Array.isArray(value)) {
+    const isWinningLib = parentKey === 'winning_library';
+    const sliced =
+      isWinningLib && typeof rule.capWinningLibraryTo === 'number'
+        ? value.slice(0, rule.capWinningLibraryTo)
+        : value;
+    return sliced.map((item) => mapStringsByRule(item, parentKey, inTargetSubtree, rule));
+  }
+
+  if (value && typeof value === 'object') {
+    const src = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(src)) {
+      const childInTarget =
+        inTargetSubtree ||
+        (rule.targetKeys !== 'all_non_id' && rule.targetKeys.has(key));
+      out[key] = mapStringsByRule(src[key], key, childInTarget, rule);
+    }
+    return out;
+  }
+
+  return value;
+}
+
+interface ArrayCandidateLocation {
+  path: Array<string | number>;
+  pathKey: string;
+  keyName: string;
+  length: number;
+  serializedSize: number;
+  isProtected: boolean;
+}
+
+function collectArrayCandidates(
+  value: unknown,
+  path: Array<string | number>,
+  keyName: string,
+  inProtectedSubtree: boolean,
+  serializeBlock: (v: unknown) => string,
+  out: ArrayCandidateLocation[]
+): void {
+  if (Array.isArray(value)) {
+    const isProtected =
+      inProtectedSubtree || APPROVED_CTX_PROTECTED_STRUCTURAL_KEYS.has(keyName);
+    out.push({
+      path,
+      pathKey: path.map((seg) => String(seg)).join('.'),
+      keyName,
+      length: value.length,
+      serializedSize: serializeBlock(value).length,
+      isProtected
+    });
+    for (let i = 0; i < value.length; i += 1) {
+      collectArrayCandidates(value[i], [...path, i], keyName, isProtected, serializeBlock, out);
+    }
+    return;
+  }
+  if (value && typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    const sortedKeys = Object.keys(obj).sort();
+    for (const k of sortedKeys) {
+      const childProtected = inProtectedSubtree || APPROVED_CTX_PROTECTED_STRUCTURAL_KEYS.has(k);
+      collectArrayCandidates(obj[k], [...path, k], k, childProtected, serializeBlock, out);
+    }
+  }
+}
+
+function setAtPathImmutable(
+  root: unknown,
+  path: Array<string | number>,
+  newValue: unknown
+): unknown {
+  if (path.length === 0) return newValue;
+  const [head, ...rest] = path;
+  if (Array.isArray(root) && typeof head === 'number') {
+    return root.map((item, idx) => (idx === head ? setAtPathImmutable(item, rest, newValue) : item));
+  }
+  if (root && typeof root === 'object' && typeof head === 'string') {
+    const src = root as Record<string, unknown>;
+    const copy: Record<string, unknown> = { ...src };
+    copy[head] = setAtPathImmutable(src[head], rest, newValue);
+    return copy;
+  }
+  return root;
+}
+
+function getAtPath(root: unknown, path: Array<string | number>): unknown {
+  let cursor = root;
+  for (const seg of path) {
+    if (Array.isArray(cursor) && typeof seg === 'number') {
+      cursor = cursor[seg];
+    } else if (cursor && typeof cursor === 'object' && typeof seg === 'string') {
+      cursor = (cursor as Record<string, unknown>)[seg];
+    } else {
+      return undefined;
+    }
+  }
+  return cursor;
+}
+
+function shrinkArraysDeterministically(
+  root: unknown,
+  maxChars: number,
+  serializeBlock: (v: unknown) => string,
+  allowProtected: boolean,
+  minKeepCount: number
+): unknown {
+  let current = root;
+  let guard = 0;
+  while (serializeBlock(current).length > maxChars && guard < 120) {
+    guard += 1;
+    const candidates: ArrayCandidateLocation[] = [];
+    collectArrayCandidates(current, [], '', false, serializeBlock, candidates);
+    const eligible = candidates
+      .filter((c) => c.length > minKeepCount && (allowProtected || !c.isProtected))
+      .sort((a, b) => {
+        if (b.serializedSize !== a.serializedSize) return b.serializedSize - a.serializedSize;
+        return a.pathKey.localeCompare(b.pathKey);
+      });
+    if (eligible.length === 0) break;
+
+    const target = eligible[0];
+    const arr = getAtPath(current, target.path);
+    if (!Array.isArray(arr) || arr.length <= minKeepCount) break;
+
+    const nextLen =
+      arr.length - minKeepCount <= 2
+        ? arr.length - 1
+        : Math.max(minKeepCount, Math.floor(arr.length * 0.6));
+    const trimmed = arr.slice(0, nextLen);
+    current = setAtPathImmutable(current, target.path, trimmed);
+  }
+  return current;
+}
+
+function dropObjectKeysDeterministically(
+  root: unknown,
+  maxChars: number,
+  serializeBlock: (v: unknown) => string,
+  allowProtected: boolean
+): unknown {
+  let current = root;
+  let guard = 0;
+  while (serializeBlock(current).length > maxChars && guard < 200) {
+    guard += 1;
+    if (!current || typeof current !== 'object' || Array.isArray(current)) break;
+
+    // Thu thập các cặp (đường dẫn tới object chứa, key) có kích thước lớn nhất
+    const entries: Array<{
+      parentPath: Array<string | number>;
+      key: string;
+      fullPathKey: string;
+      size: number;
+      isProtected: boolean;
+    }> = [];
+
+    const visit = (node: unknown, path: Array<string | number>, inProtected: boolean) => {
+      if (Array.isArray(node)) {
+        for (let i = 0; i < node.length; i += 1) {
+          visit(node[i], [...path, i], inProtected);
+        }
+        return;
+      }
+      if (node && typeof node === 'object') {
+        const obj = node as Record<string, unknown>;
+        const sortedKeys = Object.keys(obj).sort();
+        for (const k of sortedKeys) {
+          const val = obj[k];
+          const isProt = inProtected || APPROVED_CTX_PROTECTED_STRUCTURAL_KEYS.has(k);
+          const fullPathKey = [...path, k].map((s) => String(s)).join('.');
+          entries.push({
+            parentPath: path,
+            key: k,
+            fullPathKey,
+            size: serializeBlock(val).length + k.length + 4,
+            isProtected: isProt
+          });
+          if (val && typeof val === 'object') {
+            visit(val, [...path, k], isProt);
+          }
+        }
+      }
+    };
+
+    visit(current, [], false);
+
+    // Ưu tiên bỏ các trường lá/con không bảo vệ có dung lượng lớn nhất trước; tie-break theo path giảm dần (bỏ từ cuối lên) để hoàn toàn xác định
+    const eligible = entries
+      .filter((e) => allowProtected || !e.isProtected)
+      .sort((a, b) => {
+        if (b.parentPath.length !== a.parentPath.length) return b.parentPath.length - a.parentPath.length;
+        if (b.size !== a.size) return b.size - a.size;
+        return b.fullPathKey.localeCompare(a.fullPathKey);
+      });
+
+    if (eligible.length === 0) break;
+    const victim = eligible[0];
+    const parentObj = getAtPath(current, victim.parentPath);
+    if (!parentObj || typeof parentObj !== 'object' || Array.isArray(parentObj)) break;
+    const nextParent: Record<string, unknown> = {};
+    for (const k of Object.keys(parentObj as Record<string, unknown>)) {
+      if (k !== victim.key) {
+        nextParent[k] = (parentObj as Record<string, unknown>)[k];
+      }
+    }
+    current = setAtPathImmutable(current, victim.parentPath, nextParent);
+  }
+  return current;
+}
+
+/**
+ * Nén riêng khối `<approved_context>` về đúng ngân sách `maxChars` (mặc định 16.000 ký tự)
+ * qua 3 nấc bảo toàn tăng dần + chốt dự phòng cắt cấu trúc an toàn:
+ * - Thuần 100%, tuyệt đối không mutate object/array upstream gốc.
+ * - Hoàn toàn xác định (deterministic) để bảo toàn tính byte-stable của `canonicalPrefix`.
+ * - Luôn trả về chuỗi JSON hợp lệ có độ dài `<= maxChars` (không bao giờ cắt chuỗi JSON thô giữa chừng).
+ */
+export function compactApprovedContextToBudget(
+  approvedContextMap: Record<string, unknown>,
+  maxChars: number = OPTIMIZATION_CONSTANTS.MAX_APPROVED_CONTEXT_CHARS,
+  serializeBlock: (value: unknown) => string = (value) => canonicalJsonStringify(value, false)
+): string {
+  const safeBudget = Math.max(2, Math.floor(maxChars));
+  const initialStr = serializeBlock(approvedContextMap);
+  if (initialStr.length <= safeBudget) {
+    return initialStr;
+  }
+
+  // Nấc 1: Rút gọn trường văn xuôi dài ở upstream cũ, giữ nguyên 100% mã khóa cấu trúc
+  let working: unknown = mapStringsByRule(cloneJsonImmutable(approvedContextMap), null, false, {
+    targetKeys: APPROVED_CTX_TIER1_PROSE_KEYS,
+    maxLen: 320,
+    skipExactIds: true
+  });
+  let serialized = serializeBlock(working);
+  if (serialized.length <= safeBudget) {
+    return serialized;
+  }
+
+  // Nấc 2: Rút gọn mạnh hơn văn xuôi + trường mô tả phụ, lược winning_library xuống tối đa 1 mục
+  working = mapStringsByRule(working, null, false, {
+    targetKeys: APPROVED_CTX_TIER1_PROSE_KEYS,
+    maxLen: 160,
+    skipExactIds: true,
+    capWinningLibraryTo: 1
+  });
+  working = mapStringsByRule(working, null, false, {
+    targetKeys: APPROVED_CTX_TIER2_SECONDARY_KEYS,
+    maxLen: 120,
+    skipExactIds: true
+  });
+  serialized = serializeBlock(working);
+  if (serialized.length <= safeBudget) {
+    return serialized;
+  }
+
+  // Nấc 3: Nén chặt dần mọi chuỗi giá trị không phải mã định danh theo ngưỡng động
+  for (const threshold of [200, 120, 72, 40]) {
+    working = mapStringsByRule(working, null, false, {
+      targetKeys: 'all_non_id',
+      maxLen: threshold,
+      skipExactIds: true
+    });
+    serialized = serializeBlock(working);
+    if (serialized.length <= safeBudget) {
+      return serialized;
+    }
+  }
+
+  // Chốt dự phòng an toàn (Hard Budget Fallback): cắt gọn mảng dư & khóa thừa theo cấu trúc JSON hợp lệ
+  working = shrinkArraysDeterministically(working, safeBudget, serializeBlock, false, 1);
+  serialized = serializeBlock(working);
+  if (serialized.length <= safeBudget) {
+    return serialized;
+  }
+
+  working = shrinkArraysDeterministically(working, safeBudget, serializeBlock, false, 0);
+  serialized = serializeBlock(working);
+  if (serialized.length <= safeBudget) {
+    return serialized;
+  }
+
+  working = dropObjectKeysDeterministically(working, safeBudget, serializeBlock, false);
+  serialized = serializeBlock(working);
+  if (serialized.length <= safeBudget) {
+    return serialized;
+  }
+
+  working = shrinkArraysDeterministically(working, safeBudget, serializeBlock, true, 1);
+  serialized = serializeBlock(working);
+  if (serialized.length <= safeBudget) {
+    return serialized;
+  }
+
+  working = shrinkArraysDeterministically(working, safeBudget, serializeBlock, true, 0);
+  serialized = serializeBlock(working);
+  if (serialized.length <= safeBudget) {
+    return serialized;
+  }
+
+  working = dropObjectKeysDeterministically(working, safeBudget, serializeBlock, true);
+  serialized = serializeBlock(working);
+  if (serialized.length <= safeBudget) {
+    return serialized;
+  }
+
+  return '{}';
+}
+
 /**
  * Đóng gói ngữ cảnh gửi cho Agent (Mục 2 & Mục 3):
  * - Mục 2: Chiếu (project) chỉ các trường cần thiết theo context.config, bỏ trường rỗng/null, bỏ assumptions/verify_next/sources/version của kết quả upstream, giới hạn winning_library tối đa 3 mục, chuyển các trường phụ thuộc mục lịch vào <task>.
  * - Mục 3: Thứ tự cố định ổn định từng byte: <security_notice> -> <platform_profile> -> <channel_profile> -> <channel_characters> (nếu có) -> <approved_context> -> <task>.
- * - Nếu vượt MAX_INPUT_CHARS: không cắt ngầm, trả về exceedsLimit = true kèm exceedsLimitReason chỉ rõ phần nào quá dài và gợi ý rút gọn.
+ * - Bảo vệ chống cắt cụt: chỉ nén riêng <approved_context> khi vượt MAX_APPROVED_CONTEXT_CHARS (16.000), tuyệt đối giữ nguyên 100% các thẻ ràng buộc cứng.
  */
 export function buildAgentContextXml(params: BuildAgentContextParams): {
   contextXml: string;
@@ -1467,7 +1892,15 @@ export function buildAgentContextXml(params: BuildAgentContextParams): {
             }
       )
     : '';
-  const approvedContextStr = serializeBlock(approvedContextMap);
+  const rawApprovedContextStr = serializeBlock(approvedContextMap);
+  const approvedContextStr =
+    rawApprovedContextStr.length > OPTIMIZATION_CONSTANTS.MAX_APPROVED_CONTEXT_CHARS
+      ? compactApprovedContextToBudget(
+          approvedContextMap,
+          OPTIMIZATION_CONSTANTS.MAX_APPROVED_CONTEXT_CHARS,
+          serializeBlock
+        )
+      : rawApprovedContextStr;
   const baseTaskStr = serializeBlock(taskPayload);
 
   const shouldIncludeChannelCharacters =
@@ -1540,7 +1973,11 @@ export function buildAgentContextXml(params: BuildAgentContextParams): {
   const effectiveStyleLock = styleLock || channel?.profile?.styleLock || null;
   const shouldIncludeStyleLock =
     Boolean(effectiveStyleLock?.enabled) &&
-    (agentId === 'image_gen' || agentId === 'video_gen');
+    (agentId === 'production' ||
+      agentId === 'image_gen' ||
+      agentId === 'video_gen' ||
+      agentId === 'video_edit' ||
+      agentId === 'qa');
 
   const channelStyleLockStr = shouldIncludeStyleLock && effectiveStyleLock
     ? serializeBlock(

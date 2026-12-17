@@ -181,8 +181,8 @@ test('Profile C (Gemini 3 / 2.5 key): recommends 3.1-pro-preview / 3-flash-previ
   assert.equal(rec.recommendations.MODEL_LITE.recommendedModel, 'gemini-3-flash-preview');
 });
 
-test('System Prompt v4-genre-aware & 3-tier Agent defaults + Economy Mode are consistent across all 13 agents', () => {
-  assert.equal(OPTIMIZATION_CONSTANTS.SYSTEM_INSTRUCTION_VERSION, 'v4-genre-aware');
+test('System Prompt v8-precision-craft & 3-tier Agent defaults + Economy Mode are consistent across all 13 agents', () => {
+  assert.equal(OPTIMIZATION_CONSTANTS.SYSTEM_INSTRUCTION_VERSION, 'v8-precision-craft');
   const allIds = Object.keys(DEFAULT_AGENTS_CONFIG) as AgentId[];
   assert.equal(allIds.length, 13);
 

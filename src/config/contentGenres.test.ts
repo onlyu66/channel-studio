@@ -481,7 +481,7 @@ test('extractCalendarItemsFromPlannerOutput and data migrations preserve content
 });
 
 test('System prompts and labels cover every explicit genre cleanly', () => {
-  assert.equal(OPTIMIZATION_CONSTANTS.SYSTEM_INSTRUCTION_VERSION, 'v4-genre-aware');
+  assert.equal(OPTIMIZATION_CONSTANTS.SYSTEM_INSTRUCTION_VERSION, 'v8-precision-craft');
   for (const gid of EXPLICIT_CONTENT_GENRE_IDS) {
     const labels = getScriptPartLabelsForGenre(gid);
     assert.ok(labels.hook && labels.problem && labels.main && labels.climax && labels.cta && labels.evidence);

@@ -1,4 +1,4 @@
-import { AgentResultPayload } from '../types/domain';
+import { AgentResultPayload, ChannelStyleLock } from '../types/domain';
 import type { EffectiveVideoDurationPolicy } from '../config/durationPresets';
 import {
   CleanSceneFrame,
@@ -2110,6 +2110,65 @@ export function lintProductionJson(params: {
 // ============================================================================
 
 /**
+ * Trích xuất tóm tắt Khóa Phong cách (Master Style Lock) ngắn gọn từ ngữ cảnh XML hoặc đối tượng styleLock của kênh
+ * để truyền đồng bộ vào lượt Auto-Repair (khi không có hoặc enabled !== true -> trả undefined).
+ */
+export function extractStyleLockSummaryForRepair(params: {
+  contextXml?: string | null;
+  styleLock?: ChannelStyleLock | null;
+}): string | undefined {
+  const { contextXml, styleLock } = params;
+  const formatParts = (data: {
+    style_name_vi?: unknown;
+    visual_style_en?: unknown;
+    camera_lens_en?: unknown;
+    lighting_color_grade_en?: unknown;
+    negative_style_en?: unknown;
+  }): string | undefined => {
+    const parts: string[] = [];
+    const pushIf = (label: string, val: unknown) => {
+      if (typeof val === 'string' && val.trim()) {
+        parts.push(`${label}: ${val.trim()}`);
+      }
+    };
+    pushIf('Style', data.style_name_vi);
+    pushIf('Visual Style', data.visual_style_en);
+    pushIf('Camera/Lens', data.camera_lens_en);
+    pushIf('Lighting/Color', data.lighting_color_grade_en);
+    pushIf('Negative Style', data.negative_style_en);
+    return parts.length > 0 ? parts.join(' | ') : undefined;
+  };
+
+  if (typeof contextXml === 'string' && contextXml.includes('<channel_style_lock>')) {
+    const match = contextXml.match(/<channel_style_lock>\s*([\s\S]*?)\s*<\/channel_style_lock>/i);
+    if (match && match[1]) {
+      try {
+        const parsed = JSON.parse(match[1].trim());
+        if (parsed && typeof parsed === 'object') {
+          const summary = formatParts(parsed as Record<string, unknown>);
+          if (summary) return summary;
+        }
+      } catch {
+        const rawText = match[1].trim();
+        if (rawText) return rawText.slice(0, 600);
+      }
+    }
+  }
+
+  if (styleLock && styleLock.enabled) {
+    return formatParts({
+      style_name_vi: styleLock.styleNameVi,
+      visual_style_en: styleLock.visualStyleEn,
+      camera_lens_en: styleLock.cameraLensEn,
+      lighting_color_grade_en: styleLock.lightingColorGradeEn,
+      negative_style_en: styleLock.negativeStyleEn
+    });
+  }
+
+  return undefined;
+}
+
+/**
  * Tạo prompt vá lỗi tập trung theo từng `shot_code` / trường bị lỗi.
  * Dùng chung cho cả Auto Surgical Self-Repair trên server lẫn nút "Copy prompt vá lỗi" trên UI.
  * Luôn strip `core.quality_audit_meta` trước khi đưa JSON vào prompt.
@@ -2120,13 +2179,22 @@ export function buildTargetedSurgicalRepairPrompt(params: {
   issues: ProductionLintIssue[];
   upstreamImageResult?: AgentResultPayload | null;
   includeWarnings?: boolean;
+  styleLockSummary?: string | null;
 }): string {
-  const { agentId, currentResult, issues, upstreamImageResult = null, includeWarnings = false } = params;
+  const {
+    agentId,
+    currentResult,
+    issues,
+    upstreamImageResult = null,
+    includeWarnings = false,
+    styleLockSummary = null
+  } = params;
   const cleanCurrent = stripQualityAuditMetaFromResult(currentResult) || currentResult;
   const targetIssues = includeWarnings
     ? issues
     : issues.filter((i) => i.severity === 'ERROR');
   const effectiveIssues = targetIssues.length > 0 ? targetIssues : issues;
+  const trimmedStyleLock = typeof styleLockSummary === 'string' ? styleLockSummary.trim() : '';
 
   const issueLines = effectiveIssues.map((iss, idx) => {
     const scope = iss.shotCode ? `[Shot ${iss.shotCode}]` : `[${iss.path || 'global'}]`;
@@ -2138,16 +2206,35 @@ export function buildTargetedSurgicalRepairPrompt(params: {
       ? buildImageToVideoHandoffLock(upstreamImageResult)
       : null;
 
+  const taskRules: string[] = [
+    `Target step: ${agentId} (${agentId === 'image_gen' ? 'Step 6a Image Prompts' : 'Step 6b Video & Audio'}).`,
+    `Fix ONLY the flagged issues below inside the current JSON. Keep all passing shots, character codes (CHAR_xx), location IDs (LOC_xx), shot_codes, and Vietnamese dialogues intact.`,
+    `JSON Quote Safety: Inside any JSON string value, use single quotes '...' or escaped \\" for inner quotes/dialogue—NEVER leave raw unescaped " characters that break JSON.parse.`,
+    `Clean Language & Format: Keep all *_en fields 100% English (no Vietnamese); keep base_prompt_en free of text/caption overlays (end with "zero text, no letters, no watermark, no typography"); keep motion_prompt_en concise (18-30 words, strictly <= 38 words) without system boilerplate ("Hold exact Start Frame...", "Others keep mouths closed."); use "" instead of "none" or "N/A" for empty-allowed fields.`,
+    ...(trimmedStyleLock
+      ? [
+          `Master Style Lock: Strictly preserve the active channel Master Style & Color Lock in <channel_style_lock_summary> when editing visual/camera/lighting prompts.`
+        ]
+      : []),
+    `Do NOT alter JSON schema structure or remove any required fields or shots. Return ONLY the complete valid JSON object.`
+  ];
+
   const sections: string[] = [
     `<surgical_repair_task>`,
-    `Target step: ${agentId} (${agentId === 'image_gen' ? 'Step 6a Image Prompts' : 'Step 6b Video & Audio'}).`,
-    `Fix ONLY the flagged issues below inside the current JSON. Keep all passing shots, character codes, location IDs, and Vietnamese dialogues intact.`,
-    `Do NOT alter JSON schema structure or remove any required fields or shots. Return ONLY the complete valid JSON object.`,
+    ...taskRules,
     `</surgical_repair_task>`,
     `<issues_to_fix>`,
     ...issueLines,
     `</issues_to_fix>`
   ];
+
+  if (trimmedStyleLock) {
+    sections.push(
+      `<channel_style_lock_summary>`,
+      trimmedStyleLock,
+      `</channel_style_lock_summary>`
+    );
+  }
 
   if (handoffLock) {
     sections.push(

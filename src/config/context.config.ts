@@ -33,6 +33,7 @@ export const CONTEXT_PROJECTION_CONFIG: Record<AgentId, AgentContextProjectionRu
       'contentLanguage',
       'contentGenre',
       'contentGenreNotes',
+      'resources',
       'goals90d'
     ],
     platformFields: ['name', 'formats', 'distribution'],
@@ -143,7 +144,7 @@ export const CONTEXT_PROJECTION_CONFIG: Record<AgentId, AgentContextProjectionRu
     taskFieldsDescription: ['calendar_item', 'format_detail', 'notes']
   },
   image_gen: {
-    channelFields: ['niche', 'tone', 'contentLanguage', 'contentGenre', 'contentGenreNotes'],
+    channelFields: ['niche', 'tone', 'contentLanguage', 'contentGenre', 'contentGenreNotes', 'resources'],
     platformFields: ['formats', 'restrictions'],
     upstreamProjections: {
       strategy: {
@@ -241,7 +242,7 @@ export const CONTEXT_PROJECTION_CONFIG: Record<AgentId, AgentContextProjectionRu
     taskFieldsDescription: ['calendar_item', 'format_detail', 'production_mode', 'notes']
   },
   qa: {
-    channelFields: ['niche', 'audience', 'tone', 'contentGenre', 'contentGenreNotes'],
+    channelFields: ['niche', 'audience', 'tone', 'contentGenre', 'contentGenreNotes', 'resources'],
     platformFields: ['restrictions', 'hookGuidelines', 'ctaMechanisms'],
     upstreamProjections: {
       strategy: {
