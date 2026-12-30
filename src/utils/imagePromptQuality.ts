@@ -4,7 +4,8 @@ import {
   isGenericPlaceholderCharacterDna,
   normalizeCameraAngleId,
   resolveConcreteCharacterVisualSpec,
-  resolveConcreteLocationSpec
+  resolveConcreteLocationSpec,
+  transliterateCharacterNamesToAscii
 } from './characterContinuity';
 import {
   SceneBibleEntry,
@@ -366,8 +367,11 @@ export function translateCommonVietnameseBlocking(rawBlocking?: string | null): 
 /**
  * Loại bỏ các cụm tiếng Việt rò rỉ trong prompt render tiếng Anh mà vẫn giữ nguyên cấu trúc câu tiếng Anh.
  */
-export function stripVietnameseFromEnglishPrompt(rawPrompt: string): string {
-  const input = String(rawPrompt || '');
+export function stripVietnameseFromEnglishPrompt(
+  rawPrompt: string,
+  knownCharacters?: Array<Pick<ChannelCharacter, 'name'> | string>
+): string {
+  const input = transliterateCharacterNamesToAscii(String(rawPrompt || ''), knownCharacters);
   if (!input.trim()) return '';
 
   // 1. Remove parenthetical Vietnamese translations/names e.g. "(Mẹ chồng)" or "(Phòng ăn gia đình)"
@@ -1430,7 +1434,7 @@ export function autoFixImagePrompt(
   // Step 1: Remove Vietnamese leakage
   const vnBefore = extractVietnameseSegments(working).length;
   if (vnBefore > 0) {
-    working = stripVietnameseFromEnglishPrompt(working);
+    working = stripVietnameseFromEnglishPrompt(working, context.characters);
     changesSummaryVi.push(`Đã loại ${vnBefore} từ/cụm tiếng Việt rò rỉ khỏi prompt tiếng Anh`);
   }
 
@@ -1655,7 +1659,7 @@ export function autoFixImagePrompt(
 
   // Final safety pass: guarantee zero Vietnamese characters remain
   if (hasVietnameseText(fixedPrompt)) {
-    fixedPrompt = stripVietnameseFromEnglishPrompt(fixedPrompt);
+    fixedPrompt = stripVietnameseFromEnglishPrompt(fixedPrompt, context.characters);
   }
 
   const reportAfter = auditImagePrompt(fixedPrompt, context);

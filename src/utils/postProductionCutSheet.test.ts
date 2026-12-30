@@ -8,6 +8,7 @@ import {
   compactHookTitleVi,
   escapeSubtitleQuotesVi,
   formatSrtTimestamp,
+  resolveEffectivePart5TargetDurationSec,
   resolveMuseOutputSpec
 } from './postProductionCutSheet';
 import { resolveEffectiveVideoDurationPolicy } from '../config/durationPresets';
@@ -389,5 +390,132 @@ test('buildMusePart5PostProductionSpec appends Target post-trim when explicit (p
     })
   });
   assert.match(specCustom150, /Target post-trim: 128–173s \(split 2–3 parts\)/);
+});
+
+test('resolveEffectivePart5TargetDurationSec & buildMusePart5PostProductionSpec expand target for external_dubbing and silent_render when speech exceeds durationSec, while keeping veo3_native_lipsync and silent unchanged', () => {
+  const longSpeechShot = makeShot({
+    shotCode: '1A',
+    sceneNumber: 1,
+    locationId: 'LOC_01',
+    durationSec: 5,
+    speechMode: 'on_camera_lipsync',
+    speakerCode: 'CHAR_01',
+    spokenLineVi:
+      'Mẹ ơi con đã ghi chép đầy đủ từng khoản chi tiêu trong suốt cả tháng vừa qua vào quyển sổ này rồi ạ.',
+    motionPromptEn: 'CHAR_01 holds the ledger gently across the table.'
+  });
+  // Override pacing.estimatedSec deterministically to 6.8s (> 5s)
+  longSpeechShot.speechSpec!.pacing = {
+    wordCount: 24,
+    estimatedSec: 6.8,
+    targetDurationSec: 5,
+    recommendedDurationSec: 8,
+    status: 'overflow',
+    messageVi: 'Quá dài cho clip 5s'
+  };
+
+  const silentShot = makeShot({
+    shotCode: '1B',
+    sceneNumber: 1,
+    locationId: 'LOC_01',
+    durationSec: 5,
+    speechMode: 'silent',
+    motionPromptEn: 'CHAR_02 looks quietly down at the table.'
+  });
+
+  // Direct helper checks
+  const extRes = resolveEffectivePart5TargetDurationSec(longSpeechShot, 5, 'external_dubbing');
+  assert.equal(extRes.targetSec, 8);
+  assert.equal(extRes.expandedFromSec, 5);
+
+  const silentModeRes = resolveEffectivePart5TargetDurationSec(longSpeechShot, 5, 'silent_render');
+  assert.equal(silentModeRes.targetSec, 8);
+
+  const nativeRes = resolveEffectivePart5TargetDurationSec(longSpeechShot, 5, 'veo3_native_lipsync');
+  assert.equal(nativeRes.targetSec, 5);
+  assert.equal(nativeRes.expandedFromSec, null);
+
+  const silentShotRes = resolveEffectivePart5TargetDurationSec(silentShot, 5, 'external_dubbing');
+  assert.equal(silentShotRes.targetSec, 5);
+
+  // Spec generation checks
+  const specDub = buildMusePart5PostProductionSpec({
+    aspectRatio: '9:16',
+    hookTitle: 'Bí mật cuốn sổ',
+    shots: [longSpeechShot, silentShot],
+    motionAudioMode: 'external_dubbing'
+  });
+  assert.match(specDub, /1A \| target 8s/);
+  assert.match(specDub, /hold\/freeze tail to fit ~6\.8s voiceover; clip gen 5s/);
+  assert.match(specDub, /1B \| target 5s/);
+
+  const specNative = buildMusePart5PostProductionSpec({
+    aspectRatio: '9:16',
+    hookTitle: 'Bí mật cuốn sổ',
+    shots: [longSpeechShot, silentShot],
+    motionAudioMode: 'veo3_native_lipsync'
+  });
+  assert.match(specNative, /1A \| target 5s/);
+  assert.doesNotMatch(specNative, /hold\/freeze tail/);
+});
+
+test('sfxCue "impact" sets action_tail only on non-dialogue non-final shots, keeps tight_dialogue on spoken shots with (impact), and keeps end hold + fade out on last shot', () => {
+  const silentImpactShot: MultiPlatformShotEntry = {
+    ...makeShot({
+      shotCode: '1A',
+      sceneNumber: 1,
+      locationId: 'LOC_01',
+      durationSec: 4,
+      speechMode: 'silent',
+      motionPromptEn: 'CHAR_01 pauses looking down at the table.'
+    }),
+    sfxCue: 'impact'
+  };
+
+  const spokenImpactShot = makeShot({
+    shotCode: '1B',
+    sceneNumber: 1,
+    locationId: 'LOC_01',
+    durationSec: 5,
+    speechMode: 'on_camera_lipsync',
+    speakerCode: 'CHAR_01',
+    spokenLineVi: 'Từ hôm nay chuyện này chấm dứt tại đây.',
+    motionPromptEn: 'CHAR_01 stares straight ahead.'
+  });
+
+  const finalImpactShot: MultiPlatformShotEntry = {
+    ...makeShot({
+      shotCode: '2A',
+      sceneNumber: 2,
+      locationId: 'LOC_02',
+      durationSec: 4,
+      speechMode: 'silent',
+      motionPromptEn: 'Empty living room after everyone leaves.'
+    }),
+    sfxCue: 'impact'
+  };
+
+  const spec = buildMusePart5PostProductionSpec({
+    aspectRatio: '9:16',
+    hookTitle: 'Lật kèo cuối tập',
+    shots: [silentImpactShot, spokenImpactShot, finalImpactShot],
+    sfxCueByShotCode: { '1B': 'impact' }
+  });
+
+  // 1A (silent + sfxCue=impact, not last) -> action_tail + Cut on Action + SFX (impact)
+  assert.match(spec, /1A \| target 4s \| action_tail \| next: Cut on Action \+ SFX \(impact\)/);
+  // 1B (dialogue + sfxCue=impact via sfxCueByShotCode) -> tight_dialogue + Cut on Action + SFX (impact)
+  assert.match(spec, /1B \| target 5s \| tight_dialogue \| next: Cut on Action \+ SFX \(impact\)/);
+  // 2A (last shot + sfxCue=impact) -> emotional_hold + end hold + fade out
+  assert.match(spec, /2A \| target 4s \| emotional_hold \| next: end hold \+ fade out/);
+
+  const cutSheet = buildCinematicCutSheetData({
+    topicTitle: 'Lật kèo cuối tập',
+    shots: [silentImpactShot, spokenImpactShot, finalImpactShot],
+    sfxCueByShotCode: { '1B': 'impact' }
+  });
+  assert.match(cutSheet.rows[0].transitionToNextVi || '', /Cut on Action \+ SFX \(impact/);
+  assert.match(cutSheet.rows[1].transitionToNextVi || '', /Cut on Action \+ SFX \(impact/);
+  assert.equal(cutSheet.rows[2].transitionToNextVi, null);
 });
 

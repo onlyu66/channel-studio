@@ -484,6 +484,94 @@ export function stripApronFromOutfitEn(outfitEn?: string | null): string {
   return cleanupEnglishListPunctuation(kept.join(', '));
 }
 
+const LOWER_BODY_GARMENT_RE =
+  /\b(?:trousers?|pants|slacks|jeans|chinos|shorts|skirts?|leggings?|culottes|capris|shoes?|sneakers?|loafers?|sandals?|slippers?|boots?|heels?|low-heels?|footwear|socks?|stockings?|barefoot)\b/i;
+
+const UPPER_BODY_GARMENT_RE =
+  /\b(?:blouse|shirt|t-shirt|tee|top|collar|sleeves?|jacket|blazer|cardigan|sweater|vest|coat|tunic|ao\s+dai|ao\s+ba\s+ba|polo|hoodie|camisole|neck(?:line)?|bodice|shoulder)\b/i;
+
+const INLINE_LOWER_BODY_RE =
+  /\s+(?:with|and|paired\s+with|over|plus)\s+[^,;]*?\b(?:trousers?|pants|slacks|jeans|chinos|shorts|skirts?|leggings?|culottes|capris|shoes?|sneakers?|loafers?|sandals?|slippers?|boots?|heels?|low-heels?|footwear|socks?|stockings?)\b[^,;]*/gi;
+
+/**
+ * Lọc bỏ quần/váy/giày dép/tất khỏi mô tả trang phục khi xuất PHẦN 1 (Phần A — CD cận mặt/ngực),
+ * giữ nguyên áo, cổ áo, áo khoác và màu sắc/chất liệu phần thân trên, không để lại dấu câu hay liên từ mồ côi.
+ */
+export function stripLowerBodyGarmentsForPortrait(outfitEn?: string | null): string {
+  const raw = String(outfitEn || '').trim();
+  if (!raw || !LOWER_BODY_GARMENT_RE.test(raw)) return raw;
+
+  const clauses = raw
+    .split(/[,;]+/)
+    .map((c) => c.trim())
+    .filter(Boolean);
+  const kept: string[] = [];
+
+  for (const rawClause of clauses) {
+    const clause = rawClause.replace(/^(?:and|plus)\s+/i, '').trim();
+    if (!clause) continue;
+    if (!LOWER_BODY_GARMENT_RE.test(clause)) {
+      kept.push(clause);
+      continue;
+    }
+    if (UPPER_BODY_GARMENT_RE.test(clause)) {
+      const upperOnly = clause
+        .replace(INLINE_LOWER_BODY_RE, '')
+        .replace(/\s+(?:and|with|plus)$/i, '')
+        .trim();
+      if (upperOnly && !LOWER_BODY_GARMENT_RE.test(upperOnly)) {
+        kept.push(upperOnly);
+      }
+    }
+  }
+
+  return cleanupEnglishListPunctuation(kept.join(', '));
+}
+
+const BELOW_CHEST_ACCESSORY_RE =
+  /\b(?:shoulder\s+bags?|crossbody\s+bags?|tote\s+bags?|handbags?|messenger\s+bags?|clutch\s+bags?|canvas\s+bags?|plastic\s+bags?|bags?|backpacks?|purses?|satchels?|briefcases?|suitcases?|wallets?|belts?|waistbands?|waist\s+pouches?|fanny\s+packs?|aprons?)\b/i;
+
+const HEAD_NECK_ACCESSORY_RE =
+  /\b(?:glasses|spectacles|eyeglasses|sunglasses|hairpins?|hair\s+clips?|headscarf|scarf|scarves|shawls?|earrings?|studs?|necklaces?|pendants?|chokers?|collar\s+pins?|brooches?|headbands?|combs?|hats?|caps?|non\s+la)\b/i;
+
+const INLINE_BELOW_CHEST_ACCESSORY_RE =
+  /\s+(?:with|and|plus)\s+[^,;]*?\b(?:shoulder\s+bags?|crossbody\s+bags?|tote\s+bags?|handbags?|messenger\s+bags?|clutch\s+bags?|canvas\s+bags?|plastic\s+bags?|bags?|backpacks?|purses?|satchels?|briefcases?|suitcases?|wallets?|belts?|waistbands?|waist\s+pouches?|fanny\s+packs?|aprons?)\b[^,;]*/gi;
+
+/**
+ * Lọc bỏ túi xách/thắt lưng/phụ kiện dưới ngực khi xuất PHẦN 1 (Phần A — CD cận mặt),
+ * chỉ giữ phụ kiện vùng đầu, mặt, tai và cổ (kính, kẹp tóc, khăn quàng, hoa tai, dây chuyền).
+ */
+export function stripBelowChestAccessoriesForPortrait(propsEn?: string | null): string {
+  const raw = String(propsEn || '').trim();
+  if (!raw || !BELOW_CHEST_ACCESSORY_RE.test(raw)) return raw;
+
+  const clauses = raw
+    .split(/[,;]+/)
+    .map((c) => c.trim())
+    .filter(Boolean);
+  const kept: string[] = [];
+
+  for (const rawClause of clauses) {
+    const clause = rawClause.replace(/^(?:and|plus)\s+/i, '').trim();
+    if (!clause) continue;
+    if (!BELOW_CHEST_ACCESSORY_RE.test(clause)) {
+      kept.push(clause);
+      continue;
+    }
+    if (HEAD_NECK_ACCESSORY_RE.test(clause)) {
+      const headNeckOnly = clause
+        .replace(INLINE_BELOW_CHEST_ACCESSORY_RE, '')
+        .replace(/\s+(?:and|with|plus)$/i, '')
+        .trim();
+      if (headNeckOnly && !BELOW_CHEST_ACCESSORY_RE.test(headNeckOnly)) {
+        kept.push(headNeckOnly);
+      }
+    }
+  }
+
+  return cleanupEnglishListPunctuation(kept.join(', '));
+}
+
 // Hành động ĐANG tháo tạp dề trong shot hiện tại (như 3A): shot này vẫn giữ tạp dề, chỉ strip ở các shot ĐỨNG SAU
 const APRON_ACTIVE_REMOVAL_RE =
   /\b(?:removes?|removing|takes?\s+off|taking\s+off|unties?|untying|hangs?\s+up|hanging\s+up|sets?\s+aside|setting\s+aside|slips?\s+off|slipping\s+off|pulls?\s+off|pulling\s+off)\b[^.;]{0,60}\bapron\b|\btakes?\s+(?:her|his|the)\s+(?:[\w-]+\s+){0,3}apron\s+off\b/i;
@@ -1123,6 +1211,67 @@ const PROMPT_VN_CHAR_RE =
 const PROMPT_VN_TOKEN_RE =
   /[A-Za-zÀ-ỹ]*[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđÀÁẠẢÃÂẦẤẬẨẪĂẰẮẶẲẴÈÉẸẺẼÊỀẾỆỂỄÌÍỊỈĨÒÓỌỎÕÔỒỐỘỔỖƠỜỚỢỞỠÙÚỤỦŨƯỪỨỰỬỮỲÝỴỶỸĐ][A-Za-zÀ-ỹ]*/g;
 
+/**
+ * Chuyển chuỗi tiếng Việt có dấu sang không dấu (ASCII), xử lý chuẩn chữ `đ/Đ -> d/D`.
+ */
+export function transliterateVietnameseToAscii(text: string): string {
+  return String(text || '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
+
+const NON_NAME_VN_BLOCKING_PREFIX_RE =
+  /^(?:qua\s+vai|ben\s+trai|ben\s+phai|o\s+giua|truoc\s+mat|dang\s+sau|ngoi\s+canh|dung\s+canh|doi\s+dien)$/i;
+
+/**
+ * Chuyển tên nhân vật tiếng Việt có dấu trong các trường prompt tiếng Anh & spatial blocking sang không dấu
+ * (VD "Bà Hạnh" -> "Ba Hanh") trước khi chạy sanitize tiếng Việt để không bị xóa mất tên nhân vật.
+ * Hỗ trợ cả tên đầy đủ lẫn tên ngắn sau khi tách phần chú thích trong ngoặc đơn (VD "Bà Hạnh (Mẹ chồng)" -> "Bà Hạnh").
+ */
+export function transliterateCharacterNamesToAscii(
+  text?: string | null,
+  characters?: Array<Pick<ChannelCharacter, 'name'> | string>
+): string {
+  const input = String(text || '');
+  if (!input || !PROMPT_VN_CHAR_RE.test(input)) return input;
+
+  const candidateSet = new Set<string>();
+  for (const item of characters || []) {
+    const fullName = (typeof item === 'string' ? item : item?.name || '').trim();
+    if (!fullName) continue;
+    if (PROMPT_VN_CHAR_RE.test(fullName) && fullName.length >= 2) {
+      candidateSet.add(fullName);
+    }
+    const shortName = fullName.replace(/\s*\([^)]*\)/g, '').trim();
+    if (shortName && PROMPT_VN_CHAR_RE.test(shortName) && shortName.length >= 2) {
+      candidateSet.add(shortName);
+    }
+  }
+
+  let out = input;
+  const candidates = Array.from(candidateSet).sort((a, b) => b.length - a.length);
+  for (const candidate of candidates) {
+    const escaped = candidate.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+    const re = new RegExp(`(?<![A-Za-zÀ-ỹ])${escaped}(?![A-Za-zÀ-ỹ])`, 'gi');
+    out = out.replace(re, (match) => transliterateVietnameseToAscii(match));
+  }
+
+  // Fallback an toàn: nếu vẫn còn tên riêng có dấu đứng ngay trước "(CHAR_xx)" (VD "Bà Hạnh (CHAR_06)"), chuyển sang không dấu
+  out = out.replace(
+    /\b([A-ZÀ-Ỹ][A-Za-zÀ-ỹ]*(?:\s+[A-ZÀ-Ỹa-zà-ỹ][A-Za-zÀ-ỹ]*){0,3})(?=\s*\(CHAR_\d+\))/g,
+    (match) => {
+      if (!PROMPT_VN_CHAR_RE.test(match)) return match;
+      const asciiCheck = transliterateVietnameseToAscii(match).trim();
+      if (NON_NAME_VN_BLOCKING_PREFIX_RE.test(asciiCheck)) return match;
+      return asciiCheck;
+    }
+  );
+
+  return out;
+}
+
 export function sanitizeEnglishPromptSegment(raw?: string | null): string {
   const input = String(raw || '').trim();
   if (!input) return '';
@@ -1201,12 +1350,17 @@ export function sanitizeEnglishPromptSegment(raw?: string | null): string {
     .trim();
 }
 
-function normalizeBlockingToEnglish(rawBlocking?: string | null, charCodes: string[] = []): string {
+export function normalizeBlockingToEnglish(
+  rawBlocking?: string | null,
+  charCodes: string[] = [],
+  characters: Array<Pick<ChannelCharacter, 'name'> | string> = []
+): string {
   const text = String(rawBlocking || '').trim();
   if (!text) return '';
-  if (!PROMPT_VN_CHAR_RE.test(text)) return text;
+  const withAsciiNames = transliterateCharacterNamesToAscii(text, characters);
+  if (!PROMPT_VN_CHAR_RE.test(withAsciiNames)) return withAsciiNames;
 
-  const translated = text
+  const translated = withAsciiNames
     .replace(/qua vai\s+(CHAR_\d+)/gi, 'over the shoulder of $1')
     .replace(/đứng bên trái|ngồi bên trái|ở bên trái|phía bên trái|bên trái khung hình|bên trái/gi, 'on frame left')
     .replace(/đứng bên phải|ngồi bên phải|ở bên phải|phía bên phải|bên phải khung hình|bên phải/gi, 'on frame right')
@@ -4047,13 +4201,19 @@ export function buildCharacterPortraitPromptEn(
     sanitizeEnglishPromptSegment(spec.visualDnaEn) || spec.visualDnaEn
   );
   const rawOutfit = stripTrailingPeriod(
-    sanitizeEnglishPromptSegment(spec.defaultOutfitEn) || spec.defaultOutfitEn
+    stripLowerBodyGarmentsForPortrait(
+      sanitizeEnglishPromptSegment(spec.defaultOutfitEn) || spec.defaultOutfitEn
+    )
   );
-  const rawProps = normalizeMeaningfulPropsEn(spec.signaturePropsEn);
+  const rawProps = stripBelowChestAccessoriesForPortrait(
+    normalizeMeaningfulPropsEn(spec.signaturePropsEn)
+  );
   const cleanDna = museAiMode ? stripFlickerProneMicroAccessories(rawDna) : rawDna;
   const cleanOutfit = museAiMode ? stripFlickerProneMicroAccessories(rawOutfit) : rawOutfit;
   const cleanProps = museAiMode
-    ? normalizeMeaningfulPropsEn(stripFlickerProneMicroAccessories(rawProps))
+    ? stripBelowChestAccessoriesForPortrait(
+        normalizeMeaningfulPropsEn(stripFlickerProneMicroAccessories(rawProps))
+      )
     : rawProps;
 
   // Tách ánh sáng Studio trung tính cho Ảnh Chân dung Phần 1 — KHÔNG nhúng ánh sáng bối cảnh (Channel Visual Style)
@@ -4174,9 +4334,13 @@ export function buildExternalRenderPromptForFrame(params: {
   const isTightShot =
     normalizedAngleId === 'closeup_reaction' || normalizedAngleId === 'insert_detail';
 
+  const knownNamePool = [...matchedCharacters, ...characters];
   let baseClean = sanitizeBasePrompt(
     sanitizeEnglishPromptSegment(
-      frame.basePromptEn || frame.cleanPrompt.replace(TEXT_NEGATIVE_GUARD, '')
+      transliterateCharacterNamesToAscii(
+        frame.basePromptEn || frame.cleanPrompt.replace(TEXT_NEGATIVE_GUARD, ''),
+        knownNamePool
+      )
     )
   );
 
@@ -4198,7 +4362,8 @@ export function buildExternalRenderPromptForFrame(params: {
   const cleanBlockingEn = stripTrailingPeriod(
     normalizeBlockingToEnglish(
       frame.spatialBlocking,
-      matchedCharacters.map((c) => c.code)
+      matchedCharacters.map((c) => c.code),
+      knownNamePool
     )
   );
 

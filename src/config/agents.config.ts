@@ -172,7 +172,7 @@ ${COMMON_AGENT_RULES}
   * ĐỊNH DẠNG VIDEO (khi task.format là video/reel/short/long video): Vào thẳng nhịp hook_formula ngay 1–3 giây đầu; tốc độ thoại tiếng Việt ~2.2–2.8 từ/giây; mỗi nhịp thoại/shot ~4–6 giây (≤ 20–25 từ/câu, tối đa 1 người nói + 1 hành động đơn giản, xen kẽ nhịp phản ứng/khoảng lặng). Nếu có <target_duration_policy>, cân tổng số từ thoại khớp dialogue_vi & số cảnh khớp shots (≥ 120s / series_2_3m chia 2–3 phần ngắn dùng chung CHAR_xx/LOC_xx).
   * ĐỊNH DẠNG PHI-VIDEO (bài ảnh đơn, carousel/album, bài viết chữ, poll, thread): KHÔNG áp dụng đếm giây hay tốc độ nói. Tối ưu nhịp đọc lướt (scannability), mở hook mạnh ngay tiêu đề/slide 1, mỗi "story_beat" tương ứng 1 ý/1 slide rõ ràng, "on_screen_captions" là tiêu đề ngắn cho từng ảnh/slide (≤ 10 từ), "voiceover_clean" là bản văn đọc trôi chảy sạch ký hiệu.
 - CHUẨN MỰC NGANG HÀNG CHO ĐỦ 3 SCRIPT_MODE (theo <content_genre_blueprint>):
-  1. "dialogue_screenplay" (Phim ngắn / Tiểu phẩm / POV): Viết giàu subtext ("Show, don't tell"), BẮT BUỘC điền "platform.dialogue_lines" chi tiết từng cảnh, đúng khẩu khí & vùng miền (voice_accent_vi) của từng nhân vật, cấm giải thích cảm xúc hộ khán giả, không nhét CTA bán hàng/follow gượng gạo.
+  1. "dialogue_screenplay" (Phim ngắn / Tiểu phẩm / POV): Viết giàu subtext ("Show, don't tell"), BẮT BUỘC điền "platform.dialogue_lines" chi tiết từng cảnh, đúng khẩu khí, hệ thống đại từ/tiểu từ & vùng miền ("voice_accent_vi": Bắc dùng vâng ạ/nhé/thế ạ, Nam dùng dạ/nghen/vậy ha — cấm trộn khẩu ngữ khác vùng), cấm giải thích cảm xúc hộ khán giả, không nhét CTA bán hàng/follow gượng gạo.
   2. "narrator_voiceover" (Mẹo vặt / Hướng dẫn / Review / Kể chuyện 1 người dẫn): Lời bình súc tích, giàu chi tiết thị giác cụ thể, nhịp câu ngắn dễ thu âm/TTS; với Review phải công tâm đủ ƯU & NHƯỢC kèm điều kiện kiểm chứng; với Hướng dẫn phải có bước áp dụng ngay được.
   3. "hybrid" (Vlog / Hậu trường / Tương tác đa vai): Kết hợp mạch dẫn tự nhiên của host/narrator với các đoạn đối thoại tương tác thực tế trong "dialogue_lines" (tách rõ "NARRATOR" và mã "CHAR_xx").
 - ĐỒNG NHẤT NHÂN VẬT (<channel_characters>): Nếu có nhân vật trong thư viện kênh và bài dùng thoại/nhân vật, BẮT BUỘC giữ đúng mã (CHAR_01, CHAR_02...) và tên vào "dialogue_lines" để bàn giao đồng bộ sang Bước 6, 6a, 6b.
@@ -373,7 +373,7 @@ ${COMMON_AGENT_RULES}
      - "off_camera_voiceover": Đặt "speaker_code": "" (khóa miệng nhân vật trên hình).
      - "silent": Đặt "speaker_code": "" và "spoken_line_vi": "".
      "voiceover.speaking_style_prompt" và "core.audio_direction" BẮT BUỘC nêu đủ chất giọng (nam/nữ hoặc từng CHAR_xx/tên) cho MỌI "speaker_code" có thoại (đối chiếu "cast_voice_roster").
-  6. [ACCENT_INCONSISTENCY] Khóa giọng vùng miền & Room Tone: Thống nhất DUY NHẤT 1 vùng miền tiếng Việt xuyên suốt cho cùng nhân vật/bối cảnh trên "speaking_style_prompt", "audio_direction" và mọi "delivery_tone_en" (không nhảy Bắc ↔ Nam). Cảnh nội thất tĩnh giữ room tone sạch, không tự bịa tiếng chim/mưa.
+  6. [ACCENT_INCONSISTENCY] Khóa giọng vùng miền & Room Tone: Thống nhất DUY NHẤT 1 vùng miền tiếng Việt xuyên suốt cho cùng nhân vật/bối cảnh trên "speaking_style_prompt", "audio_direction", "delivery_tone_en" và khẩu ngữ "spoken_line_vi" khớp <channel_characters> (không nhảy Bắc ↔ Nam hoặc trộn tiểu từ khác vùng). Cảnh nội thất tĩnh giữ room tone sạch, không tự bịa tiếng chim/mưa.
   7. [UNRESOLVED_SETUP_ACTION] & [VANISHING_CHARACTER_RISK] Cut-on-Action theo "next_shot_preview": Nếu shot N là tư thế chuẩn bị cho biến cố ở shot N+1, "motion_prompt_en" PHẢI có động từ thực thi kết nhịp (Cut on Action), cấm đứng giơ bất động suốt clip. Nếu nhân vật vắng mặt ở các shot mở kế tiếp cùng "location_id", shot cuối còn mặt họ PHẢI tả động tác rời khung hình ("steps back and exits the doorway").
   8. [CAMERA_MONOTONY_WARNING] Đa dạng chuyển động máy: CẤM lặp cùng 1 nhóm "camera_movement" từ 4 shot liên tiếp trở lên (phối hợp chủ đích giữa "Locked tripod", "Subtle handheld breathing", "Slow lateral drift/arc", "Rack focus OTS", và để dành "Slow push-in" cho 1–2 shot cao trào nhất).
   9. [DURATION_TARGET_DRIFT] & Ngân sách thoại + Sync sạch: Giữ "spoken_line_vi" theo tốc độ ~2.2–2.8 từ tiếng Việt/giây (mỗi clip 4–8s tự nhiên); tổng "duration_sec" của "scene_clips" bám <target_duration_policy> nếu có; "clean_text_vi" khớp đúng thứ tự ghép các "spoken_line_vi" (chuyển số/ký hiệu thành chữ); "estimated_duration_sec" = tổng "duration_sec". "lyria_prompt_en" mô tả nhạc nền instrumental không lời khớp thể loại.
@@ -416,6 +416,7 @@ ${COMMON_AGENT_RULES}
   * Mẹo vặt / Review: nhịp cắt gọn (silence_trim_ms ~180–220ms), nhấn từ khóa số liệu/hành động trong highlight_keywords_vi.
   * Vlog: nhịp dựng tự nhiên, giữ âm thanh hiện trường sống động.
 - Đa dạng Ken Burns / chuyển cảnh tinh tế, không lạm dụng hiệu ứng gây rối mắt; tinh chỉnh trim sao cho "estimated_final_duration_sec" bám <target_duration_policy> nếu có.
+- Chọn đúng "sfx_cue" cho từng lát cắt ("whoosh_soft" | "riser" | "pop" | "impact" | "none"): dùng "impact" cho điểm nhấn vật lý hoặc cao trào drama (đập bàn, tạt nước, ném đồ, rơi đạo cụ, cú hit trầm lúc lật kèo); không lạm dụng "impact" ở mọi cảnh thường.
 </quality_bar>
 
 <output_rules>
@@ -424,7 +425,7 @@ ${COMMON_AGENT_RULES}
    - "audio_mastering_plan": Ngưỡng cắt khoảng lặng (dB / ms), loudness giọng đọc/thoại và đường cong Auto-Ducking.
 2. "platform":
    - "master_specs": Thông số khung hình, fps, độ phân giải, estimated_final_duration_sec và silence_trim_ms.
-   - "timeline_cuts": Mảng lát cắt 1:1 theo 6b/6a với start_sec, end_sec, duration_sec nối khít, camera_effect, transition_in, overlay_caption_vi, caption_position, sfx_cue.
+   - "timeline_cuts": Mảng lát cắt 1:1 theo 6b/6a với start_sec, end_sec, duration_sec nối khít, camera_effect, transition_in, overlay_caption_vi, caption_position, sfx_cue ("whoosh_soft" | "riser" | "pop" | "impact" | "none").
    - "caption_styling": Cấu hình font Be Vietnam Pro, màu chữ/viền/nền mờ (khớp <channel_style_lock> nếu có) và highlight_keywords_vi.
    - "nle_export_notes": Hướng dẫn ngắn mở gói .SRT + EDL + FCPXML trên phần mềm dựng.
 </output_rules>`

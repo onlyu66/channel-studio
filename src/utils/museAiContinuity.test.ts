@@ -64,6 +64,7 @@ function makeChar(overrides: Partial<ChannelCharacter> = {}): ChannelCharacter {
     negativeTraitsEn: overrides.negativeTraitsEn,
     voiceAccentVi: overrides.voiceAccentVi,
     voiceAccentEn: overrides.voiceAccentEn,
+    voiceStyleVi: overrides.voiceStyleVi,
     isLocked: true,
     createdAt: now,
     updatedAt: now
@@ -1436,6 +1437,7 @@ test('Group 14: Muse AI v2.1 workflow, voice accent lock (dedup + auto fallback)
   assert.match(UNIVERSAL_MUSE_WORKFLOW_V2, /UNIVERSAL MUSE AI WORKFLOW v2\.1/);
   assert.match(UNIVERSAL_MUSE_WORKFLOW_V2, /State Anchor Face & Set Lock/);
   assert.match(UNIVERSAL_MUSE_WORKFLOW_V2, /180° Background Continuity on Close-Ups/);
+  assert.match(UNIVERSAL_MUSE_WORKFLOW_V2, /GATE 4 .*verify regional accent\/timbre.*SỬA \[ID\]/);
 
   // 2. resolveEffectiveMuseVoiceAccentEn priority + stripDuplicateAccentFromToneEn
   assert.equal(
@@ -1906,8 +1908,260 @@ test('buildMultiPlatformExternalRenderPack forwards targetDurationPolicy into Mu
   assert.match(packFast.fullText, /Target post-trim: 25–40s/);
 });
 
+test('Prompt Builder & Sanitizer v2.2: transliterates accented names, preserves ellipsis in dialogue, resolves drift vs tripod, cleans PHẦN 1/2/3, optimizes 3 Muse audio modes, and auto-syncs PHẦN 5 target duration', () => {
+  const chars: ChannelCharacter[] = [
+    makeChar({
+      id: 'c6',
+      code: 'CHAR_06',
+      name: 'Bà Hạnh (Mẹ chồng)',
+      roleVi: 'Mẹ chồng nghiêm khắc',
+      visualDnaVi: 'Phụ nữ 60 tuổi, tóc búi thấp bạc hoa râm, áo bà ba lụa đỏ thẫm',
+      visualDnaEn:
+        '60-year-old Vietnamese woman, neat low grey-streaked bun, sharp brow lines',
+      defaultOutfitEn:
+        'crimson silk ao ba ba blouse, dark charcoal trousers, black flat loafers',
+      signaturePropsEn: 'thin gold glasses, brown leather shoulder bag, black leather belt',
+      voiceAccentVi: 'Giọng miền Bắc',
+      voiceAccentEn: 'Northern Vietnamese accent',
+      voiceStyleVi: 'Giọng trầm đanh nghiêm khắc'
+    }),
+    makeChar({
+      id: 'c3',
+      code: 'CHAR_03',
+      name: 'Đức Anh',
+      roleVi: 'Con trai',
+      visualDnaVi: 'Nam 30 tuổi, tóc ngắn gọn gàng',
+      visualDnaEn: '30-year-old Vietnamese man, short black hair, tired warm eyes',
+      defaultOutfitEn: 'light grey linen shirt, dark navy pants',
+      voiceAccentVi: 'Giọng miền Bắc',
+      voiceAccentEn: 'Northern Vietnamese accent',
+      voiceStyleVi: 'Giọng điềm tĩnh'
+    })
+  ];
 
+  const imgJson = JSON.stringify({
+    core: {
+      visual_style_guide:
+        '50mm and 85mm portrait lens, balanced headroom for 1 to 3 characters, natural pores, focus on eyes, silk blouse attire, framed family portrait on wall, warm tungsten dining room light',
+      scene_bible: [
+        {
+          id: 'LOC_01',
+          name_vi: 'Phòng khách cũ',
+          setting_dna_en:
+            'Traditional Northern Vietnamese living room with dark mahogany altar cabinet and worn wooden tea table',
+          lighting_time_en: 'Dim tungsten evening pendant light',
+          key_props_en:
+            'ceramic teapot, cracked teacup (Scene 2), spilled medicine bag (Scene 3), brass tray',
+          color_palette_en:
+            'warm mahogany brown, aged plaster cream, contrasted against crimson red and white cotton cloth'
+        }
+      ]
+    },
+    platform: {
+      aspect_ratio: '9:16',
+      scene_images: [
+        {
+          scene: 1,
+          shot_code: '1A',
+          is_scene_anchor: true,
+          location_id: 'LOC_01',
+          characters_present: ['CHAR_06'],
+          spatial_blocking: 'Bà Hạnh (CHAR_06) centered solo beside wooden table',
+          base_prompt_en: 'Medium close-up of Bà Hạnh seated alone beside the wooden tea table.'
+        },
+        {
+          scene: 2,
+          shot_code: '2A',
+          is_scene_anchor: true,
+          location_id: 'LOC_01',
+          characters_present: ['CHAR_06', 'CHAR_03'],
+          spatial_blocking: 'Bà Hạnh left, Đức Anh right facing each other',
+          base_prompt_en: 'Two-shot of Bà Hạnh and Đức Anh facing each other in living room.'
+        },
+        {
+          scene: 3,
+          shot_code: '3A',
+          is_scene_anchor: true,
+          location_id: 'LOC_01',
+          characters_present: ['CHAR_06'],
+          spatial_blocking: 'Bà Hạnh centered alone looking at cabinet',
+          base_prompt_en: 'Medium close-up of Bà Hạnh looking silently toward the mahogany cabinet.'
+        }
+      ]
+    }
+  });
 
+  // Shot 1A: 9s + >22 words + "..." ellipsis + "while speaking" + "sideways camera drift"
+  // Shot 2A: 5s clip with ~7s voiceover (for PHẦN 5 expansion check)
+  // Shot 3A: silent shot
+  const vidJson = JSON.stringify({
+    platform: {
+      scene_clips: [
+        {
+          scene: 1,
+          shot_code: '1A',
+          location_id: 'LOC_01',
+          characters_present: ['CHAR_06'],
+          duration_sec: 9,
+          camera_movement: 'sideways camera drift',
+          speech_mode: 'on_camera_lipsync',
+          speaker_code: 'CHAR_06',
+          spoken_line_vi:
+            'Mẹ... mẹ không ngờ suốt bao nhiêu năm qua con lại giấu giếm chuyện lớn đến như vậy với cả gia đình này...',
+          delivery_tone_en: 'Northern Vietnamese accent, stern trembling low voice',
+          motion_prompt_en:
+            'Slow sideways camera drift as Bà Hạnh firmly grips the wooden armrest while speaking sharply.'
+        },
+        {
+          scene: 2,
+          shot_code: '2A',
+          location_id: 'LOC_01',
+          characters_present: ['CHAR_06', 'CHAR_03'],
+          duration_sec: 5,
+          camera_movement: 'static tripod',
+          speech_mode: 'on_camera_lipsync',
+          speaker_code: 'CHAR_03',
+          spoken_line_vi:
+            'Mẹ ơi, con xin mẹ hãy bình tĩnh nghe con giải thích hết mọi chuyện từ đầu đến cuối đã ạ.',
+          delivery_tone_en: 'steady pleading tone',
+          motion_prompt_en:
+            'Đức Anh steps closer and pleads gently while Bà Hạnh argues back sharply.'
+        },
+        {
+          scene: 3,
+          shot_code: '3A',
+          location_id: 'LOC_01',
+          characters_present: ['CHAR_06'],
+          duration_sec: 4,
+          camera_movement: 'static tripod',
+          speech_mode: 'silent',
+          motion_prompt_en: 'Bà Hạnh exhales slowly in silence.'
+        }
+      ]
+    }
+  });
 
+  const synced = syncImageAndVideoStoryboards(imgJson, vidJson);
+  assert.equal(synced.frames.length, 3);
 
+  const styleLock = {
+    enabled: true,
+    styleNameVi: 'Drama gia đình',
+    visualStyleEn:
+      'Naturalistic Vietnamese family drama, natural skin pores, focus on eyes, silk blouse attire, framed family portrait on wall',
+    cameraLensEn: '50mm and 85mm portrait lens, balanced headroom for 1 to 3 characters',
+    lightingColorGradeEn: 'warm tungsten tones, natural window light, subtle film grain',
+    negativeStyleEn: 'no neon, no harsh saturation',
+    updatedAt: '2026-06-01T00:00:00.000Z'
+  };
+
+  // 1) Muse AI · Native Audio (veo3_native_lipsync)
+  const nativePack = buildMultiPlatformExternalRenderPack({
+    topicTitle: 'Bà Hạnh đối chất',
+    frames: synced.frames,
+    characters: chars,
+    sceneBible: synced.imageStatus.ok ? synced.imageStatus.sceneBible : [],
+    styleLock,
+    aspectRatio: '9:16',
+    format: 'muse_ai',
+    museExportMode: 'agent_workflow',
+    motionAudioMode: 'veo3_native_lipsync',
+    includeMusePhase5PostSpec: true
+  });
+
+  // Item 1: Name transliteration in blocking & motion + ellipsis preserved inside Vietnamese dialogue
+  assert.match(nativePack.shots[0].imagePromptEn, /Ba Hanh \(CHAR_06\) centered solo/);
+  assert.doesNotMatch(nativePack.shots[0].imagePromptEn, /^\(CHAR_06\)/m);
+  assert.match(nativePack.shots[0].motionPromptEn, /as Ba Hanh firmly grips/);
+  assert.match(nativePack.shots[0].motionPromptEn, /"Mẹ\.\.\. mẹ không ngờ/);
+  assert.match(nativePack.shots[0].motionPromptEn, /gia đình này\.\.\."/);
+
+  // Item 2: "sideways camera drift" does NOT append "Locked tripod camera..."
+  assert.doesNotMatch(nativePack.shots[0].motionPromptEn, /Locked tripod camera/i);
+  assert.match(nativePack.shots[0].motionPromptEn, /Start from the exact Start Frame framing/);
+
+  // Item 3: PHẦN 1 CD strips trousers/loafers/shoulder bag/belt; PHẦN 2 strips (Scene 2)/(Scene 3), wardrobe palette & style_lock_environment_only; PHẦN 3 omits Avoid:
+  const char6Part1 = nativePack.characters.find((c) => c.code === 'CHAR_06')!;
+  assert.match(char6Part1.portraitPromptEn, /crimson silk ao ba ba blouse/i);
+  assert.doesNotMatch(char6Part1.portraitPromptEn, /\btrousers\b|\bloafers\b|\bshoulder bag\b|\bbelt\b/i);
+  assert.match(char6Part1.bodyPromptEn, /dark charcoal trousers/i);
+
+  const loc1Prompt = nativePack.locations[0].emptyPlatePromptEn;
+  assert.doesNotMatch(loc1Prompt, /cracked teacup|spilled medicine|\(Scene 2\)|\(Scene 3\)/i);
+  assert.doesNotMatch(loc1Prompt, /contrasted against crimson red/i);
+  assert.doesNotMatch(loc1Prompt, /1 to 3 characters|natural pores|focus on eyes|blouse|attire/i);
+  assert.match(loc1Prompt, /50mm and 85mm portrait lens/);
+  assert.match(loc1Prompt, /framed family portrait on wall/);
+
+  assert.doesNotMatch(nativePack.sectionTexts.part3StyleLock, /\bAvoid:|Zero text|\bno text\b/i);
+
+  // Item 4 (Native Audio): Voice DNA injected WITHOUT repeating Northern Vietnamese accent, + non-blocking >8s/>22w note
+  assert.match(
+    nativePack.shots[0].motionPromptEn,
+    /Voice DNA \(CHAR_06: 60-year-old woman, low-pitched firm stern voice\)\./
+  );
+  const northernMatches = nativePack.shots[0].motionPromptEn.match(/Northern Vietnamese accent/gi) || [];
+  assert.equal(northernMatches.length, 1);
+  assert.ok(
+    (nativePack.museSanitizationNotesVi || []).some((n) => /1A/.test(n) && /9s|từ thoại/i.test(n)),
+    'Expected non-blocking Native Audio warning for >8s / >22 words clip 1A'
+  );
+  assert.match(
+    nativePack.shots[0].motionPromptEn,
+    /Starts speaking immediately on frame 1 with brisk, crisp natural pacing and zero dead air to finish the full line cleanly\./
+  );
+  assert.match(
+    nativePack.shots[1].motionPromptEn,
+    /Starts speaking immediately on frame 1 with brisk, crisp natural pacing and zero dead air to finish the full line cleanly\./
+  );
+
+  // Item 5 (Native Audio): PHẦN 5 keeps original durationSec (5s for 2A)
+  assert.match(nativePack.part5PostProductionSpec || '', /2A \| target 5s/);
+
+  // 2) Muse AI · External Lip-Sync (external_dubbing)
+  const extPack = buildMultiPlatformExternalRenderPack({
+    topicTitle: 'Bà Hạnh đối chất',
+    frames: synced.frames,
+    characters: chars,
+    sceneBible: synced.imageStatus.ok ? synced.imageStatus.sceneBible : [],
+    styleLock,
+    aspectRatio: '9:16',
+    format: 'muse_ai',
+    museExportMode: 'agent_workflow',
+    motionAudioMode: 'external_dubbing',
+    includeMusePhase5PostSpec: true
+  });
+
+  assert.doesNotMatch(extPack.shots[0].motionPromptEn, /\bclean dialogue\b/i);
+  assert.doesNotMatch(extPack.shots[0].motionPromptEn, /\bwhile speaking\b/i);
+  assert.match(extPack.shots[0].motionPromptEn, /focused non-verbal intensity/);
+  assert.match(extPack.shots[0].motionPromptEn, /relaxed neutral lips ready for external lip-sync/);
+  assert.doesNotMatch(extPack.shots[1].motionPromptEn, /\bpleads\b|\bargues back\b/i);
+  assert.match(extPack.shots[0].motionPromptEn, /no dialogue audio/i);
+  assert.doesNotMatch(extPack.shots[2].motionPromptEn, /off-camera narration|external voiceover/i);
+  // Item 5: 2A (5s clip, 19-word speech > 5s) expands target in PHẦN 5
+  assert.match(extPack.part5PostProductionSpec || '', /2A \| target [6-9]s/);
+  assert.match(extPack.part5PostProductionSpec || '', /hold\/freeze tail to fit ~[\d.]+s voiceover; clip gen 5s/);
+
+  // 3) Muse AI · Silent Render (silent_render)
+  const silentPack = buildMultiPlatformExternalRenderPack({
+    topicTitle: 'Bà Hạnh đối chất',
+    frames: synced.frames,
+    characters: chars,
+    sceneBible: synced.imageStatus.ok ? synced.imageStatus.sceneBible : [],
+    styleLock,
+    aspectRatio: '9:16',
+    format: 'muse_ai',
+    museExportMode: 'agent_workflow',
+    motionAudioMode: 'silent_render',
+    includeMusePhase5PostSpec: true
+  });
+
+  assert.doesNotMatch(silentPack.shots[0].motionPromptEn, /\bwhile speaking\b/i);
+  assert.doesNotMatch(silentPack.shots[1].motionPromptEn, /\bpleads\b|\bargues back\b/i);
+  assert.ok(
+    (silentPack.museSanitizationNotesVi || []).some((n) => /Silent Render/i.test(n) && /B-roll|voiceover/i.test(n))
+  );
+  assert.match(silentPack.part5PostProductionSpec || '', /2A \| target [6-9]s/);
+});
 

@@ -20,8 +20,13 @@ import {
   groupFramesBySceneWithAnchors,
   isChildShotStaleAgainstAnchor,
   isGenericPlaceholderCharacterDna,
+  normalizeBlockingToEnglish,
   normalizeCharacterCode,
   resolveConcreteCharacterVisualSpec,
+  stripBelowChestAccessoriesForPortrait,
+  stripLowerBodyGarmentsForPortrait,
+  transliterateCharacterNamesToAscii,
+  transliterateVietnameseToAscii,
   validateChannelCharacterInput
 } from './characterContinuity';
 import {
@@ -1207,7 +1212,64 @@ test('legacy English 6a shot WITHOUT characters_present still matches Vietnamese
   assert.match(scene1Shot.promptEn, /CHARACTERS IN FRAME/i);
 });
 
+test('transliterateCharacterNamesToAscii handles đ/Đ, parenthetical short names, and prevents accented name deletion in blocking & motion prompts', () => {
+  assert.equal(transliterateVietnameseToAscii('Đức Anh & Bà Hạnh'), 'Duc Anh & Ba Hanh');
 
+  const chars = [
+    makeChar({ id: 'c1', code: 'CHAR_06', name: 'Bà Hạnh (Mẹ chồng)' }),
+    makeChar({ id: 'c2', code: 'CHAR_03', name: 'Đức Anh' })
+  ];
 
+  const blocking = normalizeBlockingToEnglish(
+    'Bà Hạnh (CHAR_06) centered solo, đứng bên trái nhìn Đức Anh',
+    ['CHAR_06', 'CHAR_03'],
+    chars
+  );
+  assert.match(blocking, /^Ba Hanh \(CHAR_06\) centered solo/);
+  assert.doesNotMatch(blocking, /^\(CHAR_06\)/);
+  assert.match(blocking, /Duc Anh/);
 
+  const transliterated = transliterateCharacterNamesToAscii(
+    'Slow push-in as Bà Hạnh firmly grips the ledger while Đức Anh steps back.',
+    chars
+  );
+  assert.equal(
+    transliterated,
+    'Slow push-in as Ba Hanh firmly grips the ledger while Duc Anh steps back.'
+  );
+});
 
+test('PHẦN 1 (CD Portrait) strips lower-body garments and below-chest accessories cleanly while PHẦN 1 (CT Full-Body) keeps them intact', () => {
+  assert.equal(
+    stripLowerBodyGarmentsForPortrait(
+      'white collared blouse, dark navy trousers, beige skirt and leather loafers'
+    ),
+    'white collared blouse'
+  );
+  assert.equal(
+    stripBelowChestAccessoriesForPortrait(
+      'thin gold reading glasses, pearl stud earrings, brown leather shoulder bag, black belt'
+    ),
+    'thin gold reading glasses, pearl stud earrings'
+  );
+
+  const richChar = makeChar({
+    id: 'c_rich',
+    code: 'CHAR_01',
+    name: 'Minh Anh',
+    visualDnaEn: '28yo Vietnamese woman, sleek black low ponytail, calm oval face',
+    defaultOutfitEn: 'ivory silk blouse with dark charcoal tailored trousers and black leather loafers',
+    signaturePropsEn: 'pearl stud earrings, leather shoulder bag, thin black belt'
+  });
+
+  const portraitPrompt = buildCharacterPortraitPromptEn(richChar, { format: 'standard' });
+  assert.match(portraitPrompt, /ivory silk blouse/i);
+  assert.match(portraitPrompt, /pearl stud earrings/i);
+  assert.doesNotMatch(portraitPrompt, /\btrousers\b|\bloafers\b|\bshoulder bag\b|\bbelt\b/i);
+  assert.doesNotMatch(portraitPrompt, /with\s*,|,\s*,|,\s*\./);
+
+  const bodyPrompt = buildCharacterBodyTurnaroundPromptEn(richChar);
+  assert.match(bodyPrompt, /tailored trousers/i);
+  assert.match(bodyPrompt, /leather loafers/i);
+  assert.match(bodyPrompt, /leather shoulder bag/i);
+});

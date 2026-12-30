@@ -5,6 +5,7 @@ import {
   getDependentAgentsToMarkStale,
   parseAndValidateAgentJson
 } from './contextBuilder';
+import { parseAndValidateImportedAgentJson } from './agentJsonImportHelper';
 import {
   applyScriptEditDraftToResult,
   computeScriptEditDiff,
@@ -432,6 +433,99 @@ test('3. Stale dependency graph: approving 6a/6b/6c marks QA & 7b stale; video_e
     assert.equal(cuts[0].shot_code, '1A');
     assert.equal(cuts[1].shot_code, '1B');
   }
+
+  const parsedImpact = parseAndValidateImportedAgentJson({
+    agentId: 'video_edit',
+    rawText: JSON.stringify({
+      core: { edit_strategy: 'Cắt nhanh đầu', audio_mastering_plan: 'Ducking -18dB' },
+      platform: {
+        master_specs: {
+          aspect_ratio: '9:16',
+          target_fps: 30,
+          resolution_preset: '1080x1920',
+          estimated_final_duration_sec: 4,
+          silence_trim_ms: 220
+        },
+        timeline_cuts: [
+          {
+            scene: 1,
+            shot_code: '1A',
+            start_sec: 0,
+            end_sec: 4,
+            duration_sec: 4,
+            visual_source_preference: 'video_first',
+            camera_effect: 'none',
+            zoom_intensity: 1,
+            transition_in: 'cut',
+            transition_duration_sec: 0,
+            overlay_caption_vi: 'Đập bàn!',
+            caption_position: 'bottom_safe',
+            sfx_cue: 'impact'
+          }
+        ],
+        caption_styling: {
+          font_family: 'Be Vietnam Pro',
+          font_weight: '700',
+          text_color: '#FFFFFF',
+          stroke_color: '#0F172A',
+          background_scrim_opacity: 0.6,
+          highlight_keywords_vi: ['Đập bàn']
+        },
+        nle_export_notes: 'Xuất CapCut.'
+      },
+      assumptions: [],
+      verify_next: []
+    })
+  });
+  assert.equal(parsedImpact.ok, true);
+
+  const parsedInvalidSfx = parseAndValidateImportedAgentJson({
+    agentId: 'video_edit',
+    rawText: JSON.stringify({
+      core: { edit_strategy: 'Cắt nhanh đầu', audio_mastering_plan: 'Ducking -18dB' },
+      platform: {
+        master_specs: {
+          aspect_ratio: '9:16',
+          target_fps: 30,
+          resolution_preset: '1080x1920',
+          estimated_final_duration_sec: 4,
+          silence_trim_ms: 220
+        },
+        timeline_cuts: [
+          {
+            scene: 1,
+            shot_code: '1A',
+            start_sec: 0,
+            end_sec: 4,
+            duration_sec: 4,
+            visual_source_preference: 'video_first',
+            camera_effect: 'none',
+            zoom_intensity: 1,
+            transition_in: 'cut',
+            transition_duration_sec: 0,
+            overlay_caption_vi: 'Đập bàn!',
+            caption_position: 'bottom_safe',
+            sfx_cue: 'boom_invalid'
+          }
+        ],
+        caption_styling: {
+          font_family: 'Be Vietnam Pro',
+          font_weight: '700',
+          text_color: '#FFFFFF',
+          stroke_color: '#0F172A',
+          background_scrim_opacity: 0.6,
+          highlight_keywords_vi: []
+        },
+        nle_export_notes: 'Xuất CapCut.'
+      },
+      assumptions: [],
+      verify_next: []
+    })
+  });
+  assert.equal(parsedInvalidSfx.ok, false);
+  const enumErr = parsedInvalidSfx.errors.find((e) => e.code === 'INVALID_ENUM');
+  assert.ok(enumErr, 'Expected INVALID_ENUM error for boom_invalid');
+  assert.match(enumErr.messageVi, /"whoosh_soft", "riser", "pop", "impact", "none"/);
 });
 
 test('4. Manual Script Editor: extract, edit, synthesize voiceover_clean, diff summary & Firestore-safe metadata', () => {

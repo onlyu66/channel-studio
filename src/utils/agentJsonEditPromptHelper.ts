@@ -711,7 +711,7 @@ export function buildAgentSpecificGuardrails(
       ];
     case 'video_edit':
       return [
-        'Giữ khớp `shot_code` với Bước 6b (`video_gen`); bảo toàn đúng enum của `visual_source_preference`, `camera_effect`, `transition_in`, `caption_position`, `sfx_cue` trong `platform.timeline_cuts[]` cùng `platform.master_specs` và `platform.caption_styling`' +
+        'Giữ khớp `shot_code` với Bước 6b (`video_gen`); bảo toàn đúng enum của `visual_source_preference`, `camera_effect`, `transition_in`, `caption_position`, `sfx_cue` (`whoosh_soft | riser | pop | impact | none`) trong `platform.timeline_cuts[]` cùng `platform.master_specs` và `platform.caption_styling`' +
           `${durationSuffix}.`
       ];
     case 'qa':

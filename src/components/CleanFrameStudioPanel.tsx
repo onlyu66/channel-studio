@@ -4949,6 +4949,28 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
                 </div>
               )}
 
+              {/* Non-blocking Muse AI Sanitization & GATE 4 Accent/Dialect Notes */}
+              {effectiveExternalPack.museSanitizationNotesVi &&
+                effectiveExternalPack.museSanitizationNotesVi.length > 0 && (
+                  <div
+                    data-testid="muse-sanitization-notes-banner"
+                    className="rounded-lg border border-amber-200 dark:border-amber-500/40 bg-amber-50/70 dark:bg-amber-500/10 px-3 py-2.5 text-[11px] text-amber-900 dark:text-amber-200 space-y-1"
+                  >
+                    <div className="font-bold flex flex-wrap items-center justify-between gap-2">
+                      <span className="flex items-center gap-1.5">
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                        <span>Lưu ý chuẩn hóa &amp; kiểm tra giọng tại GATE 4 ({effectiveExternalPack.museSanitizationNotesVi.length})</span>
+                      </span>
+                      <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-200">
+                        Lệnh sửa nhanh: SỬA [ID]: lock regional accent &amp; voice timbre
+                      </span>
+                    </div>
+                    {effectiveExternalPack.museSanitizationNotesVi.map((note, idx) => (
+                      <p key={`muse-note-${idx}`}>• {note}</p>
+                    ))}
+                  </div>
+                )}
+
               {/* Workflow Hint Banner for selected mode */}
               <div className="rounded-lg border border-blue-200 dark:border-blue-500/35 bg-blue-50/70 dark:bg-blue-500/10 px-3 py-2 text-[11px] text-blue-900 dark:text-blue-200 flex items-start gap-2">
                 <Sparkles className="w-3.5 h-3.5 shrink-0 mt-0.5 text-blue-600 dark:text-blue-400" />
@@ -5305,6 +5327,21 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
                               {shot.matchedLocation.id}
                             </span>
                           )}
+                          {motionAudioMode === 'veo3_native_lipsync' &&
+                            shot.speechSpec?.speechMode === 'on_camera_lipsync' && (
+                              <span
+                                data-testid={`external-pack-shot-accent-${shot.shotCode}`}
+                                className={`font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                                  shot.effectiveVoiceAccentEn
+                                    ? 'bg-violet-50 dark:bg-violet-500/20 text-violet-800 dark:text-violet-200'
+                                    : 'bg-amber-50 dark:bg-amber-500/20 text-amber-800 dark:text-amber-200'
+                                }`}
+                              >
+                                {shot.effectiveVoiceAccentEn
+                                  ? `Giọng khóa: ${shot.effectiveVoiceAccentEn}`
+                                  : 'Giọng khóa: Auto (chưa khóa vùng)'}
+                              </span>
+                            )}
                         </div>
                         <div className="flex items-center gap-1.5">
                           <button

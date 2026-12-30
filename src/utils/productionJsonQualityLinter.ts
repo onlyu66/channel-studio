@@ -5,6 +5,7 @@ import {
   syncImageAndVideoStoryboards
 } from './cleanFrameStoryboard';
 import {
+  detectLexicalDialectMismatch,
   extractCharacterSidesFromText,
   hasDynamicCameraMovement,
   validateImageVideoPackAlignment
@@ -32,7 +33,8 @@ export type ProductionLintCode =
   | 'UNRESOLVED_SETUP_ACTION'
   | 'VANISHING_CHARACTER_RISK'
   | 'CAMERA_MONOTONY_WARNING'
-  | 'DURATION_TARGET_DRIFT';
+  | 'DURATION_TARGET_DRIFT'
+  | 'DIALECT_LEXICAL_DRIFT_RISK';
 
 export interface ProductionLintIssue {
   code: ProductionLintCode;
@@ -1848,6 +1850,25 @@ export function lintProductionJson(params: {
               path: `platform.scene_clips[${idx}].delivery_tone_en`,
               messageVi: `Cảnh ${shotCode} ghi delivery_tone_en là ${ACCENT_REGION_LABEL_VI[conflicting]}, mâu thuẫn với giọng đơn vùng ${ACCENT_REGION_LABEL_VI[singleGlobalRegion]} trong voiceover.speaking_style_prompt.`,
               fixInstructionEn: `In shot ${shotCode} delivery_tone_en, align the Vietnamese accent to "${singleGlobalRegion} Vietnamese accent" to match platform.voiceover.speaking_style_prompt.`
+            });
+          }
+        }
+
+        // Nhánh (c - WARNING): kiểm tra từ vựng/tiểu từ spoken_line_vi có bị trộn vùng miền khác không
+        const effectiveClipRegion = regions.length === 1 ? regions[0] : singleGlobalRegion;
+        const rawSpokenVi = String(rawClip.spoken_line_vi || '').trim();
+        if (effectiveClipRegion && rawSpokenVi) {
+          const lexical = detectLexicalDialectMismatch(rawSpokenVi, effectiveClipRegion);
+          if (lexical) {
+            const termsLabel = lexical.matchedTerms.map((t) => `'${t}'`).join(', ');
+            issues.push({
+              code: 'DIALECT_LEXICAL_DRIFT_RISK',
+              severity: 'WARNING',
+              step: 'video_gen',
+              shotCode,
+              path: `platform.scene_clips[${idx}].spoken_line_vi`,
+              messageVi: `Cảnh ${shotCode} đang khóa ${ACCENT_REGION_LABEL_VI[effectiveClipRegion]} nhưng lời thoại chứa từ ngữ dễ kéo AI trôi sang ${ACCENT_REGION_LABEL_VI[lexical.mismatchedRegion]} (${termsLabel}).`,
+              fixInstructionEn: `Adjust dialect particles in shot ${shotCode} spoken_line_vi (${termsLabel}) to match ${effectiveClipRegion} Vietnamese phrasing without changing the meaning.`
             });
           }
         }

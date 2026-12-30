@@ -1,5 +1,7 @@
 import type { MultiPlatformShotEntry } from './sceneConsistencyEngine';
 import type { EffectiveVideoDurationPolicy } from '../config/durationPresets';
+import type { MotionAudioExportMode } from './cleanFrameStoryboard';
+import type { VideoEditorSfxCue } from './manifestAndSrtBuilder';
 
 export interface SubtitlesSrtResult {
   srtText: string;
@@ -142,6 +144,7 @@ interface AnalyzedTimelineShot {
   speakerLabelVi: string;
   speechMode: 'on_camera_lipsync' | 'off_camera_voiceover' | 'silent';
   spokenLineVi: string;
+  sfxCue: VideoEditorSfxCue | null;
   trimTag: MuseShotTrimTag;
   transitionKind: SharedTransitionKind | null;
   nextShotCode: string | null;
@@ -160,7 +163,24 @@ function cleanSingleLine(raw?: string | null): string {
  * lẫn `PHẦN 5: POST-PRODUCTION SPEC` (`buildMusePart5PostProductionSpec`),
  * đảm bảo không nhân bản regex/logic phân tích trim & transition.
  */
-function analyzeShotTrimAndTransition(shots: MultiPlatformShotEntry[]): AnalyzedTimelineShot[] {
+function normalizeOptionalSfxCue(raw: unknown): VideoEditorSfxCue | null {
+  const v = String(raw || '').trim().toLowerCase();
+  if (
+    v === 'whoosh_soft' ||
+    v === 'riser' ||
+    v === 'pop' ||
+    v === 'impact' ||
+    v === 'none'
+  ) {
+    return v;
+  }
+  return null;
+}
+
+function analyzeShotTrimAndTransition(
+  shots: MultiPlatformShotEntry[],
+  sfxCueByShotCode?: Record<string, string | null | undefined>
+): AnalyzedTimelineShot[] {
   const sceneShots = (shots || []).filter(isTimelineSceneShot);
   const analyzed: AnalyzedTimelineShot[] = [];
   let cursorSec = 0;
@@ -173,6 +193,7 @@ function analyzeShotTrimAndTransition(shots: MultiPlatformShotEntry[]): Analyzed
     const speechMode = speech?.speechMode || 'silent';
     const spokenLineVi =
       speech && speechMode !== 'silent' ? cleanSingleLine(speech.spokenLineVi) : '';
+    const hasDialogue = Boolean(spokenLineVi) && speechMode !== 'silent';
 
     const speakerLabelVi =
       speechMode === 'on_camera_lipsync'
@@ -185,15 +206,20 @@ function analyzeShotTrimAndTransition(shots: MultiPlatformShotEntry[]): Analyzed
           ? 'Voiceover ngoài hình'
           : 'Im lặng / Phản ứng';
 
+    const sfxCue = normalizeOptionalSfxCue(
+      sfxCueByShotCode?.[shot.shotCode] ?? shot.sfxCue
+    );
     const curMotion = `${shot.motionPromptEn || ''} ${shot.continuityNote || ''}`;
     const isSplashAction = CUT_ON_ACTION_SPLASH_RE.test(curMotion);
-    const isImpactAction = !isSplashAction && CUT_ON_ACTION_IMPACT_RE.test(curMotion);
+    const isImpactFromMotion = !isSplashAction && CUT_ON_ACTION_IMPACT_RE.test(curMotion);
+    const isSfxImpact = sfxCue === 'impact';
+    const isImpactAction = !isSplashAction && (isImpactFromMotion || isSfxImpact);
     const isLastShot = idx + 1 >= sceneShots.length;
 
     const trimTag: MuseShotTrimTag =
-      isSplashAction || isImpactAction
+      isSplashAction || isImpactFromMotion || (isSfxImpact && !hasDialogue && !isLastShot)
         ? 'action_tail'
-        : !spokenLineVi || speechMode === 'silent' || isLastShot
+        : !hasDialogue || isLastShot
           ? 'emotional_hold'
           : 'tight_dialogue';
 
@@ -203,7 +229,7 @@ function analyzeShotTrimAndTransition(shots: MultiPlatformShotEntry[]): Analyzed
 
     let transitionKind: SharedTransitionKind | null = null;
     if (nextShot) {
-      const curHasSpeech = Boolean(spokenLineVi);
+      const curHasSpeech = hasDialogue;
       const nextSpeech = nextShot.speechSpec;
       const nextHasSpeech = Boolean(
         nextSpeech && nextSpeech.speechMode !== 'silent' && cleanSingleLine(nextSpeech.spokenLineVi)
@@ -242,6 +268,7 @@ function analyzeShotTrimAndTransition(shots: MultiPlatformShotEntry[]): Analyzed
       speakerLabelVi,
       speechMode,
       spokenLineVi,
+      sfxCue,
       trimTag,
       transitionKind,
       nextShotCode: nextShot ? nextShot.shotCode : null,
@@ -260,7 +287,9 @@ function formatCapCutTransitionVi(row: AnalyzedTimelineShot): string | null {
     case 'splash_action':
       return `Cut on Action + SFX (cắt đúng đỉnh động tác hất nước cuối ${row.shotCode} → vào thẳng ${row.nextShotCode}, chèn SFX nước tạt/văng 0dB ngay điểm cắt)`;
     case 'impact_action':
-      return `Cut on Action + SFX (cắt ngay đỉnh chuyển động của ${row.shotCode} → nối ${row.nextShotCode}, chèn SFX tác động/đặt đồ ngay điểm cắt)`;
+      return row.sfxCue === 'impact'
+        ? `Cut on Action + SFX (impact — cắt ngay đỉnh chuyển động của ${row.shotCode} → nối ${row.nextShotCode}, chèn SFX va chạm/đập mạnh 0dB ngay điểm cắt)`
+        : `Cut on Action + SFX (cắt ngay đỉnh chuyển động của ${row.shotCode} → nối ${row.nextShotCode}, chèn SFX tác động/đặt đồ ngay điểm cắt)`;
     case 'location_cut':
       return `Hard Cut chuyển bối cảnh (${row.locationCode} → ${row.nextLocationCode || 'LOC'}) · có thể kéo L-Cut âm phòng/BGM 0.3s để làm mềm nhịp chuyển`;
     case 'dialogue_jcut':
@@ -282,7 +311,9 @@ function formatMusePhase5NextCut(row: AnalyzedTimelineShot): string {
     case 'splash_action':
       return 'Cut on Action + SFX (water splash impact)';
     case 'impact_action':
-      return 'Cut on Action + SFX (physical impact / prop sound)';
+      return row.sfxCue === 'impact'
+        ? 'Cut on Action + SFX (impact)'
+        : 'Cut on Action + SFX (physical impact / prop sound)';
     case 'location_cut':
       return `clean hard cut (${row.locationCode} -> ${row.nextLocationCode || 'LOC'})`;
     default:
@@ -370,6 +401,40 @@ export function compactHookTitleVi(rawTitle?: string | null): string {
 }
 
 /**
+ * Tự động đồng bộ thời lượng `target` cho PHẦN 5 (`TRIM & TRANSITION PLAN`):
+ * Khi xuất `external_dubbing` hoặc `silent_render` mà clip có thoại/voiceover ước tính dài hơn
+ * `durationSec` gốc, nâng `target` lên `Math.ceil(estimatedSec + 0.5)` giây để Phase 5 hậu kỳ không cắt cụt tiếng.
+ */
+export function resolveEffectivePart5TargetDurationSec(
+  shot: Pick<MultiPlatformShotEntry, 'speechSpec'> | null | undefined,
+  baseDurationSec: number,
+  motionAudioMode?: MotionAudioExportMode
+): {
+  targetSec: number;
+  expandedFromSec: number | null;
+  estimatedSpeechSec: number | null;
+} {
+  const safeBase = Number.isFinite(baseDurationSec) && baseDurationSec > 0 ? baseDurationSec : 5;
+  if (motionAudioMode !== 'external_dubbing' && motionAudioMode !== 'silent_render') {
+    return { targetSec: safeBase, expandedFromSec: null, estimatedSpeechSec: null };
+  }
+  const speech = shot?.speechSpec;
+  if (!speech || speech.speechMode === 'silent' || !cleanSingleLine(speech.spokenLineVi)) {
+    return { targetSec: safeBase, expandedFromSec: null, estimatedSpeechSec: null };
+  }
+  const estimatedSec = speech.pacing?.estimatedSec ?? 0;
+  if (!Number.isFinite(estimatedSec) || estimatedSec <= safeBase) {
+    return { targetSec: safeBase, expandedFromSec: null, estimatedSpeechSec: null };
+  }
+  const targetSec = Math.max(safeBase, Math.ceil(estimatedSec + 0.5));
+  return {
+    targetSec,
+    expandedFromSec: targetSec > safeBase ? safeBase : null,
+    estimatedSpeechSec: estimatedSec
+  };
+}
+
+/**
  * Sinh khối **`PHẦN 5: POST-PRODUCTION SPEC`** siêu gọn, máy đọc được để nhúng cuối `INPUT DATA`
  * trong chế độ Muse AI `agent_workflow` v2.2 (tự động dựng hậu kỳ Phase 5).
  */
@@ -381,8 +446,11 @@ export function buildMusePart5PostProductionSpec(params: {
   backgroundMusic?: string | null;
   assemblyNotes?: string | null;
   targetDurationPolicy?: EffectiveVideoDurationPolicy | null;
+  motionAudioMode?: MotionAudioExportMode;
+  sfxCueByShotCode?: Record<string, string | null | undefined>;
 }): string {
-  const analyzedRows = analyzeShotTrimAndTransition(params.shots || []);
+  const sceneShots = (params.shots || []).filter(isTimelineSceneShot);
+  const analyzedRows = analyzeShotTrimAndTransition(params.shots || [], params.sfxCueByShotCode);
   const baseOutputSpec = resolveMuseOutputSpec(params.aspectRatio);
   const durPolicy = params.targetDurationPolicy;
   const targetPostTrimSuffix =
@@ -400,10 +468,19 @@ export function buildMusePart5PostProductionSpec(params: {
 
   const trimPlanLines =
     analyzedRows.length > 0
-      ? analyzedRows.map(
-          (row) =>
-            `  ${row.shotCode} | target ${row.durationSec}s | ${row.trimTag} | next: ${formatMusePhase5NextCut(row)}`
-        )
+      ? analyzedRows.map((row, idx) => {
+          const matchingShot = sceneShots[idx] || sceneShots.find((s) => s.shotCode === row.shotCode);
+          const resolvedDur = resolveEffectivePart5TargetDurationSec(
+            matchingShot,
+            row.durationSec,
+            params.motionAudioMode
+          );
+          const expandNote =
+            resolvedDur.expandedFromSec !== null && resolvedDur.estimatedSpeechSec !== null
+              ? ` (hold/freeze tail to fit ~${resolvedDur.estimatedSpeechSec}s voiceover; clip gen ${resolvedDur.expandedFromSec}s)`
+              : '';
+          return `  ${row.shotCode} | target ${resolvedDur.targetSec}s | ${row.trimTag} | next: ${formatMusePhase5NextCut(row)}${expandNote}`;
+        })
       : ['  None'];
 
   const subtitleLines = analyzedRows
@@ -440,8 +517,9 @@ export function buildCinematicCutSheetData(params: {
   shots: MultiPlatformShotEntry[];
   backgroundMusicVi?: string | null;
   assemblyNotesVi?: string | null;
+  sfxCueByShotCode?: Record<string, string | null | undefined>;
 }): CinematicCutSheetData {
-  const analyzedRows = analyzeShotTrimAndTransition(params.shots || []);
+  const analyzedRows = analyzeShotTrimAndTransition(params.shots || [], params.sfxCueByShotCode);
   let spokenCueCount = 0;
 
   const rows: CutSheetTransitionRow[] = analyzedRows.map((row) => {

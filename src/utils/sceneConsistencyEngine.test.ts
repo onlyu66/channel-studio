@@ -10,14 +10,27 @@ import { CleanSceneFrame, mapCleanFrameToChannelSlotKey } from './cleanFrameStor
 import { buildShotContinuityPlan, MAX_IMAGE_CONDITIONING_REFS } from './characterContinuity';
 import {
   applyVisionFixPatchToPromptEn,
+  buildCharacterVoiceDnaEn,
   buildEmptyLocationPlatePromptEn,
+  buildEnvironmentOnlyStyleLock,
+  buildMasterStyleAnchorPromptEn,
   buildMasterStyleLockBlockEn,
   buildMultiPlatformExternalRenderPack,
+  buildSyncedMotionPromptEn,
+  detectDialectDriftRisksForNativeAudio,
+  detectLexicalDialectMismatch,
   extractAutoSyncLocationsFromOutputs,
+  hasDynamicCameraMovement,
+  inferAccentEnFromVoiceVi,
+  isPanickedOrHesitantDeliveryTone,
   mergeChannelLocationsWithSceneBible,
   normalizeLocationCode,
   normalizeVisionAuditResponse,
   resolvePreviousShotAnchor,
+  sanitizeSpeakingVerbsForNativeAudioAction,
+  sanitizeSpeakingVerbsForSilentRender,
+  stripSceneSpecificPropsForEmptyPlate,
+  stripWardrobeColorComparisonsFromPalette,
   validateContinuityAuditPayload
 } from './sceneConsistencyEngine';
 
@@ -777,6 +790,785 @@ test('Character ↔ Scene ↔ Dialogue Sync: Step 4 dialogue_lines, unpadded/nam
   assert.deepEqual(pre6bShot1B.matchedCharacterCodes, ['CHAR_01', 'CHAR_02']);
   assert.match(pre6bShot1B.imagePromptEn, /- CHAR_02: 30-year-old Vietnamese man/);
 });
+
+test('hasDynamicCameraMovement recognizes drift/jolt/follow while keeping dust motes drift and negated camera static', () => {
+  assert.equal(hasDynamicCameraMovement('sideways camera drift', ''), true);
+  assert.equal(hasDynamicCameraMovement('', 'Subtle lateral drift across the dining table.'), true);
+  assert.equal(hasDynamicCameraMovement('slight camera jolt on impact', ''), true);
+  assert.equal(hasDynamicCameraMovement('camera follows CHAR_01 slowly', ''), true);
+
+  assert.equal(
+    hasDynamicCameraMovement('static tripod', 'Morning dust motes drift through warm sunlight beams.'),
+    false
+  );
+  assert.equal(
+    hasDynamicCameraMovement('static locked frame', 'No camera drift, zero zoom or pan.'),
+    false
+  );
+});
+
+test('Empty location plate helpers strip scene-tagged props, style_lock_environment_only leaks, wardrobe color comparisons, and Muse Style Anchor avoids Avoid:', () => {
+  assert.equal(
+    stripSceneSpecificPropsForEmptyPlate(
+      'dark teak dining table, cracked porcelain bowl (Scene 2), spilled cold soup (Scene 3), brass ceiling lamp'
+    ),
+    'dark teak dining table, brass ceiling lamp'
+  );
+
+  const envLock = buildEnvironmentOnlyStyleLock(
+    '50mm and 85mm portrait lens, balanced headroom for 1 to 3 characters, natural pores, focus on eyes, silk blouse attire, framed family portrait on wall, warm tungsten ambient glow'
+  );
+  assert.match(envLock, /50mm and 85mm portrait lens/);
+  assert.match(envLock, /framed family portrait on wall/);
+  assert.match(envLock, /warm tungsten ambient glow/);
+  assert.doesNotMatch(envLock, /balanced headroom|1 to 3 characters|natural pores|focus on eyes|blouse|attire/i);
+
+  assert.equal(
+    stripWardrobeColorComparisonsFromPalette(
+      'warm teak wood, cream plaster wall, contrasted against crimson red and white cotton cloth, muted brass accents'
+    ),
+    'warm teak wood, cream plaster wall, muted brass accents'
+  );
+
+  const anchorMuse = buildMasterStyleAnchorPromptEn(SAMPLE_STYLE_LOCK, '9:16', { museAiMode: true });
+  assert.doesNotMatch(anchorMuse, /\bAvoid:|Zero text|\bno text\b|\bno words\b/i);
+  assert.match(anchorMuse, /Kodak Portra 400/);
+
+  const anchorFlow = buildMasterStyleAnchorPromptEn(SAMPLE_STYLE_LOCK, '9:16', { museAiMode: false });
+  assert.match(anchorFlow, /\bAvoid:/);
+});
+
+test('buildCharacterVoiceDnaEn excludes regional accent and sanitizeSpeakingVerbsForSilentRender converts verbal cues to silent acting', () => {
+  const voiceDna = buildCharacterVoiceDnaEn({
+    name: 'Bà Hạnh',
+    roleVi: 'Mẹ chồng',
+    visualDnaEn: '60-year-old Vietnamese woman with silver bun',
+    visualDnaVi: 'Phụ nữ 60 tuổi',
+    voiceStyleVi: 'Giọng trầm đanh nghiêm khắc'
+  });
+  assert.match(voiceDna, /^60-year-old woman,/);
+  assert.match(voiceDna, /low-pitched|firm stern/);
+  assert.doesNotMatch(voiceDna, /Northern|Southern|Central|Vietnamese accent/i);
+
+  const rewritten = sanitizeSpeakingVerbsForSilentRender(
+    'CHAR_01 leans forward while speaking sharply, then CHAR_02 argues back and pleads desperately.'
+  );
+  assert.doesNotMatch(rewritten, /\bwhile speaking\b|\bargues back\b|\bpleads\b/i);
+  assert.match(rewritten, /focused non-verbal intensity/);
+  assert.match(rewritten, /tense silent posture/);
+});
+
+test('Polish 1-3: env-only Style Lock strips deep human/dialogue clauses & protects plain eye-level; speaking-verb filter smooths all adverbs & applies cleanly; Voice DNA maps personality roles without accent repeat', () => {
+  // Polish 1: protects architectural eye-level & portrait lens while stripping facial/dialogue/skin/attire leaks
+  const complexStyle = [
+    'Visual Style: Realistic family drama, keeping foreground and secondary characters clearly recognizable without melted background faces, crisp architectural wood grain, framed family portrait on wall.',
+    'Camera & Lens: eye-level architectural tripod framing, natural eye-level medium and medium close-up dialogue framing, 50mm portrait lens, zero wide-angle facial distortion.',
+    'Lighting & Color Grade: warm tungsten interior light, clean eye-level facial illumination with subtle eye catchlights, accurate natural skin tones, silk blouse attire.'
+  ].join(' ');
+
+  const cleanedEnv = buildEnvironmentOnlyStyleLock(complexStyle);
+  assert.match(cleanedEnv, /50mm portrait lens/);
+  assert.match(cleanedEnv, /eye-level architectural tripod framing/);
+  assert.match(cleanedEnv, /framed family portrait on wall/);
+  assert.match(cleanedEnv, /warm tungsten interior light/);
+  assert.doesNotMatch(
+    cleanedEnv,
+    /clearly recognizable|melted background faces|dialogue framing|medium close-up|facial distortion|facial illumination|catchlights|skin tones|attire|blouse|characters/i
+  );
+
+  const plateWithLeakyLighting = buildEmptyLocationPlatePromptEn(
+    {
+      code: 'LOC_01',
+      nameVi: 'Phòng khách',
+      settingDnaEn: 'Quiet living room with teak altar cabinet.',
+      lightingTimeEn: 'Warm 3000K pendant light with clear facial illumination and subtle eye catchlights',
+      keyPropsEn: 'ceramic teapot',
+      colorPaletteEn: 'warm teak, matte cream'
+    },
+    {
+      aspectRatio: '9:16',
+      format: 'muse_ai',
+      styleLock: {
+        enabled: true,
+        styleNameVi: 'Drama',
+        visualStyleEn:
+          'Naturalistic drama, keeping foreground and secondary characters clearly recognizable without melted background faces, accurate natural skin tones, 1 to 3 characters, attire, eyes',
+        cameraLensEn:
+          'eye-level architectural perspective, 85mm portrait lens, natural eye-level medium and medium close-up dialogue framing, zero wide-angle facial distortion',
+        lightingColorGradeEn:
+          'Warm 3000K indoor lighting, clean eye-level facial illumination with subtle eye catchlights',
+        updatedAt: '2026-06-01T00:00:00.000Z'
+      }
+    }
+  );
+  assert.match(plateWithLeakyLighting, /LIGHTING:\nWarm 3000K pendant light\./);
+  assert.match(plateWithLeakyLighting, /eye-level architectural perspective/);
+  assert.match(plateWithLeakyLighting, /85mm portrait lens/);
+  assert.doesNotMatch(
+    plateWithLeakyLighting,
+    /facial illumination|catchlights|melted background faces|dialogue framing|facial distortion|skin tones|attire|1 to 3 characters/i
+  );
+
+  const cleanAnchor = buildMasterStyleAnchorPromptEn(
+    {
+      enabled: true,
+      styleNameVi: 'Drama',
+      visualStyleEn: 'Warm wood textures, accurate natural skin tones, attire, facial features, 1 to 3 characters, eyes',
+      cameraLensEn: '35mm anamorphic prime lens, dialogue framing',
+      lightingColorGradeEn: 'Balanced warm tungsten and natural daylight',
+      updatedAt: '2026-06-01T00:00:00.000Z'
+    },
+    '9:16',
+    { museAiMode: true }
+  );
+  assert.match(cleanAnchor, /Warm wood textures/);
+  assert.match(cleanAnchor, /35mm anamorphic prime lens/);
+  assert.doesNotMatch(
+    cleanAnchor,
+    /skin tones|attire|facial features|1 to 3 characters|dialogue framing|\beyes\b/i
+  );
+
+  // Polish 2: smooth speaking-verb rewrites without clunky double-adverb / duplicate gaze / unobstructed lips / after final line
+  const dismissive = sanitizeSpeakingVerbsForSilentRender('CHAR_02 turns away speaking dismissively.');
+  assert.doesNotMatch(dismissive, /non-verbally dismissively|speaking/i);
+  assert.match(dismissive, /reacting with a dismissive, silent expression/);
+
+  const sharp = sanitizeSpeakingVerbsForSilentRender('CHAR_01 speaks sharply after her final line.');
+  assert.doesNotMatch(sharp, /gaze sharply|after her final line|\bspeaks\b/i);
+  assert.match(sharp, /holds a sharp, silent expression/);
+
+  const sorrowful = sanitizeSpeakingVerbsForSilentRender(
+    'CHAR_01 gazes sorrowfully at the tea cup as she speaks softly with clear unobstructed lips.'
+  );
+  const gazeCount = (sorrowful.match(/\bgaze(?:s|d|ing)?\b/gi) || []).length;
+  assert.equal(gazeCount, 1);
+  assert.doesNotMatch(sorrowful, /unobstructed lips|\bspeaks\b/i);
+  assert.match(sorrowful, /holds a soft, silent expression/);
+
+  const impatient = sanitizeSpeakingVerbsForSilentRender(
+    'CHAR_02 argues back impatiently with clear unobstructed lips.'
+  );
+  assert.doesNotMatch(impatient, /posture impatiently|unobstructed lips|argues back/i);
+  assert.match(impatient, /reacts with impatient, tense silent posture/);
+
+  // Polish 3: Role/personality Voice DNA fallbacks use durable physical timbre & pitch without transient emotions or regional accent repeat
+  const brazenVoice = buildCharacterVoiceDnaEn({
+    name: 'Trà My',
+    roleVi: 'Tiểu tam trơ trẽn, lả lơi',
+    visualDnaEn: '25-year-old Vietnamese woman, wavy dark hair',
+    visualDnaVi: 'Nữ 25 tuổi, ăn mặc gợi cảm',
+    voiceStyleVi: ''
+  });
+  assert.equal(brazenVoice, '25-year-old woman, bright sharp mid-high voice');
+  assert.doesNotMatch(
+    brazenVoice,
+    /playful|teasing|brazen|smug|condescending|vulnerable|Northern|Southern|Central|Vietnamese accent/i
+  );
+
+  const arrogantVoice = buildCharacterVoiceDnaEn({
+    name: 'Tổng giám đốc',
+    roleVi: 'Sếp ngạo mạn, hay nhếch mép khinh khỉnh',
+    visualDnaEn: '38-year-old Vietnamese man in sharp navy suit',
+    visualDnaVi: 'Nam 38 tuổi',
+    voiceStyleVi: ''
+  });
+  assert.equal(arrogantVoice, '38-year-old man, smooth crisp mid-low voice');
+  assert.doesNotMatch(
+    arrogantVoice,
+    /playful|teasing|brazen|smug|condescending|vulnerable|Northern|Southern|Central|Vietnamese accent/i
+  );
+
+  const strictMotherVoice = buildCharacterVoiceDnaEn({
+    name: 'Bà Lan',
+    roleVi: 'Mẹ chồng nghiêm khắc, cay nghiệt',
+    visualDnaEn: '60-year-old Vietnamese woman',
+    visualDnaVi: 'Phụ nữ 60 tuổi',
+    voiceStyleVi: ''
+  });
+  assert.equal(strictMotherVoice, '60-year-old woman, firm mature mid-low voice');
+
+  const meekDaughterVoice = buildCharacterVoiceDnaEn({
+    name: 'Ngọc',
+    roleVi: 'Con dâu cam chịu, nhẫn nhịn',
+    visualDnaEn: '28-year-old Vietnamese woman',
+    visualDnaVi: 'Nữ 28 tuổi',
+    voiceStyleVi: ''
+  });
+  assert.equal(meekDaughterVoice, '28-year-old woman, soft gentle mid-range voice');
+
+  // Trap case: explicit demeanor ("ngạo mạn, nhếch mép") must win over generic role noun ("Nhân tình")
+  const arrogantMistressMale = buildCharacterVoiceDnaEn({
+    name: 'Nhân tình (32 tuổi, ngạo mạn, nhếch mép)',
+    roleVi: '',
+    visualDnaEn: '32-year-old Vietnamese man in tailored shirt',
+    visualDnaVi: 'Nam 32 tuổi',
+    voiceStyleVi: ''
+  });
+  assert.equal(arrogantMistressMale, '32-year-old man, smooth crisp mid-low voice');
+
+  const arrogantMistressFemale = buildCharacterVoiceDnaEn({
+    name: 'Nhân tình (32 tuổi, ngạo mạn, nhếch mép)',
+    roleVi: '',
+    visualDnaEn: '32-year-old Vietnamese woman in crimson slip dress',
+    visualDnaVi: 'Nữ 32 tuổi',
+    voiceStyleVi: ''
+  });
+  assert.equal(arrogantMistressFemale, '32-year-old woman, cool crisp mid-low voice');
+
+  const plainMistressFemale = buildCharacterVoiceDnaEn({
+    name: 'Nhân tình',
+    roleVi: 'Tiểu tam trẻ tuổi',
+    visualDnaEn: '28-year-old Vietnamese woman',
+    visualDnaVi: 'Nữ 28 tuổi',
+    voiceStyleVi: ''
+  });
+  assert.equal(plainMistressFemale, '28-year-old woman, bright sharp mid-high voice');
+});
+
+test('buildSyncedMotionPromptEn tightens Native Audio pacing only when dialogue exceeds 20 words or duration exceeds 8s', () => {
+  const shortFrame: CleanSceneFrame = {
+    id: 'scene-pacing-short',
+    kind: 'scene',
+    sceneNumber: 1,
+    shotCode: '1A',
+    isSceneAnchor: true,
+    label: 'Cảnh 1A',
+    aspectRatio: '9:16',
+    cameraAngle: 'establishing_wide',
+    locationId: 'LOC_01',
+    charactersPresent: ['CHAR_01'],
+    basePromptEn: 'CHAR_01 stands in the living room.',
+    cleanPrompt: 'CHAR_01 stands in the living room.',
+    excludedFields: [],
+    videoPrompt: {
+      durationSec: 5,
+      cameraMovement: 'static tripod',
+      motionPromptEn: 'CHAR_01 holds the envelope calmly.',
+      cleanMotionPrompt: 'CHAR_01 holds the envelope calmly.',
+      speechMode: 'on_camera_lipsync',
+      speakerCode: 'CHAR_01',
+      spokenLineVi: 'Con đã suy nghĩ kỹ rồi, ngày mai con sẽ chuyển đi.',
+      deliveryToneEn: 'calm resolute voice',
+      excludedFields: []
+    }
+  };
+
+  const shortPrompt = buildSyncedMotionPromptEn({
+    frame: shortFrame,
+    matchedCharacters: SAMPLE_CHARACTERS.slice(0, 1),
+    matchedLocation: null,
+    exportFormat: 'muse_ai',
+    audioMode: 'veo3_native_lipsync',
+    museVoiceAccent: 'northern'
+  });
+  assert.match(shortPrompt, /Starts speaking promptly with tight natural pacing, no long silent pauses\./);
+  assert.doesNotMatch(shortPrompt, /immediately on frame 1 with brisk, crisp natural pacing/);
+
+  const longWordsFrame: CleanSceneFrame = {
+    ...shortFrame,
+    id: 'scene-pacing-long-words',
+    videoPrompt: {
+      ...shortFrame.videoPrompt!,
+      durationSec: 5,
+      spokenLineVi:
+        'Suốt năm năm qua con chưa từng đòi hỏi điều gì cho riêng mình, nhưng hôm nay con thật sự không thể tiếp tục im lặng thêm nữa.'
+    }
+  };
+
+  const longWordsPrompt = buildSyncedMotionPromptEn({
+    frame: longWordsFrame,
+    matchedCharacters: SAMPLE_CHARACTERS.slice(0, 1),
+    matchedLocation: null,
+    exportFormat: 'muse_ai',
+    audioMode: 'veo3_native_lipsync',
+    museVoiceAccent: 'auto'
+  });
+  assert.match(
+    longWordsPrompt,
+    /Starts speaking immediately on frame 1 with brisk, crisp natural pacing and zero dead air to finish the full line cleanly\./
+  );
+  assert.doesNotMatch(longWordsPrompt, /Starts speaking promptly with tight natural pacing/);
+
+  const longDurationFrame: CleanSceneFrame = {
+    ...shortFrame,
+    id: 'scene-pacing-long-dur',
+    videoPrompt: {
+      ...shortFrame.videoPrompt!,
+      durationSec: 9,
+      spokenLineVi: 'Mẹ nghe con nói một lần thôi.'
+    }
+  };
+
+  const longDurationPrompt = buildSyncedMotionPromptEn({
+    frame: longDurationFrame,
+    matchedCharacters: SAMPLE_CHARACTERS.slice(0, 1),
+    matchedLocation: null,
+    exportFormat: 'muse_ai',
+    audioMode: 'veo3_native_lipsync',
+    museVoiceAccent: 'northern'
+  });
+  assert.match(
+    longDurationPrompt,
+    /Starts speaking immediately on frame 1 with brisk, crisp natural pacing and zero dead air to finish the full line cleanly\./
+  );
+});
+
+test('inferAccentEnFromVoiceVi falls back cleanly and compactTone high-emotion check ignores sharp inside Voice DNA', () => {
+  assert.equal(inferAccentEnFromVoiceVi('Giọng miền Nam', ''), 'Southern Vietnamese accent');
+  assert.equal(inferAccentEnFromVoiceVi('', 'Giọng Hà Nội trầm ấm'), 'Northern Vietnamese accent');
+  assert.equal(inferAccentEnFromVoiceVi('Mẹ giọng Bắc, con giọng Nam', ''), '');
+
+  // Character has Voice DNA containing "sharp" ("bright sharp mid-high voice"), while shot compactTone is calm
+  const sharpVoiceChar: ChannelCharacter = {
+    ...SAMPLE_CHARACTERS[0],
+    code: 'CHAR_02',
+    name: 'Trà My',
+    roleVi: 'Tiểu tam trơ trẽn, lả lơi',
+    visualDnaEn: '25-year-old Vietnamese woman, wavy dark hair',
+    visualDnaVi: 'Nữ 25 tuổi',
+    voiceAccentVi: 'Giọng miền Nam',
+    voiceAccentEn: '',
+    voiceStyleVi: ''
+  };
+
+  const calmShotFrame: CleanSceneFrame = {
+    id: 'scene-anti-drift-calm',
+    kind: 'scene',
+    sceneNumber: 1,
+    shotCode: '1A',
+    isSceneAnchor: true,
+    label: 'Cảnh 1A',
+    aspectRatio: '9:16',
+    cameraAngle: 'establishing_wide',
+    locationId: 'LOC_01',
+    charactersPresent: ['CHAR_02'],
+    basePromptEn: 'CHAR_02 stands calmly.',
+    cleanPrompt: 'CHAR_02 stands calmly.',
+    excludedFields: [],
+    videoPrompt: {
+      durationSec: 5,
+      cameraMovement: 'static tripod',
+      motionPromptEn: 'CHAR_02 turns her head gently.',
+      cleanMotionPrompt: 'CHAR_02 turns her head gently.',
+      speechMode: 'on_camera_lipsync',
+      speakerCode: 'CHAR_02',
+      spokenLineVi: 'Dạ má, để con tính lại chuyện này.',
+      deliveryToneEn: 'calm conversational tone',
+      excludedFields: []
+    }
+  };
+
+  const calmPrompt = buildSyncedMotionPromptEn({
+    frame: calmShotFrame,
+    matchedCharacters: [sharpVoiceChar],
+    matchedLocation: null,
+    exportFormat: 'muse_ai',
+    audioMode: 'veo3_native_lipsync',
+    museVoiceAccent: 'auto'
+  });
+
+  // Fallback inferred Southern Vietnamese accent from voiceAccentVi AND appeared only once
+  assert.match(calmPrompt, /consistent Southern Vietnamese accent/);
+  assert.equal((calmPrompt.match(/Southern Vietnamese accent/gi) || []).length, 1);
+  // Voice DNA still has "bright sharp mid-high voice", yet calm compactTone gets "from first word to last"
+  assert.match(calmPrompt, /Voice DNA \(CHAR_02: 25-year-old woman, bright sharp mid-high voice\)\./);
+  assert.match(
+    calmPrompt,
+    /Keep the exact same regional pronunciation, cadence, and vocal timbre from first word to last with zero accent drift\./
+  );
+  assert.doesNotMatch(calmPrompt, /across emotional intensity/);
+
+  // Now change compactTone to an intense emotion -> triggers "across emotional intensity"
+  const intensePrompt = buildSyncedMotionPromptEn({
+    frame: {
+      ...calmShotFrame,
+      videoPrompt: {
+        ...calmShotFrame.videoPrompt!,
+        deliveryToneEn: 'angry sharp scolding tone'
+      }
+    },
+    matchedCharacters: [sharpVoiceChar],
+    matchedLocation: null,
+    exportFormat: 'muse_ai',
+    audioMode: 'veo3_native_lipsync',
+    museVoiceAccent: 'auto'
+  });
+  assert.match(
+    intensePrompt,
+    /Keep the exact same regional pronunciation, cadence, and vocal timbre across emotional intensity with zero accent drift\./
+  );
+});
+
+test('Native Audio PHẦN 4 emits [VOICE & ACCENT LOCK] header and GATE 4 detector warns on lexical dialect mismatch & unpinned multi-clip speakers', () => {
+  assert.equal(detectLexicalDialectMismatch('Con hổng làm đâu nghen!', 'northern')?.mismatchedRegion, 'southern');
+  assert.equal(detectLexicalDialectMismatch('Dạ má, để con tính vậy ha.', 'southern'), null);
+  assert.equal(detectLexicalDialectMismatch('Vâng ạ, con biết rồi nhé.', 'southern')?.mismatchedRegion, 'northern');
+
+  const northChar: ChannelCharacter = {
+    ...SAMPLE_CHARACTERS[0],
+    code: 'CHAR_01',
+    name: 'Bà Hạnh',
+    voiceAccentVi: 'Giọng miền Bắc',
+    voiceAccentEn: 'Northern Vietnamese accent'
+  };
+  const unpinnedChar: ChannelCharacter = {
+    ...SAMPLE_CHARACTERS[0],
+    id: 'char_lan',
+    code: 'CHAR_02',
+    name: 'Lan',
+    voiceAccentVi: '',
+    voiceAccentEn: ''
+  };
+
+  const frames: CleanSceneFrame[] = [
+    {
+      id: 'f-1a',
+      kind: 'scene',
+      sceneNumber: 1,
+      shotCode: '1A',
+      isSceneAnchor: true,
+      label: 'Cảnh 1A',
+      aspectRatio: '9:16',
+      cameraAngle: 'establishing_wide',
+      locationId: 'LOC_01',
+      charactersPresent: ['CHAR_01'],
+      basePromptEn: 'CHAR_01 stands in living room.',
+      cleanPrompt: 'CHAR_01 stands in living room.',
+      excludedFields: [],
+      videoPrompt: {
+        durationSec: 5,
+        cameraMovement: 'static tripod',
+        motionPromptEn: 'CHAR_01 turns slightly.',
+        cleanMotionPrompt: 'CHAR_01 turns slightly.',
+        speechMode: 'on_camera_lipsync',
+        speakerCode: 'CHAR_01',
+        spokenLineVi: 'Con hổng chịu nổi nữa đâu nghen!',
+        deliveryToneEn: 'Northern Vietnamese accent, tense voice',
+        excludedFields: []
+      }
+    },
+    {
+      id: 'f-2a',
+      kind: 'scene',
+      sceneNumber: 2,
+      shotCode: '2A',
+      isSceneAnchor: true,
+      label: 'Cảnh 2A',
+      aspectRatio: '9:16',
+      cameraAngle: 'establishing_wide',
+      locationId: 'LOC_01',
+      charactersPresent: ['CHAR_02'],
+      basePromptEn: 'CHAR_02 stands near doorway.',
+      cleanPrompt: 'CHAR_02 stands near doorway.',
+      excludedFields: [],
+      videoPrompt: {
+        durationSec: 5,
+        cameraMovement: 'static tripod',
+        motionPromptEn: 'CHAR_02 exhales quietly.',
+        cleanMotionPrompt: 'CHAR_02 exhales quietly.',
+        speechMode: 'on_camera_lipsync',
+        speakerCode: 'CHAR_02',
+        spokenLineVi: 'Con biết lỗi của con rồi.',
+        deliveryToneEn: 'quiet voice',
+        excludedFields: []
+      }
+    },
+    {
+      id: 'f-3a',
+      kind: 'scene',
+      sceneNumber: 3,
+      shotCode: '3A',
+      isSceneAnchor: true,
+      label: 'Cảnh 3A',
+      aspectRatio: '9:16',
+      cameraAngle: 'establishing_wide',
+      locationId: 'LOC_01',
+      charactersPresent: ['CHAR_02'],
+      basePromptEn: 'CHAR_02 steps forward.',
+      cleanPrompt: 'CHAR_02 steps forward.',
+      excludedFields: [],
+      videoPrompt: {
+        durationSec: 5,
+        cameraMovement: 'static tripod',
+        motionPromptEn: 'CHAR_02 steps forward.',
+        cleanMotionPrompt: 'CHAR_02 steps forward.',
+        speechMode: 'on_camera_lipsync',
+        speakerCode: 'CHAR_02',
+        spokenLineVi: 'Xin mẹ đừng giận con nữa.',
+        deliveryToneEn: 'quiet voice',
+        excludedFields: []
+      }
+    }
+  ];
+
+  const nativePack = buildMultiPlatformExternalRenderPack({
+    frames,
+    characters: [northChar, unpinnedChar],
+    channelLocations: SAMPLE_LOCATIONS,
+    styleLock: SAMPLE_STYLE_LOCK,
+    aspectRatio: '9:16',
+    format: 'muse_ai',
+    museExportMode: 'agent_workflow',
+    motionAudioMode: 'veo3_native_lipsync',
+    museVoiceAccent: 'auto'
+  });
+
+  assert.match(
+    nativePack.sectionTexts.part4Shots,
+    /\[VOICE & ACCENT LOCK: CHAR_01 = Northern Vietnamese accent \| CHAR_02 = Auto Vietnamese \(chưa khóa vùng miền\)\]/
+  );
+  assert.equal(nativePack.shots[0].effectiveVoiceAccentEn, 'Northern Vietnamese accent');
+  assert.ok(
+    (nativePack.museSanitizationNotesVi || []).some(
+      (n) => /1A/.test(n) && /CHAR_01/.test(n) && /hổng|nghen/.test(n) && /SỬA 1A/.test(n)
+    )
+  );
+  assert.ok(
+    (nativePack.museSanitizationNotesVi || []).some(
+      (n) => /CHAR_02/.test(n) && /2 clip thoại/.test(n) && /chưa khóa vùng miền/.test(n)
+    )
+  );
+
+  // Silent Render must NOT emit [VOICE & ACCENT LOCK] or Native Audio dialect warnings
+  const silentPack = buildMultiPlatformExternalRenderPack({
+    frames,
+    characters: [northChar, unpinnedChar],
+    channelLocations: SAMPLE_LOCATIONS,
+    styleLock: SAMPLE_STYLE_LOCK,
+    aspectRatio: '9:16',
+    format: 'muse_ai',
+    museExportMode: 'agent_workflow',
+    motionAudioMode: 'silent_render',
+    museVoiceAccent: 'auto'
+  });
+  assert.doesNotMatch(silentPack.sectionTexts.part4Shots, /\[VOICE & ACCENT LOCK:/);
+  assert.ok(
+    !(silentPack.museSanitizationNotesVi || []).some((n) => /chưa khóa vùng miền|hổng/.test(n))
+  );
+
+  // Direct call test for detectDialectDriftRisksForNativeAudio
+  const directNotes = detectDialectDriftRisksForNativeAudio({
+    shots: nativePack.shots,
+    characters: [northChar, unpinnedChar],
+    museVoiceAccent: 'auto'
+  });
+  assert.ok(directNotes.length >= 2);
+});
+
+test('buildSyncedMotionPromptEn uses hesitant trembling-hurried pacing for panicked/hesitant short shots while excluding composed/restrained trembling', () => {
+  assert.equal(isPanickedOrHesitantDeliveryTone('panicked, stammering, cornered'), true);
+  assert.equal(isPanickedOrHesitantDeliveryTone('hesitant trembling voice'), true);
+  assert.equal(isPanickedOrHesitantDeliveryTone('flustered shocked whisper'), true);
+  assert.equal(isPanickedOrHesitantDeliveryTone('trembling voice'), true);
+  assert.equal(isPanickedOrHesitantDeliveryTone('trembling restrained voice'), false);
+  assert.equal(isPanickedOrHesitantDeliveryTone('trembling but composed'), false);
+  assert.equal(isPanickedOrHesitantDeliveryTone('trembling yet firm'), false);
+  assert.equal(isPanickedOrHesitantDeliveryTone('trembling yet calm and steady'), false);
+
+  const panicked3CFrame: CleanSceneFrame = {
+    id: 'scene-3c-panicked',
+    kind: 'scene',
+    sceneNumber: 3,
+    shotCode: '3C',
+    isSceneAnchor: false,
+    label: 'Cảnh 3C',
+    aspectRatio: '9:16',
+    cameraAngle: 'closeup_reaction',
+    locationId: 'LOC_01',
+    charactersPresent: ['CHAR_01'],
+    basePromptEn: 'CHAR_01 steps back clutching the papers.',
+    cleanPrompt: 'CHAR_01 steps back clutching the papers.',
+    excludedFields: [],
+    videoPrompt: {
+      durationSec: 5,
+      cameraMovement: 'subtle handheld',
+      motionPromptEn: 'CHAR_01 recoils slightly.',
+      cleanMotionPrompt: 'CHAR_01 recoils slightly.',
+      speechMode: 'on_camera_lipsync',
+      speakerCode: 'CHAR_01',
+      spokenLineVi: 'Em... em không cố ý làm vậy đâu!',
+      deliveryToneEn: 'panicked, stammering, cornered',
+      excludedFields: []
+    }
+  };
+
+  const hesitantPacingRe =
+    /Starts speaking promptly with natural hesitant pauses and a slightly trembling, hurried cadence, keeping the final words clear without clipping\./;
+  const defaultPacingRe =
+    /Starts speaking promptly with tight natural pacing, no long silent pauses\./;
+  const briskPacingRe =
+    /Starts speaking immediately on frame 1 with brisk, crisp natural pacing and zero dead air to finish the full line cleanly\./;
+
+  for (const tone of [
+    'panicked, stammering, cornered',
+    'hesitant, cornered voice',
+    'flustered shocked tone',
+    'trembling voice'
+  ]) {
+    const prompt = buildSyncedMotionPromptEn({
+      frame: {
+        ...panicked3CFrame,
+        videoPrompt: { ...panicked3CFrame.videoPrompt!, deliveryToneEn: tone }
+      },
+      matchedCharacters: SAMPLE_CHARACTERS.slice(0, 1),
+      matchedLocation: null,
+      exportFormat: 'muse_ai',
+      audioMode: 'veo3_native_lipsync',
+      museVoiceAccent: 'northern'
+    });
+    assert.match(prompt, hesitantPacingRe);
+    assert.doesNotMatch(prompt, /no long silent pauses|zero dead air/);
+  }
+
+  for (const controlledTone of [
+    'trembling restrained voice',
+    'trembling but composed',
+    'trembling yet firm'
+  ]) {
+    const prompt = buildSyncedMotionPromptEn({
+      frame: {
+        ...panicked3CFrame,
+        videoPrompt: { ...panicked3CFrame.videoPrompt!, deliveryToneEn: controlledTone }
+      },
+      matchedCharacters: SAMPLE_CHARACTERS.slice(0, 1),
+      matchedLocation: null,
+      exportFormat: 'muse_ai',
+      audioMode: 'veo3_native_lipsync',
+      museVoiceAccent: 'northern'
+    });
+    assert.match(prompt, defaultPacingRe);
+    assert.doesNotMatch(prompt, hesitantPacingRe);
+  }
+
+  const longPanickedPrompt = buildSyncedMotionPromptEn({
+    frame: {
+      ...panicked3CFrame,
+      videoPrompt: {
+        ...panicked3CFrame.videoPrompt!,
+        durationSec: 5,
+        spokenLineVi:
+          'Em xin anh đừng nói với mẹ chuyện tối hôm qua vì thật sự em không hề biết mọi việc lại đi xa đến mức này đâu!'
+      }
+    },
+    matchedCharacters: SAMPLE_CHARACTERS.slice(0, 1),
+    matchedLocation: null,
+    exportFormat: 'muse_ai',
+    audioMode: 'veo3_native_lipsync',
+    museVoiceAccent: 'northern'
+  });
+  assert.match(longPanickedPrompt, briskPacingRe);
+  assert.doesNotMatch(longPanickedPrompt, hesitantPacingRe);
+});
+
+test('sanitizeSpeakingVerbsForNativeAudioAction & buildSyncedMotionPromptEn smooth leading speaking verbs concisely without silent/non-verbal leaks or losing dialogue locks', () => {
+  const s1 = sanitizeSpeakingVerbsForNativeAudioAction('CHAR_01 leans forward while speaking.');
+  assert.equal(s1, 'CHAR_01 leans forward with tense focus.');
+
+  const s2 = sanitizeSpeakingVerbsForNativeAudioAction('CHAR_02 turns away speaking dismissively.');
+  assert.equal(s2, 'CHAR_02 turns away reacting with a dismissive expression.');
+
+  const s3 = sanitizeSpeakingVerbsForNativeAudioAction('CHAR_01 speaks sharply after her final line.');
+  assert.equal(s3, 'CHAR_01 holds a sharp expression.');
+
+  const s4 = sanitizeSpeakingVerbsForNativeAudioAction('CHAR_02 argues back sharply while pleading.');
+  assert.equal(s4, 'CHAR_02 reacts with sharp tension and earnest urgency.');
+
+  const s5 = sanitizeSpeakingVerbsForNativeAudioAction('CHAR_01 trembles while pleading desperately.');
+  assert.equal(s5, 'CHAR_01 trembles with desperate urgency.');
+
+  for (const cleaned of [s1, s2, s3, s4, s5]) {
+    assert.doesNotMatch(cleaned, /\bsilent\b|\bin silence\b|\bnon-verbally\b|\bquiet\b/i);
+  }
+
+  const baseFrame: CleanSceneFrame = {
+    id: 'scene-native-smooth-action',
+    kind: 'scene',
+    sceneNumber: 2,
+    shotCode: '2B',
+    isSceneAnchor: false,
+    label: 'Cảnh 2B',
+    aspectRatio: '9:16',
+    cameraAngle: 'closeup_reaction',
+    locationId: 'LOC_01',
+    charactersPresent: ['CHAR_01'],
+    basePromptEn: 'CHAR_01 turns slightly toward the doorway.',
+    cleanPrompt: 'CHAR_01 turns slightly toward the doorway.',
+    excludedFields: [],
+    videoPrompt: {
+      durationSec: 5,
+      cameraMovement: 'static tripod',
+      motionPromptEn: 'CHAR_01 turns away speaking dismissively while pleading.',
+      cleanMotionPrompt: 'CHAR_01 turns away speaking dismissively while pleading.',
+      speechMode: 'on_camera_lipsync',
+      speakerCode: 'CHAR_01',
+      spokenLineVi: 'Thôi đừng nói thêm gì nữa.',
+      deliveryToneEn: 'cold firm tone',
+      excludedFields: []
+    }
+  };
+
+  for (const rawMotion of [
+    'CHAR_01 leans forward while speaking.',
+    'CHAR_01 turns away speaking dismissively.',
+    'CHAR_01 speaks sharply after her final line.',
+    'CHAR_01 argues back sharply.',
+    'CHAR_01 trembles while pleading.'
+  ]) {
+    const prompt = buildSyncedMotionPromptEn({
+      frame: {
+        ...baseFrame,
+        videoPrompt: { ...baseFrame.videoPrompt!, motionPromptEn: rawMotion }
+      },
+      matchedCharacters: SAMPLE_CHARACTERS.slice(0, 1),
+      matchedLocation: null,
+      exportFormat: 'muse_ai',
+      audioMode: 'veo3_native_lipsync',
+      museVoiceAccent: 'northern'
+    });
+
+    assert.doesNotMatch(
+      prompt,
+      /\bwhile speaking\b|\bspeaking dismissively\b|\bspeaks sharply\b|\bargues back\b|\bwhile pleading\b/i
+    );
+    assert.doesNotMatch(prompt, /\bin silence\b|\bnon-verbally\b|\bsilent posture\b|\bsilent expression\b/i);
+    assert.match(
+      prompt,
+      /Single speaker CHAR_01 speaks in consistent Northern Vietnamese accent \(consistent voice timbre across shots, cold firm tone\): "Thôi đừng nói thêm gì nữa\."\./
+    );
+    assert.match(prompt, /Starts speaking promptly with tight natural pacing, no long silent pauses\./);
+    assert.match(prompt, /Voice DNA \(CHAR_01:/);
+    assert.match(
+      prompt,
+      /Keep the exact same regional pronunciation, cadence, and vocal timbre from first word to last with zero accent drift\./
+    );
+
+    const leadingSentence = prompt.split('Locked tripod camera')[0].trim();
+    const leadingWords = leadingSentence.split(/\s+/).length;
+    assert.ok(leadingWords <= 10, `Expected concise leading action (<= 10 words), got ${leadingWords}: ${leadingSentence}`);
+    const totalWords = prompt.trim().split(/\s+/).length;
+    assert.ok(totalWords <= 95, `Expected balanced Native Audio prompt, got ${totalWords} words:\n${prompt}`);
+  }
+
+  // Silent shot in veo3_native_lipsync mode stays untouched by Native Audio on-camera action smoother
+  const silentInNativePrompt = buildSyncedMotionPromptEn({
+    frame: {
+      ...baseFrame,
+      videoPrompt: {
+        ...baseFrame.videoPrompt!,
+        speechMode: 'silent',
+        spokenLineVi: '',
+        motionPromptEn: 'CHAR_01 speaks sharply across the room.'
+      }
+    },
+    matchedCharacters: SAMPLE_CHARACTERS.slice(0, 1),
+    matchedLocation: null,
+    exportFormat: 'muse_ai',
+    audioMode: 'veo3_native_lipsync'
+  });
+  assert.match(silentInNativePrompt, /^CHAR_01 speaks sharply across the room\./);
+});
+
+
 
 
 

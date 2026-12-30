@@ -1090,7 +1090,7 @@ export function getAgentOutputSchemaDescriptor(
                     },
                     sfx_cue: {
                       type: 'STRING',
-                      enum: ['whoosh_soft', 'riser', 'pop', 'none'],
+                      enum: ['whoosh_soft', 'riser', 'pop', 'impact', 'none'],
                       sampleValue: 'none'
                     }
                   },

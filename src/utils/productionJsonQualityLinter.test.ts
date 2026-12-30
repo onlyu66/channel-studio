@@ -1834,3 +1834,56 @@ test('v8 Auto-Repair prompt includes JSON quote safety, clean language rules, an
     undefined
   );
 });
+
+test('WARNING DIALECT_LEXICAL_DRIFT_RISK: warns without blocking when spoken_line_vi mixes particles from another dialect region', () => {
+  const img6a = makeBase6aResult();
+  const vid6b = makeBase6bResult({
+    voiceover: {
+      speaking_style_prompt: 'Giọng Bắc tự nhiên cho cả hai nhân vật.'
+    },
+    sceneClips: [
+      {
+        scene: 1,
+        shot_code: '1A',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_01', 'CHAR_02'],
+        duration_sec: 5,
+        camera_movement: 'Locked tripod',
+        motion_prompt_en: 'CHAR_01 on frame left speaks calmly.',
+        speech_mode: 'on_camera_lipsync',
+        speaker_code: 'CHAR_01',
+        delivery_tone_en: 'Northern Vietnamese accent, calm',
+        spoken_line_vi: 'Con hổng làm đâu nghen!',
+        on_screen_caption_vi: ''
+      },
+      {
+        scene: 1,
+        shot_code: '1B',
+        location_id: 'LOC_01',
+        characters_present: ['CHAR_02'],
+        duration_sec: 5,
+        camera_movement: 'Locked tripod',
+        motion_prompt_en: 'CHAR_02 on frame right nods gently.',
+        speech_mode: 'on_camera_lipsync',
+        speaker_code: 'CHAR_02',
+        delivery_tone_en: 'Northern Vietnamese accent, gentle',
+        spoken_line_vi: 'Vâng ạ, con hiểu rồi nhé.',
+        on_screen_caption_vi: ''
+      }
+    ]
+  });
+
+  const linted = lintProductionJson({
+    agentId: 'video_gen',
+    result: vid6b,
+    upstreamImageResult: img6a
+  });
+
+  assert.equal(linted.errors.length, 0);
+  assert.equal(linted.passed, true);
+  const dialectWarnings = linted.warnings.filter((w) => w.code === 'DIALECT_LEXICAL_DRIFT_RISK');
+  assert.equal(dialectWarnings.length, 1);
+  assert.equal(dialectWarnings[0].shotCode, '1A');
+  assert.match(dialectWarnings[0].messageVi, /Giọng Nam.*'hổng'.*'nghen'|'nghen'.*'hổng'/);
+});
+

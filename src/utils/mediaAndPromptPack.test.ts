@@ -5764,7 +5764,8 @@ test('U47 — Agent 6c Video Editor: EDL Plan, Ken Burns & Transition Math, FCPX
             transition_in: 'cut',
             transition_duration_sec: 0,
             overlay_caption_vi: 'Bí mật 3 giây đầu tiên!',
-            caption_position: 'bottom_safe'
+            caption_position: 'bottom_safe',
+            sfx_cue: 'impact'
           },
           {
             scene: 2,
@@ -5773,7 +5774,8 @@ test('U47 — Agent 6c Video Editor: EDL Plan, Ken Burns & Transition Math, FCPX
             transition_in: 'crossfade',
             transition_duration_sec: 0.4,
             overlay_caption_vi: 'Quy trình thực chiến từng bước',
-            caption_position: 'center'
+            caption_position: 'center',
+            sfx_cue: 'invalid_sfx'
           }
         ],
         caption_styling: {
@@ -5798,9 +5800,11 @@ test('U47 — Agent 6c Video Editor: EDL Plan, Ken Burns & Transition Math, FCPX
   assert.equal(plan.cuts.length, 2);
   assert.equal(plan.cuts[0].cameraEffect, 'zoom_in');
   assert.equal(plan.cuts[0].overlayCaptionVi, 'Bí mật 3 giây đầu tiên!');
+  assert.equal(plan.cuts[0].sfxCue, 'impact');
   assert.equal(plan.cuts[1].cameraEffect, 'pan_left');
   assert.equal(plan.cuts[1].transitionIn, 'crossfade');
   assert.equal(plan.cuts[1].transitionDurationSec, 0.4);
+  assert.equal(plan.cuts[1].sfxCue, 'whoosh_soft');
 
   const kbStart = computeKenBurnsTransform({
     effect: 'zoom_in',
@@ -5964,6 +5968,10 @@ test('U47 — Agent 6c Video Editor: EDL Plan, Ken Burns & Transition Math, FCPX
   assert.ok(schema6c);
   assert.ok(schema6c.properties?.core?.properties?.edit_strategy);
   assert.ok(schema6c.properties?.platform?.properties?.timeline_cuts);
+  assert.deepEqual(
+    schema6c.properties?.platform?.properties?.timeline_cuts?.items?.properties?.sfx_cue?.enum,
+    ['whoosh_soft', 'riser', 'pop', 'impact', 'none']
+  );
 
   const fb = getPresetPlatformProfiles('local').find((p) => p.id === 'facebook')!;
   const xml6c = buildAgentContextXml({

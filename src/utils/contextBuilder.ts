@@ -1923,6 +1923,7 @@ export function buildAgentContextXml(params: BuildAgentContextParams): {
             default_outfit_en: ch.defaultOutfitEn,
             signature_props_en: ch.signaturePropsEn,
             negative_traits_en: ch.negativeTraitsEn,
+            voice_style_vi: ch.voiceStyleVi,
             voice_accent_vi: ch.voiceAccentVi,
             voice_accent_en: ch.voiceAccentEn,
             has_locked_portrait_sheet: Boolean(

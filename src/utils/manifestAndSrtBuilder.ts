@@ -423,6 +423,8 @@ export type VideoEditorTransitionKind =
 
 export type VideoEditorCaptionPosition = 'top_safe' | 'center' | 'bottom_safe';
 
+export type VideoEditorSfxCue = 'whoosh_soft' | 'riser' | 'pop' | 'impact' | 'none';
+
 export interface VideoEditCutConfig {
   scene: number;
   startSec: number;
@@ -435,7 +437,7 @@ export interface VideoEditCutConfig {
   transitionDurationSec: number;
   overlayCaptionVi: string;
   captionPosition: VideoEditorCaptionPosition;
-  sfxCue: string;
+  sfxCue: VideoEditorSfxCue;
 }
 
 export interface VideoEditCaptionStyling {
@@ -706,6 +708,20 @@ function normalizeCaptionPosition(raw: unknown): VideoEditorCaptionPosition {
   return 'bottom_safe';
 }
 
+export function normalizeSfxCue(raw: unknown, idx: number): VideoEditorSfxCue {
+  const v = String(raw || '').trim().toLowerCase();
+  if (
+    v === 'whoosh_soft' ||
+    v === 'riser' ||
+    v === 'pop' ||
+    v === 'impact' ||
+    v === 'none'
+  ) {
+    return v;
+  }
+  return idx === 0 ? 'pop' : 'whoosh_soft';
+}
+
 /**
  * Trích xuất Kế hoạch Dựng Video Hoàn chỉnh (VideoEditPlan / EDL) từ kết quả Agent 6c (`video_edit`)
  * hoặc tự tổng hợp bộ điểm cắt thông minh từ `segments` của Bước 6a/6b khi người dùng chưa chạy Agent 6c.
@@ -770,7 +786,7 @@ export function extractVideoEditPlanFromOutputs(params: {
         params.topic ||
         `Cảnh ${seg.scene}`,
       captionPosition: normalizeCaptionPosition(matched?.caption_position),
-      sfxCue: String(matched?.sfx_cue || (idx === 0 ? 'pop' : 'whoosh_soft'))
+      sfxCue: normalizeSfxCue(matched?.sfx_cue, idx)
     };
   });
 

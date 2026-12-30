@@ -61,6 +61,7 @@ interface CharacterFormState {
   defaultOutfitEn: string;
   signaturePropsEn: string;
   negativeTraitsEn: string;
+  voiceStyleVi: string;
   voiceAccentVi: string;
   voiceAccentEn: string;
   isLocked: boolean;
@@ -98,6 +99,7 @@ function createEmptyForm(existing: ChannelCharacter[]): CharacterFormState {
     defaultOutfitEn: '',
     signaturePropsEn: '',
     negativeTraitsEn: '',
+    voiceStyleVi: '',
     voiceAccentVi: '',
     voiceAccentEn: '',
     isLocked: true,
@@ -312,6 +314,7 @@ export const ChannelCharacterBiblePanel: React.FC<ChannelCharacterBiblePanelProp
         defaultOutfitEn: ch.defaultOutfitEn || '',
         signaturePropsEn: ch.signaturePropsEn || '',
         negativeTraitsEn: ch.negativeTraitsEn || '',
+        voiceStyleVi: ch.voiceStyleVi || '',
         voiceAccentVi: ch.voiceAccentVi || '',
         voiceAccentEn: ch.voiceAccentEn || '',
         isLocked: ch.isLocked,
@@ -555,7 +558,7 @@ export const ChannelCharacterBiblePanel: React.FC<ChannelCharacterBiblePanelProp
         referenceSheetMimeType: mimeType || null,
         referenceSheetSource: sheetSource || null,
         ...(existing?.voicePreset ? { voicePreset: existing.voicePreset } : {}),
-        ...(existing?.voiceStyleVi ? { voiceStyleVi: existing.voiceStyleVi } : {}),
+        ...(form.voiceStyleVi.trim() ? { voiceStyleVi: form.voiceStyleVi.trim() } : {}),
         ...(form.voiceAccentVi.trim() ? { voiceAccentVi: form.voiceAccentVi.trim() } : {}),
         ...(form.voiceAccentEn.trim() ? { voiceAccentEn: form.voiceAccentEn.trim() } : {}),
         ...(typeof existing?.voiceRateDelta === 'number'
@@ -794,15 +797,56 @@ export const ChannelCharacterBiblePanel: React.FC<ChannelCharacterBiblePanelProp
             <span>Tự động truyền sang Agent 6a, CleanFrame đa góc quay &amp; Video 6b</span>
           </div>
         </div>
-        <button
-          type="button"
-          data-testid="character-bible-add-btn"
-          onClick={openCreateForm}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-2xs transition-colors whitespace-nowrap shrink-0"
-        >
-          <Plus className="w-4 h-4" />
-          <span>Thêm nhân vật</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {characters.length > 0 && (
+            <select
+              aria-label="Khóa nhanh vùng miền cho toàn bộ nhân vật"
+              data-testid="character-bible-batch-accent-select"
+              defaultValue=""
+              onChange={(e) => {
+                const chosen = VOICE_ACCENT_PRESETS.find((p) => p.en === e.target.value);
+                if (!chosen) return;
+                void (async () => {
+                  const nowIso = new Date().toISOString();
+                  for (const ch of characters) {
+                    await onSaveCharacter({
+                      ...ch,
+                      ...(chosen.vi ? { voiceAccentVi: chosen.vi } : { voiceAccentVi: '' }),
+                      ...(chosen.en ? { voiceAccentEn: chosen.en } : { voiceAccentEn: '' }),
+                      updatedAt: nowIso
+                    });
+                  }
+                  setNotice({
+                    type: 'success',
+                    text: chosen.en
+                      ? `Đã khóa ${chosen.vi} cho toàn bộ ${characters.length} nhân vật.`
+                      : `Đã đặt lại vùng miền mặc định cho ${characters.length} nhân vật.`
+                  });
+                })();
+                e.target.value = '';
+              }}
+              className="px-2.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg"
+            >
+              <option value="" disabled>
+                Khóa 1 vùng miền cho cả dàn NV...
+              </option>
+              {VOICE_ACCENT_PRESETS.filter((p) => p.en).map((preset) => (
+                <option key={`batch-${preset.en}`} value={preset.en}>
+                  Áp dụng tất cả: {preset.vi}
+                </option>
+              ))}
+            </select>
+          )}
+          <button
+            type="button"
+            data-testid="character-bible-add-btn"
+            onClick={openCreateForm}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-2xs transition-colors whitespace-nowrap shrink-0"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Thêm nhân vật</span>
+          </button>
+        </div>
       </div>
 
       {/* Status Notice */}
@@ -1019,14 +1063,14 @@ export const ChannelCharacterBiblePanel: React.FC<ChannelCharacterBiblePanelProp
             </div>
           </div>
 
-          {/* Regional Voice Accent Lock */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+          {/* Regional Voice Accent Lock + Voice Style / Cadence */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-1">
             <div>
               <label
                 htmlFor="char-voice-accent-preset"
                 className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
               >
-                Khóa giọng vùng miền (Voice Accent Lock · Chống trôi giọng Bắc ↔ Nam)
+                Khóa giọng vùng miền (Chống trôi giọng Bắc ↔ Nam)
               </label>
               <select
                 id="char-voice-accent-preset"
@@ -1061,7 +1105,7 @@ export const ChannelCharacterBiblePanel: React.FC<ChannelCharacterBiblePanelProp
                 htmlFor="char-voice-accent-en"
                 className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
               >
-                Mô tả giọng vùng miền (English cho Native Audio / Motion Prompt)
+                Mô tả giọng vùng miền (English · Native Audio)
               </label>
               <input
                 id="char-voice-accent-en"
@@ -1076,6 +1120,23 @@ export const ChannelCharacterBiblePanel: React.FC<ChannelCharacterBiblePanelProp
                 }
                 placeholder="Northern Vietnamese accent"
                 className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor="char-voice-style-vi"
+                className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+              >
+                Chất giọng &amp; Nhịp khẩu ngữ (Voice DNA)
+              </label>
+              <input
+                id="char-voice-style-vi"
+                data-testid="char-form-voice-style-vi-input"
+                type="text"
+                value={form.voiceStyleVi}
+                onChange={(e) => updateFormFields({ voiceStyleVi: e.target.value })}
+                placeholder="Giọng trầm đanh, ngắt nhịp rõ chữ..."
+                className="w-full px-3 py-2 text-sm bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg"
               />
             </div>
           </div>
@@ -1463,6 +1524,23 @@ export const ChannelCharacterBiblePanel: React.FC<ChannelCharacterBiblePanelProp
                       <p className="text-[11px] text-slate-500 dark:text-[#8B98AB] truncate mt-0.5">
                         {ch.roleVi || 'Nhân vật kênh'}
                       </p>
+                      {(ch.voiceAccentVi || ch.voiceAccentEn || ch.voiceStyleVi) && (
+                        <div className="flex flex-wrap items-center gap-1 mt-1">
+                          {(ch.voiceAccentVi || ch.voiceAccentEn) && (
+                            <span
+                              data-testid={`char-card-accent-badge-${ch.code}`}
+                              className="inline-flex items-center px-1.5 py-0.5 rounded bg-violet-50 dark:bg-violet-500/15 border border-violet-200/80 dark:border-violet-500/35 text-[10px] font-semibold text-violet-800 dark:text-violet-200"
+                            >
+                              {ch.voiceAccentVi || ch.voiceAccentEn}
+                            </span>
+                          )}
+                          {ch.voiceStyleVi && (
+                            <span className="text-[10px] text-slate-500 dark:text-[#8B98AB] truncate max-w-[180px]">
+                              {ch.voiceStyleVi}
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                     <span
                       className={`inline-flex items-center gap-1.5 text-[11px] font-medium whitespace-nowrap shrink-0 ${statusColorClass}`}
