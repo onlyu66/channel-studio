@@ -46,15 +46,21 @@ export async function fetchGeminiModelsCached(
       ? await fetcher(url)
       : await fetchWithFirebaseAuth(url, { method: 'GET' });
     const body = (await res.json().catch(() => null)) as
-      | (Partial<GeminiModelsDiscoveryResponse> & { error?: string })
+      | (GeminiModelsDiscoveryResponse & { error?: unknown })
+      | { ok?: false; error?: string | { code?: string | number; message?: string } }
       | null;
     if (!res.ok || !body?.ok) {
-      if (forceRefresh) {
-        throw new Error(
-          body?.error || `Không thể tải danh sách model từ Gemini API (HTTP ${res.status}).`
-        );
-      }
-      return null;
+      const rawErr = body?.error as
+        | string
+        | { code?: string | number; message?: string }
+        | undefined;
+      const errMsg =
+        typeof rawErr === 'string'
+          ? rawErr
+          : rawErr && typeof rawErr === 'object' && typeof rawErr.message === 'string'
+            ? `${rawErr.code ? `[${rawErr.code}] ` : ''}${rawErr.message}`
+            : `Không thể tải danh sách model từ Gemini API (HTTP ${res.status}).`;
+      throw new Error(errMsg);
     }
     const payload = body as GeminiModelsDiscoveryResponse;
     cachedEntry = {

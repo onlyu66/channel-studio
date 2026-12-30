@@ -171,7 +171,7 @@ export function getFirebaseProjectId(): string {
   } catch {
     // ignore
   }
-  return process.env.FIREBASE_PROJECT_ID || 'gen-lang-client-0857200872';
+  return process.env.FIREBASE_PROJECT_ID || 'gen-lang-client-0836084172';
 }
 
 export function getFirebaseDatabaseId(): string {
@@ -818,7 +818,11 @@ export function createApiRouter(options?: {
     }
 
     const normalizedEmail = decoded.email.toLowerCase().trim();
-    if (!decoded.emailVerified || !runtimeConfig.allowedEmails.includes(normalizedEmail)) {
+    const allowAllVerifiedUsers = runtimeConfig.allowedEmails.includes('*');
+    if (
+      !decoded.emailVerified ||
+      (!allowAllVerifiedUsers && !runtimeConfig.allowedEmails.includes(normalizedEmail))
+    ) {
       res.status(403).json({
         error: 'Tài khoản chưa được cấp quyền',
         message: `Tài khoản (${normalizedEmail}) không nằm trong danh sách ALLOWED_EMAILS được phép truy cập hệ thống.`,

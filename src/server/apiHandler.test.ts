@@ -1835,9 +1835,52 @@ test('3-tier Step 6b pipeline: Auto-Patch 0 token + max 1-pass Auto Surgical Sel
   }
 });
 
+test('ALLOWED_EMAILS="*" allows verified Google emails without granting admin and blocks unverified emails', async () => {
+  const wildcardVerifier = async (token: string) => {
+    if (token === 'verified_guest') {
+      return { uid: 'uid_guest', email: 'guest@gmail.com', emailVerified: true };
+    }
+    if (token === 'unverified_guest') {
+      return { uid: 'uid_unverified', email: 'unverified@gmail.com', emailVerified: false };
+    }
+    if (token === 'admin_user') {
+      return { uid: 'uid_admin', email: 'ngoclinhthai8@gmail.com', emailVerified: true };
+    }
+    throw new Error('Invalid token');
+  };
 
+  const srv = await startTestServer({
+    tokenVerifier: wildcardVerifier,
+    initialConfig: {
+      allowedEmails: ['*'],
+      adminEmail: 'ngoclinhthai8@gmail.com'
+    }
+  });
 
+  try {
+    const guestRes = await fetch(`${srv.baseUrl}/api/auth/verify`, {
+      headers: { Authorization: 'Bearer verified_guest' }
+    });
+    assert.equal(guestRes.status, 200);
+    const guestBody = (await guestRes.json()) as { authenticated: boolean; email: string; isAdmin: boolean };
+    assert.equal(guestBody.authenticated, true);
+    assert.equal(guestBody.email, 'guest@gmail.com');
+    assert.equal(guestBody.isAdmin, false);
 
+    const adminRes = await fetch(`${srv.baseUrl}/api/auth/verify`, {
+      headers: { Authorization: 'Bearer admin_user' }
+    });
+    assert.equal(adminRes.status, 200);
+    const adminBody = (await adminRes.json()) as { isAdmin: boolean };
+    assert.equal(adminBody.isAdmin, true);
 
-
-
+    const unverifiedRes = await fetch(`${srv.baseUrl}/api/auth/verify`, {
+      headers: { Authorization: 'Bearer unverified_guest' }
+    });
+    assert.equal(unverifiedRes.status, 403);
+    const unverifiedBody = (await unverifiedRes.json()) as { code: string };
+    assert.equal(unverifiedBody.code, 'FORBIDDEN_EMAIL');
+  } finally {
+    await srv.close();
+  }
+});

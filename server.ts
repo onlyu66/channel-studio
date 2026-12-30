@@ -34,7 +34,7 @@ function startServer() {
     const googleVerifier = createDefaultTokenVerifier();
 
     const compositeVerifier = async (token: string) => {
-      if (token === 'local_studio_session') {
+      if (!isProd && token === 'local_studio_session') {
         const defaultAllowedEmail = String(
           process.env.ADMIN_EMAIL ||
             (process.env.ALLOWED_EMAILS || '').split(',')[0] ||

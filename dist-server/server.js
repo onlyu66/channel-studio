@@ -25,10 +25,10 @@ function startServer() {
     });
   });
   const lazyApiMiddleware = createLazyExpressMiddleware(async () => {
-    const { createApiRouter, createDefaultTokenVerifier } = await import("./apiHandler-WSLTGO2L.js");
+    const { createApiRouter, createDefaultTokenVerifier } = await import("./apiHandler-ROSXZHN2.js");
     const googleVerifier = createDefaultTokenVerifier();
     const compositeVerifier = async (token) => {
-      if (token === "local_studio_session") {
+      if (!isProd && token === "local_studio_session") {
         const defaultAllowedEmail = String(
           process.env.ADMIN_EMAIL || (process.env.ALLOWED_EMAILS || "").split(",")[0] || "ngoclinhthai8@gmail.com"
         ).toLowerCase().trim();
