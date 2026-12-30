@@ -34,6 +34,7 @@ import {
   Repeat,
   Sparkles,
   Trash2,
+  Wand2,
   X
 } from 'lucide-react';
 import {
@@ -156,6 +157,11 @@ import {
 } from '../utils/scriptManualEditor';
 import { PipelineConsistencyBanner } from './PipelineConsistencyBanner';
 import { ScriptManualEditorPanel } from './ScriptManualEditorPanel';
+import { RawScreenplayConverterModal } from './RawScreenplayConverterModal';
+import type {
+  ParsedRawScreenplay,
+  ScreenplaySyncPlan
+} from '../utils/rawScreenplayConverter';
 import {
   buildChannelScopedNoteKey,
   evaluateRedoNoteControlState,
@@ -260,6 +266,10 @@ export interface CalendarAndProductionViewProps {
     summaryVi: string;
     suggestedSyncNoteVi: string;
   }) => Promise<void>;
+  onCommitRawScreenplaySync?: (
+    plan: ScreenplaySyncPlan,
+    parsed: ParsedRawScreenplay
+  ) => Promise<void>;
   onSaveWinningItem: (win: WinningItem) => Promise<void>;
   onNavigateTab: (tab: string) => void;
 }
@@ -292,6 +302,7 @@ export function CalendarAndProductionView({
   onApproveOutput,
   onOpenImportJson,
   onSaveManualScriptEdit,
+  onCommitRawScreenplaySync,
   onSaveWinningItem,
   onNavigateTab
 }: CalendarAndProductionViewProps) {
@@ -349,6 +360,14 @@ export function CalendarAndProductionView({
   const [showJsonMap, setShowJsonMap] = useState<Record<string, boolean>>({});
   const [editingScriptStepKey, setEditingScriptStepKey] = useState<string | null>(null);
   const [savingManualScript, setSavingManualScript] = useState<boolean>(false);
+  const [rawConverterTarget, setRawConverterTarget] = useState<{
+    item: CalendarItem;
+    nextVersion: number;
+    basedOn?: Record<string, number>;
+    genreId: ContentGenreId;
+    formatId: string;
+    stepKey: string;
+  } | null>(null);
   const [activeItemMediaAssets, setActiveItemMediaAssets] = useState<DriveMediaAsset[]>([]);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [copiedAiPromptId, setCopiedAiPromptId] = useState<string | null>(null);
@@ -3989,6 +4008,33 @@ export function CalendarAndProductionView({
                               </button>
                             )}
 
+                            {agentId === 'script' && onCommitRawScreenplaySync && (
+                              <button
+                                type="button"
+                                data-testid="convert-raw-screenplay-button"
+                                disabled={isRunning}
+                                onClick={() => {
+                                  const nextVer =
+                                    versions.length > 0
+                                      ? Math.max(...versions.map((v) => v.version)) + 1
+                                      : 1;
+                                  setRawConverterTarget({
+                                    item: activeItem,
+                                    nextVersion: nextVer,
+                                    basedOn: displayedOutput?.basedOn,
+                                    genreId: activeItemEffectiveGenre.genreId,
+                                    formatId: activeItem.formatId || 'short_vertical',
+                                    stepKey
+                                  });
+                                }}
+                                title="Chuyển đổi kịch bản thô tiếng Việt sang Bước 4 và đồng bộ Nhân vật/Bối cảnh (Offline-first + tùy chọn AI)"
+                                className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[32px] text-xs font-medium text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-500/15 hover:bg-emerald-100 dark:hover:bg-emerald-500/25 border border-emerald-200 dark:border-emerald-500/35 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg whitespace-normal sm:whitespace-nowrap shrink-0 transition-colors"
+                              >
+                                <Wand2 className="w-3.5 h-3.5 shrink-0" />
+                                <span>Convert kịch bản thô</span>
+                              </button>
+                            )}
+
                             {agentId === 'script' && displayedOutput && onSaveManualScriptEdit && (
                               <button
                                 type="button"
@@ -5021,6 +5067,31 @@ export function CalendarAndProductionView({
             </div>
           </div>
         </div>
+      )}
+
+      {rawConverterTarget && onCommitRawScreenplaySync && channel && (
+        <RawScreenplayConverterModal
+          isOpen={Boolean(rawConverterTarget)}
+          onClose={() => setRawConverterTarget(null)}
+          item={rawConverterTarget.item}
+          channelId={channel.id}
+          ownerId={ownerId || channel.ownerId || 'local'}
+          platformId={channel.platformId || 'default'}
+          defaultGenreId={rawConverterTarget.genreId}
+          defaultFormatId={rawConverterTarget.formatId}
+          nextScriptVersion={rawConverterTarget.nextVersion}
+          basedOn={rawConverterTarget.basedOn}
+          channelCharacters={channelCharacters}
+          channelLocations={channelLocations}
+          onCommitSync={async (plan, parsed) => {
+            await onCommitRawScreenplaySync(plan, parsed);
+            setSelectedVersionMap((prev) => {
+              const next = { ...prev };
+              delete next[rawConverterTarget.stepKey];
+              return next;
+            });
+          }}
+        />
       )}
     </div>
   );

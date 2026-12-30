@@ -1,0 +1,538 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import type { ChannelCharacter, ChannelLocation } from '../types/domain';
+import {
+  applyEnrichOnlyResponse,
+  buildStep4ScriptResult,
+  parseRawScreenplay,
+  planScreenplaySyncBatch,
+  reconcileCharacterCodeChange,
+  reconcileLocationCodeChange
+} from './rawScreenplayConverter';
+import { parseAndValidateImportedAgentJson } from './agentJsonImportHelper';
+import { buildChannelVoiceCast, extractDialogueLinesFromOutputs } from './phonicDialogueStudio';
+import { synthesizeVoiceoverCleanFromDraft } from './scriptManualEditor';
+
+const SAMPLE_SCRIPT = `TIÊU ĐỀ: Con dâu lên cơn đau đẻ, mẹ chồng mê tín bắt nhịn qua giao thừa vì sợ đẻ giờ xấu xung khắc cả nhà
+
+BỐI CẢNH CHUNG:
+- Địa điểm: Phòng khách nhà cấp 4 nông thôn
+- Không gian: Tường sơn trắng ngà ám xám xanh, nền gạch men vân sáng. Giữa phòng có bàn trà gỗ mặt kính và bộ ghế gỗ có nệm màu be. Tivi màn phẳng treo tường đối diện đang chiếu chương trình đón giao thừa. Cửa chính ở bên phải phòng.
+- Thời gian: Đêm giao thừa, hơn 23 giờ
+- Ánh sáng: Đèn LED trắng ấm trên trần, ánh tivi nhấp nháy, ngoài cửa chính tối
+- Không khí: Ngột ngạt, căng thẳng, trong khi cả xóm đang chờ đón Tết
+
+NHÂN VẬT:
+- Hạnh: nữ, 27 tuổi, người Việt Nam, da trắng hồng nhợt nhạt vì đau, mặc váy bầu dáng suông dài qua gối màu xanh dương nhạt, phụ kiện: khuyên tai tròn nhỏ, tính cách: chính diện, hiền, nhẫn nhịn, thương con, giọng miền Bắc
+- Bà Tuyết (Mẹ chồng): nữ, 58 tuổi, người Việt Nam, mặt sắc nghiêm nghị, mặc áo dài tay vải cotton màu nâu nhạt, quần vải đen ống rộng, phụ kiện: vòng ngọc ở cổ tay, tính cách: phản diện mê tín, gia trưởng, giọng miền Bắc
+- Dũng: nam, 30 tuổi, người Việt Nam, dáng người cao rắn chắc, mặc áo áo phông cotton cộc tay màu xám xanh cotton gân màu xám xanh và quần đùi kaki màu cát, phụ kiện: đồng hồ đeo tay, tính cách: chính diện, hiền nhưng quyết đoán, giọng miền Bắc
+
+CẢNH 1 - PHÒNG KHÁCH - ĐÊM GIAO THỪA
+(Tiếng pháo hoa vọng lại từ xa)
+HẠNH: Mẹ ơi, con đau lắm rồi, vỡ ối thật rồi!
+BÀ TUYẾT: BÀ TUYẾT: Cố nhịn thêm nửa tiếng qua giao thừa đã, thầy bảo sinh giờ này xung khắc cả nhà!
+
+CẢNH 2 - PHÒNG KHÁCH - ĐÊM GIAO THỪA
+(Dũng chạy xe về vội trong áo ba lỗ dính mồ hôi)
+DŨNG: DŨNG: Mẹ tránh ra để con đưa vợ con đi bệnh viện ngay bây giờ!
+MẸ CHỒNG: Mày dám cãi lời tao à?
+
+CẢNH 4 - NÓI VỚI KHÁN GIẢ
+(Nhìn thẳng ống kính chân thành)
+DŨNG: Nếu ở vào hoàn cảnh đó, bạn có dám đứng lên bảo vệ vợ con mình không?`;
+
+function makeExistingChar(overrides: Partial<ChannelCharacter>): ChannelCharacter {
+  return {
+    id: overrides.id || 'char_existing_1',
+    ownerId: 'uid_1',
+    channelId: 'ch_1',
+    code: overrides.code || 'CHAR_02',
+    name: overrides.name || 'Hạnh',
+    roleVi: overrides.roleVi || 'Nhân vật cũ',
+    visualDnaVi: overrides.visualDnaVi || 'DNA cũ',
+    visualDnaEn: overrides.visualDnaEn || 'Existing English DNA',
+    defaultOutfitEn: overrides.defaultOutfitEn || 'Light blue maternity dress',
+    portraitSheetDriveUrl: 'https://drive.google.com/portrait-keep-me',
+    referenceSheetDriveUrl: 'https://drive.google.com/turnaround-keep-me',
+    isLocked: true,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    ...overrides
+  };
+}
+
+function makeExistingLoc(overrides: Partial<ChannelLocation>): ChannelLocation {
+  return {
+    id: overrides.id || 'loc_existing_1',
+    ownerId: 'uid_1',
+    channelId: 'ch_1',
+    code: overrides.code || 'LOC_03',
+    nameVi: overrides.nameVi || 'Phòng khách nhà cấp 4 nông thôn',
+    settingDnaVi: overrides.settingDnaVi || 'Bối cảnh cũ',
+    settingDnaEn: overrides.settingDnaEn || 'Old rural living room',
+    referencePlateDriveUrl: 'https://drive.google.com/plate-keep-me',
+    isLocked: true,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    ...overrides
+  };
+}
+
+test('parses sample Vietnamese screenplay with auto-fixes, accents, aliases, CTA, and outfit drift warnings', () => {
+  const parsed = parseRawScreenplay({
+    rawText: SAMPLE_SCRIPT,
+    existingCharacters: [],
+    existingLocations: [],
+    channelId: 'ch_1',
+    ownerId: 'uid_1',
+    itemId: 'item_1',
+    draftScriptOutputId: 'out_fixed_sample'
+  });
+
+  assert.equal(parsed.draftScriptOutputId, 'out_fixed_sample');
+  assert.equal(parsed.characters.length, 3);
+  assert.equal(parsed.characters[0].name, 'Hạnh');
+  assert.equal(parsed.characters[0].voiceAccentVi, 'Giọng miền Bắc');
+  assert.equal(parsed.characters[0].voiceAccentEn, 'Northern Vietnamese accent');
+
+  // Alias matching: "Bà Tuyết (Mẹ chồng)" khớp "MẸ CHỒNG:"
+  const baTuyet = parsed.characters.find((c) => c.name === 'Bà Tuyết');
+  assert.ok(baTuyet);
+  assert.ok(baTuyet.aliases.some((a) => a.toLowerCase().includes('mẹ chồng')));
+  const motherInLawLine = parsed.dialogueLines.find((l) => l.line_vi.includes('Mày dám cãi lời tao'));
+  assert.ok(motherInLawLine);
+  assert.equal(motherInLawLine.speaker_code, baTuyet.code);
+
+  // Auto-clean doubled word & repeated phrase on Dũng
+  const dung = parsed.characters.find((c) => c.name === 'Dũng');
+  assert.ok(dung);
+  assert.ok(!dung.visualDnaVi.includes('áo áo phông'));
+  assert.ok(parsed.autoFixes.some((f) => f.kind === 'duplicate_word'));
+
+  // Auto-clean doubled speaker prefixes
+  const dupSpeakerFixes = parsed.autoFixes.filter((f) => f.kind === 'duplicate_speaker_prefix');
+  assert.equal(dupSpeakerFixes.length, 2);
+
+  // Renumbered scene gap: CẢNH 4 -> 3
+  assert.equal(parsed.scenes.length, 3);
+  assert.equal(parsed.scenes[2].originalSceneNo, 4);
+  assert.equal(parsed.scenes[2].sceneNo, 3);
+  assert.equal(parsed.scenes[2].isDirectToCamera, true);
+  assert.ok(parsed.ctaText.includes('bảo vệ vợ con'));
+  assert.ok(parsed.warnings.some((w) => w.kind === 'scene_gap'));
+
+  // Outfit drift warning: Dũng mặc áo ba lỗ vs áo phông
+  assert.ok(
+    parsed.warnings.some((w) => w.kind === 'outfit_drift' && w.messageVi.includes('áo ba lỗ'))
+  );
+});
+
+test('allocates collision-free codes from maxIndex + 1 and live re-syncs dialogue speaker_code and scene locationCode', () => {
+  const existingChars = [makeExistingChar({ id: 'c_old', code: 'CHAR_05', name: 'Hạnh' })];
+  const existingLocs = [
+    makeExistingLoc({ id: 'l_old', code: 'LOC_04', nameVi: 'Phòng khách nhà cấp 4 nông thôn' })
+  ];
+
+  const parsed = parseRawScreenplay({
+    rawText: SAMPLE_SCRIPT,
+    existingCharacters: existingChars,
+    existingLocations: existingLocs,
+    channelId: 'ch_1',
+    ownerId: 'uid_1',
+    itemId: 'item_2'
+  });
+
+  const hanh = parsed.characters.find((c) => c.name === 'Hạnh')!;
+  const tuyet = parsed.characters.find((c) => c.name === 'Bà Tuyết')!;
+  const dung = parsed.characters.find((c) => c.name === 'Dũng')!;
+  assert.equal(hanh.code, 'CHAR_05');
+  assert.equal(hanh.matchedCharacterId, 'c_old');
+  assert.equal(tuyet.code, 'CHAR_06');
+  assert.equal(dung.code, 'CHAR_07');
+
+  // Re-sync character code change propagates to all dialogueLines
+  const resyncedChar = reconcileCharacterCodeChange(parsed, dung.draftKey, { code: 'CHAR_12' });
+  const dungLines = resyncedChar.dialogueLines.filter((l) => l.speaker_name === 'Dũng');
+  assert.ok(dungLines.length >= 2);
+  assert.ok(dungLines.every((l) => l.speaker_code === 'CHAR_12'));
+
+  // Re-sync location code change propagates to all scenes
+  const mainLoc = resyncedChar.locations[0];
+  assert.equal(mainLoc.code, 'LOC_04');
+  const resyncedLoc = reconcileLocationCodeChange(resyncedChar, mainLoc.draftKey, {
+    code: 'LOC_09'
+  });
+  assert.ok(resyncedLoc.scenes.every((s) => s.locationCode === 'LOC_09'));
+});
+
+test('deduplicates repeated sub-locations across multiple scenes using normalized Vietnamese key', () => {
+  const scriptWithSubLocs = `TIÊU ĐỀ: Thử gom bối cảnh con
+
+BỐI CẢNH CHUNG:
+- Địa điểm: Nhà riêng ở quê
+
+CẢNH 1 - PHÒNG KHÁCH - BUỔI SÁNG
+HẠNH: Chào buổi sáng.
+
+CẢNH 2 - Gian Bếp - BUỔI TRƯA
+HẠNH: Cơm xong rồi.
+
+CẢNH 3 - Phòng   khách - BUỔI TỐI
+HẠNH: Về nghỉ thôi.`;
+
+  const parsed = parseRawScreenplay({
+    rawText: scriptWithSubLocs,
+    existingCharacters: [],
+    existingLocations: [],
+    channelId: 'ch_1',
+    ownerId: 'uid_1',
+    itemId: 'item_3'
+  });
+
+  // Phòng khách (Cảnh 1 và Cảnh 3) phải gom về chung 1 LOC_XX!
+  const livingRooms = parsed.locations.filter((l) => l.normalizedKey === 'phong khach');
+  assert.equal(livingRooms.length, 1);
+  assert.deepEqual(livingRooms[0].sceneNumbers, [1, 3]);
+  assert.equal(parsed.scenes[0].locationCode, parsed.scenes[2].locationCode);
+  assert.notEqual(parsed.scenes[0].locationCode, parsed.scenes[1].locationCode);
+});
+
+test('preserves silent action beats/scenes and keeps Step 4 schema validation + Phonic TTS skipping SILENT cleanly', () => {
+  const silentScript = `TIÊU ĐỀ: Cảnh hành động câm
+
+NHÂN VẬT:
+- Hạnh: nữ, 27 tuổi, mặc váy xanh, giọng miền Bắc
+
+CẢNH 1 - PHÒNG KHÁCH - ĐÊM
+(Gió thổi mạnh làm cánh cửa bật mở)
+Hạnh run rẩy lùi lại phía sau, tay ôm chặt chiếc hộp gỗ.
+
+CẢNH 2 - PHÒNG KHÁCH - ĐÊM
+HẠNH: Ai ngoài đó?`;
+
+  const parsed = parseRawScreenplay({
+    rawText: silentScript,
+    existingCharacters: [],
+    existingLocations: [],
+    channelId: 'ch_1',
+    ownerId: 'uid_1',
+    itemId: 'item_silent'
+  });
+
+  const silentLines = parsed.dialogueLines.filter((d) => d.speaker_code === 'SILENT');
+  assert.ok(silentLines.length >= 1);
+  assert.ok(silentLines.every((d) => d.line_vi === '' && d.stage_direction.length > 0));
+
+  const step4Result = buildStep4ScriptResult(parsed);
+  const validation = parseAndValidateImportedAgentJson({
+    rawText: JSON.stringify(step4Result),
+    agentId: 'script',
+    itemId: 'item_silent',
+    channelCharacters: [],
+    channelLocations: []
+  });
+
+  assert.equal(validation.ok, true, `Expected valid Step 4 JSON, got: ${JSON.stringify(validation.errors)}`);
+  assert.ok(!validation.warnings.some((w) => w.messageVi.includes('SILENT')));
+
+  // Phonic TTS skips SILENT completely
+  const cast = buildChannelVoiceCast([
+    makeExistingChar({ code: 'CHAR_01', name: 'Hạnh', voiceAccentVi: 'Giọng miền Bắc' })
+  ]);
+  const tts = extractDialogueLinesFromOutputs({
+    scriptOutput: { result: step4Result },
+    cast
+  });
+  assert.equal(tts.lines.length, 1);
+  assert.equal(tts.lines[0].text, 'Ai ngoài đó?');
+  assert.ok(!tts.lines.some((l) => !l.text.trim()));
+
+  // voiceover_clean also excludes SILENT
+  const vo = synthesizeVoiceoverCleanFromDraft({
+    key_message: 'Test',
+    content_genre: 'short_film_drama',
+    script_mode: 'dialogue_screenplay',
+    story_beats: [],
+    evidence: [],
+    hooks: [],
+    script: { hook: '', problem: '', main: '', climax: '', cta: '' },
+    dialogue_lines: (step4Result.platform.dialogue_lines as Array<Record<string, unknown>>).map((r) => ({
+      scene_no: Number(r.scene_no),
+      speaker_code: String(r.speaker_code),
+      speaker_name: String(r.speaker_name),
+      emotion_tone: String(r.emotion_tone || ''),
+      stage_direction: String(r.stage_direction || ''),
+      line_vi: String(r.line_vi || '')
+    })),
+    voiceover_clean: '',
+    on_screen_captions: [],
+    format_id: 'short_vertical'
+  });
+  assert.equal(vo, 'Ai ngoài đó?');
+});
+
+test('applyEnrichOnlyResponse updates only *En, hooks, storyBeats, captions, and emotionToneByIndex without mutating line_vi/codes/count', () => {
+  const parsed = parseRawScreenplay({
+    rawText: SAMPLE_SCRIPT,
+    existingCharacters: [],
+    existingLocations: [],
+    channelId: 'ch_1',
+    ownerId: 'uid_1',
+    itemId: 'item_enrich'
+  });
+
+  const beforeLines = parsed.dialogueLines.map((l) => ({
+    scene_no: l.scene_no,
+    speaker_code: l.speaker_code,
+    line_vi: l.line_vi
+  }));
+
+  const enriched = applyEnrichOnlyResponse(parsed, {
+    characterEnrichments: [
+      {
+        code: 'CHAR_01',
+        visualDnaEn: '27-year-old Vietnamese woman, pale fair skin',
+        defaultOutfitEn: 'Light blue loose maternity dress',
+        signaturePropsEn: 'Small gold hoop earrings'
+      }
+    ],
+    locationEnrichments: [
+      {
+        code: 'LOC_01',
+        settingDnaEn: 'Modest rural Vietnamese living room',
+        lightingTimeEn: 'Warm overhead LED at late night',
+        keyPropsEn: 'Glass coffee table, wooden sofa',
+        colorPaletteEn: 'Warm amber and muted teal'
+      }
+    ],
+    hooks: ['Đêm giao thừa vỡ ối nhưng mẹ chồng bắt nhịn...'],
+    storyBeats: ['Mở đầu căng thẳng', 'Xung đột bùng nổ', 'CTA khán giả'],
+    onScreenCaptions: ['Vỡ ối đêm giao thừa!'],
+    emotionToneByIndex: {
+      '0': 'Hoảng hốt, đau đớn',
+      '1': 'Gay gắt, mê tín'
+    },
+    modelUsed: 'gemini-2.5-flash'
+  });
+
+  assert.equal(enriched.dialogueLines.length, beforeLines.length);
+  enriched.dialogueLines.forEach((ln, i) => {
+    assert.equal(ln.scene_no, beforeLines[i].scene_no);
+    assert.equal(ln.speaker_code, beforeLines[i].speaker_code);
+    assert.equal(ln.line_vi, beforeLines[i].line_vi);
+  });
+  assert.equal(enriched.dialogueLines[0].emotion_tone, 'Hoảng hốt, đau đớn');
+  assert.equal(enriched.dialogueLines[1].emotion_tone, 'Gay gắt, mê tín');
+  assert.equal(enriched.characters[0].visualDnaEn, '27-year-old Vietnamese woman, pale fair skin');
+  assert.equal(enriched.locations[0].settingDnaEn, 'Modest rural Vietnamese living room');
+  assert.equal(enriched.enrichedByAi, true);
+});
+
+test('planScreenplaySyncBatch separates set vs update, skips empty update ops, preserves images/codes, and stays idempotent on retry', () => {
+  const existingHanh = makeExistingChar({ id: 'c_hanh', code: 'CHAR_02', name: 'Hạnh' });
+  const existingLoc = makeExistingLoc({
+    id: 'l_living',
+    code: 'LOC_01',
+    nameVi: 'Phòng khách nhà cấp 4 nông thôn'
+  });
+
+  let parsed = parseRawScreenplay({
+    rawText: SAMPLE_SCRIPT,
+    existingCharacters: [existingHanh],
+    existingLocations: [existingLoc],
+    channelId: 'ch_1',
+    ownerId: 'uid_1',
+    itemId: 'item_batch',
+    draftScriptOutputId: 'out_idempotent_123'
+  });
+
+  // Case 1: Hạnh & Phòng khách đã khớp NHƯNG không tích trường nào -> BỎ QUA HOÀN TOÀN batch.update!
+  const planNoOverwrite = planScreenplaySyncBatch({
+    parsed,
+    ownerId: 'uid_1',
+    channelId: 'ch_1',
+    itemId: 'item_batch',
+    platformId: 'tiktok',
+    nextVersion: 2
+  });
+
+  assert.equal(planNoOverwrite.summary.updatedCharactersCount, 0);
+  assert.equal(planNoOverwrite.summary.skippedCharactersCount, 1);
+  assert.equal(planNoOverwrite.summary.updatedLocationsCount, 0);
+  assert.equal(planNoOverwrite.summary.skippedLocationsCount, 1);
+  assert.equal(
+    planNoOverwrite.ops.filter((op) => op.op === 'update').length,
+    0,
+    'Must skip batch.update when zero fields are checked'
+  );
+  assert.equal(planNoOverwrite.summary.newCharactersCount, 2); // Bà Tuyết + Dũng
+
+  // Case 2: Tích chọn cập nhật CHỈ voiceAccentVi cho Hạnh -> update patch chỉ có voiceAccentVi + updatedAt
+  const hanhDraft = parsed.characters.find((c) => c.matchedCharacterId === 'c_hanh')!;
+  parsed = reconcileCharacterCodeChange(parsed, hanhDraft.draftKey, {
+    updateFields: ['voiceAccentVi']
+  });
+
+  const planRetry1 = planScreenplaySyncBatch({
+    parsed,
+    ownerId: 'uid_1',
+    channelId: 'ch_1',
+    itemId: 'item_batch',
+    platformId: 'tiktok',
+    nextVersion: 2
+  });
+  const planRetry2 = planScreenplaySyncBatch({
+    parsed,
+    ownerId: 'uid_1',
+    channelId: 'ch_1',
+    itemId: 'item_batch',
+    platformId: 'tiktok',
+    nextVersion: 2
+  });
+
+  const hanhUpdateOp = planRetry1.ops.find(
+    (op) => op.op === 'update' && op.collection === 'characters' && op.docId === 'c_hanh'
+  );
+  assert.ok(hanhUpdateOp);
+  assert.deepEqual(Object.keys(hanhUpdateOp.data).sort(), ['updatedAt', 'voiceAccentVi']);
+
+  // Idempotent retry: same IDs for Step 4 output and new characters
+  const outOp1 = planRetry1.ops.find((op) => op.collection === 'outputs')!;
+  const outOp2 = planRetry2.ops.find((op) => op.collection === 'outputs')!;
+  assert.equal(outOp1.docId, 'out_idempotent_123');
+  assert.equal(outOp2.docId, 'out_idempotent_123');
+  assert.deepEqual(
+    planRetry1.newCharacters.map((c) => c.id),
+    planRetry2.newCharacters.map((c) => c.id)
+  );
+});
+
+test('preserves valid Vietnamese pronouns and reduplicatives in line_vi while still cleaning description typos', () => {
+  const script = `TIÊU ĐỀ: Thử bảo toàn đại từ lặp trong lời thoại
+
+NHÂN VẬT:
+- Hạnh: nữ, 27 tuổi, mặc váy bầu màu xanh, giọng miền Bắc
+- Dũng: nam, 30 tuổi, mặc áo áo phông màu xám xanh, giọng miền Bắc
+
+CẢNH 1 - PHÒNG KHÁCH - ĐÊM
+DŨNG: Lỡ mẹ con con có chuyện thì sao?
+HẠNH: Vợ con con mà có chuyện gì thì anh ân hận cả đời!
+DŨNG: Đợi đợi anh lấy xe ngay đây.`;
+
+  const parsed = parseRawScreenplay({
+    rawText: script,
+    existingCharacters: [],
+    existingLocations: [],
+    channelId: 'ch_1',
+    ownerId: 'uid_1',
+    itemId: 'item_pronoun'
+  });
+
+  // Lời thoại hợp lệ phải giữ nguyên "con con"
+  assert.equal(parsed.dialogueLines[0].line_vi, 'Lỡ mẹ con con có chuyện thì sao?');
+  assert.equal(parsed.dialogueLines[1].line_vi, 'Vợ con con mà có chuyện gì thì anh ân hận cả đời!');
+
+  // Mô tả nhân vật vẫn tự sửa "áo áo phông"
+  const dung = parsed.characters.find((c) => c.name === 'Dũng')!;
+  assert.ok(!dung.visualDnaVi.includes('áo áo phông'));
+
+  // Lỗi gõ lặp rõ ràng ngoài whitelist trong thoại vẫn được tự sửa
+  assert.equal(parsed.dialogueLines[2].line_vi, 'Đợi anh lấy xe ngay đây.');
+});
+
+test('merges consecutive mid-sentence dialogue lines ending with comma both with and without repeated speaker prefix', () => {
+  const script = `TIÊU ĐỀ: Thử gộp câu xuống dòng giữa chừng
+
+NHÂN VẬT:
+- Bà Tuyết: nữ, 58 tuổi, mặc áo nâu, giọng miền Bắc
+- Hạnh: nữ, 27 tuổi, mặc váy xanh, giọng miền Bắc
+
+CẢNH 1 - PHÒNG KHÁCH - ĐÊM
+BÀ TUYẾT: Nam mô A Di Đà Phật, con xin các cụ rủ lòng thương,
+BÀ TUYẾT: cho cháu sinh thuận giờ, thuận mệnh.
+HẠNH: Mẹ ơi, con đau bụng quá,
+không thể nhịn thêm được nữa rồi!`;
+
+  const parsed = parseRawScreenplay({
+    rawText: script,
+    existingCharacters: [],
+    existingLocations: [],
+    channelId: 'ch_1',
+    ownerId: 'uid_1',
+    itemId: 'item_merge'
+  });
+
+  assert.equal(parsed.dialogueLines.length, 2);
+  assert.equal(
+    parsed.dialogueLines[0].line_vi,
+    'Nam mô A Di Đà Phật, con xin các cụ rủ lòng thương, cho cháu sinh thuận giờ, thuận mệnh.'
+  );
+  assert.equal(
+    parsed.dialogueLines[1].line_vi,
+    'Mẹ ơi, con đau bụng quá, không thể nhịn thêm được nữa rồi!'
+  );
+  assert.equal(parsed.dialogueLines.filter((l) => l.isSilent).length, 0);
+  assert.equal(
+    parsed.autoFixes.filter((f) => f.kind === 'merge_broken_line').length,
+    2
+  );
+});
+
+test('splits platform.script (hook/problem/main/climax) on speaker-turn or scene boundaries without cutting mid-turn', () => {
+  const script = `TIÊU ĐỀ: Thử cắt ranh giới theo lượt thoại
+
+NHÂN VẬT:
+- Hạnh: nữ, 27 tuổi, mặc váy xanh, giọng miền Bắc
+- Bà Tuyết: nữ, 58 tuổi, mặc áo nâu, giọng miền Bắc
+- Dũng: nam, 30 tuổi, mặc áo phông xám, giọng miền Bắc
+
+CẢNH 1 - PHÒNG KHÁCH - ĐÊM
+HẠNH: Mở đầu thật căng thẳng!
+BÀ TUYẾT: Mày im ngay đi!
+BÀ TUYẾT: Cả nhà này phải nghe tao!
+
+CẢNH 2 - PHÒNG KHÁCH - ĐÊM
+DŨNG: Mẹ thôi ngay đi!
+DŨNG: Con đưa vợ đi viện đây!
+HẠNH: Anh ơi nhanh lên!
+
+CẢNH 3 - PHÒNG KHÁCH - ĐÊM
+BÀ TUYẾT: Mày dám trái lời tao à?
+DŨNG: Con chọn vợ con con chứ không chọn mê tín!`;
+
+  const parsed = parseRawScreenplay({
+    rawText: script,
+    existingCharacters: [],
+    existingLocations: [],
+    channelId: 'ch_1',
+    ownerId: 'uid_1',
+    itemId: 'item_turns'
+  });
+
+  const step4 = buildStep4ScriptResult(parsed);
+  const s = step4.platform.script as {
+    hook: string;
+    problem: string;
+    main: string;
+    climax: string;
+  };
+
+  // 2 câu liên tiếp của Bà Tuyết ở Cảnh 1 phải nằm trọn trong cùng 1 phần
+  const inSameSection = (a: string, b: string) =>
+    [s.hook, s.problem, s.main, s.climax].some(
+      (section) => section.includes(a) && section.includes(b)
+    );
+
+  assert.equal(
+    inSameSection('Mày im ngay đi!', 'Cả nhà này phải nghe tao!'),
+    true,
+    '2 câu liên tiếp của Bà Tuyết ở Cảnh 1 không được bị cắt đôi'
+  );
+  assert.equal(
+    inSameSection('Mẹ thôi ngay đi!', 'Con đưa vợ đi viện đây!'),
+    true,
+    '2 câu liên tiếp của Dũng ở Cảnh 2 không được bị cắt đôi'
+  );
+  assert.ok(s.climax.includes('Con chọn vợ con con chứ không chọn mê tín!'));
+});
+

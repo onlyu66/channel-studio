@@ -1671,6 +1671,214 @@ export function createApiRouter(options?: {
     }
   });
 
+  // Hoàn thiện kịch bản thô ở chế độ Enrich-only (chỉ sinh *En, hooks, storyBeats, onScreenCaptions và emotionToneByIndex)
+  router.post('/script/enrich-raw', requireAuth, async (req: Request, res: Response) => {
+    const user = (req as Request & { user: VerifiedUser }).user;
+    const flags = getOptimizationFlags();
+    if (flags.enableCircuitBreaker && circuitBreakerOpenUntilMs > Date.now()) {
+      const remainSec = Math.max(1, Math.ceil((circuitBreakerOpenUntilMs - Date.now()) / 1000));
+      res.status(503).json({
+        error: `Hệ thống tạm ngưng gọi Gemini trong ${remainSec} giây do lỗi quá tải trước đó. Vui lòng thử lại sau.`,
+        errorType: 'CIRCUIT_BREAKER_OPEN',
+        retryable: true
+      });
+      return;
+    }
+
+    const now = Date.now();
+    const recentTimestamps = (userMinuteTimestamps.get(user.uid) || []).filter((t) => now - t < 60_000);
+    if (recentTimestamps.length >= runtimeConfig.rateLimitPerMinute) {
+      res.status(429).json({
+        error: 'Bạn đã gửi quá nhiều yêu cầu trong 1 phút. Vui lòng chờ giây lát rồi thử lại.',
+        errorType: 'RATE_LIMIT_MINUTE',
+        retryable: true
+      });
+      return;
+    }
+    recentTimestamps.push(now);
+    userMinuteTimestamps.set(user.uid, recentTimestamps);
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const title = String(body.title || '').trim().slice(0, 300);
+    const rawCharacters = Array.isArray(body.characters) ? body.characters.slice(0, 20) : [];
+    const rawLocations = Array.isArray(body.locations) ? body.locations.slice(0, 20) : [];
+    const rawLines = Array.isArray(body.dialogueLines) ? body.dialogueLines.slice(0, 120) : [];
+
+    if (rawCharacters.length === 0 && rawLocations.length === 0 && rawLines.length === 0) {
+      res.status(400).json({
+        error: 'Chưa có dữ liệu nhân vật, bối cảnh hoặc lời thoại để AI hoàn thiện.',
+        errorType: 'EMPTY_ENRICH_INPUT',
+        retryable: false
+      });
+      return;
+    }
+
+    const rawTier = String(body.tier || 'flash').toLowerCase();
+    const modelName =
+      rawTier === 'pro' || rawTier === 'model_pro'
+        ? getConfiguredProModel()
+        : rawTier === 'lite' || rawTier === 'model_lite'
+          ? getConfiguredLiteModel()
+          : getConfiguredFlashModel();
+
+    const compactInput = {
+      title,
+      characters: rawCharacters.map((c) => {
+        const rec = c as Record<string, unknown>;
+        return {
+          code: String(rec.code || '').trim().slice(0, 32),
+          name: String(rec.name || '').trim().slice(0, 100),
+          descriptionVi: String(rec.visualDnaVi || rec.rawDescriptionVi || '').trim().slice(0, 800),
+          voiceAccentVi: String(rec.voiceAccentVi || '').trim().slice(0, 100)
+        };
+      }),
+      locations: rawLocations.map((l) => {
+        const rec = l as Record<string, unknown>;
+        return {
+          code: String(rec.code || '').trim().slice(0, 32),
+          nameVi: String(rec.nameVi || '').trim().slice(0, 120),
+          settingDnaVi: String(rec.settingDnaVi || '').trim().slice(0, 800)
+        };
+      }),
+      lines: rawLines.map((ln, idx) => {
+        const rec = ln as Record<string, unknown>;
+        return {
+          i: typeof rec.index === 'number' ? rec.index : idx,
+          s: Number(rec.scene_no) || 1,
+          sp: String(rec.speaker_code || '').trim().slice(0, 32),
+          dir: String(rec.stage_direction || '').trim().slice(0, 220),
+          vi: String(rec.line_vi || '').trim().slice(0, 260)
+        };
+      })
+    };
+
+    const systemInstruction = [
+      'Bạn là biên kịch & đạo diễn hình ảnh AI chạy chế độ ENRICH-ONLY.',
+      'TUYỆT ĐỐI KHÔNG viết lại hay trả về line_vi, KHÔNG đổi mã code nhân vật/bối cảnh, KHÔNG thêm bớt dòng thoại.',
+      'Chỉ trả về JSON hợp lệ duy nhất đúng cấu trúc:',
+      '{',
+      '  "characterEnrichments": [{ "code": "CHAR_01", "visualDnaEn": "...", "defaultOutfitEn": "...", "signaturePropsEn": "..." }],',
+      '  "locationEnrichments": [{ "code": "LOC_01", "settingDnaEn": "...", "lightingTimeEn": "...", "keyPropsEn": "...", "colorPaletteEn": "..." }],',
+      '  "hooks": ["câu hook tiếng Việt ngắn gọn"],',
+      '  "storyBeats": ["nhịp chuyện tiếng Việt theo từng cảnh"],',
+      '  "onScreenCaptions": ["phụ đề nhấn mạnh ngắn gọn trên màn hình"],',
+      '  "emotionToneByIndex": { "0": "cảm xúc/giọng điệu ngắn gọn tiếng Việt", "1": "..." }',
+      '}',
+      'Các trường *En phải viết bằng tiếng Anh giàu chi tiết thị giác photorealistic để dùng trực tiếp cho image/video generation.',
+      'Với dòng SILENT (không thoại), emotionToneByIndex có thể bỏ qua hoặc ghi ngắn nhịp hình ảnh (vd: "Căng thẳng, nín thở").'
+    ].join('\n');
+
+    const started = Date.now();
+    try {
+      const generated = await geminiGenerator({
+        model: modelName,
+        contents: JSON.stringify(compactInput),
+        systemInstruction,
+        temperature: 0.25,
+        search: false,
+        maxOutputTokens: 4096,
+        agentId: 'script',
+        mode: 'enrich_raw',
+        attempt: 1,
+        thinkingTier: 'minimal'
+      });
+
+      const rawText = String(generated.text || '').trim();
+      const jsonText = rawText
+        .replace(/^```json\s*/i, '')
+        .replace(/^```\s*/i, '')
+        .replace(/\s*```$/i, '')
+        .trim();
+
+      let parsedJson: Record<string, unknown>;
+      try {
+        parsedJson = JSON.parse(jsonText) as Record<string, unknown>;
+      } catch {
+        const startIdx = jsonText.indexOf('{');
+        const endIdx = jsonText.lastIndexOf('}');
+        if (startIdx >= 0 && endIdx > startIdx) {
+          parsedJson = JSON.parse(jsonText.slice(startIdx, endIdx + 1)) as Record<string, unknown>;
+        } else {
+          throw new Error('Phản hồi AI không phải JSON hợp lệ.');
+        }
+      }
+
+      const sanitizeToneMap = (rawMap: unknown): Record<string, string> => {
+        const out: Record<string, string> = {};
+        if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) return out;
+        for (const [k, v] of Object.entries(rawMap as Record<string, unknown>)) {
+          if (/^\d+$/.test(k) && typeof v === 'string' && v.trim()) {
+            out[k] = v.trim().slice(0, 160);
+          }
+        }
+        return out;
+      };
+
+      const enrichment = {
+        characterEnrichments: Array.isArray(parsedJson.characterEnrichments)
+          ? parsedJson.characterEnrichments
+              .filter((x) => x && typeof x === 'object' && typeof (x as Record<string, unknown>).code === 'string')
+              .map((x) => {
+                const rec = x as Record<string, unknown>;
+                return {
+                  code: String(rec.code).trim().toUpperCase().slice(0, 32),
+                  visualDnaEn: typeof rec.visualDnaEn === 'string' ? rec.visualDnaEn.trim().slice(0, 2500) : '',
+                  defaultOutfitEn: typeof rec.defaultOutfitEn === 'string' ? rec.defaultOutfitEn.trim().slice(0, 1200) : '',
+                  signaturePropsEn: typeof rec.signaturePropsEn === 'string' ? rec.signaturePropsEn.trim().slice(0, 800) : ''
+                };
+              })
+          : [],
+        locationEnrichments: Array.isArray(parsedJson.locationEnrichments)
+          ? parsedJson.locationEnrichments
+              .filter((x) => x && typeof x === 'object' && typeof (x as Record<string, unknown>).code === 'string')
+              .map((x) => {
+                const rec = x as Record<string, unknown>;
+                return {
+                  code: String(rec.code).trim().toUpperCase().slice(0, 32),
+                  settingDnaEn: typeof rec.settingDnaEn === 'string' ? rec.settingDnaEn.trim().slice(0, 2500) : '',
+                  lightingTimeEn: typeof rec.lightingTimeEn === 'string' ? rec.lightingTimeEn.trim().slice(0, 800) : '',
+                  keyPropsEn: typeof rec.keyPropsEn === 'string' ? rec.keyPropsEn.trim().slice(0, 1200) : '',
+                  colorPaletteEn: typeof rec.colorPaletteEn === 'string' ? rec.colorPaletteEn.trim().slice(0, 600) : ''
+                };
+              })
+          : [],
+        hooks: Array.isArray(parsedJson.hooks)
+          ? parsedJson.hooks.map((h) => String(h ?? '').trim()).filter(Boolean).slice(0, 5)
+          : [],
+        storyBeats: Array.isArray(parsedJson.storyBeats)
+          ? parsedJson.storyBeats.map((b) => String(b ?? '').trim()).filter(Boolean).slice(0, 20)
+          : [],
+        onScreenCaptions: Array.isArray(parsedJson.onScreenCaptions)
+          ? parsedJson.onScreenCaptions.map((c) => String(c ?? '').trim()).filter(Boolean).slice(0, 16)
+          : [],
+        emotionToneByIndex: sanitizeToneMap(parsedJson.emotionToneByIndex),
+        modelUsed: modelName
+      };
+
+      recordSuccessLog('script', Date.now() - started);
+      res.json({
+        ok: true,
+        modelUsed: modelName,
+        enrichment
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const errStatus = Number((err as { status?: number })?.status || 0);
+      const isQuota = errStatus === 429 || /\b429\b|RESOURCE_EXHAUSTED|quota/i.test(msg);
+      const isTimeout = errStatus === 504 || /DEADLINE_EXCEEDED|timeout/i.test(msg);
+      const httpStatus = isQuota ? 429 : isTimeout ? 504 : 502;
+      recordErrorLog('script', 'ENRICH_RAW_FAILED', msg);
+      res.status(httpStatus).json({
+        ok: false,
+        model: modelName,
+        errorType: isQuota ? 'QUOTA_EXCEEDED' : isTimeout ? 'MODEL_TIMEOUT' : 'ENRICH_RAW_FAILED',
+        error: isQuota
+          ? formatGeminiQuotaErrorMessage(modelName, err).message
+          : `Model "${modelName}" không thể hoàn thiện kịch bản (không tự động fallback): ${msg}`
+      });
+    }
+  });
+
   router.post('/agent/run', requireAuth, async (req: Request, res: Response) => {
     const user = (req as Request & { user: VerifiedUser }).user;
     const {

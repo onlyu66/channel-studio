@@ -595,7 +595,18 @@ function runDomainInvariants(
     if (Array.isArray(dialogueLines)) {
       dialogueLines.forEach((row, idx) => {
         if (!isPlainObject(row)) return;
-        if (typeof row.line_vi === 'string' && !row.line_vi.trim()) {
+        const isSilentBeat =
+          String(row.speaker_code || '').trim().toUpperCase() === 'SILENT';
+        if (isSilentBeat) {
+          if (typeof row.stage_direction !== 'string' || !row.stage_direction.trim()) {
+            errors.push({
+              path: `platform.dialogue_lines[${idx}].stage_direction`,
+              severity: 'error',
+              code: 'DOMAIN_INVARIANT',
+              messageVi: `platform.dialogue_lines[${idx}] là beat hành động câm (SILENT) nên cần có stage_direction mô tả hành động.`
+            });
+          }
+        } else if (typeof row.line_vi === 'string' && !row.line_vi.trim()) {
           errors.push({
             path: `platform.dialogue_lines[${idx}].line_vi`,
             severity: 'error',

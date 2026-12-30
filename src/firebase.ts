@@ -2202,6 +2202,95 @@ export async function deleteFirestoreChannelLocation(
   }
 }
 
+export async function commitRawScreenplaySyncBatch(
+  uid: string,
+  channelId: string,
+  ops: Array<
+    | {
+        op: 'set';
+        collection: 'characters' | 'locations' | 'outputs';
+        docId: string;
+        path?: string;
+        data: Record<string, unknown>;
+      }
+    | {
+        op: 'update';
+        collection: 'characters' | 'locations';
+        docId: string;
+        path?: string;
+        data: Record<string, unknown>;
+      }
+  >
+): Promise<{ committedOps: number; skippedUpdates: number }> {
+  const effectiveUid = resolveUidForFirestoreRequest(uid);
+  if (!isValidFirestoreUid(effectiveUid)) {
+    throw new Error('Phiên đăng nhập chưa hợp lệ để đồng bộ lên Firestore.');
+  }
+  if (!channelId || ops.length === 0) {
+    return { committedOps: 0, skippedUpdates: 0 };
+  }
 
+  const primaryPath = `users/${effectiveUid}/channels/${channelId}/outputs`;
+  const logId = recordFirestoreWriteAttempt('setDoc', primaryPath, {
+    batch: true,
+    opCount: ops.length
+  });
 
+  let committedOps = 0;
+  let skippedUpdates = 0;
 
+  try {
+    await executeWithPermissionBackoff(
+      async () => {
+        const batch = writeBatch(db);
+        committedOps = 0;
+        skippedUpdates = 0;
+
+        for (const entry of ops) {
+          const docPath = `users/${effectiveUid}/channels/${channelId}/${entry.collection}/${entry.docId}`;
+          const docRef = doc(db, docPath);
+
+          if (entry.op === 'set') {
+            const payload = stripUndefined({
+              ...entry.data,
+              ownerId: effectiveUid,
+              channelId,
+              id: entry.docId,
+              schemaVersion: SCHEMA_VERSION
+            });
+            batch.set(docRef, payload);
+            committedOps += 1;
+          } else {
+            const cleanPatch = stripUndefined({ ...entry.data });
+            const nonTimestampKeys = Object.keys(cleanPatch).filter((k) => k !== 'updatedAt');
+            // Tuyệt đối bỏ qua lệnh batch.update nếu không có trường nào được tích chọn ghi đè
+            if (nonTimestampKeys.length === 0) {
+              skippedUpdates += 1;
+              continue;
+            }
+            batch.update(docRef, cleanPatch);
+            committedOps += 1;
+          }
+        }
+
+        if (committedOps > 0) {
+          await batch.commit();
+          recordFirestoreWrite(committedOps);
+        }
+      },
+      3,
+      400,
+      logId
+    );
+    finalizeFirestoreWriteAttempt(logId, 'success');
+    return { committedOps, skippedUpdates };
+  } catch (err) {
+    finalizeFirestoreWriteAttempt(
+      logId,
+      'error',
+      err instanceof Error ? err.message : String(err)
+    );
+    handleFirestoreError(err, OperationType.WRITE, primaryPath);
+    return { committedOps: 0, skippedUpdates };
+  }
+}

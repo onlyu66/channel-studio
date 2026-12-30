@@ -58,6 +58,10 @@ import {
   isOutputInApprovalStaleScope,
   resolveApprovalSyncUpdate
 } from './utils/agentSyncNoticeHelper';
+import type {
+  ParsedRawScreenplay,
+  ScreenplaySyncPlan
+} from './utils/rawScreenplayConverter';
 import {
   ImportAgentOutputParams,
   attachManualImportMetaToResult,
@@ -117,6 +121,7 @@ import {
   getFirebaseAuthHeaders,
   getUnsavedOutputsBuffer,
   loadChannelPipelineStateSummary,
+  commitRawScreenplaySyncBatch,
   loadFirestoreChannelCharacters,
   loadFirestoreChannelLocations,
   loadFirestoreChannelSubcollections,
@@ -2999,6 +3004,114 @@ export default function App() {
     });
   };
 
+  // Convert kịch bản thô -> Lưu đồng bộ Bước 4 + Nhân vật/Bối cảnh bằng 1 WriteBatch nguyên tử (idempotent retry)
+  const handleCommitRawScreenplaySync = async (
+    plan: ScreenplaySyncPlan,
+    _parsed: ParsedRawScreenplay
+  ) => {
+    if (!activeChannel) {
+      throw new Error('Vui lòng chọn một kênh trước khi lưu đồng bộ kịch bản.');
+    }
+    const authUid = getAuthenticatedUid();
+    if (authUid) {
+      await commitRawScreenplaySyncBatch(
+        authUid,
+        activeChannel.id,
+        plan.ops.map((op) =>
+          op.op === 'set'
+            ? {
+                op: 'set' as const,
+                collection: op.collection,
+                docId: op.docId,
+                path: op.path,
+                data: op.data as unknown as Record<string, unknown>
+              }
+            : {
+                op: 'update' as const,
+                collection: op.collection,
+                docId: op.docId,
+                path: op.path,
+                data: op.data as unknown as Record<string, unknown>
+              }
+        )
+      );
+    }
+
+    // Cập nhật Nhân vật (upsert idempotent theo id, áp patch chỉ trường đã chọn)
+    if (plan.newCharacters.length > 0 || plan.updatedCharacterPatches.length > 0) {
+      setChannelCharacters((prev) => {
+        const byId = new Map(prev.map((c) => [c.id, c]));
+        for (const newChar of plan.newCharacters) {
+          byId.set(newChar.id, {
+            ...newChar,
+            ownerId: authUid || newChar.ownerId || 'local',
+            channelId: activeChannel.id
+          });
+        }
+        for (const upd of plan.updatedCharacterPatches) {
+          const existing = byId.get(upd.id);
+          if (existing) {
+            byId.set(upd.id, { ...existing, ...upd.patch });
+          }
+        }
+        const next = Array.from(byId.values()).sort((a, b) => a.code.localeCompare(b.code));
+        channelCharactersRef.current = next;
+        saveLocalChannelCharactersCache(activeChannel.id, next);
+        return next;
+      });
+    }
+
+    // Cập nhật Bối cảnh (upsert idempotent theo id, áp patch chỉ trường đã chọn)
+    if (plan.newLocations.length > 0 || plan.updatedLocationPatches.length > 0) {
+      setChannelLocations((prev) => {
+        const byId = new Map(prev.map((l) => [l.id, l]));
+        for (const newLoc of plan.newLocations) {
+          byId.set(newLoc.id, {
+            ...newLoc,
+            ownerId: authUid || newLoc.ownerId || 'local',
+            channelId: activeChannel.id
+          });
+        }
+        for (const upd of plan.updatedLocationPatches) {
+          const existing = byId.get(upd.id);
+          if (existing) {
+            byId.set(upd.id, { ...existing, ...upd.patch });
+          }
+        }
+        const next = Array.from(byId.values()).sort((a, b) => a.code.localeCompare(b.code));
+        channelLocationsRef.current = next;
+        saveLocalChannelLocationsCache(activeChannel.id, next);
+        return next;
+      });
+    }
+
+    // Cập nhật đầu ra Bước 4 (upsert theo draftScriptOutputId cố định, hạ bản approved cũ về draft)
+    const normalizedOut: AgentOutput = {
+      ...plan.scriptOutput,
+      ownerId: authUid || plan.scriptOutput.ownerId || 'local',
+      channelId: activeChannel.id,
+      schemaVersion: SCHEMA_VERSION
+    };
+    const nextOutputs = [
+      ...outputsLatestRef.current
+        .filter((o) => o.id !== normalizedOut.id)
+        .map((o) =>
+          o.channelId === normalizedOut.channelId &&
+          o.agentId === 'script' &&
+          (o.itemId ?? null) === (normalizedOut.itemId ?? null) &&
+          o.status === 'approved'
+            ? { ...o, status: 'draft' as const }
+            : o
+        ),
+      normalizedOut
+    ];
+    outputsLatestRef.current = nextOutputs;
+    setOutputs(nextOutputs);
+    setRecoveredRunNotice(
+      `Đã lưu kịch bản Bước 4 v${normalizedOut.version} (${plan.summary.newCharactersCount} NV mới, ${plan.summary.updatedCharactersCount} NV cập nhật, ${plan.summary.newLocationsCount} bối cảnh mới, ${plan.summary.updatedLocationsCount} bối cảnh cập nhật).`
+    );
+  };
+
   // Nạp trực tiếp JSON đã chuẩn hóa cho bất kỳ bước Agent nào (không gọi LLM)
   const handleImportAgentJsonOutput = async (params: ImportAgentOutputParams) => {
     if (!activeChannel) {
@@ -5802,6 +5915,7 @@ export default function App() {
               onApproveOutput={handleApproveOutput}
               onOpenImportJson={handleOpenImportJson}
               onSaveManualScriptEdit={handleSaveManualScriptEdit}
+              onCommitRawScreenplaySync={handleCommitRawScreenplaySync}
               onSaveWinningItem={handleSaveWinningItem}
               onNavigateTab={setActiveTab}
             />

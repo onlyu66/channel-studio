@@ -1688,7 +1688,8 @@ function isNarratorOrNonVisualSpeaker(codeRaw: string, nameRaw: string): boolean
     code === 'VOICEOVER' ||
     code === 'VOICE_OVER' ||
     code === 'OFFSCREEN' ||
-    code === 'SFX'
+    code === 'SFX' ||
+    code === 'SILENT'
   ) {
     return true;
   }

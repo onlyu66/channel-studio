@@ -646,6 +646,8 @@ export function extractDialogueLinesFromOutputs(params: {
   const scriptDialogueEntries: NormalizedScriptLine[] = [];
   for (const dl of rawScriptDialogueList) {
     if (!dl || typeof dl !== 'object') continue;
+    const rawSpeakerCode = String(dl.speaker_code || dl.speakerCode || '').trim().toUpperCase();
+    if (rawSpeakerCode === 'SILENT') continue;
     const text = String(dl.line_vi || dl.lineVi || dl.spoken_line_vi || dl.text || '').trim();
     if (!text) continue;
     const rawScene = dl.scene_no ?? dl.sceneNo ?? dl.scene ?? dl.scene_number;
@@ -769,9 +771,10 @@ export function extractDialogueLinesFromOutputs(params: {
 
       if (Array.isArray(clip.dialogue_lines) && clip.dialogue_lines.length > 0) {
         (clip.dialogue_lines as Array<Record<string, unknown>>).forEach((dl) => {
+          const spHint = String(dl.speaker_code || dl.speaker || dl.character || '').trim();
+          if (spHint.toUpperCase() === 'SILENT') return;
           const text = String(dl.text || dl.spoken_line_vi || dl.line || '').trim();
           if (!text) return;
-          const spHint = String(dl.speaker_code || dl.speaker || dl.character || '').trim();
           const spId =
             (spHint && matchSpeakerIdByLabel(spHint, safeCast)) || resolveSpeakerForText(text);
           rawLines.push({ sceneNumber: sceneNum, speakerId: spId, text });

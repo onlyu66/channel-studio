@@ -158,6 +158,7 @@ function cleanSpokenSegment(text: string): string {
  */
 export function synthesizeVoiceoverCleanFromDraft(draft: ScriptEditDraft): string {
   const nonEmptyDialogues = draft.dialogue_lines
+    .filter((row) => normalizeSpeakerCodeInput(row.speaker_code) !== 'SILENT')
     .map((row) => cleanSpokenSegment(row.line_vi))
     .filter((line) => line.length > 0);
 

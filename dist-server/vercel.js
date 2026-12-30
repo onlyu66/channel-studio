@@ -5337,7 +5337,7 @@ function normalizeCharCode(raw) {
 }
 function isNarratorOrEmptySpeaker(raw) {
   const norm = normalizeCharCode(raw);
-  return !norm || norm === "NARRATOR" || norm === "HOST" || norm === "VOICEOVER" || norm === "OFF_CAMERA" || norm === "NONE" || norm === "N/A";
+  return !norm || norm === "NARRATOR" || norm === "HOST" || norm === "VOICEOVER" || norm === "OFF_CAMERA" || norm === "SILENT" || norm === "NONE" || norm === "N/A";
 }
 function stripVietnameseDiacritics(input) {
   return String(input || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/đ/g, "d").replace(/Đ/g, "D").toLowerCase();
@@ -18601,6 +18601,175 @@ function createApiRouter(options) {
         model: outcome.model,
         errorType: outcome.errorType,
         error: outcome.error
+      });
+    }
+  });
+  router.post("/script/enrich-raw", requireAuth, async (req, res) => {
+    const user = req.user;
+    const flags = getOptimizationFlags();
+    if (flags.enableCircuitBreaker && circuitBreakerOpenUntilMs > Date.now()) {
+      const remainSec = Math.max(1, Math.ceil((circuitBreakerOpenUntilMs - Date.now()) / 1e3));
+      res.status(503).json({
+        error: `H\u1EC7 th\u1ED1ng t\u1EA1m ng\u01B0ng g\u1ECDi Gemini trong ${remainSec} gi\xE2y do l\u1ED7i qu\xE1 t\u1EA3i tr\u01B0\u1EDBc \u0111\xF3. Vui l\xF2ng th\u1EED l\u1EA1i sau.`,
+        errorType: "CIRCUIT_BREAKER_OPEN",
+        retryable: true
+      });
+      return;
+    }
+    const now = Date.now();
+    const recentTimestamps = (userMinuteTimestamps.get(user.uid) || []).filter((t) => now - t < 6e4);
+    if (recentTimestamps.length >= runtimeConfig.rateLimitPerMinute) {
+      res.status(429).json({
+        error: "B\u1EA1n \u0111\xE3 g\u1EEDi qu\xE1 nhi\u1EC1u y\xEAu c\u1EA7u trong 1 ph\xFAt. Vui l\xF2ng ch\u1EDD gi\xE2y l\xE1t r\u1ED3i th\u1EED l\u1EA1i.",
+        errorType: "RATE_LIMIT_MINUTE",
+        retryable: true
+      });
+      return;
+    }
+    recentTimestamps.push(now);
+    userMinuteTimestamps.set(user.uid, recentTimestamps);
+    const body = req.body || {};
+    const title = String(body.title || "").trim().slice(0, 300);
+    const rawCharacters = Array.isArray(body.characters) ? body.characters.slice(0, 20) : [];
+    const rawLocations = Array.isArray(body.locations) ? body.locations.slice(0, 20) : [];
+    const rawLines = Array.isArray(body.dialogueLines) ? body.dialogueLines.slice(0, 120) : [];
+    if (rawCharacters.length === 0 && rawLocations.length === 0 && rawLines.length === 0) {
+      res.status(400).json({
+        error: "Ch\u01B0a c\xF3 d\u1EEF li\u1EC7u nh\xE2n v\u1EADt, b\u1ED1i c\u1EA3nh ho\u1EB7c l\u1EDDi tho\u1EA1i \u0111\u1EC3 AI ho\xE0n thi\u1EC7n.",
+        errorType: "EMPTY_ENRICH_INPUT",
+        retryable: false
+      });
+      return;
+    }
+    const rawTier = String(body.tier || "flash").toLowerCase();
+    const modelName = rawTier === "pro" || rawTier === "model_pro" ? getConfiguredProModel() : rawTier === "lite" || rawTier === "model_lite" ? getConfiguredLiteModel() : getConfiguredFlashModel();
+    const compactInput = {
+      title,
+      characters: rawCharacters.map((c) => {
+        const rec = c;
+        return {
+          code: String(rec.code || "").trim().slice(0, 32),
+          name: String(rec.name || "").trim().slice(0, 100),
+          descriptionVi: String(rec.visualDnaVi || rec.rawDescriptionVi || "").trim().slice(0, 800),
+          voiceAccentVi: String(rec.voiceAccentVi || "").trim().slice(0, 100)
+        };
+      }),
+      locations: rawLocations.map((l) => {
+        const rec = l;
+        return {
+          code: String(rec.code || "").trim().slice(0, 32),
+          nameVi: String(rec.nameVi || "").trim().slice(0, 120),
+          settingDnaVi: String(rec.settingDnaVi || "").trim().slice(0, 800)
+        };
+      }),
+      lines: rawLines.map((ln, idx) => {
+        const rec = ln;
+        return {
+          i: typeof rec.index === "number" ? rec.index : idx,
+          s: Number(rec.scene_no) || 1,
+          sp: String(rec.speaker_code || "").trim().slice(0, 32),
+          dir: String(rec.stage_direction || "").trim().slice(0, 220),
+          vi: String(rec.line_vi || "").trim().slice(0, 260)
+        };
+      })
+    };
+    const systemInstruction = [
+      "B\u1EA1n l\xE0 bi\xEAn k\u1ECBch & \u0111\u1EA1o di\u1EC5n h\xECnh \u1EA3nh AI ch\u1EA1y ch\u1EBF \u0111\u1ED9 ENRICH-ONLY.",
+      "TUY\u1EC6T \u0110\u1ED0I KH\xD4NG vi\u1EBFt l\u1EA1i hay tr\u1EA3 v\u1EC1 line_vi, KH\xD4NG \u0111\u1ED5i m\xE3 code nh\xE2n v\u1EADt/b\u1ED1i c\u1EA3nh, KH\xD4NG th\xEAm b\u1EDBt d\xF2ng tho\u1EA1i.",
+      "Ch\u1EC9 tr\u1EA3 v\u1EC1 JSON h\u1EE3p l\u1EC7 duy nh\u1EA5t \u0111\xFAng c\u1EA5u tr\xFAc:",
+      "{",
+      '  "characterEnrichments": [{ "code": "CHAR_01", "visualDnaEn": "...", "defaultOutfitEn": "...", "signaturePropsEn": "..." }],',
+      '  "locationEnrichments": [{ "code": "LOC_01", "settingDnaEn": "...", "lightingTimeEn": "...", "keyPropsEn": "...", "colorPaletteEn": "..." }],',
+      '  "hooks": ["c\xE2u hook ti\u1EBFng Vi\u1EC7t ng\u1EAFn g\u1ECDn"],',
+      '  "storyBeats": ["nh\u1ECBp chuy\u1EC7n ti\u1EBFng Vi\u1EC7t theo t\u1EEBng c\u1EA3nh"],',
+      '  "onScreenCaptions": ["ph\u1EE5 \u0111\u1EC1 nh\u1EA5n m\u1EA1nh ng\u1EAFn g\u1ECDn tr\xEAn m\xE0n h\xECnh"],',
+      '  "emotionToneByIndex": { "0": "c\u1EA3m x\xFAc/gi\u1ECDng \u0111i\u1EC7u ng\u1EAFn g\u1ECDn ti\u1EBFng Vi\u1EC7t", "1": "..." }',
+      "}",
+      "C\xE1c tr\u01B0\u1EDDng *En ph\u1EA3i vi\u1EBFt b\u1EB1ng ti\u1EBFng Anh gi\xE0u chi ti\u1EBFt th\u1ECB gi\xE1c photorealistic \u0111\u1EC3 d\xF9ng tr\u1EF1c ti\u1EBFp cho image/video generation.",
+      'V\u1EDBi d\xF2ng SILENT (kh\xF4ng tho\u1EA1i), emotionToneByIndex c\xF3 th\u1EC3 b\u1ECF qua ho\u1EB7c ghi ng\u1EAFn nh\u1ECBp h\xECnh \u1EA3nh (vd: "C\u0103ng th\u1EB3ng, n\xEDn th\u1EDF").'
+    ].join("\n");
+    const started = Date.now();
+    try {
+      const generated = await geminiGenerator({
+        model: modelName,
+        contents: JSON.stringify(compactInput),
+        systemInstruction,
+        temperature: 0.25,
+        search: false,
+        maxOutputTokens: 4096,
+        agentId: "script",
+        mode: "enrich_raw",
+        attempt: 1,
+        thinkingTier: "minimal"
+      });
+      const rawText = String(generated.text || "").trim();
+      const jsonText = rawText.replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/\s*```$/i, "").trim();
+      let parsedJson;
+      try {
+        parsedJson = JSON.parse(jsonText);
+      } catch {
+        const startIdx = jsonText.indexOf("{");
+        const endIdx = jsonText.lastIndexOf("}");
+        if (startIdx >= 0 && endIdx > startIdx) {
+          parsedJson = JSON.parse(jsonText.slice(startIdx, endIdx + 1));
+        } else {
+          throw new Error("Ph\u1EA3n h\u1ED3i AI kh\xF4ng ph\u1EA3i JSON h\u1EE3p l\u1EC7.");
+        }
+      }
+      const sanitizeToneMap = (rawMap) => {
+        const out = {};
+        if (!rawMap || typeof rawMap !== "object" || Array.isArray(rawMap)) return out;
+        for (const [k, v] of Object.entries(rawMap)) {
+          if (/^\d+$/.test(k) && typeof v === "string" && v.trim()) {
+            out[k] = v.trim().slice(0, 160);
+          }
+        }
+        return out;
+      };
+      const enrichment = {
+        characterEnrichments: Array.isArray(parsedJson.characterEnrichments) ? parsedJson.characterEnrichments.filter((x) => x && typeof x === "object" && typeof x.code === "string").map((x) => {
+          const rec = x;
+          return {
+            code: String(rec.code).trim().toUpperCase().slice(0, 32),
+            visualDnaEn: typeof rec.visualDnaEn === "string" ? rec.visualDnaEn.trim().slice(0, 2500) : "",
+            defaultOutfitEn: typeof rec.defaultOutfitEn === "string" ? rec.defaultOutfitEn.trim().slice(0, 1200) : "",
+            signaturePropsEn: typeof rec.signaturePropsEn === "string" ? rec.signaturePropsEn.trim().slice(0, 800) : ""
+          };
+        }) : [],
+        locationEnrichments: Array.isArray(parsedJson.locationEnrichments) ? parsedJson.locationEnrichments.filter((x) => x && typeof x === "object" && typeof x.code === "string").map((x) => {
+          const rec = x;
+          return {
+            code: String(rec.code).trim().toUpperCase().slice(0, 32),
+            settingDnaEn: typeof rec.settingDnaEn === "string" ? rec.settingDnaEn.trim().slice(0, 2500) : "",
+            lightingTimeEn: typeof rec.lightingTimeEn === "string" ? rec.lightingTimeEn.trim().slice(0, 800) : "",
+            keyPropsEn: typeof rec.keyPropsEn === "string" ? rec.keyPropsEn.trim().slice(0, 1200) : "",
+            colorPaletteEn: typeof rec.colorPaletteEn === "string" ? rec.colorPaletteEn.trim().slice(0, 600) : ""
+          };
+        }) : [],
+        hooks: Array.isArray(parsedJson.hooks) ? parsedJson.hooks.map((h) => String(h ?? "").trim()).filter(Boolean).slice(0, 5) : [],
+        storyBeats: Array.isArray(parsedJson.storyBeats) ? parsedJson.storyBeats.map((b) => String(b ?? "").trim()).filter(Boolean).slice(0, 20) : [],
+        onScreenCaptions: Array.isArray(parsedJson.onScreenCaptions) ? parsedJson.onScreenCaptions.map((c) => String(c ?? "").trim()).filter(Boolean).slice(0, 16) : [],
+        emotionToneByIndex: sanitizeToneMap(parsedJson.emotionToneByIndex),
+        modelUsed: modelName
+      };
+      recordSuccessLog("script", Date.now() - started);
+      res.json({
+        ok: true,
+        modelUsed: modelName,
+        enrichment
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const errStatus = Number(err?.status || 0);
+      const isQuota = errStatus === 429 || /\b429\b|RESOURCE_EXHAUSTED|quota/i.test(msg);
+      const isTimeout = errStatus === 504 || /DEADLINE_EXCEEDED|timeout/i.test(msg);
+      const httpStatus = isQuota ? 429 : isTimeout ? 504 : 502;
+      recordErrorLog("script", "ENRICH_RAW_FAILED", msg);
+      res.status(httpStatus).json({
+        ok: false,
+        model: modelName,
+        errorType: isQuota ? "QUOTA_EXCEEDED" : isTimeout ? "MODEL_TIMEOUT" : "ENRICH_RAW_FAILED",
+        error: isQuota ? formatGeminiQuotaErrorMessage(modelName, err).message : `Model "${modelName}" kh\xF4ng th\u1EC3 ho\xE0n thi\u1EC7n k\u1ECBch b\u1EA3n (kh\xF4ng t\u1EF1 \u0111\u1ED9ng fallback): ${msg}`
       });
     }
   });

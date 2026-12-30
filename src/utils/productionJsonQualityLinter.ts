@@ -131,6 +131,7 @@ function isNarratorOrEmptySpeaker(raw: unknown): boolean {
     norm === 'HOST' ||
     norm === 'VOICEOVER' ||
     norm === 'OFF_CAMERA' ||
+    norm === 'SILENT' ||
     norm === 'NONE' ||
     norm === 'N/A'
   );
