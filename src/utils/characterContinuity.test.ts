@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { ChannelCharacter } from '../types/domain';
 import {
   MAX_IMAGE_CONDITIONING_REFS,
@@ -1273,3 +1274,26 @@ test('PHẦN 1 (CD Portrait) strips lower-body garments and below-chest accessor
   assert.match(bodyPrompt, /leather loafers/i);
   assert.match(bodyPrompt, /leather shoulder bag/i);
 });
+
+test('Firestore rules & blueprint allow voiceAccentVi, voiceAccentEn, and voiceSeed on ChannelCharacter', () => {
+  const rules = fs.readFileSync('firestore.rules', 'utf8');
+  const fnMatch = rules.match(/function isValidChannelCharacter[\s\S]*?\n    \}/);
+  assert.ok(fnMatch, 'Expected isValidChannelCharacter function in firestore.rules');
+  const fnBody = fnMatch[0];
+  assert.match(fnBody, /'voiceAccentVi'/);
+  assert.match(fnBody, /'voiceAccentEn'/);
+  assert.match(fnBody, /'voiceSeed'/);
+  assert.match(fnBody, /isOptionalString\(data,\s*'voiceAccentVi',\s*200\)/);
+  assert.match(fnBody, /isOptionalString\(data,\s*'voiceAccentEn',\s*300\)/);
+
+  const blueprint = JSON.parse(fs.readFileSync('firebase-blueprint.json', 'utf8')) as {
+    entities: { ChannelCharacter: { properties: Record<string, { type: string; maxLength?: number }> } };
+  };
+  const props = blueprint.entities.ChannelCharacter.properties;
+  assert.equal(props.voiceAccentVi?.type, 'string');
+  assert.equal(props.voiceAccentVi?.maxLength, 200);
+  assert.equal(props.voiceAccentEn?.type, 'string');
+  assert.equal(props.voiceAccentEn?.maxLength, 300);
+  assert.equal(props.voiceSeed?.type, 'number');
+});
+

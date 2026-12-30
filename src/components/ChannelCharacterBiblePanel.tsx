@@ -147,6 +147,7 @@ export const ChannelCharacterBiblePanel: React.FC<ChannelCharacterBiblePanelProp
   const [form, setForm] = useState<CharacterFormState>(() => createEmptyForm(characters));
   const [formErrors, setFormErrors] = useState<string[]>([]);
   const [isSaving, setIsSaving] = useState(false);
+  const [isBatchUpdatingAccent, setIsBatchUpdatingAccent] = useState(false);
   const [generatingPartKey, setGeneratingPartKey] = useState<string | null>(null);
   const [isGeneratingPortraitInForm, setIsGeneratingPortraitInForm] = useState(false);
   const [isGeneratingBodyInForm, setIsGeneratingBodyInForm] = useState(false);
@@ -559,8 +560,12 @@ export const ChannelCharacterBiblePanel: React.FC<ChannelCharacterBiblePanelProp
         referenceSheetSource: sheetSource || null,
         ...(existing?.voicePreset ? { voicePreset: existing.voicePreset } : {}),
         ...(form.voiceStyleVi.trim() ? { voiceStyleVi: form.voiceStyleVi.trim() } : {}),
-        ...(form.voiceAccentVi.trim() ? { voiceAccentVi: form.voiceAccentVi.trim() } : {}),
-        ...(form.voiceAccentEn.trim() ? { voiceAccentEn: form.voiceAccentEn.trim() } : {}),
+        ...(form.voiceAccentVi.trim()
+          ? { voiceAccentVi: form.voiceAccentVi.trim().slice(0, 200) }
+          : {}),
+        ...(form.voiceAccentEn.trim()
+          ? { voiceAccentEn: form.voiceAccentEn.trim().slice(0, 300) }
+          : {}),
         ...(typeof existing?.voiceRateDelta === 'number'
           ? { voiceRateDelta: existing.voiceRateDelta }
           : {}),
@@ -803,36 +808,57 @@ export const ChannelCharacterBiblePanel: React.FC<ChannelCharacterBiblePanelProp
               aria-label="Khóa nhanh vùng miền cho toàn bộ nhân vật"
               data-testid="character-bible-batch-accent-select"
               defaultValue=""
+              disabled={isBatchUpdatingAccent}
               onChange={(e) => {
-                const chosen = VOICE_ACCENT_PRESETS.find((p) => p.en === e.target.value);
-                if (!chosen) return;
-                void (async () => {
-                  const nowIso = new Date().toISOString();
-                  for (const ch of characters) {
-                    await onSaveCharacter({
-                      ...ch,
-                      ...(chosen.vi ? { voiceAccentVi: chosen.vi } : { voiceAccentVi: '' }),
-                      ...(chosen.en ? { voiceAccentEn: chosen.en } : { voiceAccentEn: '' }),
-                      updatedAt: nowIso
-                    });
-                  }
-                  setNotice({
-                    type: 'success',
-                    text: chosen.en
-                      ? `Đã khóa ${chosen.vi} cho toàn bộ ${characters.length} nhân vật.`
-                      : `Đã đặt lại vùng miền mặc định cho ${characters.length} nhân vật.`
-                  });
-                })();
+                const selectedValue = e.target.value;
                 e.target.value = '';
+                const chosen = VOICE_ACCENT_PRESETS.find((p) => p.en === selectedValue);
+                if (!chosen || isBatchUpdatingAccent) return;
+                void (async () => {
+                  setIsBatchUpdatingAccent(true);
+                  setNotice(null);
+                  let updatedCount = 0;
+                  try {
+                    const nowIso = new Date().toISOString();
+                    for (const ch of characters) {
+                      await onSaveCharacter({
+                        ...ch,
+                        voiceAccentVi: chosen.vi.slice(0, 200),
+                        voiceAccentEn: chosen.en.slice(0, 300),
+                        updatedAt: nowIso
+                      });
+                      updatedCount += 1;
+                    }
+                    setNotice({
+                      type: 'success',
+                      text: chosen.en
+                        ? `Đã khóa ${chosen.vi} cho toàn bộ ${characters.length} nhân vật.`
+                        : `Đã đặt lại vùng miền mặc định cho ${characters.length} nhân vật.`
+                    });
+                  } catch (err) {
+                    const reason =
+                      err instanceof Error ? err.message : 'Không thể lưu thay đổi lên Firestore.';
+                    setNotice({
+                      type: 'error',
+                      text: `Lỗi khi khóa vùng miền (đã lưu ${updatedCount}/${characters.length} NV): ${reason}`
+                    });
+                  } finally {
+                    setIsBatchUpdatingAccent(false);
+                  }
+                })();
               }}
-              className="px-2.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg"
+              className="px-2.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg disabled:opacity-60 disabled:cursor-not-allowed"
             >
               <option value="" disabled>
-                Khóa 1 vùng miền cho cả dàn NV...
+                {isBatchUpdatingAccent
+                  ? 'Đang lưu vùng miền...'
+                  : 'Khóa 1 vùng miền cho cả dàn NV...'}
               </option>
-              {VOICE_ACCENT_PRESETS.filter((p) => p.en).map((preset) => (
-                <option key={`batch-${preset.en}`} value={preset.en}>
-                  Áp dụng tất cả: {preset.vi}
+              {VOICE_ACCENT_PRESETS.map((preset) => (
+                <option key={`batch-${preset.en || 'reset'}`} value={preset.en}>
+                  {preset.en
+                    ? `Áp dụng tất cả: ${preset.vi}`
+                    : 'Đặt lại tất cả: Chưa khóa vùng miền'}
                 </option>
               ))}
             </select>
@@ -1112,6 +1138,7 @@ export const ChannelCharacterBiblePanel: React.FC<ChannelCharacterBiblePanelProp
                 data-testid="char-form-voice-accent-en-input"
                 type="text"
                 value={form.voiceAccentEn}
+                maxLength={300}
                 onChange={(e) =>
                   updateFormFields({
                     voiceAccentEn: e.target.value,

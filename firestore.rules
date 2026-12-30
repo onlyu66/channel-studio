@@ -309,7 +309,8 @@ service cloud.firestore {
           'portraitSheetLocalKey', 'portraitSheetDriveFileId',
           'portraitSheetDriveUrl', 'portraitSheetMimeType',
           'portraitSheetSource',
-          'voicePreset', 'voiceStyleVi', 'voiceRateDelta', 'voicePitchHz', 'voiceSeed',
+          'voicePreset', 'voiceStyleVi', 'voiceAccentVi', 'voiceAccentEn',
+          'voiceRateDelta', 'voicePitchHz', 'voiceSeed',
           'isLocked',
           'createdAt', 'updatedAt', 'schemaVersion'
         ])
@@ -337,6 +338,8 @@ service cloud.firestore {
         && (!('portraitSheetSource' in data) || data.portraitSheetSource == null || data.portraitSheetSource in ['ai_portrait', 'uploaded'])
         && (!('voicePreset' in data) || data.voicePreset == null || data.voicePreset in ['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr'])
         && isOptionalString(data, 'voiceStyleVi', 600)
+        && isOptionalString(data, 'voiceAccentVi', 200)
+        && isOptionalString(data, 'voiceAccentEn', 300)
         && (!('voiceRateDelta' in data) || data.voiceRateDelta == null || (data.voiceRateDelta is number && data.voiceRateDelta >= -35 && data.voiceRateDelta <= 50))
         && (!('voicePitchHz' in data) || data.voicePitchHz == null || (data.voicePitchHz is number && data.voicePitchHz >= -20 && data.voicePitchHz <= 20))
         && (!('voiceSeed' in data) || data.voiceSeed == null || (data.voiceSeed is number && data.voiceSeed >= 1 && data.voiceSeed <= 2147483646))
