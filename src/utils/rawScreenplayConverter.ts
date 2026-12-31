@@ -103,6 +103,8 @@ export interface ParsedCharacterDraft {
   voiceAccentVi: string;
   voiceAccentEn: string;
   voiceStyleVi: string;
+  detectedGender?: 'female' | 'male' | null;
+  detectedAge?: number | null;
   matchedCharacterId: string | null;
   matchReasonVi: string;
   includeInSync: boolean;
@@ -783,8 +785,422 @@ function resolveCanonicalLocation(
   return { matchedDraft: null };
 }
 
+const HONORIFIC_KEY_LIST = ['ba', 'ong', 'chu', 'co', 'bac', 'cu', 'di', 'mo', 'cau'];
+
+function extractLeadingHonorificDiacriticSafe(rawName: string): string {
+  const lower = String(rawName || '').trim().toLocaleLowerCase('vi-VN');
+  const firstToken = lower.split(/\s+/)[0] || '';
+  if (firstToken === 'bà') return 'ba';
+  if (firstToken === 'ông') return 'ong';
+  if (firstToken === 'chú') return 'chu';
+  if (firstToken === 'cô') return 'co';
+  if (firstToken === 'bác') return 'bac';
+  if (firstToken === 'cụ') return 'cu';
+  if (firstToken === 'dì') return 'di';
+  if (firstToken === 'mợ') return 'mo';
+  if (firstToken === 'cậu') return 'cau';
+  return HONORIFIC_KEY_LIST.includes(normalizeMatchKey(firstToken)) && firstToken.length <= 3
+    ? '' // Không coi chữ "ba" không dấu/tên riêng là kính ngữ "bà"
+    : '';
+}
+
+function extractAgeFromCharacterText(...texts: Array<string | undefined | null>): number | null {
+  const joined = texts.filter(Boolean).join(' ');
+  const viMatch = joined.match(/\b(\d{1,3})\s*(?:tuổi|tuoi|yo|y\/o|-?year-?old)\b/i);
+  if (viMatch?.[1]) {
+    const age = Number.parseInt(viMatch[1], 10);
+    if (age >= 1 && age <= 120) return age;
+  }
+  const decadeMatch = joined.match(/\bin\s+(?:his|her|their)\s+(?:early|mid|late\s+)?(\d{2})s\b/i);
+  if (decadeMatch?.[1]) {
+    return Number.parseInt(decadeMatch[1], 10) + 5;
+  }
+  return null;
+}
+
+function extractGenderFromCharacterText(params: {
+  name?: string | null;
+  roleVi?: string | null;
+  visualDnaVi?: string | null;
+  visualDnaEn?: string | null;
+}): 'female' | 'male' | null {
+  const rawName = String(params.name || '').trim().toLocaleLowerCase('vi-VN');
+  const rawText = [params.roleVi, params.visualDnaVi].filter(Boolean).join(' ').toLocaleLowerCase('vi-VN');
+  const rawEn = String(params.visualDnaEn || '').toLocaleLowerCase('en-US');
+
+  // Loại bỏ "việt nam", "miền nam", "phía nam" và các cụm vai nữ chứa chữ "chồng" để tránh nhận nhầm sang nam
+  const sanitizedVi = rawText
+    .replace(/việt\s*nam|viet\s*nam/g, ' ')
+    .replace(/giọng\s*(?:miền\s*)?nam|miền\s*nam|phía\s*nam/g, ' ')
+    .replace(/(?:mẹ|chị|em|nhà|cô|bà)\s*chồng/g, ' ');
+
+  const explicitFemaleVi = /(?:^|[\s,(;/:-])(nữ|phụ\s*nữ|con\s*dâu|mẹ\s*chồng|bầu|mang\s*thai|thai\s*phụ|cô\s*gái)(?=$|[\s,);/:-])/u.test(rawText);
+  const explicitMaleVi = /(?:^|[\s,(;/:-])(nam|đàn\s*ông|bố\s*chồng|cha\s*chồng|chồng|con\s*trai)(?=$|[\s,);/:-])/u.test(sanitizedVi);
+
+  if (explicitFemaleVi && !explicitMaleVi) return 'female';
+  if (explicitMaleVi && !explicitFemaleVi) return 'male';
+
+  const firstToken = rawName.split(/\s+/)[0] || '';
+  if (['bà', 'cô', 'chị', 'mẹ', 'má', 'dì', 'mợ'].includes(firstToken)) return 'female';
+  if (['ông', 'chú', 'anh', 'bố', 'cha', 'cậu'].includes(firstToken)) return 'male';
+
+  if (/\b(woman|female|lady|mother|daughter|pregnant|girl)\b/.test(rawEn)) return 'female';
+  if (/\b(man|male|gentleman|father|husband|boy)\b/.test(rawEn)) return 'male';
+
+  return null;
+}
+
+export function extractCharacterGenderAgeSummary(params: {
+  name?: string | null;
+  roleVi?: string | null;
+  visualDnaVi?: string | null;
+  visualDnaEn?: string | null;
+}): {
+  gender: 'female' | 'male' | null;
+  genderLabelVi: string;
+  age: number | null;
+  badgeVi: string;
+} {
+  const gender = extractGenderFromCharacterText(params);
+  const age = extractAgeFromCharacterText(params.roleVi, params.visualDnaVi, params.visualDnaEn);
+  const genderLabelVi = gender === 'female' ? 'Nữ' : gender === 'male' ? 'Nam' : '';
+  const parts = [genderLabelVi, age !== null ? `${age} tuổi` : ''].filter(Boolean);
+  return {
+    gender,
+    genderLabelVi,
+    age,
+    badgeVi: parts.join(', ')
+  };
+}
+
+const OFFLINE_COLOR_TERMS_VI_EN: Array<[string, string]> = [
+  ['xanh\\s*dương\\s*nhạt', 'light blue'],
+  ['xanh\\s*dương\\s*đậm|xanh\\s*navy', 'navy blue'],
+  ['xanh\\s*dương', 'blue'],
+  ['xám\\s*xanh|xanh\\s*xám', 'slate blue-gray'],
+  ['xanh\\s*lá\\s*nhạt', 'light green'],
+  ['xanh\\s*lá', 'green'],
+  ['xanh\\s*rêu', 'olive green'],
+  ['nâu\\s*nhạt', 'light brown'],
+  ['nâu\\s*đậm', 'dark brown'],
+  ['nâu', 'brown'],
+  ['màu\\s*cát|sand', 'sand'],
+  ['màu\\s*be', 'beige'],
+  ['trắng\\s*ngà', 'off-white'],
+  ['trắng', 'white'],
+  ['đen', 'black'],
+  ['xám\\s*nhạt', 'light gray'],
+  ['xám', 'gray'],
+  ['hồng\\s*nhạt', 'soft pink'],
+  ['hồng', 'pink'],
+  ['đỏ\\s*đô', 'burgundy'],
+  ['đỏ', 'red'],
+  ['vàng', 'yellow'],
+  ['tím', 'purple'],
+  ['cam', 'orange'],
+  ['kaki', 'khaki'],
+  ['hoa\\s*nhí', 'small floral']
+];
+
+const VI_BOUNDARY_PREFIX = '(?:^|[\\s,.;:!?()\\-/])';
+const VI_BOUNDARY_SUFFIX = '(?=$|[\\s,.;:!?()\\-/])';
+
+function extractColorEnFromSegment(segVi: string): string {
+  const lower = segVi.toLocaleLowerCase('vi-VN');
+  for (const [pattern, en] of OFFLINE_COLOR_TERMS_VI_EN) {
+    const re = new RegExp(`${VI_BOUNDARY_PREFIX}(?:${pattern})${VI_BOUNDARY_SUFFIX}`, 'u');
+    if (re.test(lower)) return en;
+  }
+  return '';
+}
+
+function synthesizeOfflineCharacterEnProfile(params: {
+  name: string;
+  roleVi: string;
+  rawDescriptionVi: string;
+  outfitSummaryVi: string;
+  propsSummaryVi: string;
+}): {
+  visualDnaEn: string;
+  defaultOutfitEn: string;
+  signaturePropsEn: string;
+  detectedGender: 'female' | 'male' | null;
+  detectedAge: number | null;
+} {
+  const { name, roleVi, rawDescriptionVi, outfitSummaryVi, propsSummaryVi } = params;
+  const gender = extractGenderFromCharacterText({
+    name,
+    roleVi,
+    visualDnaVi: rawDescriptionVi
+  });
+  const parsedAge = extractAgeFromCharacterText(roleVi, rawDescriptionVi);
+  const honorific = extractLeadingHonorificDiacriticSafe(name);
+
+  const ageNum =
+    parsedAge !== null
+      ? parsedAge
+      : honorific === 'cu'
+        ? 75
+        : honorific === 'ba' || honorific === 'ong'
+          ? 58
+          : honorific === 'bac' || honorific === 'chu' || honorific === 'co' || honorific === 'di' || honorific === 'mo'
+            ? 45
+            : gender === 'female'
+              ? 28
+              : 30;
+
+  // Mặc định an toàn theo kính ngữ/giới tính — tuyệt đối không ép nữ thành "man"
+  const nounEn = gender === 'male' ? 'man' : gender === 'female' ? 'woman' : 'person';
+  const descLower = `${roleVi} ${rawDescriptionVi}`.toLocaleLowerCase('vi-VN');
+  const dnaTraits: string[] = [`${ageNum}-year-old Vietnamese ${nounEn}`];
+
+  if (/(?:^|[\s,.;:!?()\-/])(?:bầu|mang\s*thai|thai\s*phụ)(?=$|[\s,.;:!?()\-/])/u.test(descLower) && gender !== 'male') {
+    dnaTraits.push('visibly pregnant');
+  }
+  if (/hiền\s*dịu|hiền\s*lành|nhân\s*từ/.test(descLower)) dnaTraits.push('gentle kind face');
+  if (/sắc\s*nghiêm|nghiêm\s*nghị|khắc\s*khổ/.test(descLower)) dnaTraits.push('stern sharp facial features');
+  if (/dáng\s*cao/.test(descLower)) dnaTraits.push('tall build');
+  if (/rắn\s*chắc|vạm\s*vỡ|khỏe\s*khoắn/.test(descLower)) dnaTraits.push('sturdy athletic build');
+  if (/dáng\s*gầy|mảnh\s*mai|thanh\s*mảnh/.test(descLower)) dnaTraits.push('slender build');
+  if (/mũm\s*mĩm|hơi\s*đầy\s*đặn/.test(descLower)) dnaTraits.push('soft fuller build');
+  if (/tóc\s*bạc|điểm\s*bạc/.test(descLower)) dnaTraits.push('graying dark hair');
+  else if (/tóc\s*ngắn/.test(descLower)) dnaTraits.push('short black hair');
+  else if (/tóc\s*dài/.test(descLower)) dnaTraits.push('long dark hair');
+  else if (/búi\s*tóc|tóc\s*búi/.test(descLower)) dnaTraits.push('hair tied back in a neat bun');
+  if (/da\s*ngăm/.test(descLower)) dnaTraits.push('warm tanned skin');
+  else if (/da\s*sáng/.test(descLower)) dnaTraits.push('fair natural skin');
+  else if (ageNum >= 50) dnaTraits.push('natural mature skin');
+  else dnaTraits.push('natural Vietnamese features');
+
+  const outfitSource = (outfitSummaryVi || rawDescriptionVi).toLocaleLowerCase('vi-VN');
+  const outfitParts: string[] = [];
+
+  // Tách mệnh đề để ghép đúng màu cho từng món đồ (áo/váy/quần) — không dùng \b vì ký tự có dấu tiếng Việt
+  const outfitClauses = outfitSource.split(/[,;]+|\s+(?:và|cùng)\s+/iu).map((s) => s.trim()).filter(Boolean);
+  for (const clause of outfitClauses) {
+    const colorEn = extractColorEnFromSegment(clause);
+    const prefix = colorEn ? `${colorEn} ` : '';
+    const fabric = /cotton/.test(clause)
+      ? 'cotton '
+      : /lụa/.test(clause)
+        ? 'silk '
+        : /linen|đũi/.test(clause)
+          ? 'linen '
+          : /kaki/.test(clause)
+            ? 'khaki '
+            : /jean|bò/.test(clause)
+              ? 'denim '
+              : '';
+
+    if (/váy\s*bầu|đầm\s*bầu/.test(clause)) {
+      const cut = /suông/.test(clause) ? 'loose ' : '';
+      const len = /qua\s*gối/.test(clause) ? 'knee-length ' : '';
+      outfitParts.push(`${prefix}${cut}${len}${fabric}maternity dress`.replace(/\s{2,}/g, ' ').trim());
+    } else if (/áo\s*dài\s*tay/.test(clause)) {
+      outfitParts.push(`${prefix}long-sleeve ${fabric}${gender === 'male' ? 'shirt' : 'blouse'}`.replace(/\s{2,}/g, ' ').trim());
+    } else if (/áo\s*ba\s*lỗ/.test(clause)) {
+      outfitParts.push(`${prefix}${fabric}sleeveless tank top`.replace(/\s{2,}/g, ' ').trim());
+    } else if (/áo\s*(?:phông|thun)/.test(clause)) {
+      const sleeve = /cộc\s*tay|ngắn\s*tay/.test(clause) ? 'short-sleeve ' : '';
+      outfitParts.push(`${prefix}${sleeve}${fabric}t-shirt`.replace(/\s{2,}/g, ' ').trim());
+    } else if (/áo\s*sơ\s*mi/.test(clause)) {
+      outfitParts.push(`${prefix}${fabric}collared button-up shirt`.replace(/\s{2,}/g, ' ').trim());
+    } else if (/áo\s*khoác/.test(clause)) {
+      outfitParts.push(`${prefix}${fabric}jacket`.replace(/\s{2,}/g, ' ').trim());
+    } else if (/áo\s*bà\s*ba/.test(clause)) {
+      outfitParts.push(`${prefix}${fabric}traditional Vietnamese house blouse`.replace(/\s{2,}/g, ' ').trim());
+    } else if (/đồ\s*bộ/.test(clause)) {
+      outfitParts.push(`${prefix}${fabric}matching home wear set`.replace(/\s{2,}/g, ' ').trim());
+    } else if (/quần\s*(?:đùi|short)/.test(clause)) {
+      outfitParts.push(`${prefix}${fabric}shorts`.replace(/\s{2,}/g, ' ').trim());
+    } else if (/quần\s*vải/.test(clause)) {
+      const fit = /ống\s*rộng/.test(clause) ? 'wide-leg ' : '';
+      outfitParts.push(`${prefix}${fit}fabric trousers`.replace(/\s{2,}/g, ' ').trim());
+    } else if (/quần\s*(?:jean|bò)/.test(clause)) {
+      outfitParts.push(`${prefix}denim jeans`.replace(/\s{2,}/g, ' ').trim());
+    } else if (/quần\s*(?:tây|âu|dài)/.test(clause)) {
+      outfitParts.push(`${prefix}casual long trousers`.replace(/\s{2,}/g, ' ').trim());
+    }
+  }
+
+  const dedupedOutfit = Array.from(new Set(outfitParts));
+  const defaultOutfitEn =
+    dedupedOutfit.length > 0
+      ? dedupedOutfit.join(', ')
+      : gender === 'female'
+        ? ageNum >= 50
+          ? 'modest floral house blouse, dark straight-cut trousers'
+          : 'simple cotton blouse, modest dark trousers'
+        : 'simple short-sleeve cotton shirt, casual dark trousers';
+
+  const propsLower = (propsSummaryVi || rawDescriptionVi).toLocaleLowerCase('vi-VN');
+  const propParts: string[] = [];
+  if (/khuyên\s*tai/.test(propsLower)) propParts.push(/tròn\s*nhỏ/.test(propsLower) ? 'small hoop earrings' : 'small earrings');
+  if (/vòng\s*ngọc/.test(propsLower)) propParts.push('jade bracelet');
+  else if (/vòng\s*tay/.test(propsLower)) propParts.push('simple bracelet');
+  if (/đồng\s*hồ/.test(propsLower)) propParts.push('wristwatch');
+  if (/mắt\s*kính|đeo\s*kính/.test(propsLower)) propParts.push('simple eyeglasses');
+  if (/dây\s*chuyền/.test(propsLower)) propParts.push('thin necklace');
+  if (/túi\s*xách/.test(propsLower)) propParts.push('small handbag');
+
+  return {
+    visualDnaEn: dnaTraits.join(', '),
+    defaultOutfitEn,
+    signaturePropsEn: Array.from(new Set(propParts)).join(', '),
+    detectedGender: gender,
+    detectedAge: parsedAge
+  };
+}
+
+const SIGNATURE_CONTEXT_CONFLICT_GROUPS: Array<{
+  key: string;
+  re: RegExp;
+}> = [
+  {
+    key: 'pregnancy',
+    re: /(?:^|[\s,.;:!?()\-/])(?:bầu|mang\s*bầu|mang\s*thai|thai\s*phụ|váy\s*bầu|đầm\s*bầu|áo\s*bầu|pregnant|pregnancy|maternity)(?=$|[\s,.;:!?()\-/])/iu
+  },
+  {
+    key: 'mourning',
+    re: /(?:^|[\s,.;:!?()\-/])(?:đồ\s*tang|khăn\s*tang|áo\s*tang|băng\s*tang|tang\s*phục|đám\s*tang|mặc\s*tang|tang|mourning|funeral)(?=$|[\s,.;:!?()\-/])/iu
+  },
+  {
+    key: 'ao_dai',
+    re: /(?:^|[\s,.;:!?()\-/])(?:áo\s*dài(?!\s*tay)|ao\s*dai)(?=$|[\s,.;:!?()\-/])/iu
+  },
+  {
+    key: 'wedding',
+    re: /(?:^|[\s,.;:!?()\-/])(?:váy\s*cưới|áo\s*cưới|cô\s*dâu|chú\s*rể|wedding\s*dress|bridal|bride|groom)(?=$|[\s,.;:!?()\-/])/iu
+  },
+  {
+    key: 'uniform',
+    re: /(?:^|[\s,.;:!?()\-/])(?:đồng\s*phục|áo\s*bác\s*sĩ|áo\s*công\s*an|bộ\s*vest|áo\s*vest|công\s*sở|uniform|lab\s*coat|police\s*uniform|business\s*suit|corporate\s*suit|blazer)(?=$|[\s,.;:!?()\-/])/iu
+  }
+];
+
+function hasSignatureContextConflict(draftText: string, existingText: string): boolean {
+  const dNorm = String(draftText || '').normalize('NFC').toLocaleLowerCase('vi-VN');
+  const eNorm = String(existingText || '').normalize('NFC').toLocaleLowerCase('vi-VN');
+  if (!dNorm.trim() || !eNorm.trim()) return false;
+  for (const group of SIGNATURE_CONTEXT_CONFLICT_GROUPS) {
+    const draftHas = group.re.test(dNorm);
+    const existingHas = group.re.test(eNorm);
+    if (draftHas !== existingHas) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function formatCharacterOutfitSummaryVi(ch: {
+  defaultOutfitEn?: string;
+  signaturePropsEn?: string;
+  visualDnaVi?: string;
+  roleVi?: string;
+}): string {
+  const parts: string[] = [];
+  const rawDna = String(ch.visualDnaVi || '').trim();
+  if (rawDna) {
+    // Ưu tiên trích đoạn ngắn có từ khóa trang phục/đặc điểm nổi bật
+    const clauses = rawDna
+      .split(/[,.;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const salient = clauses.filter((c) =>
+      /(?:mặc|đội|đeo|bầu|mang\s*thai|tang|khăn|váy|đầm|áo|quần|vest|đồng\s*phục|công\s*sở|tóc|phụ\s*kiện|vòng|khuyên)/iu.test(c)
+    );
+    const picked = (salient.length > 0 ? salient : clauses).slice(0, 2).join(', ');
+    if (picked) parts.push(picked);
+  }
+  if (parts.length === 0) {
+    const fallbackEn = [ch.defaultOutfitEn, ch.signaturePropsEn]
+      .map((s) => String(s || '').trim())
+      .filter(Boolean)
+      .join(', ');
+    if (fallbackEn) parts.push(fallbackEn);
+  }
+  const summary = parts.join(' · ').trim();
+  return summary.length > 78 ? `${summary.slice(0, 75).trim()}…` : summary;
+}
+
+function isHonorificOrAgeConflict(
+  draft: {
+    name: string;
+    roleVi?: string;
+    rawDescriptionVi?: string;
+    outfitSummaryVi?: string;
+    propsSummaryVi?: string;
+  },
+  existing: ChannelCharacter
+): boolean {
+  const draftHonorific = extractLeadingHonorificDiacriticSafe(draft.name);
+  const existingNameWithoutParen = String(existing.name || '').replace(/\([^)]*\)/g, '').trim();
+  const existingHonorific = extractLeadingHonorificDiacriticSafe(existingNameWithoutParen);
+  // Tuyệt đối KHÔNG auto-match giữa có danh xưng thế hệ ("Bà Hạnh") với không có ("Hạnh") hoặc khác danh xưng
+  if (draftHonorific !== existingHonorific) {
+    return true;
+  }
+
+  // Chặn auto-match nếu khác giới tính tường minh (nữ vs nam)
+  const draftGender = extractGenderFromCharacterText({
+    name: draft.name,
+    roleVi: draft.roleVi,
+    visualDnaVi: draft.rawDescriptionVi
+  });
+  const existingGender = extractGenderFromCharacterText({
+    name: existing.name,
+    roleVi: existing.roleVi,
+    visualDnaVi: existing.visualDnaVi,
+    visualDnaEn: existing.visualDnaEn
+  });
+  if (draftGender && existingGender && draftGender !== existingGender) {
+    return true;
+  }
+
+  // Chặn auto-match nếu chênh lệch tuổi > 12 tuổi
+  const draftAge = extractAgeFromCharacterText(draft.roleVi, draft.rawDescriptionVi);
+  const existingAge = extractAgeFromCharacterText(existing.roleVi, existing.visualDnaVi, existing.visualDnaEn);
+  if (draftAge !== null && existingAge !== null && Math.abs(draftAge - existingAge) > 12) {
+    return true;
+  }
+
+  // Chặn auto-match nếu xung đột trạng thái/trang phục đặc thù giữa tập mới và hồ sơ cũ (vd: mang bầu vs khăn tang/áo dài/đồng phục)
+  const draftContextText = [
+    draft.name,
+    draft.roleVi,
+    draft.rawDescriptionVi,
+    draft.outfitSummaryVi,
+    draft.propsSummaryVi
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const existingContextText = [
+    existing.name,
+    existing.roleVi,
+    existing.visualDnaVi,
+    existing.visualDnaEn,
+    existing.defaultOutfitEn,
+    existing.signaturePropsEn
+  ]
+    .filter(Boolean)
+    .join(' ');
+  if (hasSignatureContextConflict(draftContextText, existingContextText)) {
+    return true;
+  }
+
+  return false;
+}
+
 function findMatchingExistingCharacter(
-  draft: { code: string; name: string; aliases: string[] },
+  draft: {
+    code: string;
+    name: string;
+    aliases: string[];
+    roleVi?: string;
+    rawDescriptionVi?: string;
+    outfitSummaryVi?: string;
+    propsSummaryVi?: string;
+  },
   existingCharacters: ChannelCharacter[]
 ): { char: ChannelCharacter; reasonVi: string } | null {
   const aliasKeys = new Set(
@@ -797,15 +1213,38 @@ function findMatchingExistingCharacter(
       return { char: ch, reasonVi: `Khớp mã ${ch.code}` };
     }
     if (chNameKey && aliasKeys.has(chNameKey)) {
+      if (isHonorificOrAgeConflict(draft, ch)) continue;
       return { char: ch, reasonVi: `Khớp tên "${ch.name}"` };
     }
     // Hỗ trợ trường hợp thư viện ghi "Bà Tuyết (Mẹ chồng)" còn kịch bản ghi "Bà Tuyết"
+    // Tuyệt đối chặn khớp tên ngắn nếu khác danh xưng, khác giới tính, lệch tuổi > 12 tuổi hoặc xung đột trang phục đặc thù
     const chParsed = extractCharacterAliases(ch.name);
     if (chParsed.aliases.some((a) => aliasKeys.has(normalizeMatchKey(a)))) {
+      if (isHonorificOrAgeConflict(draft, ch)) continue;
       return { char: ch, reasonVi: `Khớp tên/bí danh "${ch.name}"` };
     }
   }
   return null;
+}
+
+export function resetAllCharactersToNew(
+  parsed: ParsedRawScreenplay,
+  existingCharacters: ChannelCharacter[]
+): ParsedRawScreenplay {
+  const usedCodes = new Set(existingCharacters.map((c) => c.code.toUpperCase()));
+  let next = parsed;
+  for (const ch of parsed.characters) {
+    const freshCode = allocateNextCharCode(usedCodes);
+    usedCodes.add(freshCode.toUpperCase());
+    next = reconcileCharacterCodeChange(next, ch.draftKey, {
+      code: freshCode,
+      speakerName: ch.name,
+      matchedCharacterId: null,
+      matchReasonVi: 'Tạo mới riêng cho tập này',
+      updateFields: []
+    });
+  }
+  return next;
 }
 
 function findMatchingExistingLocation(
@@ -1051,12 +1490,28 @@ export function parseRawScreenplay(input: RawScreenplayInput): ParsedRawScreenpl
     const { displayName, aliases } = extractCharacterAliases(entry.rawNameHeader);
     const traits = extractCharacterTraits(cleanedDesc.text);
     const matched = findMatchingExistingCharacter(
-      { code: '', name: displayName, aliases },
+      {
+        code: '',
+        name: displayName,
+        aliases,
+        roleVi: traits.roleVi,
+        rawDescriptionVi: cleanedDesc.text,
+        outfitSummaryVi: traits.outfitSummaryVi,
+        propsSummaryVi: traits.propsSummaryVi
+      },
       input.existingCharacters
     );
 
     const code = matched ? matched.char.code : allocateNextCharCode(usedCharCodes);
     usedCharCodes.add(code.toUpperCase());
+
+    const offlineEn = synthesizeOfflineCharacterEnProfile({
+      name: displayName,
+      roleVi: traits.roleVi,
+      rawDescriptionVi: cleanedDesc.text,
+      outfitSummaryVi: traits.outfitSummaryVi,
+      propsSummaryVi: traits.propsSummaryVi
+    });
 
     const draft: ParsedCharacterDraft = {
       draftKey: `ck_${idx + 1}_${normalizeMatchKey(displayName) || idx + 1}`,
@@ -1069,12 +1524,14 @@ export function parseRawScreenplay(input: RawScreenplayInput): ParsedRawScreenpl
       outfitSummaryVi: traits.outfitSummaryVi,
       propsSummaryVi: traits.propsSummaryVi,
       visualDnaVi: clampString(cleanedDesc.text, 2500),
-      visualDnaEn: '',
-      defaultOutfitEn: '',
-      signaturePropsEn: '',
+      visualDnaEn: clampString(offlineEn.visualDnaEn, 2500),
+      defaultOutfitEn: clampString(offlineEn.defaultOutfitEn, 1200),
+      signaturePropsEn: clampString(offlineEn.signaturePropsEn, 800),
       voiceAccentVi: clampString(traits.voiceAccentVi, 200),
       voiceAccentEn: clampString(traits.voiceAccentEn, 300),
       voiceStyleVi: traits.voiceStyleVi,
+      detectedGender: offlineEn.detectedGender,
+      detectedAge: offlineEn.detectedAge,
       matchedCharacterId: matched ? matched.char.id : null,
       matchReasonVi: matched ? matched.reasonVi : 'Tạo mới trong thư viện kênh',
       includeInSync: true,
@@ -1609,6 +2066,7 @@ export function reconcileCharacterCodeChange(
   charDraftKey: string,
   updates: {
     code?: string;
+    speakerName?: string;
     matchedCharacterId?: string | null;
     matchReasonVi?: string;
     includeInSync?: boolean;
@@ -1636,11 +2094,19 @@ export function reconcileCharacterCodeChange(
     };
   });
 
-  const shouldResyncLines = nextCode !== prevCode;
+  const shouldResyncLines = nextCode !== prevCode || updates.speakerName !== undefined;
   const nextDialogueLines = shouldResyncLines
-    ? parsed.dialogueLines.map((line) =>
-        line.speaker_code === prevCode ? { ...line, speaker_code: nextCode } : line
-      )
+    ? parsed.dialogueLines.map((line) => {
+        if (line.isSilent || line.speaker_code.trim().toUpperCase() === SILENT_SPEAKER_CODE) {
+          return line;
+        }
+        if (line.speaker_code !== prevCode) return line;
+        return {
+          ...line,
+          speaker_code: nextCode,
+          ...(updates.speakerName !== undefined ? { speaker_name: updates.speakerName } : {})
+        };
+      })
     : parsed.dialogueLines;
 
   return {
@@ -1922,6 +2388,8 @@ export function buildStep4ScriptResult(
           scene_no: s.sceneNo,
           location_code: s.locationCode,
           location_name: s.locationName,
+          scene_heading: s.rawHeading,
+          time_label: s.timeLabel,
           is_direct_to_camera: s.isDirectToCamera
         }))
       }

@@ -4503,12 +4503,47 @@ function isGenericPlaceholderCharacterDna(dna, name) {
   }
   return false;
 }
+function detectExplicitVietnameseGenderAndAge(name, roleVi) {
+  const rawName = String(name || "").toLocaleLowerCase("vi-VN");
+  const rawRole = String(roleVi || "").toLocaleLowerCase("vi-VN");
+  const combinedRaw = `${rawName} ${rawRole}`;
+  const ageMatch = combinedRaw.match(/\b(\d{1,3})\s*(?:tuổi|tuoi|yo|y\/o|-?year-?old)\b/i);
+  const age = ageMatch?.[1] && Number.parseInt(ageMatch[1], 10) >= 1 && Number.parseInt(ageMatch[1], 10) <= 120 ? Number.parseInt(ageMatch[1], 10) : null;
+  const sanitizedRole = rawRole.replace(/việt\s*nam|viet\s*nam/g, " ").replace(/giọng\s*(?:miền\s*)?nam|miền\s*nam|phía\s*nam/g, " ").replace(/(?:mẹ|chị|em|nhà|cô|bà)\s*chồng/g, " $& ").replace(/chồng(?=\s|$|,|\.)/g, (match, offset, str) => {
+    const prefix = str.slice(Math.max(0, offset - 8), offset);
+    return /(?:mẹ|chị|em|nhà|cô|bà)\s*$/.test(prefix) ? " " : match;
+  });
+  const explicitRoleFemale = /(?:^|[\s,(;/])(nữ|phụ\s*nữ|con\s*dâu|mẹ\s*chồng|female|woman|mang\s*thai|bầu)(?=$|[\s,);/])/.test(rawRole);
+  const explicitRoleMale = /(?:^|[\s,(;/])(nam|đàn\s*ông|bố\s*chồng|cha\s*chồng|male|man)(?=$|[\s,);/])/.test(sanitizedRole);
+  if (explicitRoleFemale && !explicitRoleMale) return { gender: "female", age };
+  if (explicitRoleMale && !explicitRoleFemale) return { gender: "male", age };
+  const firstNameToken = rawName.trim().split(/\s+/)[0] || "";
+  if (["b\xE0", "c\xF4", "ch\u1ECB", "m\u1EB9", "m\xE1", "d\xEC", "m\u1EE3"].includes(firstNameToken)) {
+    return { gender: "female", age };
+  }
+  if (["\xF4ng", "ch\xFA", "anh", "b\u1ED1", "cha", "ba", "c\u1EADu"].includes(firstNameToken)) {
+    return { gender: "male", age };
+  }
+  if (/(?:^|\s)(mẹ\s*chồng|con\s*dâu|cô\s*dâu|nàng\s*dâu|mẹ|má|em\s*gái|chị\s*gái)(?:\s|$)/.test(combinedRaw)) {
+    return { gender: "female", age };
+  }
+  if (/(?:^|\s)(bố\s*chồng|cha\s*chồng|em\s*trai|anh\s*trai|bố|cha)(?:\s|$)/.test(sanitizedRole)) {
+    return { gender: "male", age };
+  }
+  return { gender: null, age };
+}
 function matchCharacterArchetype(name, roleVi) {
   const combinedNorm = normalizeCharacterNameForMatch(`${name || ""} ${roleVi || ""}`);
   if (!combinedNorm) return null;
+  const { gender: explicitGender } = detectExplicitVietnameseGenderAndAge(name, roleVi);
+  const rawLower = `${name || ""} ${roleVi || ""}`.toLocaleLowerCase("vi-VN");
+  const hasVietnameseBaHonorific = /(?:^|[\s,(])bà(?=$|[\s,)])/.test(rawLower);
   let bestMatch = null;
   for (const arch of CHARACTER_ROLE_VISUAL_ARCHETYPES) {
+    if (explicitGender === "female" && MALE_ARCHETYPE_IDS.has(arch.id)) continue;
+    if (explicitGender === "male" && FEMALE_ARCHETYPE_IDS.has(arch.id)) continue;
     for (const kw of arch.viKeywords) {
+      if (arch.id === "father" && kw === "ba" && hasVietnameseBaHonorific) continue;
       const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       if (new RegExp(`(?:^|\\s)${escaped}(?:\\s|$)`).test(combinedNorm)) {
         const score = kw.length + (normalizeCharacterNameForMatch(name).includes(kw) ? 20 : 0);
@@ -4531,33 +4566,38 @@ function matchCharacterArchetype(name, roleVi) {
 }
 function synthesizeDefaultVisualProfile(params) {
   const { name, roleVi, code } = params;
+  const { gender: explicitGender, age: explicitAge } = detectExplicitVietnameseGenderAndAge(name, roleVi);
   const arch = matchCharacterArchetype(name, roleVi);
   if (arch) {
+    const dnaEn = explicitAge ? arch.visualDnaEn.replace(/\b\d{2}-year-old\b/, `${explicitAge}-year-old`) : arch.visualDnaEn;
+    const dnaVi = explicitAge ? arch.visualDnaVi.replace(/khoảng\s+\d{2}\s+tuổi/, `${explicitAge} tu\u1ED5i`) : arch.visualDnaVi;
     return {
-      visualDnaVi: arch.visualDnaVi,
-      visualDnaEn: arch.visualDnaEn,
+      visualDnaVi: dnaVi,
+      visualDnaEn: dnaEn,
       defaultOutfitEn: arch.defaultOutfitEn,
       signaturePropsEn: arch.signaturePropsEn,
       isSynthesizedFallback: true
     };
   }
   const normName = normalizeCharacterNameForMatch(`${name} ${roleVi || ""}`);
-  const looksMale = MALE_NAME_HINTS.test(normName) && !FEMALE_NAME_HINTS.test(normName);
-  const looksFemale = FEMALE_NAME_HINTS.test(normName);
+  const looksMale = explicitGender === "male" || explicitGender === null && MALE_NAME_HINTS.test(normName) && !FEMALE_NAME_HINTS.test(normName);
+  const looksFemale = explicitGender === "female" || explicitGender === null && FEMALE_NAME_HINTS.test(normName);
   const codeNumMatch = String(code || "").match(/(\d+)/);
   const slotParity = codeNumMatch ? Number.parseInt(codeNumMatch[1], 10) % 2 : 0;
   if (looksMale || !looksFemale && slotParity === 0 && normName.length > 0) {
+    const ageNum2 = explicitAge || 30;
     return {
-      visualDnaVi: "Nam gi\u1EDBi Vi\u1EC7t Nam kho\u1EA3ng 30 tu\u1ED5i, khu\xF4n m\u1EB7t h\xE0i h\xF2a nam t\xEDnh, t\xF3c \u0111en c\u1EAFt g\u1ECDn hi\u1EC7n \u0111\u1EA1i, m\u1EAFt n\xE2u \u0111\u1EADm t\u1EF1 tin, l\xE0n da t\u1EF1 nhi\xEAn kh\u1ECFe kho\u1EAFn, v\xF3c d\xE1ng c\xE2n \u0111\u1ED1i (~172cm)",
-      visualDnaEn: "30-year-old Vietnamese man with balanced natural facial features, short neatly styled black hair, clear dark brown eyes, healthy medium-warm natural skin, fit average build (~172cm)",
+      visualDnaVi: `Nam gi\u1EDBi Vi\u1EC7t Nam kho\u1EA3ng ${ageNum2} tu\u1ED5i, khu\xF4n m\u1EB7t h\xE0i h\xF2a nam t\xEDnh, t\xF3c \u0111en c\u1EAFt g\u1ECDn hi\u1EC7n \u0111\u1EA1i, m\u1EAFt n\xE2u \u0111\u1EADm t\u1EF1 tin, l\xE0n da t\u1EF1 nhi\xEAn kh\u1ECFe kho\u1EAFn, v\xF3c d\xE1ng c\xE2n \u0111\u1ED1i (~172cm)`,
+      visualDnaEn: `${ageNum2}-year-old Vietnamese man with balanced natural facial features, short neatly styled black hair, clear dark brown eyes, healthy medium-warm natural skin, fit average build (~172cm)`,
       defaultOutfitEn: "smart-casual slate-blue collared cotton shirt with sleeves neatly cuffed, charcoal slim-straight trousers, clean dark leather casual shoes",
       signaturePropsEn: "minimalist silver analog wristwatch",
       isSynthesizedFallback: true
     };
   }
+  const ageNum = explicitAge || 28;
   return {
-    visualDnaVi: "Ph\u1EE5 n\u1EEF Vi\u1EC7t Nam kho\u1EA3ng 28 tu\u1ED5i, khu\xF4n m\u1EB7t tr\xE1i xoan h\xE0i h\xF2a t\u1EF1 nhi\xEAn, t\xF3c \u0111en d\xE0i ngang vai g\u1ECDn g\xE0ng, m\u1EAFt n\xE2u \u1EA5m bi\u1EC3u c\u1EA3m, l\xE0n da s\xE1ng m\u1ECBn t\u1EF1 nhi\xEAn, v\xF3c d\xE1ng thanh tho\xE1t (~162cm)",
-    visualDnaEn: "28-year-old Vietnamese woman with a natural harmonious oval face, warm expressive dark brown eyes, neat shoulder-length dark black hair, clear natural fair-warm skin, slender balanced build (~162cm)",
+    visualDnaVi: `Ph\u1EE5 n\u1EEF Vi\u1EC7t Nam kho\u1EA3ng ${ageNum} tu\u1ED5i, khu\xF4n m\u1EB7t tr\xE1i xoan h\xE0i h\xF2a t\u1EF1 nhi\xEAn, t\xF3c \u0111en d\xE0i ngang vai g\u1ECDn g\xE0ng, m\u1EAFt n\xE2u \u1EA5m bi\u1EC3u c\u1EA3m, l\xE0n da s\xE1ng m\u1ECBn t\u1EF1 nhi\xEAn, v\xF3c d\xE1ng thanh tho\xE1t (~162cm)`,
+    visualDnaEn: `${ageNum}-year-old Vietnamese woman with a natural harmonious oval face, warm expressive dark brown eyes, neat shoulder-length dark black hair, clear natural fair-warm skin, slender balanced build (~162cm)`,
     defaultOutfitEn: "soft ivory cotton blouse with clean collar, tailored warm-taupe straight-leg trousers, minimalist low-heel loafers",
     signaturePropsEn: "delicate small stud earrings, slim wristwatch",
     isSynthesizedFallback: true
@@ -4702,7 +4742,7 @@ function resolveConcreteLocationSpec(location, fallbackVisualStyleGuide) {
     ...cleanPalette || matchedArch?.colorPaletteEn ? { colorPaletteEn: cleanPalette || matchedArch?.colorPaletteEn } : {}
   };
 }
-var CAMERA_ANGLE_PRESETS, CAMERA_ANGLE_LIST, CHARACTER_ROLE_VISUAL_ARCHETYPES, PHYSICAL_CUE_REGEX, WARDROBE_CUE_REGEX, SYNTHESIZED_DEFAULT_DNA_EN_SET, SYNTHESIZED_DEFAULT_OUTFIT_EN_SET, SYNTHESIZED_DEFAULT_PROPS_EN_SET, FEMALE_NAME_HINTS, MALE_NAME_HINTS, PROMPT_VN_CHAR_RE, PROMPT_VN_TOKEN_RE, NON_NAME_VN_BLOCKING_PREFIX_RE, LOCATION_ARCHETYPES;
+var CAMERA_ANGLE_PRESETS, CAMERA_ANGLE_LIST, CHARACTER_ROLE_VISUAL_ARCHETYPES, PHYSICAL_CUE_REGEX, WARDROBE_CUE_REGEX, SYNTHESIZED_DEFAULT_DNA_EN_SET, SYNTHESIZED_DEFAULT_OUTFIT_EN_SET, SYNTHESIZED_DEFAULT_PROPS_EN_SET, FEMALE_NAME_HINTS, MALE_NAME_HINTS, MALE_ARCHETYPE_IDS, FEMALE_ARCHETYPE_IDS, PROMPT_VN_CHAR_RE, PROMPT_VN_TOKEN_RE, NON_NAME_VN_BLOCKING_PREFIX_RE, LOCATION_ARCHETYPES;
 var init_characterContinuity = __esm({
   "src/utils/characterContinuity.ts"() {
     init_domain();
@@ -4950,6 +4990,8 @@ var init_characterContinuity = __esm({
     ]);
     FEMALE_NAME_HINTS = /\b(co|ba|chi|me|ma|em gai|nu|dau|vo|lan|linh|mai|huong|thao|trang|ngoc|hoa|my|nhi|vy|ha|tam|phuong|anh|yen|trinh|uyen|quynh|nhung|hanh|hang|van|thuy|tuyet|loan|nga|chi|diep|thu)\b/;
     MALE_NAME_HINTS = /\b(ong|chu|bac|anh|bo|cha|chong|nam|minh|hung|tuan|dung|hoang|khanh|quan|duc|long|phuc|son|tung|viet|huy|khoa|kien|cuong|dat|phong|hai|trung|thang|tai|toan|vinh|bao)\b/;
+    MALE_ARCHETYPE_IDS = /* @__PURE__ */ new Set(["father_in_law", "husband", "father", "sibling_brother"]);
+    FEMALE_ARCHETYPE_IDS = /* @__PURE__ */ new Set(["mother_in_law", "daughter_in_law", "mother", "sibling_sister"]);
     PROMPT_VN_CHAR_RE = /[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđÀÁẠẢÃÂẦẤẬẨẪĂẰẮẶẲẴÈÉẸẺẼÊỀẾỆỂỄÌÍỊỈĨÒÓỌỎÕÔỒỐỘỔỖƠỜỚỢỞỠÙÚỤỦŨƯỪỨỰỬỮỲÝỴỶỸĐ]/;
     PROMPT_VN_TOKEN_RE = /[A-Za-zÀ-ỹ]*[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđÀÁẠẢÃÂẦẤẬẨẪĂẰẮẶẲẴÈÉẸẺẼÊỀẾỆỂỄÌÍỊỈĨÒÓỌỎÕÔỒỐỘỔỖƠỜỚỢỞỠÙÚỤỦŨƯỪỨỰỬỮỲÝỴỶỸĐ][A-Za-zÀ-ỹ]*/g;
     NON_NAME_VN_BLOCKING_PREFIX_RE = /^(?:qua\s+vai|ben\s+trai|ben\s+phai|o\s+giua|truoc\s+mat|dang\s+sau|ngoi\s+canh|dung\s+canh|doi\s+dien)$/i;
@@ -11070,6 +11112,8 @@ function getAgentOutputSchemaDescriptor(agentId, mode = "standard") {
                       type: "STRING",
                       enum: [
                         "establishing_wide",
+                        "medium_shot",
+                        "medium_closeup",
                         "medium_two_shot",
                         "over_the_shoulder",
                         "closeup_reaction",
@@ -18629,6 +18673,132 @@ function createApiRouter(options) {
     recentTimestamps.push(now);
     userMinuteTimestamps.set(user.uid, recentTimestamps);
     const body = req.body || {};
+    const enrichTarget = String(body.enrichTarget || "raw_script").trim().toLowerCase();
+    if (enrichTarget !== "raw_script" && enrichTarget !== "image_gen" && enrichTarget !== "video_gen") {
+      res.status(400).json({
+        error: `enrichTarget kh\xF4ng \u0111\u01B0\u1EE3c h\u1ED7 tr\u1EE3: "${enrichTarget}".`,
+        errorType: "INVALID_ENRICH_TARGET",
+        retryable: false
+      });
+      return;
+    }
+    const rawTier = String(body.tier || "flash").toLowerCase();
+    const modelName = rawTier === "pro" || rawTier === "model_pro" ? getConfiguredProModel() : rawTier === "lite" || rawTier === "model_lite" ? getConfiguredLiteModel() : getConfiguredFlashModel();
+    const parseJsonLoose = (rawText) => {
+      const jsonText = rawText.replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/\s*```$/i, "").trim();
+      try {
+        return JSON.parse(jsonText);
+      } catch {
+        const startIdx = jsonText.indexOf("{");
+        const endIdx = jsonText.lastIndexOf("}");
+        if (startIdx >= 0 && endIdx > startIdx) {
+          return JSON.parse(jsonText.slice(startIdx, endIdx + 1));
+        }
+        throw new Error("Ph\u1EA3n h\u1ED3i AI kh\xF4ng ph\u1EA3i JSON h\u1EE3p l\u1EC7.");
+      }
+    };
+    const hasViDiacritics = (s) => /[àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđĐ]/u.test(s);
+    if (enrichTarget === "image_gen" || enrichTarget === "video_gen") {
+      const rawShots = Array.isArray(body.shots) ? body.shots.slice(0, 10) : [];
+      if (rawShots.length === 0) {
+        res.status(400).json({
+          error: "Ch\u01B0a c\xF3 danh s\xE1ch shot (t\u1ED1i \u0111a 10 shot/l\xF4) \u0111\u1EC3 AI ho\xE0n thi\u1EC7n.",
+          errorType: "EMPTY_SHOT_CHUNK",
+          retryable: false
+        });
+        return;
+      }
+      const compactShots = rawShots.filter((s) => Boolean(s && typeof s === "object")).map((s) => ({
+        shot_code: String(s.shot_code || "").trim().slice(0, 24),
+        scene: Number(s.scene) || 1,
+        ...enrichTarget === "video_gen" ? { speech_mode: String(s.speech_mode || "").trim().slice(0, 32) } : {},
+        stage_direction_vi: String(s.stage_direction_vi || "").trim().slice(0, 220),
+        line_vi: String(s.line_vi || "").trim().slice(0, 260),
+        current_prompt_en: String(s.current_prompt_en || "").trim().slice(0, 360)
+      })).filter((s) => s.shot_code.length > 0);
+      if (compactShots.length === 0) {
+        res.status(400).json({
+          error: "C\xE1c shot g\u1EEDi l\xEAn thi\u1EBFu m\xE3 shot_code h\u1EE3p l\u1EC7.",
+          errorType: "INVALID_SHOT_CHUNK",
+          retryable: false
+        });
+        return;
+      }
+      const allowedCodes = new Set(compactShots.map((s) => s.shot_code));
+      const systemInstruction2 = enrichTarget === "image_gen" ? [
+        "You are a cinematic storyboard prompt director in ENRICH-ONLY mode.",
+        "Polish each shot base_prompt_en into photorealistic, vivid ENGLISH image-generation prompts preserving all CHAR_XX and LOC_XX tokens from current_prompt_en.",
+        "ABSOLUTELY NO Vietnamese words or diacritics in any output prompt. Do NOT change shot codes, add/remove shots, or include dialogue text.",
+        "Return ONLY valid JSON:",
+        '{ "promptsByShotCode": { "1A": "...", "1B": "..." } }'
+      ].join("\n") : [
+        "You are a cinematic AI video motion director in ENRICH-ONLY mode.",
+        "For each shot, write a clean ENGLISH motion prompt and short ENGLISH delivery tone preserving CHAR_XX tokens and natural silent vs lip-sync intent.",
+        "ABSOLUTELY NO Vietnamese words or diacritics in any output field. Do NOT change shot codes or dialogue.",
+        "Return ONLY valid JSON:",
+        '{ "motionByShotCode": { "1A": "..." }, "deliveryToneByShotCode": { "1A": "..." }, "lyriaPromptEn": "..." }'
+      ].join("\n");
+      const started2 = Date.now();
+      try {
+        const generated = await geminiGenerator({
+          model: modelName,
+          contents: JSON.stringify({ shots: compactShots }),
+          systemInstruction: systemInstruction2,
+          temperature: 0.25,
+          search: false,
+          maxOutputTokens: 2048,
+          agentId: enrichTarget,
+          mode: `enrich_${enrichTarget}`,
+          attempt: 1,
+          thinkingTier: "minimal"
+        });
+        const parsedJson = parseJsonLoose(String(generated.text || "").trim());
+        const sanitizeShotEnMap = (rawMap, maxLen) => {
+          const out = {};
+          if (!rawMap || typeof rawMap !== "object" || Array.isArray(rawMap)) return out;
+          for (const [k, v] of Object.entries(rawMap)) {
+            const code = k.trim();
+            if (!allowedCodes.has(code) || typeof v !== "string") continue;
+            const clean = v.trim().slice(0, maxLen);
+            if (clean && !hasViDiacritics(clean)) {
+              out[code] = clean;
+            }
+          }
+          return out;
+        };
+        const enrichment = enrichTarget === "image_gen" ? {
+          promptsByShotCode: sanitizeShotEnMap(parsedJson.promptsByShotCode, 1200),
+          modelUsed: modelName
+        } : {
+          motionByShotCode: sanitizeShotEnMap(parsedJson.motionByShotCode, 1e3),
+          deliveryToneByShotCode: sanitizeShotEnMap(parsedJson.deliveryToneByShotCode, 120),
+          lyriaPromptEn: typeof parsedJson.lyriaPromptEn === "string" && parsedJson.lyriaPromptEn.trim() && !hasViDiacritics(parsedJson.lyriaPromptEn) ? parsedJson.lyriaPromptEn.trim().slice(0, 500) : "",
+          modelUsed: modelName
+        };
+        recordSuccessLog(enrichTarget, Date.now() - started2);
+        res.json({
+          ok: true,
+          enrichTarget,
+          modelUsed: modelName,
+          enrichment
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const errStatus = Number(err?.status || 0);
+        const isQuota = errStatus === 429 || /\b429\b|RESOURCE_EXHAUSTED|quota/i.test(msg);
+        const isTimeout = errStatus === 504 || /DEADLINE_EXCEEDED|timeout/i.test(msg);
+        const httpStatus = isQuota ? 429 : isTimeout ? 504 : 502;
+        recordErrorLog(enrichTarget, "ENRICH_SHOT_CHUNK_FAILED", msg);
+        res.status(httpStatus).json({
+          ok: false,
+          enrichTarget,
+          model: modelName,
+          errorType: isQuota ? "QUOTA_EXCEEDED" : isTimeout ? "MODEL_TIMEOUT" : "ENRICH_SHOT_CHUNK_FAILED",
+          error: isQuota ? formatGeminiQuotaErrorMessage(modelName, err).message : `Model "${modelName}" kh\xF4ng th\u1EC3 ho\xE0n thi\u1EC7n l\xF4 ${enrichTarget} (kh\xF4ng t\u1EF1 \u0111\u1ED9ng fallback): ${msg}`
+        });
+      }
+      return;
+    }
     const title = String(body.title || "").trim().slice(0, 300);
     const rawCharacters = Array.isArray(body.characters) ? body.characters.slice(0, 20) : [];
     const rawLocations = Array.isArray(body.locations) ? body.locations.slice(0, 20) : [];
@@ -18641,8 +18811,6 @@ function createApiRouter(options) {
       });
       return;
     }
-    const rawTier = String(body.tier || "flash").toLowerCase();
-    const modelName = rawTier === "pro" || rawTier === "model_pro" ? getConfiguredProModel() : rawTier === "lite" || rawTier === "model_lite" ? getConfiguredLiteModel() : getConfiguredFlashModel();
     const compactInput = {
       title,
       characters: rawCharacters.map((c) => {
@@ -18702,20 +18870,7 @@ function createApiRouter(options) {
         attempt: 1,
         thinkingTier: "minimal"
       });
-      const rawText = String(generated.text || "").trim();
-      const jsonText = rawText.replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/\s*```$/i, "").trim();
-      let parsedJson;
-      try {
-        parsedJson = JSON.parse(jsonText);
-      } catch {
-        const startIdx = jsonText.indexOf("{");
-        const endIdx = jsonText.lastIndexOf("}");
-        if (startIdx >= 0 && endIdx > startIdx) {
-          parsedJson = JSON.parse(jsonText.slice(startIdx, endIdx + 1));
-        } else {
-          throw new Error("Ph\u1EA3n h\u1ED3i AI kh\xF4ng ph\u1EA3i JSON h\u1EE3p l\u1EC7.");
-        }
-      }
+      const parsedJson = parseJsonLoose(String(generated.text || "").trim());
       const sanitizeToneMap = (rawMap) => {
         const out = {};
         if (!rawMap || typeof rawMap !== "object" || Array.isArray(rawMap)) return out;
@@ -18755,6 +18910,7 @@ function createApiRouter(options) {
       recordSuccessLog("script", Date.now() - started);
       res.json({
         ok: true,
+        enrichTarget: "raw_script",
         modelUsed: modelName,
         enrichment
       });
@@ -18767,6 +18923,7 @@ function createApiRouter(options) {
       recordErrorLog("script", "ENRICH_RAW_FAILED", msg);
       res.status(httpStatus).json({
         ok: false,
+        enrichTarget: "raw_script",
         model: modelName,
         errorType: isQuota ? "QUOTA_EXCEEDED" : isTimeout ? "MODEL_TIMEOUT" : "ENRICH_RAW_FAILED",
         error: isQuota ? formatGeminiQuotaErrorMessage(modelName, err).message : `Model "${modelName}" kh\xF4ng th\u1EC3 ho\xE0n thi\u1EC7n k\u1ECBch b\u1EA3n (kh\xF4ng t\u1EF1 \u0111\u1ED9ng fallback): ${msg}`

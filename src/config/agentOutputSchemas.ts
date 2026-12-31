@@ -879,6 +879,8 @@ export function getAgentOutputSchemaDescriptor(
                       type: 'STRING',
                       enum: [
                         'establishing_wide',
+                        'medium_shot',
+                        'medium_closeup',
                         'medium_two_shot',
                         'over_the_shoulder',
                         'closeup_reaction',

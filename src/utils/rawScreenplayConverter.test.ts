@@ -4,10 +4,12 @@ import type { ChannelCharacter, ChannelLocation } from '../types/domain';
 import {
   applyEnrichOnlyResponse,
   buildStep4ScriptResult,
+  formatCharacterOutfitSummaryVi,
   parseRawScreenplay,
   planScreenplaySyncBatch,
   reconcileCharacterCodeChange,
-  reconcileLocationCodeChange
+  reconcileLocationCodeChange,
+  resetAllCharactersToNew
 } from './rawScreenplayConverter';
 import { parseAndValidateImportedAgentJson } from './agentJsonImportHelper';
 import { buildChannelVoiceCast, extractDialogueLinesFromOutputs } from './phonicDialogueStudio';
@@ -536,3 +538,276 @@ DŨNG: Con chọn vợ con con chứ không chọn mê tín!`;
   assert.ok(s.climax.includes('Con chọn vợ con con chứ không chọn mê tín!'));
 });
 
+test('blocks cross-honorific and >15yr age-gap character auto-matching (Hạnh 27t must not match Bà Hạnh 60t)', () => {
+  const existingChars = [
+    {
+      id: 'char_ba_hanh',
+      ownerId: 'uid_1',
+      channelId: 'ch_1',
+      code: 'CHAR_06',
+      name: 'Bà Hạnh',
+      roleVi: 'Mẹ chồng, 60 tuổi',
+      visualDnaVi: 'Phụ nữ Việt Nam 60 tuổi, tóc búi thấp pha bạc',
+      visualDnaEn: '60-year-old Vietnamese woman',
+      defaultOutfitEn: 'dark silk blouse',
+      isLocked: false,
+      createdAt: '2026-12-30T00:00:00.000Z',
+      updatedAt: '2026-12-30T00:00:00.000Z',
+      schemaVersion: 1
+    },
+    {
+      id: 'char_ba_tuyet',
+      ownerId: 'uid_1',
+      channelId: 'ch_1',
+      code: 'CHAR_12',
+      name: 'Bà Tuyết (Mẹ chồng)',
+      roleVi: 'nữ, 58 tuổi',
+      visualDnaVi: 'Phụ nữ 58 tuổi',
+      visualDnaEn: '58-year-old Vietnamese woman',
+      defaultOutfitEn: 'brown ao ba ba',
+      isLocked: false,
+      createdAt: '2026-12-30T00:00:00.000Z',
+      updatedAt: '2026-12-30T00:00:00.000Z',
+      schemaVersion: 1
+    }
+  ];
+
+  const script = `TIÊU ĐỀ: Chặn ghép nhầm thế hệ
+
+NHÂN VẬT:
+- Hạnh: nữ, 27 tuổi, mang thai, mặc váy bầu xanh, giọng miền Bắc
+- Bà Tuyết: nữ, 58 tuổi, mặc áo bà ba nâu, giọng miền Bắc
+
+CẢNH 1 - PHÒNG KHÁCH - ĐÊM
+HẠNH: Mẹ ơi con đau bụng!
+BÀ TUYẾT: Ngồi yên đó đi!`;
+
+  const parsed = parseRawScreenplay({
+    rawText: script,
+    existingCharacters: existingChars,
+    existingLocations: [],
+    channelId: 'ch_1',
+    ownerId: 'uid_1',
+    itemId: 'item_age_guard'
+  });
+
+  const hanhDraft = parsed.characters.find((c) => c.name === 'Hạnh');
+  const baTuyetDraft = parsed.characters.find((c) => c.name === 'Bà Tuyết');
+  assert.ok(hanhDraft);
+  assert.equal(hanhDraft.matchedCharacterId, null, 'Hạnh 27t MUST NOT auto-match into Bà Hạnh 60t');
+  assert.notEqual(hanhDraft.code, 'CHAR_06');
+
+  assert.ok(baTuyetDraft);
+  assert.equal(baTuyetDraft.matchedCharacterId, 'char_ba_tuyet', 'Bà Tuyết 58t should still match Bà Tuyết (Mẹ chồng) 58t');
+  assert.equal(baTuyetDraft.code, 'CHAR_12');
+});
+
+test('blocks >12yr age gap and cross-gender auto-match, synthesizes accurate offline EN DNA (woman/man/pregnant/outfit), and remaps preview lines preserving SILENT', () => {
+  const existingChars = [
+    {
+      id: 'char_lan_old',
+      ownerId: 'uid_1',
+      channelId: 'ch_1',
+      code: 'CHAR_02',
+      name: 'Lan',
+      roleVi: 'nữ, 42 tuổi',
+      visualDnaVi: 'Phụ nữ 42 tuổi',
+      visualDnaEn: '42-year-old Vietnamese woman',
+      defaultOutfitEn: 'dark blouse',
+      isLocked: true,
+      createdAt: '2026-12-30T00:00:00.000Z',
+      updatedAt: '2026-12-30T00:00:00.000Z',
+      schemaVersion: 1
+    },
+    {
+      id: 'char_minh_male',
+      ownerId: 'uid_1',
+      channelId: 'ch_1',
+      code: 'CHAR_03',
+      name: 'Minh',
+      roleVi: 'nam, 28 tuổi',
+      visualDnaVi: 'Nam 28 tuổi',
+      visualDnaEn: '28-year-old Vietnamese man',
+      defaultOutfitEn: 'white shirt',
+      isLocked: true,
+      createdAt: '2026-12-30T00:00:00.000Z',
+      updatedAt: '2026-12-30T00:00:00.000Z',
+      schemaVersion: 1
+    },
+    {
+      id: 'char_ba_hanh',
+      ownerId: 'uid_1',
+      channelId: 'ch_1',
+      code: 'CHAR_06',
+      name: 'Bà Hạnh',
+      roleVi: 'Mẹ chồng, 60 tuổi',
+      visualDnaVi: 'Phụ nữ 60 tuổi',
+      visualDnaEn: '60-year-old Vietnamese woman',
+      defaultOutfitEn: 'brown blouse',
+      isLocked: true,
+      createdAt: '2026-12-30T00:00:00.000Z',
+      updatedAt: '2026-12-30T00:00:00.000Z',
+      schemaVersion: 1
+    }
+  ];
+
+  const script = `TIÊU ĐỀ: Kiểm thử tạo mới DNA tiếng Anh offline & ánh xạ
+
+NHÂN VẬT:
+- Lan: nữ, 27 tuổi, mặt hiền dịu, mặc váy bầu dáng suông màu xanh dương nhạt, giọng miền Bắc
+- Minh: nữ, 28 tuổi, dáng thanh mảnh, mặc áo sơ mi trắng, giọng miền Bắc
+- Bà Tuyết (Mẹ chồng): nữ, 58 tuổi, gương mặt sắc nghiêm nghị, mặc áo dài tay vải cotton màu nâu nhạt, quần vải đen ống rộng, phụ kiện: vòng ngọc ở cổ tay, giọng miền Bắc
+- Hạnh: nữ, 27 tuổi, đang mang bầu, mặc váy bầu dáng suông qua gối màu xanh dương nhạt, phụ kiện: khuyên tai tròn nhỏ, giọng miền Bắc
+- Dũng: nam, 30 tuổi, dáng cao rắn chắc, mặc áo phông cotton cộc tay màu xám xanh và quần đùi kaki màu cát, phụ kiện: đồng hồ đeo tay, giọng miền Bắc
+
+CẢNH 1 - PHÒNG KHÁCH - ĐÊM
+HẠNH: Mẹ ơi con đau bụng quá!
+BÀ TUYẾT: Cố nhịn thêm chút nữa đi!
+DŨNG: Mẹ tránh ra cho con đưa vợ đi viện!
+
+CẢNH 2 - HIÊN NHÀ - ĐÊM
+(Bà Tuyết đứng lặng bên cửa, ánh mắt chùng xuống dưới ánh đèn vàng.)`;
+
+  const parsed = parseRawScreenplay({
+    rawText: script,
+    existingCharacters: existingChars,
+    existingLocations: [],
+    channelId: 'ch_1',
+    ownerId: 'uid_1',
+    itemId: 'item_offline_dna'
+  });
+
+  // Lệch tuổi 42 - 27 = 15 > 12 -> không match Lan cũ
+  const lanDraft = parsed.characters.find((c) => c.name === 'Lan')!;
+  assert.equal(lanDraft.matchedCharacterId, null);
+  assert.equal(lanDraft.detectedGender, 'female');
+  assert.equal(lanDraft.detectedAge, 27);
+
+  // Khác giới tính (nữ vs nam) -> không match Minh cũ
+  const minhDraft = parsed.characters.find((c) => c.name === 'Minh')!;
+  assert.equal(minhDraft.matchedCharacterId, null);
+  assert.match(minhDraft.visualDnaEn, /28-year-old Vietnamese woman/i);
+
+  // Bà Tuyết 58t -> woman (KHÔNG được rơi về man)
+  const tuyetDraft = parsed.characters.find((c) => c.name === 'Bà Tuyết')!;
+  assert.equal(tuyetDraft.matchedCharacterId, null);
+  assert.match(tuyetDraft.visualDnaEn, /58-year-old Vietnamese woman/i);
+  assert.doesNotMatch(tuyetDraft.visualDnaEn, /\bman\b/i);
+  assert.match(tuyetDraft.defaultOutfitEn, /light brown long-sleeve cotton blouse/i);
+  assert.match(tuyetDraft.signaturePropsEn, /jade bracelet/i);
+
+  // Hạnh 27t bầu -> KHÔNG match Bà Hạnh CHAR_06, đúng DNA woman + visibly pregnant + maternity dress
+  const hanhDraft = parsed.characters.find((c) => c.name === 'Hạnh')!;
+  assert.equal(hanhDraft.matchedCharacterId, null);
+  assert.notEqual(hanhDraft.code, 'CHAR_06');
+  assert.match(hanhDraft.visualDnaEn, /27-year-old Vietnamese woman/i);
+  assert.match(hanhDraft.visualDnaEn, /visibly pregnant/i);
+  assert.match(hanhDraft.defaultOutfitEn, /maternity dress/i);
+  assert.match(hanhDraft.signaturePropsEn, /small hoop earrings/i);
+
+  // Dũng 30t nam -> đúng man + t-shirt + shorts + wristwatch
+  const dungDraft = parsed.characters.find((c) => c.name === 'Dũng')!;
+  assert.equal(dungDraft.matchedCharacterId, null);
+  assert.match(dungDraft.visualDnaEn, /30-year-old Vietnamese man/i);
+  assert.match(dungDraft.defaultOutfitEn, /t-shirt/i);
+  assert.match(dungDraft.defaultOutfitEn, /shorts/i);
+  assert.match(dungDraft.signaturePropsEn, /wristwatch/i);
+
+  // Đổi ánh xạ thủ công trên Preview: Hạnh -> ghép vào CHAR_06 (Bà Hạnh) -> cập nhật speaker_code & speaker_name, giữ nguyên SILENT
+  const silentBefore = parsed.dialogueLines.filter((l) => l.isSilent).length;
+  assert.ok(silentBefore >= 1);
+  const remapped = reconcileCharacterCodeChange(parsed, hanhDraft.draftKey, {
+    code: 'CHAR_06',
+    speakerName: 'Bà Hạnh',
+    matchedCharacterId: 'char_ba_hanh',
+    matchReasonVi: 'Ghép tay với "Bà Hạnh" (CHAR_06)'
+  });
+  const hanhLine = remapped.dialogueLines.find((l) => l.line_vi.includes('đau bụng'))!;
+  assert.equal(hanhLine.speaker_code, 'CHAR_06');
+  assert.equal(hanhLine.speaker_name, 'Bà Hạnh');
+  assert.equal(remapped.dialogueLines.filter((l) => l.isSilent).length, silentBefore);
+  assert.ok(remapped.dialogueLines.some((l) => l.speaker_code === 'SILENT'));
+});
+
+test('blocks auto-match on signature outfit/context conflicts (Hạnh 27t pregnant vs CHAR_09 Hạnh 30t mourning headband), avoids "áo dài tay" false conflict, and supports resetAllCharactersToNew', () => {
+  const existingChars: ChannelCharacter[] = [
+    {
+      id: 'char_hanh_mourning',
+      ownerId: 'uid_1',
+      channelId: 'ch_1',
+      code: 'CHAR_09',
+      name: 'Hạnh',
+      roleVi: 'nữ, 30 tuổi — Con gái út chịu tang',
+      visualDnaVi: 'Phụ nữ 30 tuổi, mặc đồ tang đen, đeo khăn tang trắng trên trán',
+      visualDnaEn: '30-year-old Vietnamese woman wearing black mourning clothes and white mourning headband',
+      defaultOutfitEn: 'black mourning ao dai',
+      signaturePropsEn: 'white mourning headband',
+      isLocked: true,
+      createdAt: '2026-12-30T00:00:00.000Z',
+      updatedAt: '2026-12-30T00:00:00.000Z'
+    },
+    {
+      id: 'char_tuyet_same',
+      ownerId: 'uid_1',
+      channelId: 'ch_1',
+      code: 'CHAR_12',
+      name: 'Bà Tuyết',
+      roleVi: 'nữ, 58 tuổi — Mẹ chồng',
+      visualDnaVi: 'Phụ nữ 58 tuổi, mặc áo dài tay vải cotton màu nâu nhạt, quần vải đen ống rộng',
+      visualDnaEn: '58-year-old Vietnamese woman',
+      defaultOutfitEn: 'light brown long-sleeve cotton blouse, black wide-leg fabric trousers',
+      isLocked: true,
+      createdAt: '2026-12-30T00:00:00.000Z',
+      updatedAt: '2026-12-30T00:00:00.000Z'
+    }
+  ];
+
+  const script = `TIÊU ĐỀ: Chặn ghép nhầm Hạnh bầu vào Hạnh khăn tang
+
+NHÂN VẬT:
+- Hạnh: nữ, 27 tuổi, đang mang bầu, mặc váy bầu dáng suông màu xanh dương nhạt, giọng miền Bắc
+- Bà Tuyết: nữ, 58 tuổi, mặc áo dài tay vải cotton màu nâu nhạt, quần vải đen ống rộng, giọng miền Bắc
+
+CẢNH 1 - PHÒNG KHÁCH - ĐÊM
+HẠNH: Mẹ ơi con đau bụng quá!
+BÀ TUYẾT: Ngồi xuống đây mẹ xem nào!
+
+CẢNH 2 - HIÊN NHÀ - ĐÊM
+(Bà Tuyết đứng lặng bên cửa.)`;
+
+  const parsed = parseRawScreenplay({
+    rawText: script,
+    existingCharacters: existingChars,
+    existingLocations: [],
+    channelId: 'ch_1',
+    ownerId: 'uid_1',
+    itemId: 'item_conflict_guard'
+  });
+
+  // Hạnh 27t mang bầu KHÔNG được auto-match vào CHAR_09 (Hạnh 30t mặc đồ tang + khăn tang trắng)
+  const hanhDraft = parsed.characters.find((c) => c.name === 'Hạnh')!;
+  assert.equal(hanhDraft.matchedCharacterId, null);
+  assert.notEqual(hanhDraft.code, 'CHAR_09');
+
+  // Bà Tuyết mặc "áo dài tay vải cotton" KHÔNG bị nhận nhầm là "áo dài" truyền thống -> vẫn auto-match vào CHAR_12
+  const tuyetDraft = parsed.characters.find((c) => c.name === 'Bà Tuyết')!;
+  assert.equal(tuyetDraft.matchedCharacterId, 'char_tuyet_same');
+  assert.equal(tuyetDraft.code, 'CHAR_12');
+
+  // Tóm tắt outfit cho dropdown hiển thị rõ đồ tang/khăn tang để người dùng nhận ra ngay
+  assert.match(formatCharacterOutfitSummaryVi(existingChars[0]), /khăn tang|đồ tang/i);
+
+  // Bấm "Tạo mới tất cả cho tập này": mọi nhân vật đều tách mã mới (không đụng CHAR_09, CHAR_12) & giữ nguyên SILENT
+  const silentBefore = parsed.dialogueLines.filter((l) => l.isSilent).length;
+  assert.ok(silentBefore >= 1);
+  const allNew = resetAllCharactersToNew(parsed, existingChars);
+  for (const ch of allNew.characters) {
+    assert.equal(ch.matchedCharacterId, null);
+    assert.ok(ch.code !== 'CHAR_09' && ch.code !== 'CHAR_12');
+    assert.deepEqual(ch.updateFields, []);
+  }
+  const newTuyet = allNew.characters.find((c) => c.name === 'Bà Tuyết')!;
+  const tuyetLine = allNew.dialogueLines.find((l) => l.line_vi.includes('mẹ xem nào'))!;
+  assert.equal(tuyetLine.speaker_code, newTuyet.code);
+  assert.equal(allNew.dialogueLines.filter((l) => l.isSilent).length, silentBefore);
+});

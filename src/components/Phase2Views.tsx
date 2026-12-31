@@ -22,6 +22,7 @@ import {
   Filter,
   GripVertical,
   History,
+  Layers,
   Lock,
   Maximize2,
   Minimize2,
@@ -35,7 +36,8 @@ import {
   Sparkles,
   Trash2,
   Wand2,
-  X
+  X,
+  Zap
 } from 'lucide-react';
 import {
   Bar,
@@ -153,11 +155,18 @@ import {
 } from '../utils/pipelineConsistencyAuditor';
 import {
   extractScriptManualEditMeta,
+  normalizeSpeakerCodeInput,
+  reassignSpeakerCodeInScriptResult,
   ScriptManualEditMeta
 } from '../utils/scriptManualEditor';
 import { PipelineConsistencyBanner } from './PipelineConsistencyBanner';
 import { ScriptManualEditorPanel } from './ScriptManualEditorPanel';
 import { RawScreenplayConverterModal } from './RawScreenplayConverterModal';
+import {
+  OfflineWave1Modal,
+  type OfflineWave1StepId
+} from './OfflineWave1Modal';
+import type { OfflineProductionChainResult } from '../utils/offlineWave1Generators';
 import type {
   ParsedRawScreenplay,
   ScreenplaySyncPlan
@@ -270,6 +279,8 @@ export interface CalendarAndProductionViewProps {
     plan: ScreenplaySyncPlan,
     parsed: ParsedRawScreenplay
   ) => Promise<void>;
+  onSaveOfflineSingleOutput?: (output: AgentOutput) => Promise<void>;
+  onSaveOfflineProductionChain?: (chain: OfflineProductionChainResult) => Promise<void>;
   onSaveWinningItem: (win: WinningItem) => Promise<void>;
   onNavigateTab: (tab: string) => void;
 }
@@ -303,6 +314,8 @@ export function CalendarAndProductionView({
   onOpenImportJson,
   onSaveManualScriptEdit,
   onCommitRawScreenplaySync,
+  onSaveOfflineSingleOutput,
+  onSaveOfflineProductionChain,
   onSaveWinningItem,
   onNavigateTab
 }: CalendarAndProductionViewProps) {
@@ -360,6 +373,10 @@ export function CalendarAndProductionView({
   const [showJsonMap, setShowJsonMap] = useState<Record<string, boolean>>({});
   const [editingScriptStepKey, setEditingScriptStepKey] = useState<string | null>(null);
   const [savingManualScript, setSavingManualScript] = useState<boolean>(false);
+  const [reassigningScriptStepKey, setReassigningScriptStepKey] = useState<string | null>(null);
+  const [reassignFromCode, setReassignFromCode] = useState<string>('');
+  const [reassignToCode, setReassignToCode] = useState<string>('');
+  const [reassignCustomToCode, setReassignCustomToCode] = useState<string>('');
   const [rawConverterTarget, setRawConverterTarget] = useState<{
     item: CalendarItem;
     nextVersion: number;
@@ -367,6 +384,13 @@ export function CalendarAndProductionView({
     genreId: ContentGenreId;
     formatId: string;
     stepKey: string;
+  } | null>(null);
+  const [offlineWave1Target, setOfflineWave1Target] = useState<{
+    mode: 'single' | 'chain';
+    singleAgentId?: OfflineWave1StepId;
+    item: CalendarItem;
+    scriptOutput?: AgentOutput | null;
+    stepKey?: string;
   } | null>(null);
   const [activeItemMediaAssets, setActiveItemMediaAssets] = useState<DriveMediaAsset[]>([]);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -4035,6 +4059,51 @@ export function CalendarAndProductionView({
                               </button>
                             )}
 
+                            {(agentId === 'script' || agentId === 'production') &&
+                              onSaveOfflineProductionChain &&
+                              (agentId === 'script' ? Boolean(displayedOutput) : true) && (
+                                <button
+                                  type="button"
+                                  data-testid={`offline-chain-button-${agentId}`}
+                                  disabled={isRunning}
+                                  onClick={() =>
+                                    setOfflineWave1Target({
+                                      mode: 'chain',
+                                      item: activeItem,
+                                      scriptOutput: agentId === 'script' ? displayedOutput || null : null,
+                                      stepKey
+                                    })
+                                  }
+                                  title="Sinh trọn bộ Bước 6 → 6a → 6b → 6c Offline (1 WriteBatch nguyên tử, đồng bộ shot_code 1-1)"
+                                  className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[32px] text-xs font-medium text-emerald-800 dark:text-emerald-200 bg-emerald-50 dark:bg-emerald-500/15 hover:bg-emerald-100 dark:hover:bg-emerald-500/25 border border-emerald-300 dark:border-emerald-500/40 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg whitespace-normal sm:whitespace-nowrap shrink-0 transition-colors"
+                                >
+                                  <Layers className="w-3.5 h-3.5 shrink-0" />
+                                  <span>Sinh trọn bộ 6 → 6c Offline</span>
+                                </button>
+                              )}
+
+                            {['production', 'image_gen', 'video_gen', 'video_edit', 'qa'].includes(agentId) &&
+                              onSaveOfflineSingleOutput && (
+                                <button
+                                  type="button"
+                                  data-testid={`offline-single-button-${agentId}`}
+                                  disabled={isRunning || stepVideoBlocked}
+                                  onClick={() =>
+                                    setOfflineWave1Target({
+                                      mode: 'single',
+                                      singleAgentId: agentId as OfflineWave1StepId,
+                                      item: activeItem,
+                                      stepKey
+                                    })
+                                  }
+                                  title={`Tạo nhanh bản nháp Offline cho ${cfg.name} (không tốn quota AI, tùy chọn AI enrich chia lô cho 6a/6b)`}
+                                  className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[32px] text-xs font-medium text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-500/15 hover:bg-amber-100 dark:hover:bg-amber-500/25 border border-amber-300 dark:border-amber-500/40 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg whitespace-normal sm:whitespace-nowrap shrink-0 transition-colors"
+                                >
+                                  <Zap className="w-3.5 h-3.5 shrink-0" />
+                                  <span>Tạo nhanh Offline</span>
+                                </button>
+                              )}
+
                             {agentId === 'script' && displayedOutput && onSaveManualScriptEdit && (
                               <button
                                 type="button"
@@ -4058,6 +4127,47 @@ export function CalendarAndProductionView({
                                 </span>
                               </button>
                             )}
+
+                            {agentId === 'script' && displayedOutput && onSaveManualScriptEdit && (() => {
+                              const rawLines = Array.isArray(displayedOutput.result?.platform?.dialogue_lines)
+                                ? (displayedOutput.result.platform.dialogue_lines as Array<Record<string, unknown>>)
+                                : [];
+                              const nonSilentSpeakers = Array.from(
+                                new Set(
+                                  rawLines
+                                    .map((r) => String(r?.speaker_code || '').trim().toUpperCase())
+                                    .filter((c) => c && c !== 'SILENT')
+                                )
+                              );
+                              if (nonSilentSpeakers.length === 0) return null;
+                              const isOpen = reassigningScriptStepKey === stepKey;
+                              return (
+                                <button
+                                  type="button"
+                                  data-testid="reassign-speaker-button"
+                                  disabled={isRunning || savingManualScript}
+                                  onClick={() => {
+                                    if (isOpen) {
+                                      setReassigningScriptStepKey(null);
+                                    } else {
+                                      setReassigningScriptStepKey(stepKey);
+                                      setReassignFromCode(nonSilentSpeakers[0] || '');
+                                      setReassignToCode(channelCharacters[0]?.code || 'NARRATOR');
+                                      setReassignCustomToCode('');
+                                    }
+                                  }}
+                                  title="Đổi nhanh mã nhân vật hàng loạt (Từ CHAR_XX → Sang CHAR_YY) trong lời thoại Bước 4, giữ nguyên beat SILENT"
+                                  className={`justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[32px] text-xs font-medium border rounded-lg whitespace-normal sm:whitespace-nowrap shrink-0 transition-colors disabled:opacity-50 ${
+                                    isOpen
+                                      ? 'bg-amber-600 text-white border-amber-600'
+                                      : 'text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-500/15 border-amber-300 dark:border-amber-500/40 hover:bg-amber-100 dark:hover:bg-amber-500/25'
+                                  }`}
+                                >
+                                  <Repeat className="w-3.5 h-3.5 shrink-0" />
+                                  <span>Đổi mã nhân vật</span>
+                                </button>
+                              );
+                            })()}
 
                             {versions.length > 0 && (
                               <button
@@ -4259,6 +4369,154 @@ export function CalendarAndProductionView({
                             </div>
                           );
                         })()}
+
+                        {/* Thanh đổi mã nhân vật hàng loạt (Reassign) ngay tại Bước 4 */}
+                        {agentId === 'script' &&
+                          reassigningScriptStepKey === stepKey &&
+                          displayedOutput &&
+                          onSaveManualScriptEdit && (() => {
+                            const rawLines = Array.isArray(displayedOutput.result?.platform?.dialogue_lines)
+                              ? (displayedOutput.result.platform.dialogue_lines as Array<Record<string, unknown>>)
+                              : [];
+                            const fromCounts = new Map<string, { code: string; name: string; count: number }>();
+                            for (const row of rawLines) {
+                              const rawCode = String(row?.speaker_code || '').trim().toUpperCase();
+                              if (!rawCode || rawCode === 'SILENT') continue;
+                              const norm = normalizeSpeakerCodeInput(rawCode);
+                              const existing = fromCounts.get(norm);
+                              if (existing) {
+                                existing.count += 1;
+                              } else {
+                                fromCounts.set(norm, {
+                                  code: norm,
+                                  name: String(row?.speaker_name || norm).trim(),
+                                  count: 1
+                                });
+                              }
+                            }
+                            const fromOptions = Array.from(fromCounts.values());
+                            const effectiveFrom = fromCounts.has(reassignFromCode)
+                              ? reassignFromCode
+                              : fromOptions[0]?.code || '';
+                            const targetRaw =
+                              reassignToCode === '__custom__' ? reassignCustomToCode.trim() : reassignToCode;
+                            const effectiveTo = targetRaw ? normalizeSpeakerCodeInput(targetRaw) : '';
+                            const matchedTargetChar = channelCharacters.find(
+                              (c) => normalizeSpeakerCodeInput(c.code) === effectiveTo
+                            );
+                            const canApply =
+                              Boolean(effectiveFrom) &&
+                              Boolean(effectiveTo) &&
+                              effectiveTo !== 'SILENT' &&
+                              effectiveFrom !== effectiveTo &&
+                              !savingManualScript;
+
+                            return (
+                              <div
+                                data-testid="reassign-speaker-panel"
+                                className="rounded-xl border border-amber-200 dark:border-amber-700/50 bg-amber-50/70 dark:bg-amber-950/30 px-4 py-3 flex flex-wrap items-end gap-3"
+                              >
+                                <div className="min-w-[180px] flex-1">
+                                  <label className="block text-[11px] font-medium text-amber-900 dark:text-amber-200 mb-1">
+                                    Từ nhân vật trong lời thoại
+                                  </label>
+                                  <select
+                                    data-testid="reassign-from-select"
+                                    value={effectiveFrom}
+                                    onChange={(e) => setReassignFromCode(e.target.value)}
+                                    className="w-full rounded-lg border border-amber-300 dark:border-amber-600/60 bg-white dark:bg-[#0D1117] px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100"
+                                  >
+                                    {fromOptions.map((opt) => (
+                                      <option key={opt.code} value={opt.code}>
+                                        {opt.code} · {opt.name} ({opt.count} dòng)
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                                <ArrowRight className="w-4 h-4 text-amber-600 dark:text-amber-400 mb-2 hidden sm:block shrink-0" />
+                                <div className="min-w-[200px] flex-1">
+                                  <label className="block text-[11px] font-medium text-amber-900 dark:text-amber-200 mb-1">
+                                    Sang nhân vật (Character Bible)
+                                  </label>
+                                  <select
+                                    data-testid="reassign-to-select"
+                                    value={reassignToCode}
+                                    onChange={(e) => setReassignToCode(e.target.value)}
+                                    className="w-full rounded-lg border border-amber-300 dark:border-amber-600/60 bg-white dark:bg-[#0D1117] px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100"
+                                  >
+                                    {channelCharacters.map((ch) => (
+                                      <option key={ch.id} value={ch.code}>
+                                        {ch.code} · {ch.name}{ch.roleVi ? ` · ${ch.roleVi.slice(0, 30)}` : ''}
+                                      </option>
+                                    ))}
+                                    <option value="NARRATOR">NARRATOR · Người dẫn chuyện</option>
+                                    <option value="__custom__">Nhập mã CHAR_XX khác...</option>
+                                  </select>
+                                </div>
+                                {reassignToCode === '__custom__' && (
+                                  <div className="w-32">
+                                    <label className="block text-[11px] font-medium text-amber-900 dark:text-amber-200 mb-1">
+                                      Mã mới
+                                    </label>
+                                    <input
+                                      type="text"
+                                      data-testid="reassign-custom-input"
+                                      value={reassignCustomToCode}
+                                      onChange={(e) => setReassignCustomToCode(e.target.value.toUpperCase())}
+                                      placeholder="CHAR_14"
+                                      className="w-full rounded-lg border border-amber-300 dark:border-amber-600/60 bg-white dark:bg-[#0D1117] px-2.5 py-1.5 text-xs font-mono text-slate-900 dark:text-slate-100"
+                                    />
+                                  </div>
+                                )}
+                                <div className="flex items-center gap-2">
+                                  <button
+                                    type="button"
+                                    data-testid="reassign-apply-button"
+                                    disabled={!canApply}
+                                    onClick={async () => {
+                                      if (!canApply) return;
+                                      setSavingManualScript(true);
+                                      try {
+                                        const reassigned = reassignSpeakerCodeInScriptResult({
+                                          prevResult: displayedOutput.result,
+                                          fromCode: effectiveFrom,
+                                          toCode: effectiveTo,
+                                          toName: matchedTargetChar?.name,
+                                          previousVersion: displayedOutput.version
+                                        });
+                                        if (reassigned.replacedCount > 0) {
+                                          await onSaveManualScriptEdit({
+                                            item: activeItem,
+                                            baseOutput: displayedOutput,
+                                            nextResult: reassigned.result,
+                                            meta: reassigned.meta,
+                                            summaryVi: reassigned.summaryVi,
+                                            suggestedSyncNoteVi: reassigned.suggestedSyncNoteVi
+                                          });
+                                        }
+                                        setReassigningScriptStepKey(null);
+                                      } finally {
+                                        setSavingManualScript(false);
+                                      }
+                                    }}
+                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-xs font-medium text-white whitespace-nowrap transition-colors"
+                                  >
+                                    <Check className="w-3.5 h-3.5 shrink-0" />
+                                    <span>Áp dụng & lưu v{displayedOutput.version + 1}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setReassigningScriptStepKey(null)}
+                                    disabled={savingManualScript}
+                                    className="p-1.5 rounded-lg text-amber-800 dark:text-amber-200 hover:bg-amber-200/60 dark:hover:bg-amber-900/50"
+                                    aria-label="Đóng thanh đổi mã nhân vật"
+                                  >
+                                    <X className="w-4 h-4" />
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })()}
 
                         {/* Trình chỉnh sửa kịch bản thủ công trực tiếp ngay tại Bước 4 */}
                         {agentId === 'script' &&
@@ -5093,6 +5351,46 @@ export function CalendarAndProductionView({
           }}
         />
       )}
+
+      {offlineWave1Target && channel && (
+        <OfflineWave1Modal
+          isOpen={Boolean(offlineWave1Target)}
+          onClose={() => setOfflineWave1Target(null)}
+          mode={offlineWave1Target.mode}
+          singleAgentId={offlineWave1Target.singleAgentId}
+          item={offlineWave1Target.item}
+          ownerId={ownerId || channel.ownerId || 'local'}
+          channelId={channel.id}
+          platformId={channel.platformId || 'default'}
+          scriptOutput={offlineWave1Target.scriptOutput}
+          existingOutputs={outputs}
+          channelCharacters={channelCharacters}
+          channelLocations={channelLocations}
+          styleLock={styleLock}
+          onSaveSingleOutput={
+            onSaveOfflineSingleOutput
+              ? async (out) => {
+                  await onSaveOfflineSingleOutput(out);
+                  if (offlineWave1Target.stepKey) {
+                    setSelectedVersionMap((prev) => {
+                      const next = { ...prev };
+                      delete next[offlineWave1Target.stepKey!];
+                      return next;
+                    });
+                  }
+                }
+              : undefined
+          }
+          onSaveProductionChain={
+            onSaveOfflineProductionChain
+              ? async (chain) => {
+                  await onSaveOfflineProductionChain(chain);
+                  setSelectedVersionMap({});
+                }
+              : undefined
+          }
+        />
+      )}
     </div>
   );
 }
@@ -5406,6 +5704,7 @@ export function AnalyticsView({
   const [agentNotes, setAgentNotes] = useState('');
   const [selectedVer, setSelectedVer] = useState<number | null>(null);
   const [showRawJson, setShowRawJson] = useState(false);
+  const [copiedJsonId, setCopiedJsonId] = useState<string | null>(null);
   const [copiedAiPromptId, setCopiedAiPromptId] = useState<string | null>(null);
   const [aiCopyError, setAiCopyError] = useState<string | null>(null);
   const copiedAiPromptTimerRef = useRef<number | null>(null);
@@ -6203,6 +6502,26 @@ export function AnalyticsView({
                 </button>
                 <button
                   type="button"
+                  onClick={async () => {
+                    const ok = await copyTextToClipboardSafe(
+                      JSON.stringify(displayedOutput.result, null, 2)
+                    );
+                    if (ok) {
+                      setCopiedJsonId(displayedOutput.id);
+                      window.setTimeout(() => setCopiedJsonId(null), 1500);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] hover:bg-slate-100 dark:hover:bg-[#252E3D] rounded whitespace-nowrap"
+                >
+                  {copiedJsonId === displayedOutput.id ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span>{copiedJsonId === displayedOutput.id ? 'Đã sao chép' : 'Copy JSON'}</span>
+                </button>
+                <button
+                  type="button"
                   data-testid="agent-copy-ai-edit-prompt-btn-analytics"
                   onClick={() => void handleCopyAnalyticsAiPrompt(displayedOutput)}
                   title="Sao chép Prompt hướng dẫn + JSON báo cáo Analytics để đưa sang AI ngoài chỉnh sửa rồi dán lại vào Import JSON"
@@ -6357,6 +6676,7 @@ export function ConvertAdapterView({
   const [notes, setNotes] = useState('');
   const [selectedVer, setSelectedVer] = useState<number | null>(null);
   const [showRawJson, setShowRawJson] = useState(false);
+  const [copiedJsonId, setCopiedJsonId] = useState<string | null>(null);
   const [copiedAiPromptId, setCopiedAiPromptId] = useState<string | null>(null);
   const [aiCopyError, setAiCopyError] = useState<string | null>(null);
   const copiedAiPromptTimerRef = useRef<number | null>(null);
@@ -6789,6 +7109,27 @@ export function ConvertAdapterView({
                 className="px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] rounded-lg"
               >
                 {showRawJson ? 'Ẩn JSON' : 'Xem JSON'}
+              </button>
+
+              <button
+                type="button"
+                onClick={async () => {
+                  const ok = await copyTextToClipboardSafe(
+                    JSON.stringify(displayedOutput.result, null, 2)
+                  );
+                  if (ok) {
+                    setCopiedJsonId(displayedOutput.id);
+                    window.setTimeout(() => setCopiedJsonId(null), 1500);
+                  }
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-[#161B22] border border-slate-300 dark:border-[#394457] hover:bg-slate-100 dark:hover:bg-[#252E3D] rounded-lg whitespace-nowrap"
+              >
+                {copiedJsonId === displayedOutput.id ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>{copiedJsonId === displayedOutput.id ? 'Đã sao chép' : 'Copy JSON'}</span>
               </button>
 
               <button

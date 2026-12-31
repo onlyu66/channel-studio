@@ -22,10 +22,13 @@ import type {
 import { getFirebaseAuthHeaders } from '../lib/data';
 import {
   applyEnrichOnlyResponse,
+  extractCharacterGenderAgeSummary,
+  formatCharacterOutfitSummaryVi,
   parseRawScreenplay,
   planScreenplaySyncBatch,
   reconcileCharacterCodeChange,
   reconcileLocationCodeChange,
+  resetAllCharactersToNew,
   type CharacterUpdatableField,
   type LocationUpdatableField,
   type ParsedRawScreenplay,
@@ -323,11 +326,28 @@ export const RawScreenplayConverterModal: React.FC<RawScreenplayConverterModalPr
     setParsed(reconcileLocationCodeChange(parsed, draftKey, { updateFields: nextFields }));
   };
 
+  const formatExistingCharacterOptionLabel = (existing: ChannelCharacter): string => {
+    const info = extractCharacterGenderAgeSummary({
+      name: existing.name,
+      roleVi: existing.roleVi,
+      visualDnaVi: existing.visualDnaVi,
+      visualDnaEn: existing.visualDnaEn
+    });
+    const outfitHint = formatCharacterOutfitSummaryVi(existing);
+    const metaParts = [info.badgeVi, outfitHint].filter(Boolean);
+    return `${existing.code} · ${existing.name}${metaParts.length > 0 ? ` — ${metaParts.join(' · ')}` : ''}`;
+  };
+
+  const handleCreateAllNewForEpisode = () => {
+    if (!parsed) return;
+    setParsed(resetAllCharactersToNew(parsed, channelCharacters));
+  };
+
   const handleChangeCharMatch = (draftKey: string, nextMatchedId: string) => {
     if (!parsed) return;
+    const ch = parsed.characters.find((c) => c.draftKey === draftKey);
+    if (!ch) return;
     if (!nextMatchedId) {
-      const ch = parsed.characters.find((c) => c.draftKey === draftKey);
-      if (!ch) return;
       const usedCodes = new Set([
         ...channelCharacters.map((c) => c.code.toUpperCase()),
         ...parsed.characters.filter((c) => c.draftKey !== draftKey).map((c) => c.code.toUpperCase())
@@ -341,6 +361,7 @@ export const RawScreenplayConverterModal: React.FC<RawScreenplayConverterModalPr
       setParsed(
         reconcileCharacterCodeChange(parsed, draftKey, {
           code: freshCode,
+          speakerName: ch.name,
           matchedCharacterId: null,
           matchReasonVi: 'Tạo mới trong thư viện kênh',
           updateFields: []
@@ -353,6 +374,7 @@ export const RawScreenplayConverterModal: React.FC<RawScreenplayConverterModalPr
     setParsed(
       reconcileCharacterCodeChange(parsed, draftKey, {
         code: existing.code,
+        speakerName: existing.name,
         matchedCharacterId: existing.id,
         matchReasonVi: `Ghép tay với "${existing.name}" (${existing.code})`,
         updateFields: []
@@ -667,6 +689,110 @@ export const RawScreenplayConverterModal: React.FC<RawScreenplayConverterModalPr
               {/* Overview Tab */}
               {previewTab === 'overview' && (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {/* Bảng Ánh xạ nhân vật trực tiếp ngay trên màn Preview */}
+                  {parsed.characters.length > 0 && (
+                    <div
+                      data-testid="raw-converter-char-mapping-table"
+                      className="md:col-span-2 rounded-xl border border-slate-200 dark:border-[#30363D] overflow-hidden"
+                    >
+                      <div className="px-4 py-2.5 bg-slate-50 dark:bg-[#161B22] border-b border-slate-200 dark:border-[#30363D] flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                            <Users className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                            <span>Ánh xạ nhân vật trước khi lưu Bước 4 ({parsed.characters.length})</span>
+                          </h3>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                            Đổi dropdown sẽ tự cập nhật lại toàn bộ speaker_code trong lời thoại
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          data-testid="raw-converter-create-all-new-btn"
+                          onClick={handleCreateAllNewForEpisode}
+                          disabled={parsed.characters.every((c) => !c.matchedCharacterId)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800/70 bg-white dark:bg-[#0D1117] px-2.5 py-1.5 text-[11px] font-medium text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
+                        >
+                          <Users className="w-3 h-3" />
+                          <span>Tạo mới tất cả cho tập này</span>
+                        </button>
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-xs text-left">
+                          <thead className="bg-slate-50/60 dark:bg-[#0D1117] text-[11px] text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-[#30363D]">
+                            <tr>
+                              <th className="px-4 py-2 font-medium">Nhân vật trong kịch bản</th>
+                              <th className="px-3 py-2 font-medium">Giới tính / Tuổi</th>
+                              <th className="px-3 py-2 font-medium">Số dòng thoại</th>
+                              <th className="px-4 py-2 font-medium">Ánh xạ Character Bible</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200 dark:divide-[#30363D]">
+                            {parsed.characters.map((ch) => {
+                              const info = extractCharacterGenderAgeSummary({
+                                name: ch.name,
+                                roleVi: ch.roleVi,
+                                visualDnaVi: ch.rawDescriptionVi || ch.visualDnaVi,
+                                visualDnaEn: ch.visualDnaEn
+                              });
+                              const lineCount = parsed.dialogueLines.filter(
+                                (ln) => !ln.isSilent && ln.speaker_code === ch.code
+                              ).length;
+                              const matchedBibleChar = ch.matchedCharacterId
+                                ? channelCharacters.find((c) => c.id === ch.matchedCharacterId) || null
+                                : null;
+                              const matchedSummary = matchedBibleChar
+                                ? formatCharacterOutfitSummaryVi(matchedBibleChar)
+                                : '';
+                              return (
+                                <tr key={ch.draftKey} className="bg-white dark:bg-[#0D1117]">
+                                  <td className="px-4 py-2.5 align-top">
+                                    <div className="font-semibold text-slate-900 dark:text-slate-100">
+                                      {ch.name}
+                                    </div>
+                                    <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[220px]">
+                                      {ch.matchReasonVi}
+                                    </div>
+                                  </td>
+                                  <td className="px-3 py-2.5 align-top text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                                    {info.badgeVi || 'Chưa rõ'}
+                                  </td>
+                                  <td className="px-3 py-2.5 align-top text-slate-700 dark:text-slate-300 tabular-nums whitespace-nowrap">
+                                    {lineCount} dòng
+                                  </td>
+                                  <td className="px-4 py-2.5 align-top">
+                                    <select
+                                      data-testid={`char-mapping-select-${ch.draftKey}`}
+                                      value={ch.matchedCharacterId || ''}
+                                      onChange={(e) => handleChangeCharMatch(ch.draftKey, e.target.value)}
+                                      className="w-full min-w-[240px] max-w-[420px] rounded-lg border border-slate-300 dark:border-[#394457] bg-white dark:bg-[#161B22] px-2.5 py-1.5 text-xs text-slate-800 dark:text-slate-200"
+                                    >
+                                      <option value="">
+                                        + Tạo nhân vật mới ({ch.code})
+                                      </option>
+                                      {channelCharacters.map((existing) => (
+                                        <option key={existing.id} value={existing.id}>
+                                          {formatExistingCharacterOptionLabel(existing)}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    {matchedBibleChar && matchedSummary && (
+                                      <p
+                                        data-testid={`char-mapping-bible-summary-${ch.draftKey}`}
+                                        className="mt-1 text-[11px] text-amber-800 dark:text-amber-300 max-w-[420px] leading-snug"
+                                      >
+                                        Hồ sơ cũ ({matchedBibleChar.code}): {matchedSummary}
+                                      </p>
+                                    )}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+
                   <div className="rounded-xl border border-slate-200 dark:border-[#30363D] p-4 space-y-2.5">
                     <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
                       Tự động làm sạch ({parsed.autoFixes.length})
@@ -771,18 +897,29 @@ export const RawScreenplayConverterModal: React.FC<RawScreenplayConverterModalPr
                             </div>
                           </div>
 
-                          <select
-                            value={ch.matchedCharacterId || ''}
-                            onChange={(e) => handleChangeCharMatch(ch.draftKey, e.target.value)}
-                            className="rounded-lg border border-slate-300 dark:border-[#394457] bg-white dark:bg-[#161B22] px-2.5 py-1.5 text-xs text-slate-800 dark:text-slate-200 max-w-xs"
-                          >
-                            <option value="">Tạo nhân vật mới ({ch.code})</option>
-                            {channelCharacters.map((existing) => (
-                              <option key={existing.id} value={existing.id}>
-                                Ghép: {existing.code} — {existing.name}
-                              </option>
-                            ))}
-                          </select>
+                          <div className="flex flex-col items-end gap-1 max-w-sm">
+                            <select
+                              value={ch.matchedCharacterId || ''}
+                              onChange={(e) => handleChangeCharMatch(ch.draftKey, e.target.value)}
+                              className="rounded-lg border border-slate-300 dark:border-[#394457] bg-white dark:bg-[#161B22] px-2.5 py-1.5 text-xs text-slate-800 dark:text-slate-200 max-w-sm"
+                            >
+                              <option value="">+ Tạo nhân vật mới ({ch.code})</option>
+                              {channelCharacters.map((existing) => (
+                                <option key={existing.id} value={existing.id}>
+                                  {formatExistingCharacterOptionLabel(existing)}
+                                </option>
+                              ))}
+                            </select>
+                            {isMatched && (() => {
+                              const matchedChar = channelCharacters.find((c) => c.id === ch.matchedCharacterId);
+                              const summary = matchedChar ? formatCharacterOutfitSummaryVi(matchedChar) : '';
+                              return matchedChar && summary ? (
+                                <p className="text-[11px] text-amber-800 dark:text-amber-300 text-right leading-snug">
+                                  Hồ sơ cũ ({matchedChar.code}): {summary}
+                                </p>
+                              ) : null;
+                            })()}
+                          </div>
                         </div>
 
                         <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">

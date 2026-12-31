@@ -2294,3 +2294,90 @@ export async function commitRawScreenplaySyncBatch(
     return { committedOps: 0, skippedUpdates };
   }
 }
+
+export async function commitOfflineChainSyncBatch(params: {
+  uid: string;
+  channelId: string;
+  outputs: AgentOutput[];
+  itemId?: string;
+  itemUpdatePatch?: Record<string, unknown> | null;
+}): Promise<{ committedOutputs: number; updatedItem: boolean }> {
+  const effectiveUid = resolveUidForFirestoreRequest(params.uid);
+  if (!isValidFirestoreUid(effectiveUid)) {
+    throw new Error('Phiên đăng nhập chưa hợp lệ để lưu chuỗi sản xuất lên Firestore.');
+  }
+  const { channelId, outputs, itemId, itemUpdatePatch } = params;
+  if (!channelId || outputs.length === 0) {
+    return { committedOutputs: 0, updatedItem: false };
+  }
+
+  const primaryPath = `users/${effectiveUid}/channels/${channelId}/outputs`;
+  const cleanItemPatch =
+    itemId && itemUpdatePatch && typeof itemUpdatePatch === 'object'
+      ? stripUndefined({ ...itemUpdatePatch })
+      : null;
+  const shouldUpdateItem = Boolean(
+    itemId && cleanItemPatch && Object.keys(cleanItemPatch).length > 0
+  );
+
+  const logId = recordFirestoreWriteAttempt('setDoc', primaryPath, {
+    batch: true,
+    chainOutputs: outputs.length,
+    updatedItem: shouldUpdateItem
+  });
+
+  let committedOutputs = 0;
+  let updatedItem = false;
+
+  try {
+    await executeWithPermissionBackoff(
+      async () => {
+        const batch = writeBatch(db);
+        committedOutputs = 0;
+        updatedItem = false;
+
+        for (const out of outputs) {
+          const docPath = `users/${effectiveUid}/channels/${channelId}/outputs/${out.id}`;
+          const docRef = doc(db, docPath);
+          const payload = stripUndefined({
+            ...out,
+            ownerId: effectiveUid,
+            channelId,
+            id: out.id,
+            status: 'draft',
+            approvedAt: null,
+            schemaVersion: SCHEMA_VERSION
+          });
+          batch.set(docRef, payload);
+          committedOutputs += 1;
+        }
+
+        if (shouldUpdateItem && itemId && cleanItemPatch) {
+          const itemPath = `users/${effectiveUid}/channels/${channelId}/items/${itemId}`;
+          batch.update(doc(db, itemPath), cleanItemPatch);
+          updatedItem = true;
+        }
+
+        const totalOps = committedOutputs + (updatedItem ? 1 : 0);
+        if (totalOps > 0) {
+          await batch.commit();
+          recordFirestoreWrite(totalOps);
+        }
+      },
+      3,
+      400,
+      logId
+    );
+    finalizeFirestoreWriteAttempt(logId, 'success');
+    return { committedOutputs, updatedItem };
+  } catch (err) {
+    finalizeFirestoreWriteAttempt(
+      logId,
+      'error',
+      err instanceof Error ? err.message : String(err)
+    );
+    handleFirestoreError(err, OperationType.WRITE, primaryPath);
+    return { committedOutputs: 0, updatedItem: false };
+  }
+}
+

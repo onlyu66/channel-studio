@@ -11,6 +11,7 @@ import {
   computeScriptEditDiff,
   extractScriptEditDraft,
   extractScriptManualEditMeta,
+  reassignSpeakerCodeInScriptResult,
   synthesizeVoiceoverCleanFromDraft
 } from './scriptManualEditor';
 import {
@@ -803,4 +804,192 @@ test('5. Deterministic 14-Rule Consistency Auditor detects cross-step mismatches
   assert.ok(syncStatus.outdatedSteps.includes('video_gen'));
   assert.ok(syncStatus.outdatedMediaKinds.includes('voice'));
   assert.equal(syncStatus.outdatedMediaAssetsCount, 1);
+});
+
+test('R5 ignores SILENT beats and R7 compares shot-level vs scene-level granularity accurately', () => {
+  const scriptWithSilent = makeOutput({
+    agentId: 'script',
+    version: 1,
+    status: 'approved',
+    result: {
+      core: {},
+      platform: {
+        voiceover_clean: 'Chào em. Mình về nhà thôi.',
+        dialogue_lines: [
+          { scene_no: 1, speaker_code: 'CHAR_01', line_vi: 'Chào em.' },
+          { scene_no: 1, speaker_code: 'SILENT', line_vi: '' },
+          { scene_no: 2, speaker_code: 'CHAR_02', line_vi: 'Mình về nhà thôi.' },
+          { scene_no: 3, speaker_code: 'SILENT', line_vi: '' }
+        ]
+      }
+    }
+  });
+
+  const shotLevelProd = makeOutput({
+    agentId: 'production',
+    version: 1,
+    status: 'draft',
+    basedOn: { script: 1 },
+    result: {
+      core: { offline_generated_meta: { engine: 'offline_wave1' } },
+      platform: {
+        shot_list: [
+          { scene: 'Cảnh 1 · 1A (3s)', visual: 'a', audio_or_dialogue: 'CHAR_01: Chào em.' },
+          { scene: 'Cảnh 1 · 1B (2.5s)', visual: 'b', audio_or_dialogue: '[SILENT]' },
+          { scene: 'Cảnh 2 · 2A (3.5s)', visual: 'c', audio_or_dialogue: 'CHAR_02: Mình về nhà thôi.' },
+          { scene: 'Cảnh 2 · 2B (2s)', visual: 'd', audio_or_dialogue: 'CHAR_01: Ừ.' },
+          { scene: 'Cảnh 3 · 3A (2.5s)', visual: 'e', audio_or_dialogue: '[SILENT]' }
+        ]
+      }
+    }
+  });
+
+  const matchingImageGen = makeOutput({
+    agentId: 'image_gen',
+    version: 1,
+    status: 'draft',
+    basedOn: { script: 1, production: 1 },
+    result: {
+      core: {
+        cast_sheet: [{ code: 'CHAR_01' }, { code: 'CHAR_02' }]
+      },
+      platform: {
+        scene_images: [
+          { scene: 1, shot_code: '1A', characters_present: ['CHAR_01'] },
+          { scene: 1, shot_code: '1B', characters_present: ['CHAR_01'] },
+          { scene: 2, shot_code: '2A', characters_present: ['CHAR_02'] },
+          { scene: 2, shot_code: '2B', characters_present: ['CHAR_01'] },
+          { scene: 3, shot_code: '3A', characters_present: ['CHAR_02'] }
+        ]
+      }
+    }
+  });
+
+  // Case 1: SILENT excluded from R5 and 5 shots == 5 shots in R7 -> no R5/R7 findings
+  const cleanReport = auditItemProductionConsistency({
+    channel: mockChannel,
+    platformProfile: mockPlatform,
+    item: mockItem,
+    outputs: [scriptWithSilent, shotLevelProd, matchingImageGen],
+    channelCharacters: mockChars,
+    channelLocations: mockLocations,
+    mediaAssets: []
+  });
+  assert.ok(!cleanReport.findings.some((f) => f.ruleCode === 'R5'), 'SILENT must not trigger R5');
+  assert.ok(!cleanReport.findings.some((f) => f.ruleCode === 'R7'), '5 shot-level rows vs 5 scene_images across 3 scenes must not trigger R7');
+
+  // Case 2: Shot-level mismatch (5 shots vs 2 shots) -> must trigger R7
+  const shortImageGen = makeOutput({
+    agentId: 'image_gen',
+    version: 2,
+    status: 'draft',
+    basedOn: { script: 1, production: 1 },
+    result: {
+      core: {
+        cast_sheet: [{ code: 'CHAR_01' }, { code: 'CHAR_02' }]
+      },
+      platform: {
+        scene_images: [
+          { scene: 1, shot_code: '1A', characters_present: ['CHAR_01'] },
+          { scene: 2, shot_code: '2A', characters_present: ['CHAR_02'] }
+        ]
+      }
+    }
+  });
+  const mismatchShotReport = auditItemProductionConsistency({
+    channel: mockChannel,
+    platformProfile: mockPlatform,
+    item: mockItem,
+    outputs: [scriptWithSilent, shotLevelProd, shortImageGen],
+    channelCharacters: mockChars,
+    channelLocations: mockLocations,
+    mediaAssets: []
+  });
+  const r7ShotFinding = mismatchShotReport.findings.find((f) => f.ruleCode === 'R7');
+  assert.ok(r7ShotFinding, '5 shots vs 2 shots must trigger R7');
+  assert.match(r7ShotFinding!.detailVi, /5 shot.*2 shot/);
+
+  // Case 3: Legacy scene-level Step 6 (5 scenes) vs 3 scenes in 6a -> must still trigger R7
+  const sceneLevelProd = makeOutput({
+    agentId: 'production',
+    version: 2,
+    status: 'approved',
+    basedOn: { script: 1 },
+    result: {
+      core: {},
+      platform: {
+        shot_list: [
+          { scene: 'Cảnh 1 (0:00–0:05)', visual: 'a', audio_or_dialogue: 'x' },
+          { scene: 'Cảnh 2 (0:05–0:10)', visual: 'b', audio_or_dialogue: 'y' },
+          { scene: 'Cảnh 3 (0:10–0:15)', visual: 'c', audio_or_dialogue: 'z' },
+          { scene: 'Cảnh 4 (0:15–0:20)', visual: 'd', audio_or_dialogue: 'w' },
+          { scene: 'Cảnh 5 (0:20–0:25)', visual: 'e', audio_or_dialogue: 'q' }
+        ]
+      }
+    }
+  });
+  const legacySceneReport = auditItemProductionConsistency({
+    channel: mockChannel,
+    platformProfile: mockPlatform,
+    item: mockItem,
+    outputs: [scriptWithSilent, sceneLevelProd, matchingImageGen],
+    channelCharacters: mockChars,
+    channelLocations: mockLocations,
+    mediaAssets: []
+  });
+  const r7SceneFinding = legacySceneReport.findings.find((f) => f.ruleCode === 'R7');
+  assert.ok(r7SceneFinding, '5 scene-level rows vs 3 distinct scenes must trigger R7');
+  assert.match(r7SceneFinding!.detailVi, /5 nhóm cảnh.*3 nhóm cảnh/);
+});
+
+test('reassignSpeakerCodeInScriptResult updates matching lines, preserves unrelated speakers & SILENT beats, and writes manual_edit_meta', () => {
+  const prevResult = {
+    core: {
+      key_message: 'Gia đình quê',
+      content_genre: 'short_film_drama',
+      script_mode: 'dialogue_screenplay'
+    },
+    platform: {
+      dialogue_lines: [
+        { scene_no: 1, speaker_code: 'CHAR_06', speaker_name: 'Bà Hạnh', line_vi: 'Anh đừng đi nữa!' },
+        { scene_no: 1, speaker_code: 'SILENT', speaker_name: '', stage_direction: 'Mưa rơi ngoài hiên', line_vi: '' },
+        { scene_no: 2, speaker_code: 'CHAR_12', speaker_name: 'Bà Tuyết', line_vi: 'Vào nhà đi con.' },
+        { scene_no: 2, speaker_code: 'CHAR_06', speaker_name: 'Bà Hạnh', line_vi: 'Con tự quyết định được.' },
+        { scene_no: 2, speaker_code: 'SILENT', speaker_name: 'SILENT', stage_direction: 'Lặng người', line_vi: '' }
+      ],
+      voiceover_clean: 'Anh đừng đi nữa! Vào nhà đi con. Con tự quyết định được.'
+    },
+    assumptions: [],
+    verify_next: [],
+    sources: []
+  };
+
+  const reassigned = reassignSpeakerCodeInScriptResult({
+    prevResult,
+    fromCode: 'CHAR_06',
+    toCode: 'CHAR_14',
+    toName: 'Hạnh',
+    previousVersion: 2,
+    editedAtIso: '2026-02-01T09:00:00.000Z'
+  });
+
+  assert.equal(reassigned.replacedCount, 2);
+  const lines = (reassigned.result.platform as { dialogue_lines: Array<Record<string, unknown>> }).dialogue_lines;
+  assert.equal(lines.length, 5, 'Must keep all 5 rows including empty SILENT beats');
+  assert.equal(lines[0].speaker_code, 'CHAR_14');
+  assert.equal(lines[0].speaker_name, 'Hạnh');
+  assert.equal(lines[1].speaker_code, 'SILENT');
+  assert.equal(lines[1].line_vi, '');
+  assert.equal(lines[2].speaker_code, 'CHAR_12');
+  assert.equal(lines[2].speaker_name, 'Bà Tuyết');
+  assert.equal(lines[3].speaker_code, 'CHAR_14');
+  assert.equal(lines[3].speaker_name, 'Hạnh');
+  assert.equal(lines[4].speaker_code, 'SILENT');
+  assert.equal(lines[4].line_vi, '');
+
+  const meta = (reassigned.result.core as Record<string, unknown>).manual_edit_meta as Record<string, unknown>;
+  assert.ok(meta);
+  assert.equal(meta.isManualEdit, true);
+  assert.equal(meta.previousVersion, 2);
+  assert.deepEqual(meta.changedFields, ['dialogue_lines']);
 });

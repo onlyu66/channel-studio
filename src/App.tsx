@@ -62,6 +62,7 @@ import type {
   ParsedRawScreenplay,
   ScreenplaySyncPlan
 } from './utils/rawScreenplayConverter';
+import type { OfflineProductionChainResult } from './utils/offlineWave1Generators';
 import {
   ImportAgentOutputParams,
   attachManualImportMetaToResult,
@@ -121,6 +122,7 @@ import {
   getFirebaseAuthHeaders,
   getUnsavedOutputsBuffer,
   loadChannelPipelineStateSummary,
+  commitOfflineChainSyncBatch,
   commitRawScreenplaySyncBatch,
   loadFirestoreChannelCharacters,
   loadFirestoreChannelLocations,
@@ -3112,6 +3114,89 @@ export default function App() {
     );
   };
 
+  // Lưu bản nháp Offline đơn lẻ (6, 6a, 6b, 6c, 7 QA) — giữ nguyên bản approved cũ
+  const handleSaveOfflineSingleOutput = async (output: AgentOutput) => {
+    if (!activeChannel) {
+      throw new Error('Vui lòng chọn một kênh trước khi lưu bản nháp offline.');
+    }
+    const authUid = getAuthenticatedUid();
+    const normalizedOut: AgentOutput = {
+      ...output,
+      ownerId: authUid || output.ownerId || 'local',
+      channelId: activeChannel.id,
+      status: 'draft',
+      approvedAt: null,
+      schemaVersion: SCHEMA_VERSION
+    };
+    if (authUid) {
+      await saveFirestoreOutput(authUid, normalizedOut);
+    }
+    const nextOutputs = [
+      ...outputsLatestRef.current.filter((o) => o.id !== normalizedOut.id),
+      normalizedOut
+    ];
+    outputsLatestRef.current = nextOutputs;
+    setOutputs(nextOutputs);
+    setRecoveredRunNotice(
+      `Đã lưu bản nháp Offline cho ${AGENT_SHORT_LABEL_VI[normalizedOut.agentId] || normalizedOut.agentId} v${normalizedOut.version} (không ghi đè bản đã duyệt).`
+    );
+  };
+
+  // Sinh trọn bộ 6 → 6a → 6b → 6c Offline bằng 1 WriteBatch nguyên tử (4 batch.set + tối đa 1 batch.update)
+  const handleSaveOfflineProductionChain = async (chain: OfflineProductionChainResult) => {
+    if (!activeChannel) {
+      throw new Error('Vui lòng chọn một kênh trước khi lưu chuỗi sản xuất 6 → 6c.');
+    }
+    const authUid = getAuthenticatedUid();
+    const rawOutputs = [chain.production, chain.imageGen, chain.videoGen, chain.videoEdit];
+    const normalizedOutputs: AgentOutput[] = rawOutputs.map((out) => ({
+      ...out,
+      ownerId: authUid || out.ownerId || 'local',
+      channelId: activeChannel.id,
+      status: 'draft',
+      approvedAt: null,
+      schemaVersion: SCHEMA_VERSION
+    }));
+    const targetItemId = chain.production.itemId || undefined;
+
+    if (authUid) {
+      await commitOfflineChainSyncBatch({
+        uid: authUid,
+        channelId: activeChannel.id,
+        outputs: normalizedOutputs,
+        itemId: targetItemId,
+        itemUpdatePatch: chain.itemUpdatePatch
+      });
+    }
+
+    const replacedIds = new Set(normalizedOutputs.map((o) => o.id));
+    const nextOutputs = [
+      ...outputsLatestRef.current.filter((o) => !replacedIds.has(o.id)),
+      ...normalizedOutputs
+    ];
+    outputsLatestRef.current = nextOutputs;
+    setOutputs(nextOutputs);
+
+    if (targetItemId && chain.itemUpdatePatch) {
+      setItems((prev) =>
+        prev.map((it) =>
+          it.id === targetItemId
+            ? {
+                ...it,
+                status: chain.itemUpdatePatch!.status,
+                updatedAt: chain.itemUpdatePatch!.updatedAt,
+                basedOn: chain.itemUpdatePatch!.basedOn
+              }
+            : it
+        )
+      );
+    }
+
+    setRecoveredRunNotice(
+      `Đã lưu trọn bộ Offline 6 → 6a → 6b → 6c (${chain.stats.totalShots} shot đồng bộ 1-1, ~${chain.stats.estimatedDurationSec}s, trạng thái Bản nháp).`
+    );
+  };
+
   // Nạp trực tiếp JSON đã chuẩn hóa cho bất kỳ bước Agent nào (không gọi LLM)
   const handleImportAgentJsonOutput = async (params: ImportAgentOutputParams) => {
     if (!activeChannel) {
@@ -5916,6 +6001,8 @@ export default function App() {
               onOpenImportJson={handleOpenImportJson}
               onSaveManualScriptEdit={handleSaveManualScriptEdit}
               onCommitRawScreenplaySync={handleCommitRawScreenplaySync}
+              onSaveOfflineSingleOutput={handleSaveOfflineSingleOutput}
+              onSaveOfflineProductionChain={handleSaveOfflineProductionChain}
               onSaveWinningItem={handleSaveWinningItem}
               onNavigateTab={setActiveTab}
             />

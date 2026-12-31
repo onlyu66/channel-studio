@@ -401,6 +401,84 @@ export function applyScriptEditDraftToResult(params: {
 }
 
 /**
+ * Đổi mã nhân vật hàng loạt (Từ CHAR_XX -> Sang CHAR_YY) trong `platform.dialogue_lines` của Bước 4.
+ * Bảo toàn nguyên vẹn toàn bộ beat hành động câm (`SILENT`), không lọc bỏ dòng `line_vi` rỗng.
+ */
+export function reassignSpeakerCodeInScriptResult(params: {
+  prevResult: AgentResultPayload;
+  fromCode: string;
+  toCode: string;
+  toName?: string;
+  previousVersion: number;
+  editedAtIso?: string;
+}): {
+  result: AgentResultPayload;
+  replacedCount: number;
+  meta: ScriptManualEditMeta;
+  summaryVi: string;
+  suggestedSyncNoteVi: string;
+} {
+  const { prevResult, previousVersion } = params;
+  const fromNorm = normalizeSpeakerCodeInput(params.fromCode);
+  const toNorm = normalizeSpeakerCodeInput(params.toCode);
+  const rawLines = Array.isArray(prevResult.platform?.dialogue_lines)
+    ? (prevResult.platform!.dialogue_lines as Array<Record<string, unknown>>)
+    : [];
+
+  const resolvedToName =
+    String(params.toName || '').trim() ||
+    (toNorm === 'NARRATOR' ? 'Người dẫn chuyện' : toNorm);
+
+  let replacedCount = 0;
+  const nextLines = rawLines.map((row) => {
+    const rawSpeaker = String(row.speaker_code || '').trim().toUpperCase();
+    // Tuyệt đối bảo toàn beat SILENT
+    if (rawSpeaker === 'SILENT') return row;
+    const rowNorm = normalizeSpeakerCodeInput(rawSpeaker);
+    if (rowNorm !== fromNorm || fromNorm === 'SILENT' || toNorm === 'SILENT') {
+      return row;
+    }
+    replacedCount += 1;
+    return {
+      ...row,
+      speaker_code: toNorm,
+      speaker_name: resolvedToName
+    };
+  });
+
+  const editedAt = params.editedAtIso || new Date().toISOString();
+  const summaryVi = `Đổi mã nhân vật hàng loạt ${fromNorm} → ${toNorm} (${replacedCount} dòng thoại).`;
+  const suggestedSyncNoteVi = `Kịch bản vừa đổi mã nhân vật ${fromNorm} → ${toNorm} (${resolvedToName}) trên ${replacedCount} dòng thoại. Hãy đồng bộ lại Bước 6a (cast_sheet/characters_present), 6b (speaker_code/giọng TTS) và 6c.`;
+
+  const meta: ScriptManualEditMeta = {
+    isManualEdit: true,
+    editedAt,
+    previousVersion,
+    changedFields: ['dialogue_lines'],
+    summaryVi,
+    suggestedSyncNoteVi
+  };
+
+  return {
+    result: {
+      ...prevResult,
+      core: {
+        ...(prevResult.core || {}),
+        manual_edit_meta: meta
+      },
+      platform: {
+        ...(prevResult.platform || {}),
+        dialogue_lines: nextLines
+      }
+    },
+    replacedCount,
+    meta,
+    summaryVi,
+    suggestedSyncNoteVi
+  };
+}
+
+/**
  * Đọc dấu vết chỉnh sửa thủ công từ một AgentOutput của Bước 4 (tương thích bền vững qua reload & Firestore).
  */
 export function extractScriptManualEditMeta(

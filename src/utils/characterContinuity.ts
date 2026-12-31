@@ -1029,6 +1029,57 @@ const FEMALE_NAME_HINTS =
 const MALE_NAME_HINTS =
   /\b(ong|chu|bac|anh|bo|cha|chong|nam|minh|hung|tuan|dung|hoang|khanh|quan|duc|long|phuc|son|tung|viet|huy|khoa|kien|cuong|dat|phong|hai|trung|thang|tai|toan|vinh|bao)\b/;
 
+function detectExplicitVietnameseGenderAndAge(
+  name?: string | null,
+  roleVi?: string | null
+): { gender: 'female' | 'male' | null; age: number | null } {
+  const rawName = String(name || '').toLocaleLowerCase('vi-VN');
+  const rawRole = String(roleVi || '').toLocaleLowerCase('vi-VN');
+  const combinedRaw = `${rawName} ${rawRole}`;
+
+  const ageMatch = combinedRaw.match(/\b(\d{1,3})\s*(?:tuổi|tuoi|yo|y\/o|-?year-?old)\b/i);
+  const age =
+    ageMatch?.[1] && Number.parseInt(ageMatch[1], 10) >= 1 && Number.parseInt(ageMatch[1], 10) <= 120
+      ? Number.parseInt(ageMatch[1], 10)
+      : null;
+
+  // Kiểm tra giới tính tường minh TRƯỚC (giữ nguyên dấu tiếng Việt để phân biệt "bà" != "ba", loại "việt nam", "miền nam", "mẹ chồng")
+  const sanitizedRole = rawRole
+    .replace(/việt\s*nam|viet\s*nam/g, ' ')
+    .replace(/giọng\s*(?:miền\s*)?nam|miền\s*nam|phía\s*nam/g, ' ')
+    .replace(/(?:mẹ|chị|em|nhà|cô|bà)\s*chồng/g, ' $& ')
+    .replace(/chồng(?=\s|$|,|\.)/g, (match, offset, str) => {
+      const prefix = str.slice(Math.max(0, offset - 8), offset);
+      return /(?:mẹ|chị|em|nhà|cô|bà)\s*$/.test(prefix) ? ' ' : match;
+    });
+
+  const explicitRoleFemale = /(?:^|[\s,(;/])(nữ|phụ\s*nữ|con\s*dâu|mẹ\s*chồng|female|woman|mang\s*thai|bầu)(?=$|[\s,);/])/.test(rawRole);
+  const explicitRoleMale = /(?:^|[\s,(;/])(nam|đàn\s*ông|bố\s*chồng|cha\s*chồng|male|man)(?=$|[\s,);/])/.test(sanitizedRole);
+  if (explicitRoleFemale && !explicitRoleMale) return { gender: 'female', age };
+  if (explicitRoleMale && !explicitRoleFemale) return { gender: 'male', age };
+
+  // Kính ngữ giữ nguyên dấu ở đầu tên nhân vật
+  const firstNameToken = rawName.trim().split(/\s+/)[0] || '';
+  if (['bà', 'cô', 'chị', 'mẹ', 'má', 'dì', 'mợ'].includes(firstNameToken)) {
+    return { gender: 'female', age };
+  }
+  if (['ông', 'chú', 'anh', 'bố', 'cha', 'ba', 'cậu'].includes(firstNameToken)) {
+    return { gender: 'male', age };
+  }
+
+  if (/(?:^|\s)(mẹ\s*chồng|con\s*dâu|cô\s*dâu|nàng\s*dâu|mẹ|má|em\s*gái|chị\s*gái)(?:\s|$)/.test(combinedRaw)) {
+    return { gender: 'female', age };
+  }
+  if (/(?:^|\s)(bố\s*chồng|cha\s*chồng|em\s*trai|anh\s*trai|bố|cha)(?:\s|$)/.test(sanitizedRole)) {
+    return { gender: 'male', age };
+  }
+
+  return { gender: null, age };
+}
+
+const MALE_ARCHETYPE_IDS = new Set(['father_in_law', 'husband', 'father', 'sibling_brother']);
+const FEMALE_ARCHETYPE_IDS = new Set(['mother_in_law', 'daughter_in_law', 'mother', 'sibling_sister']);
+
 function matchCharacterArchetype(
   name?: string | null,
   roleVi?: string | null
@@ -1036,10 +1087,20 @@ function matchCharacterArchetype(
   const combinedNorm = normalizeCharacterNameForMatch(`${name || ''} ${roleVi || ''}`);
   if (!combinedNorm) return null;
 
+  const { gender: explicitGender } = detectExplicitVietnameseGenderAndAge(name, roleVi);
+  const rawLower = `${name || ''} ${roleVi || ''}`.toLocaleLowerCase('vi-VN');
+  const hasVietnameseBaHonorific = /(?:^|[\s,(])bà(?=$|[\s,)])/.test(rawLower);
+
   // Match longer / more specific Vietnamese phrases first (e.g. "me chong" before "me")
   let bestMatch: { archetype: CharacterRoleVisualArchetype; score: number } | null = null;
   for (const arch of CHARACTER_ROLE_VISUAL_ARCHETYPES) {
+    // Chặn tuyệt đối gán archetype sai giới tính tường minh (vd: "Bà Tuyết, nữ 58 tuổi" != "father")
+    if (explicitGender === 'female' && MALE_ARCHETYPE_IDS.has(arch.id)) continue;
+    if (explicitGender === 'male' && FEMALE_ARCHETYPE_IDS.has(arch.id)) continue;
+
     for (const kw of arch.viKeywords) {
+      // Không để "bà" (phụ nữ lớn tuổi) khớp nhầm vào từ khóa "ba" (bố miền Nam) của father
+      if (arch.id === 'father' && kw === 'ba' && hasVietnameseBaHonorific) continue;
       const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       if (new RegExp(`(?:^|\\s)${escaped}(?:\\s|$)`).test(combinedNorm)) {
         const score = kw.length + (normalizeCharacterNameForMatch(name).includes(kw) ? 20 : 0);
@@ -1094,11 +1155,18 @@ export function synthesizeDefaultVisualProfile(params: {
   code?: string;
 }): ConcreteCharacterVisualSpec {
   const { name, roleVi, code } = params;
+  const { gender: explicitGender, age: explicitAge } = detectExplicitVietnameseGenderAndAge(name, roleVi);
   const arch = matchCharacterArchetype(name, roleVi);
   if (arch) {
+    const dnaEn = explicitAge
+      ? arch.visualDnaEn.replace(/\b\d{2}-year-old\b/, `${explicitAge}-year-old`)
+      : arch.visualDnaEn;
+    const dnaVi = explicitAge
+      ? arch.visualDnaVi.replace(/khoảng\s+\d{2}\s+tuổi/, `${explicitAge} tuổi`)
+      : arch.visualDnaVi;
     return {
-      visualDnaVi: arch.visualDnaVi,
-      visualDnaEn: arch.visualDnaEn,
+      visualDnaVi: dnaVi,
+      visualDnaEn: dnaEn,
       defaultOutfitEn: arch.defaultOutfitEn,
       signaturePropsEn: arch.signaturePropsEn,
       isSynthesizedFallback: true
@@ -1106,17 +1174,20 @@ export function synthesizeDefaultVisualProfile(params: {
   }
 
   const normName = normalizeCharacterNameForMatch(`${name} ${roleVi || ''}`);
-  const looksMale = MALE_NAME_HINTS.test(normName) && !FEMALE_NAME_HINTS.test(normName);
-  const looksFemale = FEMALE_NAME_HINTS.test(normName);
+  const looksMale =
+    explicitGender === 'male' ||
+    (explicitGender === null && MALE_NAME_HINTS.test(normName) && !FEMALE_NAME_HINTS.test(normName));
+  const looksFemale = explicitGender === 'female' || (explicitGender === null && FEMALE_NAME_HINTS.test(normName));
   const codeNumMatch = String(code || '').match(/(\d+)/);
   const slotParity = codeNumMatch ? Number.parseInt(codeNumMatch[1], 10) % 2 : 0;
 
   if (looksMale || (!looksFemale && slotParity === 0 && normName.length > 0)) {
+    const ageNum = explicitAge || 30;
     return {
       visualDnaVi:
-        'Nam giới Việt Nam khoảng 30 tuổi, khuôn mặt hài hòa nam tính, tóc đen cắt gọn hiện đại, mắt nâu đậm tự tin, làn da tự nhiên khỏe khoắn, vóc dáng cân đối (~172cm)',
+        `Nam giới Việt Nam khoảng ${ageNum} tuổi, khuôn mặt hài hòa nam tính, tóc đen cắt gọn hiện đại, mắt nâu đậm tự tin, làn da tự nhiên khỏe khoắn, vóc dáng cân đối (~172cm)`,
       visualDnaEn:
-        '30-year-old Vietnamese man with balanced natural facial features, short neatly styled black hair, clear dark brown eyes, healthy medium-warm natural skin, fit average build (~172cm)',
+        `${ageNum}-year-old Vietnamese man with balanced natural facial features, short neatly styled black hair, clear dark brown eyes, healthy medium-warm natural skin, fit average build (~172cm)`,
       defaultOutfitEn:
         'smart-casual slate-blue collared cotton shirt with sleeves neatly cuffed, charcoal slim-straight trousers, clean dark leather casual shoes',
       signaturePropsEn: 'minimalist silver analog wristwatch',
@@ -1124,11 +1195,12 @@ export function synthesizeDefaultVisualProfile(params: {
     };
   }
 
+  const ageNum = explicitAge || 28;
   return {
     visualDnaVi:
-      'Phụ nữ Việt Nam khoảng 28 tuổi, khuôn mặt trái xoan hài hòa tự nhiên, tóc đen dài ngang vai gọn gàng, mắt nâu ấm biểu cảm, làn da sáng mịn tự nhiên, vóc dáng thanh thoát (~162cm)',
+      `Phụ nữ Việt Nam khoảng ${ageNum} tuổi, khuôn mặt trái xoan hài hòa tự nhiên, tóc đen dài ngang vai gọn gàng, mắt nâu ấm biểu cảm, làn da sáng mịn tự nhiên, vóc dáng thanh thoát (~162cm)`,
     visualDnaEn:
-      '28-year-old Vietnamese woman with a natural harmonious oval face, warm expressive dark brown eyes, neat shoulder-length dark black hair, clear natural fair-warm skin, slender balanced build (~162cm)',
+      `${ageNum}-year-old Vietnamese woman with a natural harmonious oval face, warm expressive dark brown eyes, neat shoulder-length dark black hair, clear natural fair-warm skin, slender balanced build (~162cm)`,
     defaultOutfitEn:
       'soft ivory cotton blouse with clean collar, tailored warm-taupe straight-leg trousers, minimalist low-heel loafers',
     signaturePropsEn: 'delicate small stud earrings, slim wristwatch',

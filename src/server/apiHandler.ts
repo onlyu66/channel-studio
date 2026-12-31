@@ -1699,6 +1699,173 @@ export function createApiRouter(options?: {
     userMinuteTimestamps.set(user.uid, recentTimestamps);
 
     const body = (req.body || {}) as Record<string, unknown>;
+    const enrichTarget = String(body.enrichTarget || 'raw_script').trim().toLowerCase();
+    if (enrichTarget !== 'raw_script' && enrichTarget !== 'image_gen' && enrichTarget !== 'video_gen') {
+      res.status(400).json({
+        error: `enrichTarget không được hỗ trợ: "${enrichTarget}".`,
+        errorType: 'INVALID_ENRICH_TARGET',
+        retryable: false
+      });
+      return;
+    }
+
+    const rawTier = String(body.tier || 'flash').toLowerCase();
+    const modelName =
+      rawTier === 'pro' || rawTier === 'model_pro'
+        ? getConfiguredProModel()
+        : rawTier === 'lite' || rawTier === 'model_lite'
+          ? getConfiguredLiteModel()
+          : getConfiguredFlashModel();
+
+    const parseJsonLoose = (rawText: string): Record<string, unknown> => {
+      const jsonText = rawText
+        .replace(/^```json\s*/i, '')
+        .replace(/^```\s*/i, '')
+        .replace(/\s*```$/i, '')
+        .trim();
+      try {
+        return JSON.parse(jsonText) as Record<string, unknown>;
+      } catch {
+        const startIdx = jsonText.indexOf('{');
+        const endIdx = jsonText.lastIndexOf('}');
+        if (startIdx >= 0 && endIdx > startIdx) {
+          return JSON.parse(jsonText.slice(startIdx, endIdx + 1)) as Record<string, unknown>;
+        }
+        throw new Error('Phản hồi AI không phải JSON hợp lệ.');
+      }
+    };
+
+    const hasViDiacritics = (s: string): boolean =>
+      /[àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđĐ]/u.test(s);
+
+    // Nhánh Enrich-only chia lô (tối đa 10 shot/lần) cho Bước 6a (image_gen) và Bước 6b (video_gen)
+    if (enrichTarget === 'image_gen' || enrichTarget === 'video_gen') {
+      const rawShots = Array.isArray(body.shots) ? body.shots.slice(0, 10) : [];
+      if (rawShots.length === 0) {
+        res.status(400).json({
+          error: 'Chưa có danh sách shot (tối đa 10 shot/lô) để AI hoàn thiện.',
+          errorType: 'EMPTY_SHOT_CHUNK',
+          retryable: false
+        });
+        return;
+      }
+
+      const compactShots = rawShots
+        .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
+        .map((s) => ({
+          shot_code: String(s.shot_code || '').trim().slice(0, 24),
+          scene: Number(s.scene) || 1,
+          ...(enrichTarget === 'video_gen'
+            ? { speech_mode: String(s.speech_mode || '').trim().slice(0, 32) }
+            : {}),
+          stage_direction_vi: String(s.stage_direction_vi || '').trim().slice(0, 220),
+          line_vi: String(s.line_vi || '').trim().slice(0, 260),
+          current_prompt_en: String(s.current_prompt_en || '').trim().slice(0, 360)
+        }))
+        .filter((s) => s.shot_code.length > 0);
+
+      if (compactShots.length === 0) {
+        res.status(400).json({
+          error: 'Các shot gửi lên thiếu mã shot_code hợp lệ.',
+          errorType: 'INVALID_SHOT_CHUNK',
+          retryable: false
+        });
+        return;
+      }
+
+      const allowedCodes = new Set(compactShots.map((s) => s.shot_code));
+      const systemInstruction =
+        enrichTarget === 'image_gen'
+          ? [
+              'You are a cinematic storyboard prompt director in ENRICH-ONLY mode.',
+              'Polish each shot base_prompt_en into photorealistic, vivid ENGLISH image-generation prompts preserving all CHAR_XX and LOC_XX tokens from current_prompt_en.',
+              'ABSOLUTELY NO Vietnamese words or diacritics in any output prompt. Do NOT change shot codes, add/remove shots, or include dialogue text.',
+              'Return ONLY valid JSON:',
+              '{ "promptsByShotCode": { "1A": "...", "1B": "..." } }'
+            ].join('\n')
+          : [
+              'You are a cinematic AI video motion director in ENRICH-ONLY mode.',
+              'For each shot, write a clean ENGLISH motion prompt and short ENGLISH delivery tone preserving CHAR_XX tokens and natural silent vs lip-sync intent.',
+              'ABSOLUTELY NO Vietnamese words or diacritics in any output field. Do NOT change shot codes or dialogue.',
+              'Return ONLY valid JSON:',
+              '{ "motionByShotCode": { "1A": "..." }, "deliveryToneByShotCode": { "1A": "..." }, "lyriaPromptEn": "..." }'
+            ].join('\n');
+
+      const started = Date.now();
+      try {
+        const generated = await geminiGenerator({
+          model: modelName,
+          contents: JSON.stringify({ shots: compactShots }),
+          systemInstruction,
+          temperature: 0.25,
+          search: false,
+          maxOutputTokens: 2048,
+          agentId: enrichTarget,
+          mode: `enrich_${enrichTarget}`,
+          attempt: 1,
+          thinkingTier: 'minimal'
+        });
+
+        const parsedJson = parseJsonLoose(String(generated.text || '').trim());
+        const sanitizeShotEnMap = (rawMap: unknown, maxLen: number): Record<string, string> => {
+          const out: Record<string, string> = {};
+          if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) return out;
+          for (const [k, v] of Object.entries(rawMap as Record<string, unknown>)) {
+            const code = k.trim();
+            if (!allowedCodes.has(code) || typeof v !== 'string') continue;
+            const clean = v.trim().slice(0, maxLen);
+            if (clean && !hasViDiacritics(clean)) {
+              out[code] = clean;
+            }
+          }
+          return out;
+        };
+
+        const enrichment =
+          enrichTarget === 'image_gen'
+            ? {
+                promptsByShotCode: sanitizeShotEnMap(parsedJson.promptsByShotCode, 1200),
+                modelUsed: modelName
+              }
+            : {
+                motionByShotCode: sanitizeShotEnMap(parsedJson.motionByShotCode, 1000),
+                deliveryToneByShotCode: sanitizeShotEnMap(parsedJson.deliveryToneByShotCode, 120),
+                lyriaPromptEn:
+                  typeof parsedJson.lyriaPromptEn === 'string' &&
+                  parsedJson.lyriaPromptEn.trim() &&
+                  !hasViDiacritics(parsedJson.lyriaPromptEn)
+                    ? parsedJson.lyriaPromptEn.trim().slice(0, 500)
+                    : '',
+                modelUsed: modelName
+              };
+
+        recordSuccessLog(enrichTarget, Date.now() - started);
+        res.json({
+          ok: true,
+          enrichTarget,
+          modelUsed: modelName,
+          enrichment
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const errStatus = Number((err as { status?: number })?.status || 0);
+        const isQuota = errStatus === 429 || /\b429\b|RESOURCE_EXHAUSTED|quota/i.test(msg);
+        const isTimeout = errStatus === 504 || /DEADLINE_EXCEEDED|timeout/i.test(msg);
+        const httpStatus = isQuota ? 429 : isTimeout ? 504 : 502;
+        recordErrorLog(enrichTarget, 'ENRICH_SHOT_CHUNK_FAILED', msg);
+        res.status(httpStatus).json({
+          ok: false,
+          enrichTarget,
+          model: modelName,
+          errorType: isQuota ? 'QUOTA_EXCEEDED' : isTimeout ? 'MODEL_TIMEOUT' : 'ENRICH_SHOT_CHUNK_FAILED',
+          error: isQuota
+            ? formatGeminiQuotaErrorMessage(modelName, err).message
+            : `Model "${modelName}" không thể hoàn thiện lô ${enrichTarget} (không tự động fallback): ${msg}`
+        });
+      }
+      return;
+    }
+
     const title = String(body.title || '').trim().slice(0, 300);
     const rawCharacters = Array.isArray(body.characters) ? body.characters.slice(0, 20) : [];
     const rawLocations = Array.isArray(body.locations) ? body.locations.slice(0, 20) : [];
@@ -1712,14 +1879,6 @@ export function createApiRouter(options?: {
       });
       return;
     }
-
-    const rawTier = String(body.tier || 'flash').toLowerCase();
-    const modelName =
-      rawTier === 'pro' || rawTier === 'model_pro'
-        ? getConfiguredProModel()
-        : rawTier === 'lite' || rawTier === 'model_lite'
-          ? getConfiguredLiteModel()
-          : getConfiguredFlashModel();
 
     const compactInput = {
       title,
@@ -1783,25 +1942,7 @@ export function createApiRouter(options?: {
         thinkingTier: 'minimal'
       });
 
-      const rawText = String(generated.text || '').trim();
-      const jsonText = rawText
-        .replace(/^```json\s*/i, '')
-        .replace(/^```\s*/i, '')
-        .replace(/\s*```$/i, '')
-        .trim();
-
-      let parsedJson: Record<string, unknown>;
-      try {
-        parsedJson = JSON.parse(jsonText) as Record<string, unknown>;
-      } catch {
-        const startIdx = jsonText.indexOf('{');
-        const endIdx = jsonText.lastIndexOf('}');
-        if (startIdx >= 0 && endIdx > startIdx) {
-          parsedJson = JSON.parse(jsonText.slice(startIdx, endIdx + 1)) as Record<string, unknown>;
-        } else {
-          throw new Error('Phản hồi AI không phải JSON hợp lệ.');
-        }
-      }
+      const parsedJson = parseJsonLoose(String(generated.text || '').trim());
 
       const sanitizeToneMap = (rawMap: unknown): Record<string, string> => {
         const out: Record<string, string> = {};
@@ -1858,6 +1999,7 @@ export function createApiRouter(options?: {
       recordSuccessLog('script', Date.now() - started);
       res.json({
         ok: true,
+        enrichTarget: 'raw_script',
         modelUsed: modelName,
         enrichment
       });
@@ -1870,6 +2012,7 @@ export function createApiRouter(options?: {
       recordErrorLog('script', 'ENRICH_RAW_FAILED', msg);
       res.status(httpStatus).json({
         ok: false,
+        enrichTarget: 'raw_script',
         model: modelName,
         errorType: isQuota ? 'QUOTA_EXCEEDED' : isTimeout ? 'MODEL_TIMEOUT' : 'ENRICH_RAW_FAILED',
         error: isQuota

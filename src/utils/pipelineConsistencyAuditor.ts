@@ -655,21 +655,24 @@ export function auditItemProductionConsistency(params: {
   }
 
   // R5: Đồng nhất mã nhân vật CHAR_XX xuyên suốt Bước 4, 6a, 6b và Thư viện Nhân vật kênh
+  const NON_CAST_SPEAKER_CODES = new Set(['NARRATOR', 'SILENT']);
   const knownCharCodes = new Set(
-    channelCharacters.map((c) => normalizeSpeakerCodeInput(c.code)).filter((c) => c !== 'NARRATOR')
+    channelCharacters
+      .map((c) => normalizeSpeakerCodeInput(c.code))
+      .filter((c) => !NON_CAST_SPEAKER_CODES.has(c))
   );
   const scriptSpeakerCodes = new Set<string>();
   if (scriptOut?.result && Array.isArray(scriptOut.result.platform?.dialogue_lines)) {
     for (const row of scriptOut.result.platform.dialogue_lines as Array<Record<string, unknown>>) {
       const code = normalizeSpeakerCodeInput(String(row.speaker_code || ''));
-      if (code && code !== 'NARRATOR') scriptSpeakerCodes.add(code);
+      if (code && !NON_CAST_SPEAKER_CODES.has(code)) scriptSpeakerCodes.add(code);
     }
   }
   const castSheetCodes = new Set<string>();
   if (imageGenOut?.result && Array.isArray(imageGenOut.result.core?.cast_sheet)) {
     for (const row of imageGenOut.result.core.cast_sheet as Array<Record<string, unknown>>) {
       const code = normalizeSpeakerCodeInput(String(row.code || ''));
-      if (code && code !== 'NARRATOR') castSheetCodes.add(code);
+      if (code && !NON_CAST_SPEAKER_CODES.has(code)) castSheetCodes.add(code);
     }
   }
 
@@ -707,13 +710,13 @@ export function auditItemProductionConsistency(params: {
         ? (clip.characters_present as unknown[]).map((c) => normalizeSpeakerCodeInput(String(c)))
         : [];
 
-      if (speakerCode && speakerCode !== 'NARRATOR' && validReferenceCodes.size > 0 && !validReferenceCodes.has(speakerCode)) {
+      if (speakerCode && !NON_CAST_SPEAKER_CODES.has(speakerCode) && validReferenceCodes.size > 0 && !validReferenceCodes.has(speakerCode)) {
         unknownClipSpeakers.add(`${shotLabel}:${speakerCode}`);
       }
 
       // R6: Mọi clip on_camera_lipsync phải có speaker_code nằm trong characters_present
       if (speechMode === 'on_camera_lipsync') {
-        if (!speakerCode || speakerCode === 'NARRATOR') {
+        if (!speakerCode || NON_CAST_SPEAKER_CODES.has(speakerCode)) {
           lipsyncMismatches.push(`${shotLabel} (thiếu speaker_code)`);
         } else if (charsPresent.length > 0 && !charsPresent.includes(speakerCode)) {
           lipsyncMismatches.push(`${shotLabel} (${speakerCode} không có trong khung [${charsPresent.join(', ')}])`);
@@ -750,30 +753,71 @@ export function auditItemProductionConsistency(params: {
     }
   }
 
-  // R7: Số cảnh giữa 6. Production và 6a. Image Gen
+  // R7: Số shot / nhóm cảnh giữa 6. Production và 6a. Image Gen
   if (productionOut?.result && imageGenOut?.result) {
-    const prodScenes = Array.isArray(productionOut.result.platform?.shot_list)
-      ? productionOut.result.platform.shot_list.length
-      : 0;
-    const imgScenesSet = new Set<number>();
-    if (Array.isArray(imageGenOut.result.platform?.scene_images)) {
-      for (const img of imageGenOut.result.platform.scene_images as Array<Record<string, unknown>>) {
-        const s = Number(img.scene);
-        if (Number.isFinite(s) && s > 0) imgScenesSet.add(s);
+    const prodShotList = Array.isArray(productionOut.result.platform?.shot_list)
+      ? (productionOut.result.platform.shot_list as Array<Record<string, unknown>>)
+      : [];
+    const sceneImages = Array.isArray(imageGenOut.result.platform?.scene_images)
+      ? (imageGenOut.result.platform.scene_images as Array<Record<string, unknown>>)
+      : [];
+
+    const prodShotCount = prodShotList.length;
+    const imgShotCount = sceneImages.length;
+
+    const prodScenesSet = new Set<number>();
+    let hasShotCodeInProd = false;
+    for (const row of prodShotList) {
+      const label = String(row?.scene || '');
+      const scMatch = label.match(/(?:cảnh|canh|scene)\s*(\d+)/i);
+      if (scMatch) {
+        const scNum = Number(scMatch[1]);
+        if (Number.isFinite(scNum) && scNum > 0) prodScenesSet.add(scNum);
+      }
+      if (/\b\d+[A-Z]\b/i.test(label)) {
+        hasShotCodeInProd = true;
       }
     }
-    if (prodScenes > 0 && imgScenesSet.size > 0 && Math.abs(prodScenes - imgScenesSet.size) >= 2) {
-      findings.push({
-        id: 'R7_scene_count_drift_6_6a',
-        ruleCode: 'R7',
-        severity: 'warning',
-        sourceStep: 'production',
-        targetStep: 'image_gen',
-        pairLabelVi: '6. Production → 6a. Ảnh & Canvas',
-        titleVi: 'Số cảnh ở 6a lệch đáng kể so với Khung cảnh Bước 6',
-        detailVi: `Bước 6 chốt ${prodScenes} cảnh nhưng Bước 6a chỉ triển khai ${imgScenesSet.size} nhóm cảnh chính.`,
-        suggestedFixNoteVi: `Đồng bộ lại 6a.scene_images phủ đủ toàn bộ ${prodScenes} cảnh chuẩn từ 6. Production (có thể chia thêm góc 1A/1B trong từng cảnh).`
-      });
+
+    const imgScenesSet = new Set<number>();
+    for (const img of sceneImages) {
+      const s = Number(img.scene);
+      if (Number.isFinite(s) && s > 0) imgScenesSet.add(s);
+    }
+
+    const isProdShotLevel =
+      hasShotCodeInProd ||
+      (prodScenesSet.size > 0 && prodShotCount > prodScenesSet.size) ||
+      Boolean(productionOut.result.core?.offline_generated_meta);
+
+    if (prodShotCount > 0 && imgShotCount > 0) {
+      if (isProdShotLevel) {
+        if (Math.abs(prodShotCount - imgShotCount) >= 2) {
+          findings.push({
+            id: 'R7_scene_count_drift_6_6a',
+            ruleCode: 'R7',
+            severity: 'warning',
+            sourceStep: 'production',
+            targetStep: 'image_gen',
+            pairLabelVi: '6. Production → 6a. Ảnh & Canvas',
+            titleVi: 'Số shot ở 6a lệch đáng kể so với Danh sách shot Bước 6',
+            detailVi: `Bước 6 chốt ${prodShotCount} shot nhưng Bước 6a chỉ triển khai ${imgShotCount} shot.`,
+            suggestedFixNoteVi: `Đồng bộ lại 6a.scene_images khớp đủ ${prodShotCount} shot từ 6. Production.`
+          });
+        }
+      } else if (prodScenesSet.size > 0 && imgScenesSet.size > 0 && Math.abs(prodScenesSet.size - imgScenesSet.size) >= 2) {
+        findings.push({
+          id: 'R7_scene_count_drift_6_6a',
+          ruleCode: 'R7',
+          severity: 'warning',
+          sourceStep: 'production',
+          targetStep: 'image_gen',
+          pairLabelVi: '6. Production → 6a. Ảnh & Canvas',
+          titleVi: 'Số cảnh ở 6a lệch đáng kể so với Khung cảnh Bước 6',
+          detailVi: `Bước 6 chốt ${prodScenesSet.size} nhóm cảnh nhưng Bước 6a triển khai ${imgScenesSet.size} nhóm cảnh chính.`,
+          suggestedFixNoteVi: `Đồng bộ lại 6a.scene_images phủ đủ toàn bộ ${prodScenesSet.size} nhóm cảnh chuẩn từ 6. Production (có thể chia thêm góc 1A/1B trong từng cảnh).`
+        });
+      }
     }
   }
 
