@@ -1884,3 +1884,100 @@ test('ALLOWED_EMAILS="*" allows verified Google emails without granting admin an
     await srv.close();
   }
 });
+
+test('Wave 2: enrichTarget="packaging" reuses /api/script/enrich-raw, respects tier model, and never falls back silently', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const apiDirEntries = fs.readdirSync(path.resolve(process.cwd(), 'api'));
+  assert.deepEqual(apiDirEntries, ['index.js']);
+
+  const capturedModels: string[] = [];
+  let shouldFail = false;
+
+  const srv = await startTestServer({
+    tokenVerifier: mockTokenVerifier,
+    geminiGenerator: async (params) => {
+      capturedModels.push(params.model);
+      if (shouldFail) {
+        throw new Error('Upstream model rejected request');
+      }
+      return {
+        text: JSON.stringify({
+          hookVariants: ['Hook A/B mở màn gay cấn 1', 'Hook A/B mở màn gay cấn 2'],
+          captionOptions: [
+            'Góc kịch tính: Đêm giao thừa nghẹt thở!',
+            'Góc kể chuyện: Một câu kiêng kỵ khiến cả nhà đứng tim. Bạn chọn phe nào?',
+            'Góc tối giản: Đừng để định kiến thắng tình thân!'
+          ],
+          rationaleNote: 'Tối ưu 2 biến thể hook để A/B test trên Reels.'
+        }),
+        groundingSources: []
+      };
+    }
+  });
+
+  try {
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer valid_allowed_token'
+    };
+
+    const okRes = await fetch(`${srv.baseUrl}/api/script/enrich-raw`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        enrichTarget: 'packaging',
+        tier: 'pro',
+        topic: 'Đêm giao thừa giữ con dâu',
+        keyMessage: 'Tình thương quan trọng hơn định kiến.',
+        cta: 'Bạn chọn cách nào?',
+        hooks: ['Hook gốc'],
+        captionOptions: ['Cap gốc 1', 'Cap gốc 2', 'Cap gốc 3'],
+        coverText: 'Chặn cửa đêm tết',
+        discussionQuestion: 'Bạn chọn cách nào?',
+        channelName: 'Chuyện Gia Đình',
+        platformName: 'Facebook',
+        contentGenre: 'short_film_drama',
+        storySummary: 'Lan đau bụng, Bà Tuyết chặn cửa rồi hối hận.'
+      })
+    });
+    assert.equal(okRes.status, 200);
+    const okBody = (await okRes.json()) as {
+      ok: boolean;
+      enrichTarget: string;
+      modelUsed: string;
+      enrichment: {
+        hookVariants: string[];
+        captionOptions: string[];
+        rationaleNote: string;
+      };
+    };
+    assert.equal(okBody.ok, true);
+    assert.equal(okBody.enrichTarget, 'packaging');
+    assert.equal(okBody.enrichment.hookVariants.length, 2);
+    assert.equal(okBody.enrichment.captionOptions.length, 3);
+    assert.equal(capturedModels.length, 1);
+    assert.equal(okBody.modelUsed, capturedModels[0]);
+
+    // Khi lỗi, KHÔNG được gọi model dự phòng ngầm (chỉ gọi đúng 1 lần)
+    shouldFail = true;
+    const beforeFailCalls = capturedModels.length;
+    const failRes = await fetch(`${srv.baseUrl}/api/script/enrich-raw`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        enrichTarget: 'packaging',
+        tier: 'flash',
+        topic: 'Đêm giao thừa giữ con dâu',
+        captionOptions: ['Cap gốc 1']
+      })
+    });
+    assert.equal(failRes.status, 502);
+    const failBody = (await failRes.json()) as { ok: boolean; error: string };
+    assert.equal(failBody.ok, false);
+    assert.ok(failBody.error.includes('không tự động fallback'));
+    assert.equal(capturedModels.length, beforeFailCalls + 1);
+  } finally {
+    await srv.close();
+  }
+});

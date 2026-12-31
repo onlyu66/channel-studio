@@ -1700,7 +1700,12 @@ export function createApiRouter(options?: {
 
     const body = (req.body || {}) as Record<string, unknown>;
     const enrichTarget = String(body.enrichTarget || 'raw_script').trim().toLowerCase();
-    if (enrichTarget !== 'raw_script' && enrichTarget !== 'image_gen' && enrichTarget !== 'video_gen') {
+    if (
+      enrichTarget !== 'raw_script' &&
+      enrichTarget !== 'packaging' &&
+      enrichTarget !== 'image_gen' &&
+      enrichTarget !== 'video_gen'
+    ) {
       res.status(400).json({
         error: `enrichTarget không được hỗ trợ: "${enrichTarget}".`,
         errorType: 'INVALID_ENRICH_TARGET',
@@ -1737,6 +1742,128 @@ export function createApiRouter(options?: {
 
     const hasViDiacritics = (s: string): boolean =>
       /[àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđĐ]/u.test(s);
+
+    // Nhánh Enrich-only cho Bước 5 (packaging): đánh bóng biến thể hook và 3 caption_options để A/B test
+    if (enrichTarget === 'packaging') {
+      const topic = String(body.topic || '').trim().slice(0, 300);
+      const keyMessage = String(body.keyMessage || '').trim().slice(0, 400);
+      const cta = String(body.cta || '').trim().slice(0, 300);
+      const coverText = String(body.coverText || '').trim().slice(0, 120);
+      const discussionQuestion = String(body.discussionQuestion || '').trim().slice(0, 320);
+      const channelName = String(body.channelName || '').trim().slice(0, 160);
+      const platformName = String(body.platformName || 'Reels/Shorts').trim().slice(0, 80);
+      const contentGenre = String(body.contentGenre || '').trim().slice(0, 64);
+      const storySummary = String(body.storySummary || '').trim().slice(0, 600);
+      const rawHooks = Array.isArray(body.hooks)
+        ? body.hooks.map((h) => String(h || '').trim().slice(0, 220)).filter(Boolean).slice(0, 5)
+        : [];
+      const rawCaptions = Array.isArray(body.captionOptions)
+        ? body.captionOptions.map((c) => String(c || '').trim().slice(0, 600)).filter(Boolean).slice(0, 3)
+        : [];
+
+      if (!topic && !keyMessage && rawCaptions.length === 0 && rawHooks.length === 0) {
+        res.status(400).json({
+          error: 'Chưa có khung dữ liệu Bước 5 (caption/hook/chủ đề) để AI hoàn thiện.',
+          errorType: 'EMPTY_PACKAGING_ENRICH_INPUT',
+          retryable: false
+        });
+        return;
+      }
+
+      const systemInstruction = [
+        'Bạn là biên tập viên đóng gói nội dung tiếng Việt ở chế độ ENRICH-ONLY cho Bước 5 (Packaging).',
+        'Dựa trên bản khung offline đầu vào, CHỈ đánh bóng và bổ sung biến thể hook + 3 mẫu caption_options để A/B test:',
+        '  1) Góc kịch tính đi thẳng vào cao trào từ hook mở đầu;',
+        '  2) Góc kể chuyện ngắn tóm gọn nút thắt + dẫn sang câu hỏi tranh luận;',
+        '  3) Góc tối giản tối ưu Reels/Shorts kèm CTA ngắn gọn.',
+        'RÀNG BUỘC BẮT BUỘC:',
+        '- KHÔNG thay đổi sự kiện cốt lõi, nhân vật, tên riêng hay CTA/discussionQuestion gốc của Bước 4.',
+        '- KHÔNG bịa số liệu, giải thưởng hay tình tiết mới ngoài bản khung.',
+        '- Giữ tiếng Việt tự nhiên, súc tích, đúng giọng kênh.',
+        'CHỈ trả về JSON hợp lệ theo đúng cấu trúc:',
+        '{ "hookVariants": ["...","..."], "captionOptions": ["...","...","..."], "rationaleNote": "..." }'
+      ].join('\n');
+
+      const started = Date.now();
+      try {
+        const generated = await geminiGenerator({
+          model: modelName,
+          contents: JSON.stringify({
+            topic,
+            keyMessage,
+            cta,
+            coverText,
+            discussionQuestion,
+            channelName,
+            platformName,
+            contentGenre,
+            storySummary,
+            hooks: rawHooks,
+            captionOptions: rawCaptions
+          }),
+          systemInstruction,
+          temperature: 0.4,
+          search: false,
+          maxOutputTokens: 2048,
+          agentId: 'packaging',
+          mode: 'enrich_packaging',
+          attempt: 1,
+          thinkingTier: 'minimal'
+        });
+
+        const parsedJson = parseJsonLoose(String(generated.text || '').trim());
+        const hookVariants = Array.isArray(parsedJson.hookVariants)
+          ? parsedJson.hookVariants
+              .map((h) => (typeof h === 'string' ? h.trim().slice(0, 220) : ''))
+              .filter(Boolean)
+              .slice(0, 4)
+          : [];
+        const captionOptions = Array.isArray(parsedJson.captionOptions)
+          ? parsedJson.captionOptions
+              .map((c) => (typeof c === 'string' ? c.trim().slice(0, 700) : ''))
+              .filter(Boolean)
+              .slice(0, 3)
+          : [];
+        const rationaleNote =
+          typeof parsedJson.rationaleNote === 'string'
+            ? parsedJson.rationaleNote.trim().slice(0, 400)
+            : '';
+
+        if (hookVariants.length === 0 && captionOptions.length === 0) {
+          throw new Error('Phản hồi AI không chứa hookVariants hoặc captionOptions hợp lệ.');
+        }
+
+        recordSuccessLog('packaging', Date.now() - started);
+        res.json({
+          ok: true,
+          enrichTarget: 'packaging',
+          modelUsed: modelName,
+          enrichment: {
+            hookVariants,
+            captionOptions,
+            rationaleNote,
+            modelUsed: modelName
+          }
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const errStatus = Number((err as { status?: number })?.status || 0);
+        const isQuota = errStatus === 429 || /\b429\b|RESOURCE_EXHAUSTED|quota/i.test(msg);
+        const isTimeout = errStatus === 504 || /DEADLINE_EXCEEDED|timeout/i.test(msg);
+        const httpStatus = isQuota ? 429 : isTimeout ? 504 : 502;
+        recordErrorLog('packaging', 'ENRICH_PACKAGING_FAILED', msg);
+        res.status(httpStatus).json({
+          ok: false,
+          enrichTarget: 'packaging',
+          model: modelName,
+          errorType: isQuota ? 'QUOTA_EXCEEDED' : isTimeout ? 'MODEL_TIMEOUT' : 'ENRICH_PACKAGING_FAILED',
+          error: isQuota
+            ? formatGeminiQuotaErrorMessage(modelName, err).message
+            : `Model "${modelName}" không thể hoàn thiện Bước 5 Packaging (không tự động fallback): ${msg}`
+        });
+      }
+      return;
+    }
 
     // Nhánh Enrich-only chia lô (tối đa 10 shot/lần) cho Bước 6a (image_gen) và Bước 6b (video_gen)
     if (enrichTarget === 'image_gen' || enrichTarget === 'video_gen') {

@@ -166,6 +166,10 @@ import {
   OfflineWave1Modal,
   type OfflineWave1StepId
 } from './OfflineWave1Modal';
+import {
+  OfflineWave2Modal,
+  type OfflineWave2StepId
+} from './OfflineWave2Modal';
 import type { OfflineProductionChainResult } from '../utils/offlineWave1Generators';
 import type {
   ParsedRawScreenplay,
@@ -390,6 +394,11 @@ export function CalendarAndProductionView({
     singleAgentId?: OfflineWave1StepId;
     item: CalendarItem;
     scriptOutput?: AgentOutput | null;
+    stepKey?: string;
+  } | null>(null);
+  const [offlineWave2Target, setOfflineWave2Target] = useState<{
+    agentId: OfflineWave2StepId;
+    item: CalendarItem;
     stepKey?: string;
   } | null>(null);
   const [activeItemMediaAssets, setActiveItemMediaAssets] = useState<DriveMediaAsset[]>([]);
@@ -4104,6 +4113,31 @@ export function CalendarAndProductionView({
                                 </button>
                               )}
 
+                            {(agentId === 'packaging' || agentId === 'post_publisher') &&
+                              onSaveOfflineSingleOutput && (
+                                <button
+                                  type="button"
+                                  data-testid={`offline-single-button-${agentId}`}
+                                  disabled={isRunning || stepVideoBlocked}
+                                  onClick={() =>
+                                    setOfflineWave2Target({
+                                      agentId: agentId as OfflineWave2StepId,
+                                      item: activeItem,
+                                      stepKey
+                                    })
+                                  }
+                                  title={
+                                    agentId === 'packaging'
+                                      ? 'Tạo nhanh bản nháp Offline Bước 5 (không tốn quota AI, tùy chọn AI hoàn thiện A/B test)'
+                                      : 'Tạo nhanh bản nháp Offline Bước 7b (100% Offline, tự fallback từ Bước 4 khi thiếu Bước 5 và nhắc QA khi thiếu Bước 7)'
+                                  }
+                                  className="justify-center inline-flex items-center gap-1 px-2.5 py-1 min-h-[38px] sm:min-h-[32px] text-xs font-medium text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-500/15 hover:bg-amber-100 dark:hover:bg-amber-500/25 border border-amber-300 dark:border-amber-500/40 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg whitespace-normal sm:whitespace-nowrap shrink-0 transition-colors"
+                                >
+                                  <Zap className="w-3.5 h-3.5 shrink-0" />
+                                  <span>Tạo nhanh Offline</span>
+                                </button>
+                              )}
+
                             {agentId === 'script' && displayedOutput && onSaveManualScriptEdit && (
                               <button
                                 type="button"
@@ -5389,6 +5423,38 @@ export function CalendarAndProductionView({
                 }
               : undefined
           }
+        />
+      )}
+
+      {offlineWave2Target && channel && (
+        <OfflineWave2Modal
+          isOpen={Boolean(offlineWave2Target)}
+          onClose={() => setOfflineWave2Target(null)}
+          agentId={offlineWave2Target.agentId}
+          item={offlineWave2Target.item}
+          ownerId={ownerId || channel.ownerId || 'local'}
+          channel={channel}
+          platformProfile={platformProfile}
+          existingOutputs={outputs}
+          onSaveSingleOutput={
+            onSaveOfflineSingleOutput
+              ? async (out) => {
+                  await onSaveOfflineSingleOutput(out);
+                  if (offlineWave2Target.stepKey) {
+                    setSelectedVersionMap((prev) => {
+                      const next = { ...prev };
+                      delete next[offlineWave2Target.stepKey!];
+                      return next;
+                    });
+                  }
+                }
+              : undefined
+          }
+          onNavigateToStep={(stepId) => {
+            if (stepId === 'script' && !drawerStepAccess.isStepDisabled('script')) {
+              setActiveProductionStep('script');
+            }
+          }}
         />
       )}
     </div>
