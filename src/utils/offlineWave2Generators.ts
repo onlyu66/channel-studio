@@ -12,6 +12,11 @@ import {
   type ImportJsonParseResult
 } from './agentJsonImportHelper';
 import { countWords } from './offlineWave1Generators';
+import {
+  FIRESTORE_QUOTA_EXHAUSTED_MESSAGE_VI,
+  isFirestoreResourceExhaustedError,
+  tripFirestoreWriteQuotaCircuitBreaker
+} from './firestoreWriteGuard';
 
 export const WAVE2_SAVE_TIMEOUT_MS = 15_000;
 
@@ -127,12 +132,14 @@ export function buildOfflineWave2SavePayload(
 export interface ExecuteWave2SaveResult {
   ok: boolean;
   payload: AgentOutput;
+  isQuotaExhausted?: boolean;
   error?: unknown;
   errorMessage?: string;
 }
 
 /**
- * Thực thi lưu Bước 5 / 7b an toàn với `stripUndefinedDeep`, timeout 15 giây và log lỗi đầy đủ.
+ * Thực thi lưu Bước 5 / 7b an toàn với `stripUndefinedDeep`, timeout 15 giây,
+ * bắt riêng lỗi `resource-exhausted` để trả ngay không chờ timeout và log lỗi đầy đủ.
  */
 export async function executeWave2SaveWithTimeout(params: {
   agentId: 'packaging' | 'post_publisher';
@@ -171,6 +178,16 @@ export async function executeWave2SaveWithTimeout(params: {
     return { ok: true, payload };
   } catch (err) {
     console.error(errorTag, err, payload);
+    if (isFirestoreResourceExhaustedError(err)) {
+      tripFirestoreWriteQuotaCircuitBreaker();
+      return {
+        ok: false,
+        isQuotaExhausted: true,
+        payload,
+        error: err,
+        errorMessage: FIRESTORE_QUOTA_EXHAUSTED_MESSAGE_VI
+      };
+    }
     const errorMessage =
       err instanceof Error && err.message.trim()
         ? err.message.trim()

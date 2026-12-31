@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  FIRESTORE_QUOTA_EXHAUSTED_MESSAGE_VI,
+  isFirestoreResourceExhaustedError,
+  isFirestoreWriteQuotaExhausted,
+  resetFirestoreWriteGuardForTest,
+  resetFirestoreWriteQuotaCircuitBreakerForTest,
+  trackFirestoreWriteForDevGuard
+} from './firestoreWriteGuard';
+import {
   applyPackagingEnrichment,
   buildOfflineWave2SavePayload,
   buildPackagingEnrichRequest,
@@ -1106,5 +1114,100 @@ test('Lưu an toàn Bước 5 & 7b: stripUndefinedDeep, bỏ aiModelUsed null, k
     assert.equal(loggedCalls[1]?.[0], '[Step7bOfflineSaveError]');
   } finally {
     console.error = origConsoleError;
+  }
+});
+
+test('FirestoreWriteGuard & resource-exhausted: cảnh báo > 15 write/10s và dừng ngay báo đúng thông báo quota', async () => {
+  resetFirestoreWriteGuardForTest();
+  resetFirestoreWriteQuotaCircuitBreakerForTest();
+
+  // 1. Nhận diện resource-exhausted ở cả 3 dạng: code trực tiếp, text tiếng Anh, và lỗi bọc JSON từ handleFirestoreError
+  assert.equal(isFirestoreResourceExhaustedError({ code: 'resource-exhausted' }), true);
+  assert.equal(
+    isFirestoreResourceExhaustedError(new Error('Free daily write units per project per day exceeded')),
+    true
+  );
+  assert.equal(
+    isFirestoreResourceExhaustedError(
+      new Error(JSON.stringify({ error: 'FirebaseError: [code=resource-exhausted]: Quota exceeded.', operationType: 'write' }))
+    ),
+    true
+  );
+  assert.equal(isFirestoreResourceExhaustedError(new Error('permission-denied')), false);
+
+  // 2. Cảnh báo [FirestoreWriteGuard] khi > 15 lượt ghi trong 10 giây
+  const warnCalls: unknown[][] = [];
+  const origWarn = console.warn;
+  console.warn = (...args: unknown[]) => warnCalls.push(args);
+  try {
+    const baseTs = 1_700_000_000_000;
+    for (let i = 1; i <= 15; i += 1) {
+      const res = trackFirestoreWriteForDevGuard('testWriter', 1, {
+        nowMs: baseTs + i * 100,
+        forceEnable: true
+      });
+      assert.equal(res.warned, false);
+    }
+    assert.equal(warnCalls.length, 0);
+
+    const overflow = trackFirestoreWriteForDevGuard('burstCaller', 1, {
+      nowMs: baseTs + 2000,
+      forceEnable: true
+    });
+    assert.equal(overflow.warned, true);
+    assert.equal(overflow.countInLast10s, 16);
+    assert.equal(overflow.totalSessionWrites, 16);
+    assert.equal(warnCalls.length, 1);
+    assert.ok(String(warnCalls[0]?.[0]).includes('[FirestoreWriteGuard]'));
+    assert.ok(String(warnCalls[0]?.[0]).includes('burstCaller'));
+
+    // Sau 11 giây -> cửa sổ trượt reset
+    const afterWindow = trackFirestoreWriteForDevGuard('calmCaller', 1, {
+      nowMs: baseTs + 15_000,
+      forceEnable: true
+    });
+    assert.equal(afterWindow.warned, false);
+    assert.equal(afterWindow.countInLast10s, 1);
+  } finally {
+    console.warn = origWarn;
+  }
+
+  // 3. executeWave2SaveWithTimeout bắt resource-exhausted ngay lập tức (không chờ timeout 15s) và bật circuit breaker
+  const pkg = generatePackagingOffline({
+    item: SAMPLE_ITEM,
+    ownerId: 'uid_test',
+    channelId: SAMPLE_CHANNEL.id,
+    channel: SAMPLE_CHANNEL,
+    platformProfile: SAMPLE_PLATFORM,
+    scriptOutput: SAMPLE_SCRIPT_OUTPUT,
+    existingOutputs: [SAMPLE_SCRIPT_OUTPUT]
+  });
+  assert.equal(pkg.ok, true);
+  if (!pkg.ok) return;
+
+  const origError = console.error;
+  console.error = () => undefined;
+  try {
+    const t0 = Date.now();
+    const res = await executeWave2SaveWithTimeout({
+      agentId: 'packaging',
+      output: pkg.output,
+      timeoutMs: 15_000,
+      saveOutput: async () => {
+        const err = new Error('Free daily write units per project per day exceeded') as Error & { code: string };
+        err.code = 'resource-exhausted';
+        throw err;
+      }
+    });
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 1000, `Expected immediate rejection, got ${elapsed}ms`);
+    assert.equal(res.ok, false);
+    assert.equal(res.isQuotaExhausted, true);
+    assert.equal(res.errorMessage, FIRESTORE_QUOTA_EXHAUSTED_MESSAGE_VI);
+    assert.equal(isFirestoreWriteQuotaExhausted(), true);
+  } finally {
+    console.error = origError;
+    resetFirestoreWriteGuardForTest();
+    resetFirestoreWriteQuotaCircuitBreakerForTest();
   }
 });

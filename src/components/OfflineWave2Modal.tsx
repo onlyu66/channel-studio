@@ -28,6 +28,11 @@ import type {
 } from '../types/domain';
 import { getFirebaseAuthHeaders } from '../firebase';
 import { copyTextToClipboardSafe } from '../utils/agentJsonEditPromptHelper';
+import {
+  FIRESTORE_QUOTA_EXHAUSTED_MESSAGE_VI,
+  isFirestoreResourceExhaustedError,
+  tripFirestoreWriteQuotaCircuitBreaker
+} from '../utils/firestoreWriteGuard';
 import { countWords } from '../utils/offlineWave1Generators';
 import {
   applyPackagingEnrichment,
@@ -117,6 +122,7 @@ export const OfflineWave2Modal: React.FC<OfflineWave2ModalProps> = ({
   const [enrichedPackagingResult, setEnrichedPackagingResult] = useState<AgentResultPayload | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [saveIsQuotaExhausted, setSaveIsQuotaExhausted] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [copyError, setCopyError] = useState<string | null>(null);
 
@@ -143,6 +149,7 @@ export const OfflineWave2Modal: React.FC<OfflineWave2ModalProps> = ({
       setIsEnriching(false);
       setIsSaving(false);
       setSaveError(null);
+      setSaveIsQuotaExhausted(false);
       setCopiedKey(null);
       setCopyError(null);
     }
@@ -328,6 +335,7 @@ export const OfflineWave2Modal: React.FC<OfflineWave2ModalProps> = ({
     });
 
     setSaveError(null);
+    setSaveIsQuotaExhausted(false);
     setIsSaving(true);
     try {
       const saveRes = await executeWave2SaveWithTimeout({
@@ -338,6 +346,7 @@ export const OfflineWave2Modal: React.FC<OfflineWave2ModalProps> = ({
       });
       if (!saveRes.ok) {
         if (isMountedRef.current) {
+          setSaveIsQuotaExhausted(Boolean(saveRes.isQuotaExhausted));
           setSaveError(
             saveRes.errorMessage ||
               'Lưu bản nháp thất bại. Vui lòng thử lại (ID cố định không tạo bản trùng).'
@@ -348,11 +357,18 @@ export const OfflineWave2Modal: React.FC<OfflineWave2ModalProps> = ({
       onClose();
     } catch (err) {
       console.error(errorTag, err, sanitizedPayload);
+      const isQuota = isFirestoreResourceExhaustedError(err);
+      if (isQuota) {
+        tripFirestoreWriteQuotaCircuitBreaker();
+      }
       if (isMountedRef.current) {
+        setSaveIsQuotaExhausted(isQuota);
         setSaveError(
-          err instanceof Error && err.message.trim()
-            ? err.message.trim()
-            : 'Lưu thất bại. Bạn có thể bấm Thử lại (ID cố định không tạo bản trùng).'
+          isQuota
+            ? FIRESTORE_QUOTA_EXHAUSTED_MESSAGE_VI
+            : err instanceof Error && err.message.trim()
+              ? err.message.trim()
+              : 'Lưu thất bại. Bạn có thể bấm Thử lại (ID cố định không tạo bản trùng).'
         );
       }
     } finally {
@@ -934,13 +950,32 @@ export const OfflineWave2Modal: React.FC<OfflineWave2ModalProps> = ({
             className="mx-5 mb-2.5 p-3 rounded-lg bg-red-50 dark:bg-red-500/15 border border-red-300 dark:border-red-500/40 text-xs text-red-800 dark:text-red-200 flex items-start gap-2 shrink-0"
           >
             <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
-            <div className="min-w-0 flex-1 break-words">
-              <strong className="font-semibold">Lưu bản nháp thất bại: </strong>
-              <span>{saveError}</span>
+            <div className="min-w-0 flex-1 break-words space-y-1.5">
+              <div>
+                <strong className="font-semibold">Lưu bản nháp thất bại: </strong>
+                <span>{saveError}</span>
+              </div>
+              {saveIsQuotaExhausted && rawJsonText && (
+                <button
+                  type="button"
+                  onClick={() => void handleCopyText(rawJsonText, 'quota_copy_json')}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium bg-white dark:bg-[#0D1117] border border-red-300 dark:border-red-500/40 text-red-800 dark:text-red-200 hover:bg-red-100 dark:hover:bg-red-500/20"
+                >
+                  {copiedKey === 'quota_copy_json' ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  <span>{copiedKey === 'quota_copy_json' ? 'Đã sao chép JSON' : 'Copy JSON tạm'}</span>
+                </button>
+              )}
             </div>
             <button
               type="button"
-              onClick={() => setSaveError(null)}
+              onClick={() => {
+                setSaveError(null);
+                setSaveIsQuotaExhausted(false);
+              }}
               className="p-0.5 rounded text-red-600 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-500/20 shrink-0"
               aria-label="Ẩn thông báo lỗi"
             >

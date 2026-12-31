@@ -100,6 +100,11 @@ import {
 } from './services/driveUploadQueue';
 import { readResponseJsonSafe } from './utils/safeHttpJson';
 import {
+  isFirestoreResourceExhaustedError,
+  isFirestoreWriteQuotaExhausted,
+  tripFirestoreWriteQuotaCircuitBreaker
+} from './utils/firestoreWriteGuard';
+import {
   FirestoreHealthState,
   User,
   applyReadTimeStalenessToOutputs,
@@ -844,55 +849,46 @@ export default function App() {
             initialChannelsFallback: fallbackChannels
           });
 
-          for (const p of toPersist.platformProfiles) {
-            try {
-              await saveFirestorePlatformProfile(targetUid, p);
-            } catch (e) {
-              console.warn('Skipped syncing platformProfile on login:', e);
+          const runReconcileWrite = async <T,>(label: string, list: T[], writer: (item: T) => Promise<void>) => {
+            for (const entry of list) {
+              if (isFirestoreWriteQuotaExhausted()) {
+                console.warn('[FirestoreWriteGuard] Dừng đồng bộ đăng nhập vì đã hết hạn mức ghi hôm nay.');
+                break;
+              }
+              try {
+                await writer(entry);
+              } catch (e) {
+                if (isFirestoreResourceExhaustedError(e)) {
+                  tripFirestoreWriteQuotaCircuitBreaker();
+                  console.warn(`[FirestoreWriteGuard] Dừng đồng bộ ${label} do lỗi resource-exhausted.`);
+                  break;
+                }
+                console.warn(`Skipped syncing ${label} on login:`, e);
+              }
             }
-          }
-          for (const ch of toPersist.channels) {
-            try {
-              await saveFirestoreChannel(targetUid, ch);
-            } catch (e) {
-              console.warn('Skipped syncing channel on login:', e);
-            }
-          }
-          for (const out of toPersist.outputs) {
-            try {
-              await saveFirestoreOutput(targetUid, out);
-            } catch (e) {
-              console.warn('Skipped syncing output on login:', e);
-            }
-          }
-          for (const it of toPersist.items) {
-            try {
-              await saveFirestoreCalendarItem(targetUid, it);
-            } catch (e) {
-              console.warn('Skipped syncing item on login:', e);
-            }
-          }
-          for (const win of toPersist.winning) {
-            try {
-              await saveFirestoreWinningItem(targetUid, win);
-            } catch (e) {
-              console.warn('Skipped syncing winning item on login:', e);
-            }
-          }
-          for (const met of toPersist.metrics) {
-            try {
-              await saveFirestoreMetricEntry(targetUid, met);
-            } catch (e) {
-              console.warn('Skipped syncing metric on login:', e);
-            }
-          }
-          for (const ac of toPersist.agentConfigs) {
-            try {
-              await saveFirestoreAgentConfig(targetUid, ac);
-            } catch (e) {
-              console.warn('Skipped syncing agentConfig on login:', e);
-            }
-          }
+          };
+
+          await runReconcileWrite('platformProfile', toPersist.platformProfiles, (p) =>
+            saveFirestorePlatformProfile(targetUid, p)
+          );
+          await runReconcileWrite('channel', toPersist.channels, (ch) =>
+            saveFirestoreChannel(targetUid, ch)
+          );
+          await runReconcileWrite('output', toPersist.outputs, (out) =>
+            saveFirestoreOutput(targetUid, out)
+          );
+          await runReconcileWrite('item', toPersist.items, (it) =>
+            saveFirestoreCalendarItem(targetUid, it)
+          );
+          await runReconcileWrite('winning item', toPersist.winning, (win) =>
+            saveFirestoreWinningItem(targetUid, win)
+          );
+          await runReconcileWrite('metric', toPersist.metrics, (met) =>
+            saveFirestoreMetricEntry(targetUid, met)
+          );
+          await runReconcileWrite('agentConfig', toPersist.agentConfigs, (ac) =>
+            saveFirestoreAgentConfig(targetUid, ac)
+          );
 
           // Đồng bộ lại localStorage để xóa bỏ hoàn toàn ownerId = 'local' cũ
           try {

@@ -45,6 +45,11 @@ import {
   type ShotEnrichChunkResponse
 } from '../utils/offlineWave1Generators';
 import { copyTextToClipboardSafe } from '../utils/agentJsonEditPromptHelper';
+import {
+  FIRESTORE_QUOTA_EXHAUSTED_MESSAGE_VI,
+  isFirestoreResourceExhaustedError,
+  tripFirestoreWriteQuotaCircuitBreaker
+} from '../utils/firestoreWriteGuard';
 
 export type OfflineWave1StepId = 'production' | 'image_gen' | 'video_gen' | 'video_edit' | 'qa';
 
@@ -140,6 +145,7 @@ export const OfflineWave1Modal: React.FC<OfflineWave1ModalProps> = ({
   const [enrichNotice, setEnrichNotice] = useState<{ type: 'success' | 'warning' | 'error'; text: string } | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [saveIsQuotaExhausted, setSaveIsQuotaExhausted] = useState(false);
   const [isGeneratingOffline, setIsGeneratingOffline] = useState(false);
   const [baseChain, setBaseChain] = useState<OfflineProductionChainResult | null>(null);
   const [singleBundle, setSingleBundle] = useState<{
@@ -184,6 +190,7 @@ export const OfflineWave1Modal: React.FC<OfflineWave1ModalProps> = ({
       setIsEnriching(false);
       setEnrichTargetRunning(null);
       setSaveError(null);
+      setSaveIsQuotaExhausted(false);
       stopEnrichRef.current = false;
     }
   }, [isOpen, item.id, mode, singleAgentId]);
@@ -595,6 +602,7 @@ export const OfflineWave1Modal: React.FC<OfflineWave1ModalProps> = ({
 
   const handleSave = async () => {
     setSaveError(null);
+    setSaveIsQuotaExhausted(false);
     setIsSaving(true);
     try {
       if (mode === 'chain') {
@@ -610,7 +618,17 @@ export const OfflineWave1Modal: React.FC<OfflineWave1ModalProps> = ({
       }
       onClose();
     } catch (err) {
-      setSaveError(err instanceof Error ? err.message : 'Lưu thất bại. Bạn có thể bấm Thử lại (ID cố định không tạo trùng).');
+      if (isFirestoreResourceExhaustedError(err)) {
+        tripFirestoreWriteQuotaCircuitBreaker();
+        setSaveIsQuotaExhausted(true);
+        setSaveError(FIRESTORE_QUOTA_EXHAUSTED_MESSAGE_VI);
+      } else {
+        setSaveError(
+          err instanceof Error
+            ? err.message
+            : 'Lưu thất bại. Bạn có thể bấm Thử lại (ID cố định không tạo trùng).'
+        );
+      }
     } finally {
       setIsSaving(false);
     }
@@ -1404,8 +1422,25 @@ export const OfflineWave1Modal: React.FC<OfflineWave1ModalProps> = ({
           )}
 
           {saveError && (
-            <div className="p-3 rounded-lg bg-red-50 dark:bg-red-500/10 border border-red-200 dark:border-red-500/30 text-xs text-red-800 dark:text-red-200">
-              {saveError}
+            <div
+              role="alert"
+              className="p-3 rounded-lg bg-red-50 dark:bg-red-500/10 border border-red-200 dark:border-red-500/30 text-xs text-red-800 dark:text-red-200 space-y-1.5"
+            >
+              <div>{saveError}</div>
+              {saveIsQuotaExhausted && activeTabJsonPayload && (
+                <button
+                  type="button"
+                  onClick={() => void handleCopyJsonPayload(activeTabJsonPayload, 'quota_copy_json')}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium bg-white dark:bg-[#0D1117] border border-red-300 dark:border-red-500/40 text-red-800 dark:text-red-200 hover:bg-red-100 dark:hover:bg-red-500/20"
+                >
+                  {copiedJsonKey === 'quota_copy_json' ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  <span>{copiedJsonKey === 'quota_copy_json' ? 'Đã sao chép JSON' : 'Copy JSON tạm'}</span>
+                </button>
+              )}
             </div>
           )}
         </div>

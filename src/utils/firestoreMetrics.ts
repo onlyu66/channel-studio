@@ -57,6 +57,8 @@ export const SAMPLE_WORKFLOW_STEPS = [
   { key: 'step_11_logout', label: '11. Đăng xuất' }
 ] as const;
 
+import { trackFirestoreWriteForDevGuard } from './firestoreWriteGuard';
+
 const METRICS_STORAGE_KEY = 'channel_studio_firestore_daily_metrics_v1';
 
 export function getPacificDateId(date: Date = new Date()): string {
@@ -276,6 +278,7 @@ export function recordFirestoreWrite(
   options?: { operationLabel?: string }
 ): void {
   if (writeCount <= 0) return;
+  trackFirestoreWriteForDevGuard(options?.operationLabel || currentOperation || 'firestoreWrite', writeCount);
   ensureCurrentPacificDay();
   const entry = getOrCreateOperationEntry(options?.operationLabel);
   entry.lastUpdatedAt = new Date().toISOString();

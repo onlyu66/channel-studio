@@ -129,6 +129,12 @@ import {
   subscribeFirestoreMetrics,
   unregisterActiveFirestoreListener
 } from './utils/firestoreMetrics';
+import {
+  isFirestoreResourceExhaustedError,
+  isFirestoreWriteQuotaExhausted,
+  trackFirestoreWriteForDevGuard,
+  tripFirestoreWriteQuotaCircuitBreaker
+} from './utils/firestoreWriteGuard';
 
 export {
   app,
@@ -762,6 +768,13 @@ async function persistDiagnosticLogToFirestore(entry: FirestoreDiagnosticLogEntr
   // Tránh đệ quy nếu đường dẫn thuộc về chính bộ sưu tập logs_diagnostic
   if (entry.path.startsWith(DIAGNOSTIC_LOGS_COLLECTION)) return;
 
+  // Khi lỗi resource-exhausted xảy ra, tuyệt đối không ghi thêm log chẩn đoán lên Firestore (tránh nhân đôi lượt ghi khi hết quota)
+  if (isFirestoreResourceExhaustedError(entry.errorMessage)) {
+    tripFirestoreWriteQuotaCircuitBreaker();
+    return;
+  }
+  if (isFirestoreWriteQuotaExhausted()) return;
+
   // Khi bật công tắc suppressDiagnosticWriteAmplification thì chỉ ghi lên Firestore khi có lỗi (error), không nhân 3 mọi lệnh ghi
   const flags = getFirebaseOptimizationFlags();
   if (flags.suppressDiagnosticWriteAmplification && entry.status !== 'error') {
@@ -785,15 +798,19 @@ async function persistDiagnosticLogToFirestore(entry: FirestoreDiagnosticLogEntr
       errorMessage: entry.errorMessage || '',
       retryCount: entry.retryCount || 0
     });
+    trackFirestoreWriteForDevGuard(`persistDiagnosticLog:${entry.status}`, 1);
     await executeWithPermissionBackoff(async () => {
       await setDoc(doc(db, DIAGNOSTIC_LOGS_COLLECTION, entry.id), docData, { merge: true });
-      recordFirestoreWrite(1);
+      recordFirestoreWrite(1, { operationLabel: 'Ghi logs_diagnostic' });
     }, 3);
     firestoreDiagnosticLogs = firestoreDiagnosticLogs.map((item) =>
       item.id === entry.id ? { ...item, persistedToFirestore: true } : item
     );
     notifyDiagnosticListeners();
   } catch (err) {
+    if (isFirestoreResourceExhaustedError(err)) {
+      tripFirestoreWriteQuotaCircuitBreaker();
+    }
     console.warn('Could not persist diagnostic log to logs_diagnostic:', err);
   }
 }
@@ -1212,6 +1229,9 @@ export async function saveFirestoreOutput(uid: string, output: AgentOutput): Pro
     );
     finalizeFirestoreWriteAttempt(logId, 'success');
   } catch (err) {
+    if (isFirestoreResourceExhaustedError(err)) {
+      tripFirestoreWriteQuotaCircuitBreaker();
+    }
     finalizeFirestoreWriteAttempt(logId, 'error', err instanceof Error ? err.message : String(err));
     handleFirestoreError(err, OperationType.WRITE, path);
   }
@@ -2371,6 +2391,9 @@ export async function commitOfflineChainSyncBatch(params: {
     finalizeFirestoreWriteAttempt(logId, 'success');
     return { committedOutputs, updatedItem };
   } catch (err) {
+    if (isFirestoreResourceExhaustedError(err)) {
+      tripFirestoreWriteQuotaCircuitBreaker();
+    }
     finalizeFirestoreWriteAttempt(
       logId,
       'error',

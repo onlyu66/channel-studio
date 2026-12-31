@@ -63,6 +63,11 @@ import {
   unregisterActiveFirestoreListener
 } from '../../utils/firestoreMetrics';
 import {
+  isFirestoreResourceExhaustedError,
+  isFirestoreWriteQuotaExhausted,
+  tripFirestoreWriteQuotaCircuitBreaker
+} from '../../utils/firestoreWriteGuard';
+import {
   FIREBASE_PROJECT_ID,
   FIRESTORE_DATABASE_ID,
    app,
@@ -348,6 +353,8 @@ export async function fetchWithFirebaseAuth(
 /**
  * Mục 3.1: Đọc tài liệu tóm tắt channels/{id}/state/pipeline (1 lần đọc duy nhất khi mở kênh)
  */
+const autoInitializedStateDocPaths = new Set<string>();
+
 export async function loadChannelPipelineStateSummary(
   uid: string,
   channelOrId: Channel | string,
@@ -377,6 +384,7 @@ export async function loadChannelPipelineStateSummary(
   }
 
   const stateDocPath = `users/${uid}/channels/${channelId}/state/pipeline`;
+  let stateDocReadErrored = false;
   try {
     const snap = await getDoc(doc(db, stateDocPath));
     recordFirestoreRead(1, {
@@ -416,6 +424,7 @@ export async function loadChannelPipelineStateSummary(
       };
     }
   } catch (err) {
+    stateDocReadErrored = true;
     console.warn('Could not read state/pipeline directly, falling back:', err);
   }
 
@@ -461,11 +470,22 @@ export async function loadChannelPipelineStateSummary(
     items: existingItems
   });
 
-  try {
-    await setDoc(doc(db, stateDocPath), stripUndefined(builtSummary));
-    recordFirestoreWrite(1, { operationLabel: 'Khởi tạo state/pipeline' });
-  } catch {
-    // ignore if rules not yet deployed
+  // Chỉ tự khởi tạo state/pipeline TỐI ĐA 1 lần/kênh/phiên khi doc thực sự chưa tồn tại (không ghi khi getDoc lỗi hoặc đã hết quota ghi)
+  if (
+    !stateDocReadErrored &&
+    !isFirestoreWriteQuotaExhausted() &&
+    !autoInitializedStateDocPaths.has(stateDocPath)
+  ) {
+    autoInitializedStateDocPaths.add(stateDocPath);
+    try {
+      await setDoc(doc(db, stateDocPath), stripUndefined(builtSummary));
+      recordFirestoreWrite(1, { operationLabel: 'Khởi tạo state/pipeline' });
+    } catch (initErr) {
+      if (isFirestoreResourceExhaustedError(initErr)) {
+        tripFirestoreWriteQuotaCircuitBreaker();
+      }
+      // ignore if rules not yet deployed or quota exhausted
+    }
   }
 
   setCachedPipelineState(uid, channelId, builtSummary);
