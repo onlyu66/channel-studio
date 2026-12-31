@@ -94,6 +94,7 @@ export interface MediaSlot {
 
 export type CameraAngleId =
   | 'establishing_wide'
+  | 'medium_wide'
   | 'medium_two_shot'
   | 'over_the_shoulder'
   | 'closeup_reaction'

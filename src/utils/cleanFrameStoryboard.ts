@@ -177,6 +177,7 @@ export interface RawSceneBibleEntry {
 export interface SceneBibleEntry {
   id: string;
   nameVi: string;
+  settingDnaVi?: string;
   settingDnaEn: string;
   lightingTimeEn: string;
   keyPropsEn?: string;
@@ -234,6 +235,8 @@ export interface RawSceneImage {
   overlay_text_vi?: string;
   text_position?: string;
   visual_goal?: string;
+  render_mode?: 'video' | 'static_ken_burns';
+  renderMode?: 'video' | 'static_ken_burns';
 }
 
 export type ClipSpeechMode = 'on_camera_lipsync' | 'off_camera_voiceover' | 'silent';
@@ -263,6 +266,8 @@ export interface RawSceneClip {
   deliveryToneEn?: string;
   spoken_line_vi?: string;
   on_screen_caption_vi?: string;
+  render_mode?: 'video' | 'static_ken_burns';
+  renderMode?: 'video' | 'static_ken_burns';
 }
 
 export interface ScriptDialogueLineEntry {
@@ -315,6 +320,8 @@ export interface SyncedVideoPrompt {
   spokenLineVi?: string;
   /** Sắc thái diễn thoại / biểu cảm bằng tiếng Anh */
   deliveryToneEn?: string;
+  /** Chế độ render video (static_ken_burns bỏ render AI video, dựng bằng zoompan ảnh tĩnh) */
+  renderMode?: 'video' | 'static_ken_burns';
   excludedFields: Array<{
     key: ExcludedFieldKey;
     value: string;
@@ -345,6 +352,7 @@ export interface CleanSceneFrame {
     key: ExcludedFieldKey;
     value: string;
   }>;
+  renderMode?: 'video' | 'static_ken_burns';
   videoPrompt: SyncedVideoPrompt | null;
 }
 
@@ -853,14 +861,21 @@ export function buildSyncedVideoPrompt(clip: RawSceneClip): SyncedVideoPrompt {
       : null;
   const deliveryToneEn = String(clip.delivery_tone_en ?? clip.deliveryToneEn ?? '').trim();
 
+  const rawMotionPromptEn = (
+    clip.motion_prompt_en ??
+    ((clip as Record<string, unknown>).video_motion_prompt_en as string | undefined) ??
+    ''
+  ).trim();
+  const rawRenderMode = String(clip.render_mode ?? clip.renderMode ?? '').trim().toLowerCase();
+  const renderMode: 'video' | 'static_ken_burns' | undefined =
+    rawRenderMode === 'static_ken_burns' || /^STATIC\s+KEN\s+BURNS\b/i.test(rawMotionPromptEn)
+      ? 'static_ken_burns'
+      : undefined;
+
   return {
     durationSec,
     cameraMovement: clip.camera_movement?.trim() ?? '',
-    motionPromptEn: (
-      clip.motion_prompt_en ??
-      ((clip as Record<string, unknown>).video_motion_prompt_en as string | undefined) ??
-      ''
-    ).trim(),
+    motionPromptEn: rawMotionPromptEn,
     cleanMotionPrompt: buildClipMotionPrompt(clip),
     ...(rawShotCode ? { shotCode: rawShotCode } : {}),
     ...(chars ? { charactersPresent: chars } : {}),
@@ -868,6 +883,7 @@ export function buildSyncedVideoPrompt(clip: RawSceneClip): SyncedVideoPrompt {
     ...(speakerCode ? { speakerCode } : {}),
     ...(spokenLineVi ? { spokenLineVi } : {}),
     ...(deliveryToneEn ? { deliveryToneEn } : {}),
+    ...(renderMode ? { renderMode } : {}),
     excludedFields: collectClipExcludedFields(clip)
   };
 }
@@ -1015,6 +1031,12 @@ export function parseStoryboardJson(
         sceneItem.static_overlay_in_post ?? sceneItem.staticOverlayInPost
       );
 
+      const rawSceneRenderMode = String(sceneItem.render_mode ?? sceneItem.renderMode ?? '')
+        .trim()
+        .toLowerCase();
+      const sceneRenderMode: 'static_ken_burns' | undefined =
+        rawSceneRenderMode === 'static_ken_burns' ? 'static_ken_burns' : undefined;
+
       frames.push({
         id: frameId,
         kind: 'scene',
@@ -1028,6 +1050,7 @@ export function parseStoryboardJson(
         ...(spatialBlocking ? { spatialBlocking } : {}),
         ...(outfitOverrideEn ? { outfitOverrideEn } : {}),
         ...(staticOverlayInPost ? { staticOverlayInPost: true } : {}),
+        ...(sceneRenderMode ? { renderMode: sceneRenderMode } : {}),
         ...(isChildShot ? { anchorSlotKey: `scene_${sceneNum}_image` } : {}),
         aspectRatio,
         basePromptEn: basePrompt,
@@ -1052,7 +1075,9 @@ export function parseStoryboardJson(
         ((clipItem as Record<string, unknown>).video_motion_prompt_en as string | undefined) ??
         ''
       ).trim();
-      if (!motionPrompt) return;
+      const isStaticKb =
+        String(clipItem.render_mode ?? clipItem.renderMode ?? '').trim().toLowerCase() === 'static_ken_burns';
+      if (!motionPrompt && !isStaticKb) return;
       const numericScene =
         typeof clipItem.scene === 'number'
           ? clipItem.scene
@@ -1070,6 +1095,7 @@ export function parseStoryboardJson(
         ...(shotCode ? { shotCode } : {}),
         isSceneAnchor: occ === 1,
         ...(synced.charactersPresent ? { charactersPresent: synced.charactersPresent } : {}),
+        ...(synced.renderMode ? { renderMode: synced.renderMode } : {}),
         aspectRatio,
         basePromptEn: motionPrompt,
         cleanPrompt: synced.cleanMotionPrompt,
@@ -1141,7 +1167,9 @@ export function syncImageAndVideoStoryboards(
         videoError = 'Video JSON đang thiếu mảng "platform.scene_clips".';
       } else {
         clips.forEach((clip, idx) => {
-          if (!clip.motion_prompt_en?.trim()) return;
+          const isStaticKb =
+            String(clip.render_mode ?? clip.renderMode ?? '').trim().toLowerCase() === 'static_ken_burns';
+          if (!clip.motion_prompt_en?.trim() && !isStaticKb) return;
           const numericScene =
             typeof clip.scene === 'number'
               ? clip.scene
@@ -1200,7 +1228,15 @@ export function syncImageAndVideoStoryboards(
       if (byShot) {
         usedClips.add(byShot);
         matchedCount += 1;
-        return { ...frame, videoPrompt: byShot };
+        const resolvedRenderMode =
+          byShot.renderMode === 'static_ken_burns' || frame.renderMode === 'static_ken_burns'
+            ? ('static_ken_burns' as const)
+            : frame.renderMode;
+        return {
+          ...frame,
+          ...(resolvedRenderMode ? { renderMode: resolvedRenderMode } : {}),
+          videoPrompt: byShot
+        };
       }
       return frame;
     });

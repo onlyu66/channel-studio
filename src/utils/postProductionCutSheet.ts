@@ -121,7 +121,30 @@ export function buildSubtitlesSrt(params: {
 const CUT_ON_ACTION_SPLASH_RE =
   /\b(?:splashes?|splashing|pours?|pouring|dumps?|dumping|throws?\s+water|hurls?\s+water|douses?|swings?\s+(?:the\s+)?(?:bucket|pail|basin))\b/i;
 const CUT_ON_ACTION_IMPACT_RE =
-  /\b(?:slaps?|slapping|strikes?|striking|hits?|hitting|swings?|shoves?|pushes?|drops?|smashes?|slams?|tears?\s+off|pulls?\s+off|unties?|removes?)\b/i;
+  /\b(?:slaps?|slapped|slapping|strikes?|striking|hits?|hitting|swings?|shoves?|shoved|pushes?(?!\s+in\b)|pushed(?!\s+in\b)|drops?|dropped|smashes?|smashed|slams?|slammed|slamming|bangs?|banged|pounds?|pounded|throws?|threw|hurls?|hurled|closes?\s+(?:the\s+)?door|closed\s+(?:the\s+)?door|shuts?\s+(?:the\s+)?door|shut\s+(?:the\s+)?door|jumps?\s+up|jumped\s+up|springs?\s+up|sprang\s+up|bolts?\s+up|bolted\s+up|stand(?:s|ing)?\s+up\s+(?:abruptly|suddenly|sharply)|stood\s+up\s+(?:abruptly|suddenly|sharply)|tears?\s+off|tore\s+off|pulls?\s+off|pulled\s+off|unties?|untied|removes?|removed|yanks?|yanked)\b|đẩy\s*mạnh|đập\s*tay|đập\s*bàn|ném\b|đóng\s*(?:sầm\s*)?cửa|khép\s*cửa|đứng\s*bật\s*dậy|giật\s*mạnh|đặt\s*mạnh|hất\b/i;
+
+const FIGURATIVE_EMOTION_IDIOM_RE =
+  /đánh\s+thẳng\s+vào\s+sĩ\s*diện|đánh\s+vào\s+tâm\s*lý|đánh\s+vào\s+lòng\s*tự\s*trọng|\bstriking\s+directly\s+at\s+(?:his|her|their)?\s*pride\b|\bhits?\s+close\s+to\s+home\b/gi;
+
+const SOFTENED_PUSH_ACTION_RE =
+  /\b(?:gently|softly|lightly|slowly|quietly)\s+push(?:es|ed|ing)?\b|\bpush(?:es|ed|ing)?\s+(?:(?:the|her|his|their|a|an)\s+)?(?:\w+\s+){0,2}(?:gently|softly|lightly|slowly|quietly)\b|\b(?:gently|softly|lightly)\s+(?:closes?|closed|shuts?|shut)\s+(?:the\s+)?door\b|đẩy\s+nhẹ(?:\s+nhàng)?|đẩy\s+khẽ|khép\s+nhẹ(?:\s+cửa)?|đóng\s+nhẹ(?:\s+cửa)?/gi;
+
+function extractPhysicalActionTextForSfx(shot: MultiPlatformShotEntry): string {
+  // Chỉ quét trên hành động vật lý thực tế (`stage_direction` / `rawActionTextEn`),
+  // tuyệt đối gỡ sạch mọi khối `(...)` tone/cảm xúc/accent, lời thoại `"..."`, thành ngữ ẩn dụ
+  // và các động tác giảm nhẹ (`gently pushed` / `đẩy nhẹ`) để `3B` & `3F` không bị gán nhầm SFX va đập mạnh.
+  const baseText =
+    shot.rawActionTextEn && shot.rawActionTextEn.trim()
+      ? shot.rawActionTextEn
+      : String(shot.motionPromptEn || '');
+  const stripped = baseText
+    .replace(/"[^"]*"/g, ' ')
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/Voice\s+DNA\s*:?[^.]*\.?/gi, ' ')
+    .replace(FIGURATIVE_EMOTION_IDIOM_RE, ' ')
+    .replace(SOFTENED_PUSH_ACTION_RE, ' ');
+  return `${stripped} ${shot.continuityNote || ''}`;
+}
 
 export type MuseShotTrimTag = 'tight_dialogue' | 'action_tail' | 'emotional_hold';
 
@@ -149,6 +172,8 @@ interface AnalyzedTimelineShot {
   transitionKind: SharedTransitionKind | null;
   nextShotCode: string | null;
   nextLocationCode: string | null;
+  renderMode?: 'video' | 'static_ken_burns';
+  hasOpeningImpactSfx?: boolean;
 }
 
 function cleanSingleLine(raw?: string | null): string {
@@ -209,15 +234,23 @@ function analyzeShotTrimAndTransition(
     const sfxCue = normalizeOptionalSfxCue(
       sfxCueByShotCode?.[shot.shotCode] ?? shot.sfxCue
     );
-    const curMotion = `${shot.motionPromptEn || ''} ${shot.continuityNote || ''}`;
+    const curMotion = extractPhysicalActionTextForSfx(shot);
     const isSplashAction = CUT_ON_ACTION_SPLASH_RE.test(curMotion);
     const isImpactFromMotion = !isSplashAction && CUT_ON_ACTION_IMPACT_RE.test(curMotion);
     const isSfxImpact = sfxCue === 'impact';
     const isImpactAction = !isSplashAction && (isImpactFromMotion || isSfxImpact);
     const isLastShot = idx + 1 >= sceneShots.length;
+    const spokenWordCount = hasDialogue
+      ? spokenLineVi.split(/\s+/).filter(Boolean).length
+      : 0;
+    // Clip gộp có hành động đập bàn/tác động mở đầu + thoại dài (vd 2G+2H: 20 từ):
+    // ưu tiên tight_dialogue để không cắt mất lời thoại, đồng thời giữ ghi chú SFX va đập mở đầu.
+    const isMergedActionWithLongDialogue =
+      (isSplashAction || isImpactFromMotion) && hasDialogue && spokenWordCount >= 14;
 
-    const trimTag: MuseShotTrimTag =
-      isSplashAction || isImpactFromMotion || (isSfxImpact && !hasDialogue && !isLastShot)
+    const trimTag: MuseShotTrimTag = isMergedActionWithLongDialogue
+      ? 'tight_dialogue'
+      : isSplashAction || isImpactFromMotion || (isSfxImpact && !hasDialogue && !isLastShot)
         ? 'action_tail'
         : !hasDialogue || isLastShot
           ? 'emotional_hold'
@@ -272,7 +305,9 @@ function analyzeShotTrimAndTransition(
       trimTag,
       transitionKind,
       nextShotCode: nextShot ? nextShot.shotCode : null,
-      nextLocationCode: nextLoc || null
+      nextLocationCode: nextLoc || null,
+      ...(shot.renderMode === 'static_ken_burns' ? { renderMode: 'static_ken_burns' as const } : {}),
+      ...(isMergedActionWithLongDialogue ? { hasOpeningImpactSfx: true } : {})
     });
 
     cursorSec = endSec;
@@ -309,8 +344,13 @@ function formatMusePhase5NextCut(row: AnalyzedTimelineShot): string {
   }
   switch (row.transitionKind) {
     case 'splash_action':
-      return 'Cut on Action + SFX (water splash impact)';
+      return row.hasOpeningImpactSfx
+        ? 'clean cut (opening SFX: water splash impact)'
+        : 'Cut on Action + SFX (water splash impact)';
     case 'impact_action':
+      if (row.hasOpeningImpactSfx) {
+        return 'clean cut (opening SFX: physical impact)';
+      }
       return row.sfxCue === 'impact'
         ? 'Cut on Action + SFX (impact)'
         : 'Cut on Action + SFX (physical impact / prop sound)';
@@ -363,8 +403,29 @@ export function compactHookTitleVi(rawTitle?: string | null): string {
     .trim();
   if (!stripped) return '';
 
-  const words = stripped.split(/\s+/);
-  if (words.length <= 12) return stripped;
+  // Ưu tiên bỏ đuôi câu câu view "và cái kết..." trước khi đếm/cắt từ để không chặt cụt cụm danh/động từ chính
+  const withoutEnding = stripped
+    .replace(/\s+(?:và\s+cái\s+kết|va\s+cai\s+ket)(?:\s+.*)?$/i, '')
+    .replace(/[\s,:;—–\-]+$/g, '')
+    .trim();
+  const base = withoutEnding && withoutEnding.split(/\s+/).length >= 4 ? withoutEnding : stripped;
+
+  const words = base.split(/\s+/).filter(Boolean);
+  if (words.length <= 12) {
+    // Nếu câu không có dấu câu nhưng có vế chính trọn vẹn trước "với ..." dài > 9 từ (VD: "Chồng không cho vợ ngồi chung mâm với đàn ông trong nhà"),
+    // tách trước "với" để giữ trọn cụm chủ-vị-bổ gọn 7–9 từ ("Chồng không cho vợ ngồi chung mâm").
+    if (words.length > 9 && !/[:—–\-!?.…;,]/.test(base)) {
+      const beforeWith = base
+        .replace(/\s+(?:với|voi|khi|mà|ma|rồi|roi|bởi|boi|vì|vi)\s+.+$/i, '')
+        .replace(/[\s,:;—–\-]+$/g, '')
+        .trim();
+      const beforeWords = beforeWith.split(/\s+/).filter(Boolean);
+      if (beforeWords.length >= 6 && beforeWords.length <= 9) {
+        return beforeWith;
+      }
+    }
+    return base;
+  }
 
   // Ưu tiên tách tại ranh giới dấu câu mạnh / mệnh đề trong khoảng 5–12 từ
   const clauseBoundaryRe = /[:—–\-!?.…;,]/;
@@ -383,10 +444,20 @@ export function compactHookTitleVi(rawTitle?: string | null): string {
     }
   }
 
+  // Fallback: tách trước giới từ/liên từ phụ ("với", "khi", "trong") trong khoảng 6–10 từ để không cụt giữa cụm danh/động từ
+  const headPreposCut = base
+    .replace(/\s+(?:với|voi|khi|mà|ma|rồi|roi|bởi|boi|vì|vi)\s+.+$/i, '')
+    .replace(/[\s,:;—–\-]+$/g, '')
+    .trim();
+  const headPreposWords = headPreposCut.split(/\s+/).filter(Boolean);
+  if (headPreposWords.length >= 6 && headPreposWords.length <= 10) {
+    return headPreposCut;
+  }
+
   // Fallback: tách tại dấu phân cách đầu tiên (VD "Tập 1: ...") nếu vế sau gọn hơn hoặc lấy 10 từ trọn vẹn
-  const colonIdx = stripped.search(/[:—–\-]/);
-  if (colonIdx > 0 && colonIdx < stripped.length - 1) {
-    const rightSide = stripped.slice(colonIdx + 1).trim();
+  const colonIdx = base.search(/[:—–\-]/);
+  if (colonIdx > 0 && colonIdx < base.length - 1) {
+    const rightSide = base.slice(colonIdx + 1).trim();
     const rightWords = rightSide.split(/\s+/).filter(Boolean);
     if (rightWords.length >= 5 && rightWords.length <= 12) {
       return rightSide.replace(/[\s,:;—–\-]+$/g, '').trim();
@@ -469,23 +540,42 @@ export function buildMusePart5PostProductionSpec(params: {
   const trimPlanLines =
     analyzedRows.length > 0
       ? analyzedRows.map((row, idx) => {
+          if (row.renderMode === 'static_ken_burns') {
+            return `  ${row.shotCode} | target 3.0–3.5s | static_ken_burns | next: ${formatMusePhase5NextCut(row)} (ffmpeg zoompan 3–5% zoom from Start Frame, 30fps CFR, no AI video render)`;
+          }
           const matchingShot = sceneShots[idx] || sceneShots.find((s) => s.shotCode === row.shotCode);
           const resolvedDur = resolveEffectivePart5TargetDurationSec(
             matchingShot,
             row.durationSec,
             params.motionAudioMode
           );
+          const hasStrongActionAndDialogue =
+            (row.trimTag === 'action_tail' || row.hasOpeningImpactSfx) &&
+            row.speechMode !== 'silent' &&
+            Boolean(row.spokenLineVi);
+          const effectiveTargetSec = hasStrongActionAndDialogue
+            ? Math.max(3, resolvedDur.targetSec)
+            : resolvedDur.targetSec;
           const expandNote =
             resolvedDur.expandedFromSec !== null && resolvedDur.estimatedSpeechSec !== null
               ? ` (hold/freeze tail to fit ~${resolvedDur.estimatedSpeechSec}s voiceover; clip gen ${resolvedDur.expandedFromSec}s)`
               : '';
-          return `  ${row.shotCode} | target ${resolvedDur.targetSec}s | ${row.trimTag} | next: ${formatMusePhase5NextCut(row)}${expandNote}`;
+          return `  ${row.shotCode} | target ${effectiveTargetSec}s | ${row.trimTag} | next: ${formatMusePhase5NextCut(row)}${expandNote}`;
         })
       : ['  None'];
 
   const subtitleLines = analyzedRows
     .filter((row) => row.speechMode !== 'silent' && Boolean(row.spokenLineVi))
     .map((row) => `  ${row.shotCode}: "${escapeSubtitleQuotesVi(row.spokenLineVi)}"`);
+  const hasLongMergedSubtitles = analyzedRows.some(
+    (row) =>
+      row.speechMode !== 'silent' &&
+      Boolean(row.spokenLineVi) &&
+      row.spokenLineVi.split(/\s+/).filter(Boolean).length >= 20
+  );
+  const subtitleHeader = hasLongMergedSubtitles
+    ? '- EXACT SUBTITLE LINES (USE VERBATIM · NO ASR · split 20–26 word lines by punctuation/clause, max 2 lines/cue, 5–8 words/line):'
+    : '- EXACT SUBTITLE LINES (USE VERBATIM · NO ASR):';
 
   const bgm = cleanSingleLine(params.backgroundMusic) || 'Subtle dramatic underscore matching scene mood';
   const notes = cleanSingleLine(params.assemblyNotes);
@@ -500,7 +590,7 @@ export function buildMusePart5PostProductionSpec(params: {
     `- COLD OPEN: ${coldOpen}`,
     '- TRIM & TRANSITION PLAN (strict A/V lock, skip COVER):',
     ...trimPlanLines,
-    '- EXACT SUBTITLE LINES (USE VERBATIM · NO ASR):',
+    subtitleHeader,
     ...(subtitleLines.length > 0
       ? subtitleLines
       : ['  None (silent/visual-only — skip subtitles & .srt)']),

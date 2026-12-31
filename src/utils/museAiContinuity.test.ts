@@ -1144,7 +1144,7 @@ test('Group 10: strips placeholder props like "none" across Part 1 & Part 4, and
     audioMode: 'veo3_native_lipsync',
     exportFormat: 'muse_ai'
   });
-  assert.match(duoNative, /Others keep mouths closed\./);
+  assert.match(duoNative, /Others \(CHAR_02 in dark teal blouse\) keep mouths closed\./);
 
   const duoDubbing = buildSyncedMotionPromptEn({
     frame: synced.frames[1],
@@ -1597,7 +1597,7 @@ test('Group 14: Muse AI v2.1 workflow, voice accent lock (dedup + auto fallback)
   );
   assert.match(
     shot1.motionPromptEn,
-    /Single speaker CHAR_01 speaks in consistent Northern Vietnamese accent \(consistent voice timbre across shots, trembling restrained voice\): "Con không làm gì sai cả\."\./
+    /Single speaker CHAR_01 \(in dark teal blouse\) speaks in consistent Northern Vietnamese accent \(consistent voice timbre across shots, trembling restrained voice\): "Con không làm gì sai cả\."\./
   );
   assert.match(
     shot1.motionPromptEn,
@@ -1635,7 +1635,7 @@ test('Group 14: Muse AI v2.1 workflow, voice accent lock (dedup + auto fallback)
   });
   assert.match(
     motionAutoFallback,
-    /Single speaker CHAR_01 speaks in Vietnamese \(consistent Vietnamese voice accent and timbre across all shots, trembling restrained voice\):/
+    /Single speaker CHAR_01 \(in dark teal blouse\) speaks in Vietnamese \(consistent Vietnamese voice accent and timbre across all shots, trembling restrained voice\):/
   );
 
   // Case C: Mid-clause regional accent stripping leaves clean punctuation (no "angry , sharp")
@@ -2163,5 +2163,444 @@ test('Prompt Builder & Sanitizer v2.2: transliterates accented names, preserves 
     (silentPack.museSanitizationNotesVi || []).some((n) => /Silent Render/i.test(n) && /B-roll|voiceover/i.test(n))
   );
   assert.match(silentPack.part5PostProductionSpec || '', /2A \| target [6-9]s/);
+});
+
+test('Muse AI Exporter 6 fixes: retains 1A bowl-push action, avoids truncated tones & bad regexes, binds upper_outfit, adds porch ambiance, cleans Style Lock/commas, and tags [STATE_ANCHOR]', () => {
+  const chars: ChannelCharacter[] = [
+    makeChar({
+      id: 'c15',
+      code: 'CHAR_15',
+      name: 'Mai',
+      roleVi: 'Vợ',
+      visualDnaVi: 'Phụ nữ Việt 32 tuổi, tóc đen buộc thấp',
+      visualDnaEn: '32-year-old Vietnamese woman, low tied black hair, weathered humble features.',
+      defaultOutfitEn: 'worn dusty-pink puff-sleeve blouse, gray fabric trousers, beige strapped sandals',
+      voiceAccentEn: 'Northern Vietnamese accent'
+    }),
+    makeChar({
+      id: 'c16',
+      code: 'CHAR_16',
+      name: 'Phong',
+      roleVi: 'Chồng',
+      visualDnaVi: 'Đàn ông Việt 35 tuổi',
+      visualDnaEn: '35-year-old Vietnamese man, short black hair.',
+      defaultOutfitEn: 'white sleeveless tank top, dark shorts',
+      voiceAccentEn: 'Northern Vietnamese accent'
+    }),
+    makeChar({
+      id: 'c17',
+      code: 'CHAR_17',
+      name: 'Tuấn',
+      roleVi: 'Em trai chồng',
+      visualDnaVi: 'Đàn ông Việt 28 tuổi',
+      visualDnaEn: '28-year-old Vietnamese man, short dark hair.',
+      defaultOutfitEn: 'loose navy-blue t-shirt, dark jeans',
+      voiceAccentEn: 'Northern Vietnamese accent'
+    })
+  ];
+
+  const imgJson = JSON.stringify({
+    core: {
+      scene_bible: [
+        {
+          id: 'LOC_04',
+          name_vi: 'Phòng ăn',
+          setting_dna_en: 'Contemporary Vietnamese dining room featuring white marble dining table with gray veins and gold-bronze legs.',
+          lighting_time_en: 'Soft diffused natural window daylight balanced with warm practical household interior lighting.'
+        },
+        {
+          id: 'LOC_05',
+          name_vi: 'Hiên trước cửa chính',
+          setting_dna_en: 'Semi-outdoor front porch under eaves outside the main doorway, ceramic tiled floors,, practical warm sconce.',
+          lighting_time_en: 'Soft natural outdoor daylight and gentle shade under porch eaves.'
+        }
+      ]
+    },
+    platform: {
+      aspect_ratio: '9:16',
+      scene_images: [
+        {
+          scene: 1,
+          shot_code: '1A',
+          is_scene_anchor: true,
+          location_id: 'LOC_04',
+          characters_present: ['CHAR_16', 'CHAR_15', 'CHAR_17'],
+          spatial_blocking: 'CHAR_16 behind table, CHAR_15 frame left, CHAR_17 frame right',
+          base_prompt_en:
+            'Photorealistic contemporary Vietnamese family TV drama, natural candid skin texture, warm interior shadows, balanced headroom and clear lower frame for 1 to 3 characters, tense dining scene with CHAR_15 setting her bowl down and CHAR_16 pushing it back.'
+        },
+        {
+          scene: 1,
+          shot_code: '1C',
+          location_id: 'LOC_04',
+          characters_present: ['CHAR_17', 'CHAR_16'],
+          spatial_blocking: 'CHAR_17 frame left, CHAR_16 frame right',
+          base_prompt_en: 'Medium two-shot of CHAR_17 and CHAR_16 at the dining table.'
+        },
+        {
+          scene: 2,
+          shot_code: '2G',
+          location_id: 'LOC_04',
+          characters_present: ['CHAR_16'],
+          spatial_blocking: 'CHAR_16 center standing abruptly',
+          base_prompt_en: 'CHAR_16 đứng bật dậy đập tay xuống bàn.'
+        },
+        {
+          scene: 2,
+          shot_code: '2I',
+          location_id: 'LOC_04',
+          characters_present: ['CHAR_15', 'CHAR_16'],
+          spatial_blocking: 'CHAR_15 left, CHAR_16 right',
+          base_prompt_en: 'Medium shot of CHAR_15 reacting across the table.'
+        },
+        {
+          scene: 3,
+          shot_code: '3B',
+          location_id: 'LOC_04',
+          characters_present: ['CHAR_15', 'CHAR_16'],
+          spatial_blocking: 'CHAR_15 left, CHAR_16 right',
+          base_prompt_en: 'CHAR_15 speaks calmly across the dining table.'
+        },
+        {
+          scene: 3,
+          shot_code: '3F',
+          location_id: 'LOC_04',
+          characters_present: ['CHAR_15'],
+          spatial_blocking: 'CHAR_15 wearing shoulder bag near doorway',
+          base_prompt_en: 'CHAR_15 đeo túi xách chuẩn bị rời nhà.'
+        },
+        {
+          scene: 5,
+          shot_code: '5A',
+          location_id: 'LOC_05',
+          characters_present: ['CHAR_15'],
+          spatial_blocking: 'CHAR_15 standing on porch',
+          base_prompt_en:
+            'Photorealistic contemporary Vietnamese family TV drama, warm colors, balanced headroom and clear lower frame for 1 to 3 characters, CHAR_15 stands on front porch with ceramic tiled floors,, practical shade.'
+        }
+      ]
+    }
+  });
+
+  const vidJson = JSON.stringify({
+    platform: {
+      scene_clips: [
+        {
+          scene: 1,
+          shot_code: '1A',
+          location_id: 'LOC_04',
+          characters_present: ['CHAR_16', 'CHAR_15', 'CHAR_17'],
+          duration_sec: 5,
+          speech_mode: 'on_camera_lipsync',
+          speaker_code: 'CHAR_16',
+          spoken_line_vi: 'Ai cho cô ngồi chung mâm với đàn ông trong nhà?',
+          delivery_tone_en: 'acting entitled as the eldest brother',
+          motion_prompt_en:
+            'The dining room features a white marble dining table with gray veins and gold-bronze legs under warm household practical lighting beside tiled floors and quiet background shelves. CHAR_15 sets her bowl down gently. CHAR_16 reaches out and forcefully pushes the bowl back towards her while speaking naturally.'
+        },
+        {
+          scene: 1,
+          shot_code: '1C',
+          location_id: 'LOC_04',
+          characters_present: ['CHAR_17', 'CHAR_16'],
+          duration_sec: 4,
+          speech_mode: 'on_camera_lipsync',
+          speaker_code: 'CHAR_17',
+          spoken_line_vi: 'Chị cứ ngồi tạm đây đi.',
+          delivery_tone_en: 'hesitant, trying to go along with the crowd, to please his brother',
+          motion_prompt_en: 'CHAR_17 looks nervous trying to go along with the crowd.'
+        },
+        {
+          scene: 2,
+          shot_code: '2G',
+          location_id: 'LOC_04',
+          characters_present: ['CHAR_16'],
+          duration_sec: 2,
+          speech_mode: 'on_camera_lipsync',
+          speaker_code: 'CHAR_16',
+          spoken_line_vi: 'Cô cút ngay cho tôi!',
+          delivery_tone_en: 'shouting angrily, hot-tempered loud tone',
+          motion_prompt_en: 'CHAR_16 stands up abruptly and slams his hand down on the table while speaking naturally.'
+        },
+        {
+          scene: 2,
+          shot_code: '2I',
+          location_id: 'LOC_04',
+          characters_present: ['CHAR_15', 'CHAR_16'],
+          duration_sec: 4,
+          speech_mode: 'on_camera_lipsync',
+          speaker_code: 'CHAR_16',
+          spoken_line_vi: 'Đừng có cãi nữa!',
+          delivery_tone_en: 'siding with his older brother',
+          motion_prompt_en: 'CHAR_16 leans forward speaking in a harsh confrontational tone.'
+        },
+        {
+          scene: 3,
+          shot_code: '3B',
+          location_id: 'LOC_04',
+          characters_present: ['CHAR_15', 'CHAR_16'],
+          duration_sec: 4,
+          speech_mode: 'on_camera_lipsync',
+          speaker_code: 'CHAR_15',
+          spoken_line_vi: 'Anh nghĩ anh lo nổi cả nhà này sao?',
+          delivery_tone_en: 'striking directly at pride',
+          motion_prompt_en: 'CHAR_15 holds steady eye contact across the table with calm posture.'
+        },
+        {
+          scene: 3,
+          shot_code: '3F',
+          location_id: 'LOC_04',
+          characters_present: ['CHAR_15'],
+          duration_sec: 4,
+          speech_mode: 'silent',
+          motion_prompt_en: 'CHAR_15 picks up her bag and walks steadily toward the front door.'
+        },
+        {
+          scene: 5,
+          shot_code: '5A',
+          location_id: 'LOC_05',
+          characters_present: ['CHAR_15'],
+          duration_sec: 4,
+          speech_mode: 'on_camera_lipsync',
+          speaker_code: 'CHAR_15',
+          spoken_line_vi: 'Tôi đi đây.',
+          delivery_tone_en: 'calm resolute tone',
+          motion_prompt_en: 'CHAR_15 pauses briefly under the porch eaves before stepping away.'
+        }
+      ]
+    }
+  });
+
+  const synced = syncImageAndVideoStoryboards(imgJson, vidJson);
+  const styleLock = {
+    enabled: true,
+    styleNameVi: 'Drama gia đình Việt',
+    visualStyleEn: 'Photorealistic contemporary Vietnamese family TV drama',
+    cameraLensEn: '50mm natural lens',
+    lightingColorGradeEn: 'Natural warm grade',
+    negativeStyleEn: '',
+    updatedAt: '2026-06-01T00:00:00.000Z'
+  };
+
+  const pack = buildMultiPlatformExternalRenderPack({
+    topicTitle: 'Chồng không cho vợ ngồi chung mâm với đàn ông trong nhà và cái kết',
+    frames: synced.frames,
+    characters: chars,
+    sceneBible: synced.imageStatus.ok ? synced.imageStatus.sceneBible : [],
+    styleLock,
+    aspectRatio: '9:16',
+    format: 'muse_ai',
+    museExportMode: 'agent_workflow',
+    motionAudioMode: 'veo3_native_lipsync',
+    includeMusePhase5PostSpec: true
+  });
+
+  const byCode = new Map(pack.shots.map((s) => [s.shotCode, s]));
+
+  // 1a. 1A Motion retains real bowl-push action instead of truncating to dining table setup
+  const m1A = byCode.get('1A')!.motionPromptEn;
+  assert.match(m1A, /CHAR_15 sets her bowl down/i);
+  assert.match(m1A, /CHAR_16 reaches out and forcefully pushes the bowl back towards her/i);
+
+  // 1b. No mid-phrase truncated tones on 1A, 1C, 2I, 3B
+  const m1C = byCode.get('1C')!.motionPromptEn;
+  const m2G = byCode.get('2G')!.motionPromptEn;
+  const m2I = byCode.get('2I')!.motionPromptEn;
+  const m3B = byCode.get('3B')!.motionPromptEn;
+  assert.match(m1A, /acting entitled as the eldest brother/i);
+  assert.match(m1C, /trying to go along with the crowd/i);
+  assert.doesNotMatch(m1C, /go along with the crowd,\s*to\)/i);
+  assert.match(m2I, /siding with his older brother/i);
+  assert.match(m3B, /striking directly at pride/i);
+
+  // 1c. Bad regex fixes + no restrained expression on explosive shot 2G
+  assert.doesNotMatch(m1C, /go along and/i);
+  assert.doesNotMatch(m2I, /reacting intently in a harsh/i);
+  assert.doesNotMatch(m2G, /restrained expression/i);
+
+  // 2. upper_outfit binding on multi-char shots (no nested parens) + porch audio guard on 5A
+  assert.match(m1A, /CHAR_16 \(in white tank top\)/i);
+  assert.match(m1A, /Others \(CHAR_15 in dusty-pink blouse, CHAR_17 in navy-blue t-shirt\) keep mouths closed\./i);
+  const m5A = byCode.get('5A')!.motionPromptEn;
+  assert.match(
+    m5A,
+    /Clean natural outdoor porch ambiance only, crisp dialogue, no loud traffic, no birdsong, no background music\./
+  );
+
+  // 3. No repeated TV drama style in SCENE & ACTION when INHERITED LOCKS present, and no double comma `,,`
+  const img5A = byCode.get('5A')!.imagePromptEn;
+  assert.doesNotMatch(img5A, /,,/);
+  assert.doesNotMatch(img5A, /balanced headroom and clear lower frame for 1 to 3 characters/i);
+
+  // 4. PHẦN 5 fixes: HOOK TITLE, 3B not physical impact SFX, 2G min 3s floor, 1A action_tail
+  const part5 = pack.part5PostProductionSpec || '';
+  assert.match(part5, /HOOK TITLE \(0\.0s–3\.0s\): "Chồng không cho vợ ngồi chung mâm"/);
+  assert.match(part5, /1A \| target 5s \| action_tail \| next: Cut on Action \+ SFX \(physical impact \/ prop sound\)/);
+  assert.match(part5, /2G \| target 3s \| action_tail \| next: Cut on Action \+ SFX \(physical impact \/ prop sound\)/);
+  assert.match(part5, /3B \| target 4s \| tight_dialogue \| next: clean cut/);
+  assert.doesNotMatch(part5, /3B \|.*(?:action_tail|physical impact)/);
+
+  // 5. [STATE_ANCHOR] auto-tagging on 2G and 3F in PHẦN 4 headers
+  assert.match(pack.sectionTexts.part4Shots, /\(2G\)[^\n]*\[STATE_ANCHOR\]/);
+  assert.match(pack.sectionTexts.part4Shots, /\(3F\)[^\n]*\[STATE_ANCHOR\]/);
+  assert.doesNotMatch(pack.sectionTexts.part4Shots, /\(3B\)[^\n]*\[STATE_ANCHOR\]/);
+});
+
+test('Muse AI 4 final polish items: keeps camera prefix + climax action (1A/4C), upgrades 6-word hookTitle, strips inline 3B tone & matches slammed 2G >= 3s, tags [STATE_ANCHOR] on 3F without repeating on 4C', () => {
+  const chars: ChannelCharacter[] = [
+    makeChar({
+      id: 'c15',
+      code: 'CHAR_15',
+      name: 'Mai',
+      roleVi: 'Vợ',
+      visualDnaEn: '32yo Vietnamese woman, low tied black hair.',
+      defaultOutfitEn: 'dusty-pink puff-sleeve blouse, gray trousers',
+      voiceAccentEn: 'Northern Vietnamese accent'
+    }),
+    makeChar({
+      id: 'c16',
+      code: 'CHAR_16',
+      name: 'Phong',
+      roleVi: 'Chồng',
+      visualDnaEn: '35yo Vietnamese man, short black hair.',
+      defaultOutfitEn: 'white tank top, dark shorts',
+      voiceAccentEn: 'Northern Vietnamese accent'
+    }),
+    makeChar({
+      id: 'c17',
+      code: 'CHAR_17',
+      name: 'Tuấn',
+      roleVi: 'Em trai chồng',
+      visualDnaEn: '28yo Vietnamese man, short dark hair.',
+      defaultOutfitEn: 'navy-blue t-shirt, dark jeans',
+      voiceAccentEn: 'Northern Vietnamese accent'
+    })
+  ];
+
+  const imgJson = JSON.stringify({
+    core: {
+      scene_bible: [
+        {
+          id: 'LOC_04',
+          name_vi: 'Phòng ăn',
+          setting_dna_en: 'Contemporary Vietnamese dining room with white marble dining table.',
+          lighting_time_en: 'Soft diffused daylight.'
+        }
+      ]
+    },
+    platform: {
+      aspect_ratio: '9:16',
+      scene_images: [
+        { scene: 1, shot_code: '1A', is_scene_anchor: true, location_id: 'LOC_04', characters_present: ['CHAR_16', 'CHAR_15', 'CHAR_17'], base_prompt_en: 'Family dining tension.' },
+        { scene: 2, shot_code: '2G', location_id: 'LOC_04', characters_present: ['CHAR_16'], base_prompt_en: 'CHAR_16 slammed his hand on the table and jumped up.' },
+        { scene: 3, shot_code: '3B', location_id: 'LOC_04', characters_present: ['CHAR_15', 'CHAR_16'], base_prompt_en: 'CHAR_15 speaks calmly across the dining table.' },
+        { scene: 3, shot_code: '3F', location_id: 'LOC_04', characters_present: ['CHAR_15'], base_prompt_en: 'CHAR_15 reaching for her shoulder bag on the wooden cabinet.' },
+        { scene: 4, shot_code: '4C', location_id: 'LOC_04', characters_present: ['CHAR_16', 'CHAR_17'], base_prompt_en: 'CHAR_16 stood motionless by the dining table while CHAR_17 sat silently.' }
+      ]
+    }
+  });
+
+  const vidJson = JSON.stringify({
+    platform: {
+      scene_clips: [
+        {
+          scene: 1,
+          shot_code: '1A',
+          location_id: 'LOC_04',
+          characters_present: ['CHAR_16', 'CHAR_15', 'CHAR_17'],
+          duration_sec: 5,
+          camera_movement: 'Slow gentle push-in',
+          speech_mode: 'on_camera_lipsync',
+          speaker_code: 'CHAR_16',
+          spoken_line_vi: 'Ai cho cô ngồi chung mâm?',
+          delivery_tone_en: 'stern entitled tone',
+          motion_prompt_en:
+            'Slow gentle push-in on CHAR_16 speaking naturally (stern, Northern Vietnamese accent). CHAR_16 sits behind the marble dining table near the tiled floors under warm practical lighting facing the room. CHAR_17 sits quietly to the right beside the ceramic bowl on frame right. As CHAR_15 sets her bowl down and pulls up a chair to sit, CHAR_16 reaches out and forcefully pushes the bowl back towards her.'
+        },
+        {
+          scene: 2,
+          shot_code: '2G',
+          location_id: 'LOC_04',
+          characters_present: ['CHAR_16'],
+          duration_sec: 2,
+          speech_mode: 'on_camera_lipsync',
+          speaker_code: 'CHAR_16',
+          spoken_line_vi: 'Cô im ngay!',
+          delivery_tone_en: 'furious shouting',
+          motion_prompt_en: 'CHAR_16 slammed his hand on the table and jumped up speaking naturally (furious, Northern Vietnamese accent).'
+        },
+        {
+          scene: 3,
+          shot_code: '3B',
+          location_id: 'LOC_04',
+          characters_present: ['CHAR_15', 'CHAR_16'],
+          duration_sec: 4,
+          speech_mode: 'on_camera_lipsync',
+          speaker_code: 'CHAR_15',
+          spoken_line_vi: 'Anh lo nổi cả nhà này sao?',
+          delivery_tone_en: 'striking directly at pride',
+          motion_prompt_en: 'CHAR_15 holds steady eye contact speaking naturally (striking directly at pride, đánh thẳng vào sĩ diện, Northern Vietnamese accent).'
+        },
+        {
+          scene: 3,
+          shot_code: '3F',
+          location_id: 'LOC_04',
+          characters_present: ['CHAR_15'],
+          duration_sec: 4,
+          speech_mode: 'silent',
+          motion_prompt_en: 'CHAR_15 is reaching for her shoulder bag on the wooden cabinet, với tay lấy chiếc túi, and gently pushed the chair back (đẩy nhẹ).'
+        },
+        {
+          scene: 4,
+          shot_code: '4C',
+          location_id: 'LOC_04',
+          characters_present: ['CHAR_16', 'CHAR_17'],
+          duration_sec: 4,
+          speech_mode: 'silent',
+          motion_prompt_en:
+            'The dining room features a white marble dining table with gray veins and gold-bronze legs beside tiled floors and warm practical lighting from the wall sconce overhead. CHAR_15 slung her bag over her shoulder, opened the left front door, and stepped outside, the door closing behind her. In the living room, CHAR_16 stood motionless by the dining table, while CHAR_17 sat silently beside the cold meal.'
+        }
+      ]
+    }
+  });
+
+  const synced = syncImageAndVideoStoryboards(imgJson, vidJson);
+  const pack = buildMultiPlatformExternalRenderPack({
+    topicTitle: 'Chồng không cho vợ ngồi chung mâm với đàn ông trong nhà và cái kết',
+    // Simulate legacy saved 6-word truncated cover overlay_text_vi
+    hookTitle: 'Chồng không cho vợ ngồi chung',
+    frames: synced.frames,
+    characters: chars,
+    sceneBible: synced.imageStatus.ok ? synced.imageStatus.sceneBible : [],
+    aspectRatio: '9:16',
+    format: 'muse_ai',
+    museExportMode: 'agent_workflow',
+    motionAudioMode: 'veo3_native_lipsync',
+    includeMusePhase5PostSpec: true
+  });
+
+  const byCode = new Map(pack.shots.map((s) => [s.shotCode, s]));
+
+  // 1. 1A keeps camera push-in prefix AND climax bowl-push; 4C keeps stood motionless & sat silently
+  assert.match(byCode.get('1A')!.motionPromptEn, /Slow gentle push-in on CHAR_16/i);
+  assert.match(byCode.get('1A')!.motionPromptEn, /pushes the bowl back towards her/i);
+  assert.match(byCode.get('4C')!.motionPromptEn, /CHAR_15 slung her bag over her shoulder, opened the left front door, and stepped outside, the door closing behind her/i);
+  assert.match(byCode.get('4C')!.motionPromptEn, /CHAR_16 stood motionless by the dining table, while CHAR_17 sat silently beside the cold meal/i);
+  assert.doesNotMatch(byCode.get('4C')!.motionPromptEn, /white marble dining table/i);
+
+  // 2. HOOK TITLE upgrades truncated 6-word prefix to preserve "ngồi chung mâm"
+  const part5 = pack.part5PostProductionSpec || '';
+  assert.match(part5, /HOOK TITLE \(0\.0s–3\.0s\): "Chồng không cho vợ ngồi chung mâm"/);
+
+  // 3. 3B inline tone & 3F gently pushed/đẩy nhẹ do NOT trigger action_tail/SFX; 2G "slammed" triggers action_tail + target 3s
+  assert.match(part5, /2G \| target 3s \| action_tail \| next: Cut on Action \+ SFX \(physical impact \/ prop sound\)/);
+  assert.match(part5, /3B \| target 4s \| tight_dialogue \| next: clean cut/);
+  assert.match(part5, /3F \| target 4s \| emotional_hold \| next: clean cut/);
+  assert.doesNotMatch(part5, /3F \|.*(?:action_tail|physical impact)/);
+
+  // 4. [STATE_ANCHOR] appears on 2G and 3F, NOT on 4C
+  assert.match(pack.sectionTexts.part4Shots, /\(2G\)[^\n]*\[STATE_ANCHOR\]/);
+  assert.match(pack.sectionTexts.part4Shots, /\(3F\)[^\n]*\[STATE_ANCHOR\]/);
+  assert.doesNotMatch(pack.sectionTexts.part4Shots, /\(4C\)[^\n]*\[STATE_ANCHOR\]/);
 });
 

@@ -14,6 +14,13 @@ import {
 import { parseAndValidateImportedAgentJson } from './agentJsonImportHelper';
 import { buildChannelVoiceCast, extractDialogueLinesFromOutputs } from './phonicDialogueStudio';
 import { synthesizeVoiceoverCleanFromDraft } from './scriptManualEditor';
+import {
+  buildCharacterBodyTurnaroundPromptEn,
+  buildCharacterPortraitPromptEn,
+  resolveConcreteLocationSpec
+} from './characterContinuity';
+import { buildEmptyLocationPlatePromptEn } from './sceneConsistencyEngine';
+import { buildSafeLocationPromptEn } from './offlineWave1Generators';
 
 const SAMPLE_SCRIPT = `TIÊU ĐỀ: Con dâu lên cơn đau đẻ, mẹ chồng mê tín bắt nhịn qua giao thừa vì sợ đẻ giờ xấu xung khắc cả nhà
 
@@ -811,3 +818,270 @@ CẢNH 2 - HIÊN NHÀ - ĐÊM
   assert.equal(tuyetLine.speaker_code, newTuyet.code);
   assert.equal(allNew.dialogueLines.filter((l) => l.isSilent).length, silentBefore);
 });
+
+test('Pha 1: parses Mai/Phong/Tuấn outfits, hair, footwear, removes wristwatch from Part A only, keeps Visible Collar & Upper Outfit, strips (Cảnh 5: ...) from LOC_04, and isolates LOC_05 daytime porch without repeating MASTER STYLE', () => {
+  const existingChars: ChannelCharacter[] = [
+    {
+      id: 'char_old_14',
+      channelId: 'ch_1',
+      ownerId: 'uid_1',
+      code: 'CHAR_14',
+      name: 'Nhân vật tập cũ',
+      roleVi: 'Nhân vật cũ',
+      visualDnaVi: 'nam 45 tuổi',
+      visualDnaEn: '45-year-old Vietnamese man',
+      defaultOutfitEn: 'gray shirt',
+      signaturePropsEn: '',
+      negativeTraitsEn: '',
+      voiceAccentVi: 'Giọng miền Bắc',
+      voiceAccentEn: 'Northern Vietnamese accent',
+      voiceStyleVi: '',
+      isLocked: false,
+      createdAt: '',
+      updatedAt: ''
+    }
+  ];
+  const existingLocs: ChannelLocation[] = [
+    {
+      id: 'loc_old_03',
+      channelId: 'ch_1',
+      ownerId: 'uid_1',
+      code: 'LOC_03',
+      nameVi: 'Bối cảnh tập cũ',
+      settingDnaVi: 'Phòng cũ',
+      settingDnaEn: 'old room',
+      lightingTimeEn: 'soft light',
+      keyPropsEn: '',
+      colorPaletteEn: '',
+      negativeTraitsEn: '',
+      isLocked: false,
+      createdAt: '',
+      updatedAt: ''
+    }
+  ];
+
+  const PHA1_SCRIPT = `TIÊU ĐỀ: Chồng không cho vợ ngồi chung mâm với đàn ông trong nhà và cái kết
+
+BỐI CẢNH CHUNG:
+- Địa điểm: Phòng khách nhà cấp 4 nông thôn (Cảnh 5: Hiên trước cửa chính)
+- Không gian: Bàn ăn đá trắng vân xám chân đồng giữa phòng, trên bàn có mâm cơm, tivi treo tường phía sau, tủ gỗ cạnh cửa chính.
+- Thời gian: Trưa cuối tuần
+- Ánh sáng: Ánh sáng ban ngày tự nhiên qua cửa sổ
+- Không khí: Căng thẳng, gia trưởng
+
+NHÂN VẬT:
+- Mai: nữ, 28 tuổi, hiền lành nhưng gương mặt có nét khắc khổ, tóc buộc thấp, mặc áo kiểu hồng đất tay bồng cũ, quần vải xám, đi dép be, tính cách: cam chịu, giọng miền Bắc
+- Phong: nam, 34 tuổi, dáng người đậm, mặc áo ba lỗ trắng và quần vải đen, phụ kiện: đồng hồ đeo tay, tính cách: gia trưởng, giọng miền Bắc
+- Tuấn: nam, 30 tuổi, mặc áo thun xanh than, quần đùi cotton đen, đi dép đen, tính cách: thẳng tính, giọng miền Bắc
+
+CẢNH 1 - PHÒNG KHÁCH - TRƯA:
+(Cả nhà ngồi quanh bàn ăn đá trắng, mâm cơm đặt giữa bàn)
+PHONG: (quát lớn) Ai cho cô ngồi chung mâm với đàn ông trong nhà?
+
+CẢNH 5 - HIÊN TRƯỚC CỬA CHÍNH:
+(Mai đứng ở hiên ngoài, cửa chính đã khép, cầm túi vải nhỏ bước xuống bậc thềm)
+MAI: Từ hôm nay em không quay lại nữa.`;
+
+  const parsed = parseRawScreenplay({
+    rawText: PHA1_SCRIPT,
+    existingCharacters: existingChars,
+    existingLocations: existingLocs,
+    channelId: 'ch_1',
+    ownerId: 'uid_1',
+    itemId: 'item_pha1_check'
+  });
+
+  // 1) Nhân vật: mã tiếp nối CHAR_15 (Mai), CHAR_16 (Phong), CHAR_17 (Tuấn)
+  const mai = parsed.characters.find((c) => c.name === 'Mai')!;
+  const phong = parsed.characters.find((c) => c.name === 'Phong')!;
+  const tuan = parsed.characters.find((c) => c.name === 'Tuấn')!;
+  assert.equal(mai.code, 'CHAR_15');
+  assert.equal(phong.code, 'CHAR_16');
+  assert.equal(tuan.code, 'CHAR_17');
+
+  // Mai: đủ dusty-pink puff-sleeve blouse, low tied hair, beige sandals, không mâu thuẫn mặt
+  assert.match(mai.defaultOutfitEn, /dusty-pink\s+puff-sleeve\s+blouse/i);
+  assert.match(mai.upperOutfitEn || '', /dusty-pink\s+puff-sleeve\s+blouse/i);
+  assert.match(mai.visualDnaEn, /low tied hair/i);
+  assert.equal(mai.hairEn, 'low tied hair');
+  assert.match(mai.defaultOutfitEn, /beige\s+sandals/i);
+  assert.equal(mai.footwearEn, 'beige sandals');
+  assert.match(mai.visualDnaEn, /gentle kind face/i);
+  assert.match(mai.visualDnaEn, /weathered humble features/i);
+  assert.doesNotMatch(mai.visualDnaEn, /stern sharp facial features/i);
+
+  const maiPartA = buildCharacterPortraitPromptEn({
+    code: mai.code,
+    name: mai.name,
+    visualDnaEn: mai.visualDnaEn,
+    visualDnaVi: mai.visualDnaVi,
+    defaultOutfitEn: mai.defaultOutfitEn,
+    upperOutfitEn: mai.upperOutfitEn,
+    signaturePropsEn: mai.signaturePropsEn,
+    negativeTraitsEn: ''
+  });
+  assert.match(maiPartA, /Visible Collar & Upper Outfit:.*dusty-pink\s+puff-sleeve\s+blouse/i);
+
+  // Phong: white sleeveless tank top; wristwatch KHÔNG ở Phần A nhưng VẪN ở Phần B
+  assert.match(phong.defaultOutfitEn, /white\s+sleeveless\s+tank\s+top/i);
+  assert.match(phong.signaturePropsEn, /wristwatch/i);
+  const phongPartA = buildCharacterPortraitPromptEn({
+    code: phong.code,
+    name: phong.name,
+    visualDnaEn: phong.visualDnaEn,
+    visualDnaVi: phong.visualDnaVi,
+    defaultOutfitEn: phong.defaultOutfitEn,
+    upperOutfitEn: phong.upperOutfitEn,
+    signaturePropsEn: phong.signaturePropsEn,
+    negativeTraitsEn: ''
+  });
+  const phongPartB = buildCharacterBodyTurnaroundPromptEn({
+    code: phong.code,
+    name: phong.name,
+    visualDnaEn: phong.visualDnaEn,
+    visualDnaVi: phong.visualDnaVi,
+    defaultOutfitEn: phong.defaultOutfitEn,
+    signaturePropsEn: phong.signaturePropsEn,
+    negativeTraitsEn: ''
+  });
+  assert.match(phongPartA, /Visible Collar & Upper Outfit:.*white\s+sleeveless\s+tank\s+top/i);
+  assert.doesNotMatch(phongPartA, /Facial \/ Ear \/ Neck Accessories:.*wristwatch/i);
+  assert.doesNotMatch(phongPartA, /wristwatch/i);
+  assert.match(phongPartB, /Signature Props & Accessories:.*wristwatch/i);
+
+  // Tuấn: navy-blue t-shirt, black cotton shorts, sandals
+  assert.match(tuan.defaultOutfitEn, /navy-blue\s+t-shirt/i);
+  assert.match(tuan.defaultOutfitEn, /black\s+cotton\s+shorts/i);
+  assert.match(tuan.defaultOutfitEn, /sandals/i);
+  const tuanPartA = buildCharacterPortraitPromptEn({
+    code: tuan.code,
+    name: tuan.name,
+    visualDnaEn: tuan.visualDnaEn,
+    visualDnaVi: tuan.visualDnaVi,
+    defaultOutfitEn: tuan.defaultOutfitEn,
+    upperOutfitEn: tuan.upperOutfitEn,
+    signaturePropsEn: tuan.signaturePropsEn,
+    negativeTraitsEn: ''
+  });
+  assert.match(tuanPartA, /Visible Collar & Upper Outfit:.*navy-blue\s+t-shirt/i);
+
+  // 2) Bối cảnh: LOC_04 & LOC_05
+  const loc04 = parsed.locations.find((l) => l.code === 'LOC_04')!;
+  const loc05 = parsed.locations.find((l) => l.code === 'LOC_05')!;
+  assert.ok(loc04, 'LOC_04 must exist');
+  assert.ok(loc05, 'LOC_05 must exist');
+
+  // LOC_04 sạch ghi chú "(Cảnh 5: Hiên trước cửa chính)" ở nameVi, settingDnaVi và core.evidence
+  assert.doesNotMatch(loc04.nameVi, /Cảnh\s*5|Hiên trước/i);
+  assert.doesNotMatch(loc04.settingDnaVi, /Cảnh\s*5|Hiên trước/i);
+  const step4 = buildStep4ScriptResult(parsed, {
+    contentGenre: 'moral_family_drama' as any,
+    formatId: 'dramatic_dialogue'
+  });
+  const evidenceArr = Array.isArray(step4.core.evidence) ? step4.core.evidence.map(String) : [];
+  assert.ok(evidenceArr.every((ev) => !/Cảnh\s*5|Hiên trước/i.test(ev)));
+
+  // LOC_04 giữ đúng bàn ăn đá trắng chân đồng, mâm cơm, tivi, tủ gỗ (không rơi về preset sofa/ấm trà)
+  const loc04Spec = resolveConcreteLocationSpec(
+    {
+      id: loc04.code,
+      nameVi: loc04.nameVi,
+      settingDnaVi: loc04.settingDnaVi,
+      settingDnaEn: loc04.settingDnaEn,
+      lightingTimeEn: loc04.lightingTimeEn,
+      keyPropsEn: loc04.keyPropsEn,
+      colorPaletteEn: loc04.colorPaletteEn
+    } as any,
+    'Visual Style: authentic Vietnamese TV drama. Camera & Lens: 35mm lens. Lighting & Color Grade: warm natural tone.'
+  );
+  assert.match(loc04Spec.settingDnaEn, /white marble dining table with gray veins and gold-bronze legs/i);
+  assert.match(loc04Spec.settingDnaEn, /meal tray/i);
+  assert.match(loc04Spec.settingDnaEn, /television/i);
+  assert.match(loc04Spec.settingDnaEn, /wooden cabinet/i);
+  assert.doesNotMatch(loc04Spec.settingDnaEn, /wooden sofa set|teapot|tea set/i);
+  assert.doesNotMatch(loc04Spec.lightingTimeEn, /Visual Style:|Camera & Lens:|MASTER STYLE/i);
+
+  // LOC_05: không dính nội thất LOC_04, nhận đúng hiên ngoài + cửa chính đã khép + ánh sáng ban ngày
+  assert.doesNotMatch(loc05.settingDnaVi, /bàn ăn|mâm cơm|tivi|tủ gỗ/i);
+  assert.match(loc05.settingDnaVi, /hiên ngoài|cửa chính đã khép/i);
+  assert.match(loc05.settingDnaVi, /Trưa cuối tuần/i);
+
+  const loc05Safe = buildSafeLocationPromptEn({
+    id: 'loc_05',
+    channelId: 'ch_1',
+    ownerId: 'uid_1',
+    code: loc05.code,
+    nameVi: loc05.nameVi,
+    settingDnaVi: loc05.settingDnaVi,
+    settingDnaEn: '',
+    lightingTimeEn: '',
+    keyPropsEn: '',
+    colorPaletteEn: '',
+    negativeTraitsEn: '',
+    isLocked: false,
+    createdAt: '',
+    updatedAt: ''
+  });
+  assert.match(loc05Safe.settingEn, /semi-outdoor front porch/i);
+  assert.match(loc05Safe.settingEn, /closed wooden main doorway/i);
+  assert.match(loc05Safe.lightingEn, /soft natural outdoor daylight\/shade under porch eaves/i);
+  assert.doesNotMatch(loc05Safe.lightingEn, /night|indoor/i);
+
+  const loc05Plate = buildEmptyLocationPlatePromptEn(
+    {
+      code: loc05.code,
+      nameVi: loc05.nameVi,
+      settingDnaVi: loc05.settingDnaVi,
+      settingDnaEn: loc05.settingDnaEn,
+      lightingTimeEn: loc05.lightingTimeEn,
+      keyPropsEn: loc05.keyPropsEn,
+      colorPaletteEn: loc05.colorPaletteEn,
+      negativeTraitsEn: ''
+    } as any,
+    {
+      aspectRatio: '16:9',
+      styleLock: {
+        enabled: true,
+        styleNameVi: 'Phim gia đình Việt',
+        visualStyleEn: 'naturalistic Vietnamese TV drama',
+        cameraLensEn: '35mm cinema lens',
+        lightingColorGradeEn: 'soft balanced warm daylight',
+        negativeStyleEn: 'cartoon',
+        updatedAt: ''
+      }
+    }
+  );
+  const loc05Spec = resolveConcreteLocationSpec(
+    {
+      id: loc05.code,
+      nameVi: loc05.nameVi,
+      settingDnaVi: loc05.settingDnaVi,
+      settingDnaEn: loc05.settingDnaEn,
+      lightingTimeEn: loc05.lightingTimeEn,
+      keyPropsEn: loc05.keyPropsEn,
+      colorPaletteEn: loc05.colorPaletteEn
+    } as any,
+    'Visual Style: authentic Vietnamese TV drama. Camera & Lens: 35mm lens. Lighting & Color Grade: warm natural tone.'
+  );
+  assert.match(loc05Spec.settingDnaEn, /semi-outdoor.*front porch/i);
+  assert.match(loc05Spec.settingDnaEn, /closed wooden main door/i);
+  assert.match(loc05Spec.lightingTimeEn, /Soft natural outdoor daylight and gentle shade under porch eaves/i);
+  assert.doesNotMatch(loc05Spec.lightingTimeEn, /Visual Style:|Camera & Lens:|MASTER STYLE/i);
+
+  assert.match(loc05Plate, /semi-outdoor.*front porch/i);
+  const lightingSectionMatch = loc05Plate.match(/LIGHTING & TIME OF DAY:\n([^\n]+)/i);
+  assert.ok(lightingSectionMatch, 'Empty plate must have LIGHTING & TIME OF DAY');
+  assert.match(lightingSectionMatch![1], /daylight|porch eaves/i);
+  assert.doesNotMatch(lightingSectionMatch![1], /Visual Style:|Camera & Lens:|Lighting & Color Grade:/i);
+  assert.equal((loc05Plate.match(/MASTER STYLE & COLOR LOCK:/g) || []).length, 1);
+
+  console.log('\n--- MẪU PHẦN 1 (MAI / PHONG / TUẤN) ---');
+  console.log('[CHAR_15 Mai · Phần A]\n' + maiPartA.split('\n\n').slice(1, 4).join('\n'));
+  console.log('[CHAR_16 Phong · Phần A]\n' + phongPartA.split('\n\n').slice(1, 4).join('\n'));
+  console.log('[CHAR_16 Phong · Phần B]\n' + phongPartB.split('\n\n').slice(1, 4).join('\n'));
+  console.log('[CHAR_17 Tuấn · Phần A]\n' + tuanPartA.split('\n\n').slice(1, 4).join('\n'));
+  console.log('\n--- MẪU PHẦN 2 (LOC_04 / LOC_05) ---');
+  console.log('[LOC_04 spec]', JSON.stringify(loc04Spec));
+  console.log('[LOC_05 plate]\n' + loc05Plate);
+});
+

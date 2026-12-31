@@ -1074,7 +1074,17 @@ export const CleanFrameStudioPanel: React.FC<CleanFrameStudioPanelProps> = ({
     const coverOverlay = allFrames
       .find((frame) => frame.kind === 'cover')
       ?.overlayTextVi?.trim();
-    return coverOverlay || item.topic;
+    const topic = item.topic?.trim() || '';
+    if (
+      coverOverlay &&
+      topic &&
+      topic.toLowerCase().startsWith(coverOverlay.toLowerCase()) &&
+      coverOverlay.split(/\s+/).length <= 6 &&
+      topic.split(/\s+/).length > coverOverlay.split(/\s+/).length
+    ) {
+      return topic;
+    }
+    return coverOverlay || topic;
   }, [allFrames, item.topic]);
 
   const effectiveDurationPolicy = useMemo(

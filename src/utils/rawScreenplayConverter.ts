@@ -100,6 +100,12 @@ export interface ParsedCharacterDraft {
   visualDnaEn: string;
   defaultOutfitEn: string;
   signaturePropsEn: string;
+  /** Optional tách riêng áo trên (màu + kiểu áo) phục vụ khóa Visible Collar & Upper Outfit Phần A. */
+  upperOutfitEn?: string;
+  /** Optional kiểu tóc tách riêng (tương thích ngược: vẫn gộp trong visualDnaEn). */
+  hairEn?: string;
+  /** Optional giày/dép tách riêng (tương thích ngược: vẫn gộp trong defaultOutfitEn). */
+  footwearEn?: string;
   voiceAccentVi: string;
   voiceAccentEn: string;
   voiceStyleVi: string;
@@ -514,6 +520,7 @@ const HONORIFIC_PREFIXES = new Set([
 export function extractCharacterAliases(rawNameHeader: string): {
   displayName: string;
   aliases: string[];
+  headerRoleVi: string;
 } {
   const raw = String(rawNameHeader || '').trim().replace(/\s+/g, ' ');
   const aliasSet = new Map<string, string>();
@@ -526,15 +533,27 @@ export function extractCharacterAliases(rawNameHeader: string): {
     if (!aliasSet.has(key)) aliasSet.set(key, cleaned);
   };
 
-  // Tách nội dung trong ngoặc đơn: "Bà Tuyết (Mẹ chồng / Tuyết)"
+  // Tách nội dung trong ngoặc đơn: phân biệt tên gọi phụ ("Mẹ chồng / Tuyết") với metadata tuổi/vai trò ("28 tuổi, vợ")
   const parenMatches = Array.from(raw.matchAll(/\(([^)]+)\)/g));
   const displayName = raw.replace(/\([^)]*\)/g, '').trim().replace(/\s+/g, ' ') || raw;
+  const roleParts: string[] = [];
+
+  const ROLE_OR_AGE_META_RE =
+    /(?<![\p{L}\p{N}])(?:\d{1,3}\s*(?:tuổi|tuoi|yo)|nam|nữ|vợ|chồng|mẹ|bố|cha|má|con\s*dâu|mẹ\s*chồng|bố\s*chồng|em\s*trai|em\s*gái|anh\s*trai|chị\s*gái|cháu|bác|chú|cô|bà|ông|trưởng|dâu|rể|chủ\s*nhà|hàng\s*xóm)(?![\p{L}\p{N}])/iu;
+  const PURE_AGE_META_RE = /^\d{1,3}\s*(?:tuổi|tuoi|yo)$/i;
 
   addAlias(displayName);
   for (const m of parenMatches) {
-    const inner = m[1] || '';
-    for (const part of inner.split(/[,;/|]/)) {
-      addAlias(part);
+    const inner = (m[1] || '').trim();
+    if (!inner) continue;
+    const parts = inner.split(/[,;/|]/).map((p) => p.trim()).filter(Boolean);
+    for (const part of parts) {
+      if (ROLE_OR_AGE_META_RE.test(part)) {
+        roleParts.push(part);
+      }
+      if (!PURE_AGE_META_RE.test(part)) {
+        addAlias(part);
+      }
     }
   }
 
@@ -552,7 +571,8 @@ export function extractCharacterAliases(rawNameHeader: string): {
 
   return {
     displayName,
-    aliases: Array.from(aliasSet.values())
+    aliases: Array.from(aliasSet.values()),
+    headerRoleVi: roleParts.join(', ')
   };
 }
 
@@ -575,7 +595,7 @@ function extractCharacterTraits(rawDescription: string): {
   );
   const outfit = extractLabeledSegment(
     rawDescription,
-    /mặc\s+([^;]+?)(?=,\s*(?:đi\s+|phụ\s*kiện\s*:|tính\s*cách\s*:|giọng\s*miền)|$)/i
+    /mặc\s+([^;]+?)(?=,\s*(?:phụ\s*kiện\s*:|tính\s*cách\s*:|giọng\s*miền)|$)/i
   );
   const props = extractLabeledSegment(
     rawDescription,
@@ -640,6 +660,11 @@ const KNOWN_SUB_LOCATION_KEYWORDS = [
   'san truoc',
   'san sau',
   'san',
+  'hien truoc',
+  'hien nha',
+  'mai hien',
+  'hien',
+  'bac them',
   'hanh lang',
   'cau thang',
   'ban cong',
@@ -665,6 +690,24 @@ const KNOWN_SUB_LOCATION_KEYWORDS = [
   'xe hoi',
   'cua chinh'
 ];
+
+const SCENE_NOTE_ANNOTATION_RE =
+  /\s*(?:\(\s*(?:cảnh|phân\s*cảnh|scene)\s*\d+[^)]*\)|\[\s*(?:cảnh|phân\s*cảnh|scene)\s*\d+[^\]]*\])\s*/giu;
+
+/**
+ * Loại bỏ ghi chú chuyển cảnh dạng `(Cảnh 5: Hiên trước cửa chính)` hoặc `[Cảnh 5 - ...]`
+ * khỏi tên bối cảnh và `settingDnaVi` / `evidence` trước khi dedup và dịch EN,
+ * giữ nguyên các mô tả vật lý trong ngoặc (như `(chân đồng)`, `(nữ, 27 tuổi)`).
+ */
+export function stripSceneAnnotationsVi(rawText: string): string {
+  return String(rawText || '')
+    .normalize('NFC')
+    .replace(SCENE_NOTE_ANNOTATION_RE, ' ')
+    .replace(/\s+([,.;:])/g, '$1')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[,;.\-\s]+|[,;.\-\s]+$/g, '')
+    .trim();
+}
 
 function extractSubLocationLabel(segment: string): string {
   const clean = segment.trim().replace(/\s+/g, ' ');
@@ -737,6 +780,7 @@ function parseSceneHeading(
   if (!locationName) {
     locationName = generalLocationName || 'Bối cảnh chung';
   }
+  locationName = stripSceneAnnotationsVi(locationName) || locationName;
 
   return {
     originalSceneNo,
@@ -834,8 +878,8 @@ function extractGenderFromCharacterText(params: {
     .replace(/giọng\s*(?:miền\s*)?nam|miền\s*nam|phía\s*nam/g, ' ')
     .replace(/(?:mẹ|chị|em|nhà|cô|bà)\s*chồng/g, ' ');
 
-  const explicitFemaleVi = /(?:^|[\s,(;/:-])(nữ|phụ\s*nữ|con\s*dâu|mẹ\s*chồng|bầu|mang\s*thai|thai\s*phụ|cô\s*gái)(?=$|[\s,);/:-])/u.test(rawText);
-  const explicitMaleVi = /(?:^|[\s,(;/:-])(nam|đàn\s*ông|bố\s*chồng|cha\s*chồng|chồng|con\s*trai)(?=$|[\s,);/:-])/u.test(sanitizedVi);
+  const explicitFemaleVi = /(?:^|[\s,(;/:-])(nữ|phụ\s*nữ|vợ|con\s*dâu|mẹ\s*chồng|bầu|mang\s*thai|thai\s*phụ|cô\s*gái|chị\s*gái|em\s*gái|con\s*gái)(?=$|[\s,);/:-])/u.test(rawText);
+  const explicitMaleVi = /(?:^|[\s,(;/:-])(nam|đàn\s*ông|bố\s*chồng|cha\s*chồng|chồng|con\s*trai|anh\s*trai|em\s*trai)(?=$|[\s,);/:-])/u.test(sanitizedVi);
 
   if (explicitFemaleVi && !explicitMaleVi) return 'female';
   if (explicitMaleVi && !explicitFemaleVi) return 'male';
@@ -874,8 +918,9 @@ export function extractCharacterGenderAgeSummary(params: {
 }
 
 const OFFLINE_COLOR_TERMS_VI_EN: Array<[string, string]> = [
+  ['xanh\\s*than', 'navy-blue'],
   ['xanh\\s*dương\\s*nhạt', 'light blue'],
-  ['xanh\\s*dương\\s*đậm|xanh\\s*navy', 'navy blue'],
+  ['xanh\\s*dương\\s*đậm|xanh\\s*navy', 'navy-blue'],
   ['xanh\\s*dương', 'blue'],
   ['xám\\s*xanh|xanh\\s*xám', 'slate blue-gray'],
   ['xanh\\s*lá\\s*nhạt', 'light green'],
@@ -885,12 +930,14 @@ const OFFLINE_COLOR_TERMS_VI_EN: Array<[string, string]> = [
   ['nâu\\s*đậm', 'dark brown'],
   ['nâu', 'brown'],
   ['màu\\s*cát|sand', 'sand'],
-  ['màu\\s*be', 'beige'],
+  ['be\\s*nhạt', 'pale-beige'],
+  ['màu\\s*be|be', 'beige'],
   ['trắng\\s*ngà', 'off-white'],
   ['trắng', 'white'],
   ['đen', 'black'],
   ['xám\\s*nhạt', 'light gray'],
   ['xám', 'gray'],
+  ['hồng\\s*đất', 'dusty-pink'],
   ['hồng\\s*nhạt', 'soft pink'],
   ['hồng', 'pink'],
   ['đỏ\\s*đô', 'burgundy'],
@@ -924,6 +971,9 @@ function synthesizeOfflineCharacterEnProfile(params: {
   visualDnaEn: string;
   defaultOutfitEn: string;
   signaturePropsEn: string;
+  upperOutfitEn?: string;
+  hairEn?: string;
+  footwearEn?: string;
   detectedGender: 'female' | 'male' | null;
   detectedAge: number | null;
 } {
@@ -957,16 +1007,38 @@ function synthesizeOfflineCharacterEnProfile(params: {
   if (/(?:^|[\s,.;:!?()\-/])(?:bầu|mang\s*thai|thai\s*phụ)(?=$|[\s,.;:!?()\-/])/u.test(descLower) && gender !== 'male') {
     dnaTraits.push('visibly pregnant');
   }
-  if (/hiền\s*dịu|hiền\s*lành|nhân\s*từ/.test(descLower)) dnaTraits.push('gentle kind face');
-  if (/sắc\s*nghiêm|nghiêm\s*nghị|khắc\s*khổ/.test(descLower)) dnaTraits.push('stern sharp facial features');
+
+  // Giải xung đột tính từ khuôn mặt: không ghép "gentle kind face" với "stern sharp facial features"
+  // và tách riêng "khắc khổ" -> "weathered humble features" (không map nhầm thành "stern sharp").
+  const hasGentle = /hiền\s*dịu|hiền\s*lành|nhân\s*từ|chất\s*phác/.test(descLower);
+  const hasStern = /sắc\s*nghiêm|nghiêm\s*nghị|lạnh\s*lùng|cay\s*nghiệt|gia\s*trưởng/.test(descLower);
+  const hasWeathered = /khắc\s*khổ|lam\s*lũ|tần\s*tảo|chịu\s*thương\s*chịu\s*khó/.test(descLower);
+  if (hasGentle && !hasStern) {
+    dnaTraits.push('gentle kind face');
+  } else if (hasStern && !hasGentle) {
+    dnaTraits.push('stern sharp facial features');
+  }
+  if (hasWeathered) {
+    dnaTraits.push('weathered humble features');
+  }
+
   if (/dáng\s*cao/.test(descLower)) dnaTraits.push('tall build');
   if (/rắn\s*chắc|vạm\s*vỡ|khỏe\s*khoắn/.test(descLower)) dnaTraits.push('sturdy athletic build');
   if (/dáng\s*gầy|mảnh\s*mai|thanh\s*mảnh/.test(descLower)) dnaTraits.push('slender build');
   if (/mũm\s*mĩm|hơi\s*đầy\s*đặn/.test(descLower)) dnaTraits.push('soft fuller build');
-  if (/tóc\s*bạc|điểm\s*bạc/.test(descLower)) dnaTraits.push('graying dark hair');
-  else if (/tóc\s*ngắn/.test(descLower)) dnaTraits.push('short black hair');
-  else if (/tóc\s*dài/.test(descLower)) dnaTraits.push('long dark hair');
-  else if (/búi\s*tóc|tóc\s*búi/.test(descLower)) dnaTraits.push('hair tied back in a neat bun');
+
+  let hairEn = '';
+  const lowTiedMatch = descLower.match(/tóc(?:\s+\p{L}+){0,3}\s*buộc\s*thấp/iu);
+  if (lowTiedMatch) {
+    hairEn = /đen/i.test(lowTiedMatch[0]) ? 'low tied black hair' : 'low tied hair';
+  } else if (/tóc\s*đuôi\s*ngựa\s*thấp/.test(descLower)) hairEn = 'low ponytail hair';
+  else if (/tóc\s*đuôi\s*ngựa/.test(descLower)) hairEn = 'ponytail hair';
+  else if (/búi\s*tóc|tóc\s*búi/.test(descLower)) hairEn = 'hair tied back in a neat bun';
+  else if (/tóc\s*bạc|điểm\s*bạc/.test(descLower)) hairEn = 'graying dark hair';
+  else if (/tóc\s*ngắn/.test(descLower)) hairEn = 'short black hair';
+  else if (/tóc\s*dài/.test(descLower)) hairEn = 'long dark hair';
+  if (hairEn) dnaTraits.push(hairEn);
+
   if (/da\s*ngăm/.test(descLower)) dnaTraits.push('warm tanned skin');
   else if (/da\s*sáng/.test(descLower)) dnaTraits.push('fair natural skin');
   else if (ageNum >= 50) dnaTraits.push('natural mature skin');
@@ -974,64 +1046,144 @@ function synthesizeOfflineCharacterEnProfile(params: {
 
   const outfitSource = (outfitSummaryVi || rawDescriptionVi).toLocaleLowerCase('vi-VN');
   const outfitParts: string[] = [];
+  const upperParts: string[] = [];
+  const footwearParts: string[] = [];
 
-  // Tách mệnh đề để ghép đúng màu cho từng món đồ (áo/váy/quần) — không dùng \b vì ký tự có dấu tiếng Việt
-  const outfitClauses = outfitSource.split(/[,;]+|\s+(?:và|cùng)\s+/iu).map((s) => s.trim()).filter(Boolean);
-  for (const clause of outfitClauses) {
-    const colorEn = extractColorEnFromSegment(clause);
-    const prefix = colorEn ? `${colorEn} ` : '';
-    const fabric = /cotton/.test(clause)
-      ? 'cotton '
-      : /lụa/.test(clause)
-        ? 'silk '
-        : /linen|đũi/.test(clause)
-          ? 'linen '
-          : /kaki/.test(clause)
-            ? 'khaki '
-            : /jean|bò/.test(clause)
-              ? 'denim '
-              : '';
+  const parseOutfitClauses = (sourceText: string, onlyFootwear = false) => {
+    // Tách mệnh đề để ghép đúng màu/kiểu/chất liệu cho từng món đồ — không dùng \b vì ký tự có dấu tiếng Việt
+    const clauses = sourceText
+      .split(/[,;]+|\s+(?:và|cùng)\s+/iu)
+      .map((s) => s.replace(/^(?:đang\s+)?(?:mặc|đi|mang|xỏ)\s+/iu, '').trim())
+      .filter(Boolean);
 
-    if (/váy\s*bầu|đầm\s*bầu/.test(clause)) {
-      const cut = /suông/.test(clause) ? 'loose ' : '';
-      const len = /qua\s*gối/.test(clause) ? 'knee-length ' : '';
-      outfitParts.push(`${prefix}${cut}${len}${fabric}maternity dress`.replace(/\s{2,}/g, ' ').trim());
-    } else if (/áo\s*dài\s*tay/.test(clause)) {
-      outfitParts.push(`${prefix}long-sleeve ${fabric}${gender === 'male' ? 'shirt' : 'blouse'}`.replace(/\s{2,}/g, ' ').trim());
-    } else if (/áo\s*ba\s*lỗ/.test(clause)) {
-      outfitParts.push(`${prefix}${fabric}sleeveless tank top`.replace(/\s{2,}/g, ' ').trim());
-    } else if (/áo\s*(?:phông|thun)/.test(clause)) {
-      const sleeve = /cộc\s*tay|ngắn\s*tay/.test(clause) ? 'short-sleeve ' : '';
-      outfitParts.push(`${prefix}${sleeve}${fabric}t-shirt`.replace(/\s{2,}/g, ' ').trim());
-    } else if (/áo\s*sơ\s*mi/.test(clause)) {
-      outfitParts.push(`${prefix}${fabric}collared button-up shirt`.replace(/\s{2,}/g, ' ').trim());
-    } else if (/áo\s*khoác/.test(clause)) {
-      outfitParts.push(`${prefix}${fabric}jacket`.replace(/\s{2,}/g, ' ').trim());
-    } else if (/áo\s*bà\s*ba/.test(clause)) {
-      outfitParts.push(`${prefix}${fabric}traditional Vietnamese house blouse`.replace(/\s{2,}/g, ' ').trim());
-    } else if (/đồ\s*bộ/.test(clause)) {
-      outfitParts.push(`${prefix}${fabric}matching home wear set`.replace(/\s{2,}/g, ' ').trim());
-    } else if (/quần\s*(?:đùi|short)/.test(clause)) {
-      outfitParts.push(`${prefix}${fabric}shorts`.replace(/\s{2,}/g, ' ').trim());
-    } else if (/quần\s*vải/.test(clause)) {
-      const fit = /ống\s*rộng/.test(clause) ? 'wide-leg ' : '';
-      outfitParts.push(`${prefix}${fit}fabric trousers`.replace(/\s{2,}/g, ' ').trim());
-    } else if (/quần\s*(?:jean|bò)/.test(clause)) {
-      outfitParts.push(`${prefix}denim jeans`.replace(/\s{2,}/g, ' ').trim());
-    } else if (/quần\s*(?:tây|âu|dài)/.test(clause)) {
-      outfitParts.push(`${prefix}casual long trousers`.replace(/\s{2,}/g, ' ').trim());
+    for (const clause of clauses) {
+      const colorEn = extractColorEnFromSegment(clause);
+      const prefix = colorEn ? `${colorEn} ` : '';
+      const worn = /(?:^|[\s,.;:!?()\-/])(?:cũ|bạc\s*màu|sờn)(?=$|[\s,.;:!?()\-/])/u.test(clause)
+        ? 'worn '
+        : '';
+      const fabric = /cotton/.test(clause)
+        ? 'cotton '
+        : /lụa/.test(clause)
+          ? 'silk '
+          : /linen|đũi/.test(clause)
+            ? 'linen '
+            : /kaki/.test(clause)
+              ? 'khaki '
+              : /jean|bò/.test(clause)
+                ? 'denim '
+                : '';
+      const puffSleeve = /tay\s*bồng/.test(clause) ? 'puff-sleeve ' : '';
+      const shortSleeve = /cộc\s*tay|ngắn\s*tay/.test(clause) ? 'short-sleeve ' : '';
+      const longSleeve = /dài\s*tay/.test(clause) ? 'long-sleeve ' : '';
+      const pushTop = (item: string) => {
+        const clean = item.replace(/\s{2,}/g, ' ').trim();
+        outfitParts.push(clean);
+        upperParts.push(clean);
+      };
+
+      // Footwear
+      if (/dép\s*(?:bông|đi\s*trong\s*nhà)/.test(clause)) {
+        footwearParts.push(`${worn}${prefix}indoor slippers`.replace(/\s{2,}/g, ' ').trim());
+        continue;
+      }
+      if (/dép(?:\s*(?:lê|nhựa|quai\s*hậu|tông|kẹp))?/.test(clause)) {
+        footwearParts.push(`${worn}${prefix}sandals`.replace(/\s{2,}/g, ' ').trim());
+        continue;
+      }
+      if (/giày\s*thể\s*thao/.test(clause)) {
+        footwearParts.push(`${worn}${prefix}sneakers`.replace(/\s{2,}/g, ' ').trim());
+        continue;
+      }
+      if (/giày\s*da/.test(clause)) {
+        footwearParts.push(`${worn}${prefix}leather shoes`.replace(/\s{2,}/g, ' ').trim());
+        continue;
+      }
+      if (/giày\s*cao\s*gót/.test(clause)) {
+        footwearParts.push(`${worn}${prefix}low heels`.replace(/\s{2,}/g, ' ').trim());
+        continue;
+      }
+      if (/giày\s*búp\s*bê/.test(clause)) {
+        footwearParts.push(`${worn}${prefix}flat shoes`.replace(/\s{2,}/g, ' ').trim());
+        continue;
+      }
+      if (/giày/.test(clause)) {
+        footwearParts.push(`${worn}${prefix}shoes`.replace(/\s{2,}/g, ' ').trim());
+        continue;
+      }
+
+      if (onlyFootwear) continue;
+
+      if (/váy\s*bầu|đầm\s*bầu/.test(clause)) {
+        const cut = /suông/.test(clause) ? 'loose ' : '';
+        const len = /qua\s*gối/.test(clause) ? 'knee-length ' : '';
+        pushTop(`${worn}${prefix}${cut}${len}${fabric}maternity dress`);
+      } else if (/áo\s*kiểu/.test(clause)) {
+        pushTop(`${worn}${prefix}${puffSleeve || shortSleeve || longSleeve}${fabric}blouse`);
+      } else if (/áo\s*dài\s*tay/.test(clause)) {
+        pushTop(`${worn}${prefix}long-sleeve ${fabric}${gender === 'male' ? 'shirt' : 'blouse'}`);
+      } else if (/áo\s*ba\s*lỗ|áo\s*sát\s*nách/.test(clause)) {
+        pushTop(`${worn}${prefix}sleeveless ${fabric}tank top`);
+      } else if (/áo\s*(?:phông|thun)/.test(clause)) {
+        const fit = /dáng\s*rộng|form\s*rộng|rộng\s*rãi/.test(clause) ? 'loose ' : '';
+        pushTop(`${worn}${fit}${prefix}${shortSleeve || longSleeve}${fabric}t-shirt`);
+      } else if (/áo\s*sơ\s*mi/.test(clause)) {
+        pushTop(`${worn}${prefix}${shortSleeve || longSleeve}${fabric}collared button-up shirt`);
+      } else if (/áo\s*khoác/.test(clause)) {
+        pushTop(`${worn}${prefix}${fabric}jacket`);
+      } else if (/áo\s*bà\s*ba/.test(clause)) {
+        pushTop(`${worn}${prefix}${fabric}traditional Vietnamese house blouse`);
+      } else if (/đồ\s*bộ/.test(clause)) {
+        pushTop(`${worn}${prefix}${fabric}matching home wear set`);
+      } else if (/áo\s*(?:len|nỉ)/.test(clause)) {
+        pushTop(`${worn}${prefix}${puffSleeve || shortSleeve || longSleeve}knit sweater`);
+      } else if (/quần\s*(?:đùi|short)/.test(clause)) {
+        outfitParts.push(`${worn}${prefix}${fabric}shorts`.replace(/\s{2,}/g, ' ').trim());
+      } else if (/quần\s*vải/.test(clause)) {
+        const fit = /ống\s*rộng/.test(clause) ? 'wide-leg ' : '';
+        outfitParts.push(`${worn}${prefix}${fit}fabric trousers`.replace(/\s{2,}/g, ' ').trim());
+      } else if (/quần\s*(?:jean|bò)/.test(clause)) {
+        outfitParts.push(`${worn}${prefix}denim jeans`.replace(/\s{2,}/g, ' ').trim());
+      } else if (/quần\s*(?:tây|âu|dài)/.test(clause)) {
+        outfitParts.push(`${worn}${prefix}casual long trousers`.replace(/\s{2,}/g, ' ').trim());
+      } else if (/chân\s*váy|váy\s*(?:dài|ngắn|chữ\s*a)/.test(clause)) {
+        outfitParts.push(`${worn}${prefix}${fabric}skirt`.replace(/\s{2,}/g, ' ').trim());
+      }
+    }
+  };
+
+  parseOutfitClauses(outfitSource, false);
+  // Quét thêm rawDescriptionVi nếu outfitSummaryVi không chứa phần dép/giày hoặc phần áo trên
+  if (footwearParts.length === 0 && outfitSource !== rawDescriptionVi.toLocaleLowerCase('vi-VN')) {
+    parseOutfitClauses(rawDescriptionVi.toLocaleLowerCase('vi-VN'), true);
+  }
+  if (upperParts.length === 0 && outfitSource !== rawDescriptionVi.toLocaleLowerCase('vi-VN')) {
+    const savedOutfit = [...outfitParts];
+    const savedFootwear = [...footwearParts];
+    parseOutfitClauses(rawDescriptionVi.toLocaleLowerCase('vi-VN'), false);
+    if (upperParts.length === 0) {
+      outfitParts.length = 0;
+      outfitParts.push(...savedOutfit);
+      footwearParts.length = 0;
+      footwearParts.push(...savedFootwear);
     }
   }
 
-  const dedupedOutfit = Array.from(new Set(outfitParts));
+  const dedupedOutfit = Array.from(new Set([...outfitParts, ...footwearParts]));
+  const fallbackUpperEn =
+    gender === 'female'
+      ? ageNum >= 50
+        ? 'modest floral house blouse'
+        : 'simple cotton blouse'
+      : 'simple short-sleeve cotton shirt';
   const defaultOutfitEn =
     dedupedOutfit.length > 0
       ? dedupedOutfit.join(', ')
       : gender === 'female'
-        ? ageNum >= 50
-          ? 'modest floral house blouse, dark straight-cut trousers'
-          : 'simple cotton blouse, modest dark trousers'
-        : 'simple short-sleeve cotton shirt, casual dark trousers';
+        ? `${fallbackUpperEn}, modest dark trousers`
+        : `${fallbackUpperEn}, casual dark trousers`;
+  const upperOutfitEn = Array.from(new Set(upperParts)).join(', ') || fallbackUpperEn;
+  const footwearEn = Array.from(new Set(footwearParts)).join(', ') || undefined;
 
   const propsLower = (propsSummaryVi || rawDescriptionVi).toLocaleLowerCase('vi-VN');
   const propParts: string[] = [];
@@ -1047,6 +1199,9 @@ function synthesizeOfflineCharacterEnProfile(params: {
     visualDnaEn: dnaTraits.join(', '),
     defaultOutfitEn,
     signaturePropsEn: Array.from(new Set(propParts)).join(', '),
+    upperOutfitEn,
+    ...(hairEn ? { hairEn } : {}),
+    ...(footwearEn ? { footwearEn } : {}),
     detectedGender: gender,
     detectedAge: parsedAge
   };
@@ -1487,14 +1642,18 @@ export function parseRawScreenplay(input: RawScreenplayInput): ParsedRawScreenpl
       });
     }
 
-    const { displayName, aliases } = extractCharacterAliases(entry.rawNameHeader);
+    const { displayName, aliases, headerRoleVi } = extractCharacterAliases(entry.rawNameHeader);
     const traits = extractCharacterTraits(cleanedDesc.text);
+    const mergedRoleVi = clampString(
+      [headerRoleVi, traits.roleVi].filter(Boolean).join(' — '),
+      240
+    );
     const matched = findMatchingExistingCharacter(
       {
         code: '',
         name: displayName,
         aliases,
-        roleVi: traits.roleVi,
+        roleVi: mergedRoleVi,
         rawDescriptionVi: cleanedDesc.text,
         outfitSummaryVi: traits.outfitSummaryVi,
         propsSummaryVi: traits.propsSummaryVi
@@ -1507,7 +1666,7 @@ export function parseRawScreenplay(input: RawScreenplayInput): ParsedRawScreenpl
 
     const offlineEn = synthesizeOfflineCharacterEnProfile({
       name: displayName,
-      roleVi: traits.roleVi,
+      roleVi: mergedRoleVi,
       rawDescriptionVi: cleanedDesc.text,
       outfitSummaryVi: traits.outfitSummaryVi,
       propsSummaryVi: traits.propsSummaryVi
@@ -1519,7 +1678,7 @@ export function parseRawScreenplay(input: RawScreenplayInput): ParsedRawScreenpl
       code,
       name: clampString(displayName, 160),
       aliases,
-      roleVi: traits.roleVi,
+      roleVi: mergedRoleVi,
       rawDescriptionVi: cleanedDesc.text,
       outfitSummaryVi: traits.outfitSummaryVi,
       propsSummaryVi: traits.propsSummaryVi,
@@ -1527,6 +1686,9 @@ export function parseRawScreenplay(input: RawScreenplayInput): ParsedRawScreenpl
       visualDnaEn: clampString(offlineEn.visualDnaEn, 2500),
       defaultOutfitEn: clampString(offlineEn.defaultOutfitEn, 1200),
       signaturePropsEn: clampString(offlineEn.signaturePropsEn, 800),
+      ...(offlineEn.upperOutfitEn ? { upperOutfitEn: clampString(offlineEn.upperOutfitEn, 500) } : {}),
+      ...(offlineEn.hairEn ? { hairEn: clampString(offlineEn.hairEn, 200) } : {}),
+      ...(offlineEn.footwearEn ? { footwearEn: clampString(offlineEn.footwearEn, 200) } : {}),
       voiceAccentVi: clampString(traits.voiceAccentVi, 200),
       voiceAccentEn: clampString(traits.voiceAccentEn, 300),
       voiceStyleVi: traits.voiceStyleVi,
@@ -1557,11 +1719,12 @@ export function parseRawScreenplay(input: RawScreenplayInput): ParsedRawScreenpl
     isGeneralSetting: boolean;
     sceneNo?: number;
   }): ParsedLocationDraft => {
-    const cleanName = clampString(params.nameVi || 'Bối cảnh chung', 180);
+    const cleanName = clampString(stripSceneAnnotationsVi(params.nameVi || 'Bối cảnh chung') || 'Bối cảnh chung', 180);
+    const cleanSettingDnaVi = clampString(stripSceneAnnotationsVi(params.settingDnaVi || cleanName) || cleanName, 2500);
     const normKey = normalizeMatchKey(cleanName);
     const { matchedDraft, dedupedFrom } = resolveCanonicalLocation(
       cleanName,
-      generalSetting.place,
+      stripSceneAnnotationsVi(generalSetting.place),
       locations
     );
     if (matchedDraft) {
@@ -1591,7 +1754,7 @@ export function parseRawScreenplay(input: RawScreenplayInput): ParsedRawScreenpl
       code,
       nameVi: cleanName,
       normalizedKey: normKey,
-      settingDnaVi: clampString(params.settingDnaVi || cleanName, 2500),
+      settingDnaVi: cleanSettingDnaVi,
       settingDnaEn: '',
       lightingTimeEn: '',
       keyPropsEn: '',
@@ -1607,17 +1770,23 @@ export function parseRawScreenplay(input: RawScreenplayInput): ParsedRawScreenpl
     return draft;
   };
 
-  if (generalSetting.place || generalSetting.rawLines.length > 0) {
+  const cleanGeneralPlace = stripSceneAnnotationsVi(generalSetting.place);
+  const cleanGeneralSpace = stripSceneAnnotationsVi(generalSetting.space);
+  const cleanGeneralTime = stripSceneAnnotationsVi(generalSetting.time);
+  const cleanGeneralLighting = stripSceneAnnotationsVi(generalSetting.lighting);
+  const cleanGeneralAtmosphere = stripSceneAnnotationsVi(generalSetting.atmosphere);
+
+  if (cleanGeneralPlace || generalSetting.rawLines.length > 0) {
     const dnaParts = [
-      generalSetting.place ? `Địa điểm: ${generalSetting.place}` : '',
-      generalSetting.space ? `Không gian: ${generalSetting.space}` : '',
-      generalSetting.time ? `Thời gian: ${generalSetting.time}` : '',
-      generalSetting.lighting ? `Ánh sáng: ${generalSetting.lighting}` : '',
-      generalSetting.atmosphere ? `Không khí: ${generalSetting.atmosphere}` : ''
+      cleanGeneralPlace ? `Địa điểm: ${cleanGeneralPlace}` : '',
+      cleanGeneralSpace ? `Không gian: ${cleanGeneralSpace}` : '',
+      cleanGeneralTime ? `Thời gian: ${cleanGeneralTime}` : '',
+      cleanGeneralLighting ? `Ánh sáng: ${cleanGeneralLighting}` : '',
+      cleanGeneralAtmosphere ? `Không khí: ${cleanGeneralAtmosphere}` : ''
     ].filter(Boolean);
     registerLocation({
-      nameVi: generalSetting.place || 'Bối cảnh chung',
-      settingDnaVi: dnaParts.join('. ') || generalSetting.rawLines.join('. '),
+      nameVi: cleanGeneralPlace || 'Bối cảnh chung',
+      settingDnaVi: dnaParts.join('. ') || stripSceneAnnotationsVi(generalSetting.rawLines.join('. ')),
       isGeneralSetting: true
     });
   }
@@ -1698,17 +1867,65 @@ export function parseRawScreenplay(input: RawScreenplayInput): ParsedRawScreenpl
     }
     previousOriginalSceneNo = block.originalSceneNo;
 
-    // Đăng ký bối cảnh (sẽ tự dedup theo normalizedKey nếu lặp lại ở cảnh khác!)
+    // Đăng ký bối cảnh (tự dedup theo normalizedKey; chặn nội thất generalSetting.space tràn sang bối cảnh phụ khác!)
+    const rawSceneLocName = stripSceneAnnotationsVi(block.locationName || cleanGeneralPlace || 'Bối cảnh chung');
+    const sceneLocKey = normalizeMatchKey(rawSceneLocName);
+    const generalLocKey = normalizeMatchKey(cleanGeneralPlace);
+    const isSameAsGeneralPlace =
+      Boolean(generalLocKey) &&
+      (sceneLocKey === generalLocKey ||
+        generalLocKey.startsWith(sceneLocKey + ' ') ||
+        sceneLocKey.startsWith(generalLocKey + ' '));
+
+    const effectiveTimeLabel = stripSceneAnnotationsVi(block.timeLabel || cleanGeneralTime)
+      .replace(/[:\s]+$/g, '')
+      .trim();
+    let secondarySpaceHint = '';
+    if (!isSameAsGeneralPlace) {
+      // Trích chi tiết không gian vật lý từ stage_direction của cảnh (VD: "hiên ngoài, cửa chính đã khép")
+      const spatialCueParts: string[] = [];
+      for (const bodyLine of block.bodyLines) {
+        const parenMatches = bodyLine.match(/\(([^)]+)\)/g) || [];
+        for (const pm of parenMatches) {
+          const inner = stripSceneAnnotationsVi(pm.slice(1, -1));
+          if (
+            /(?:hiên|cửa\s*chính|khép|bậc\s*thềm|sân\s*trước|mái\s*hiên|ngoài\s*hiên|ngoài\s*sân|cổng|hành\s*lang|cầu\s*thang|tường\s*nhà|ban\s*công|vỉa\s*hè|ngõ)/i.test(
+              inner
+            )
+          ) {
+            const subClauses = inner
+              .split(/[,;]+/)
+              .map((c) => c.trim())
+              .filter((c) =>
+                /(?:hiên|cửa\s*chính|khép|bậc\s*thềm|sân\s*trước|mái\s*hiên|ngoài\s*hiên|ngoài\s*sân|cổng|hành\s*lang|cầu\s*thang|tường\s*nhà|ban\s*công|vỉa\s*hè|ngõ)/i.test(
+                  c
+                )
+              );
+            spatialCueParts.push(...subClauses);
+          }
+        }
+      }
+      secondarySpaceHint = Array.from(new Set(spatialCueParts)).slice(0, 3).join(', ');
+    }
+
     const locDraft = registerLocation({
-      nameVi: block.locationName || generalSetting.place || 'Bối cảnh chung',
-      settingDnaVi: [
-        block.locationName,
-        block.timeLabel ? `Thời gian: ${block.timeLabel}` : '',
-        generalSetting.space ? `Không gian chung: ${generalSetting.space}` : '',
-        generalSetting.lighting ? `Ánh sáng: ${generalSetting.lighting}` : ''
-      ]
-        .filter(Boolean)
-        .join('. '),
+      nameVi: rawSceneLocName,
+      settingDnaVi: isSameAsGeneralPlace
+        ? [
+            cleanGeneralPlace ? `Địa điểm: ${cleanGeneralPlace}` : `Địa điểm: ${rawSceneLocName}`,
+            cleanGeneralSpace ? `Không gian: ${cleanGeneralSpace}` : '',
+            effectiveTimeLabel ? `Thời gian: ${effectiveTimeLabel}` : '',
+            cleanGeneralLighting ? `Ánh sáng: ${cleanGeneralLighting}` : ''
+          ]
+            .filter(Boolean)
+            .join('. ')
+        : [
+            `Địa điểm: ${rawSceneLocName}`,
+            secondarySpaceHint ? `Không gian: ${secondarySpaceHint}` : '',
+            effectiveTimeLabel ? `Thời gian: ${effectiveTimeLabel}` : ''
+          ]
+            .filter(Boolean)
+            .join('. '),
       isGeneralSetting: false,
       sceneNo: seqSceneNo
     });
@@ -2377,7 +2594,10 @@ export function buildStep4ScriptResult(
         parsed.storyBeats.length > 0
           ? parsed.storyBeats
           : [`Cảnh 1: ${parsed.title || 'Mở đầu tình huống'}`],
-      evidence: parsed.generalSetting.rawLines.slice(0, 6),
+      evidence: parsed.generalSetting.rawLines
+        .map((line) => stripSceneAnnotationsVi(line))
+        .filter(Boolean)
+        .slice(0, 6),
       raw_convert_meta: {
         convertedAt: new Date().toISOString(),
         title: parsed.title,

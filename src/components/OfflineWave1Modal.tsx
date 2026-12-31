@@ -121,6 +121,7 @@ export const OfflineWave1Modal: React.FC<OfflineWave1ModalProps> = ({
   onSaveProductionChain
 }) => {
   const [groupingMode, setGroupingMode] = useState<OfflineGroupingMode>('smart_turn');
+  const [useKenBurnsForStaticSilent, setUseKenBurnsForStaticSilent] = useState<boolean>(false);
   const [transitionDefault, setTransitionDefault] = useState<OfflineTransitionDefault>('cut');
   const [activeTab, setActiveTab] = useState<'preview' | 'json' | 'production' | 'image_gen' | 'video_gen' | 'video_edit'>(
     mode === 'chain' ? 'image_gen' : 'preview'
@@ -171,6 +172,7 @@ export const OfflineWave1Modal: React.FC<OfflineWave1ModalProps> = ({
       stableChainIdsRef.current = createStableOfflineChainIds(item.id);
       stableSingleIdRef.current = makeStableSingleOutputId(singleAgentId, item.id);
       setGroupingMode('smart_turn');
+      setUseKenBurnsForStaticSilent(false);
       setTransitionDefault('cut');
       setActiveTab(mode === 'chain' ? 'image_gen' : 'preview');
       setRawJsonStep('all');
@@ -202,6 +204,17 @@ export const OfflineWave1Modal: React.FC<OfflineWave1ModalProps> = ({
     [scriptOutput, existingOutputs, channelId, item.id]
   );
 
+  const baselineOneLineCount = useMemo(() => {
+    if (!isOpen || !effectiveScriptOutput) return 0;
+    return buildOfflineTurnsFromScript({
+      scriptResult: effectiveScriptOutput.result,
+      locations: channelLocations,
+      characters: channelCharacters,
+      groupingMode: 'one_line_per_shot',
+      useKenBurnsForStaticSilent: false
+    }).length;
+  }, [isOpen, effectiveScriptOutput, channelLocations, channelCharacters]);
+
   // Xử lý chuỗi 6 -> 6c (bất đồng bộ để dịch batch Vi->En có cache 2 tầng & fallback an toàn)
   useEffect(() => {
     if (!isOpen || mode !== 'chain' || !effectiveScriptOutput) {
@@ -227,6 +240,7 @@ export const OfflineWave1Modal: React.FC<OfflineWave1ModalProps> = ({
           locations: channelLocations,
           styleLock,
           groupingMode,
+          useKenBurnsForStaticSilent,
           transitionDefault,
           chainIds
         });
@@ -256,6 +270,7 @@ export const OfflineWave1Modal: React.FC<OfflineWave1ModalProps> = ({
     channelLocations,
     styleLock,
     groupingMode,
+    useKenBurnsForStaticSilent,
     transitionDefault
   ]);
 
@@ -349,7 +364,8 @@ export const OfflineWave1Modal: React.FC<OfflineWave1ModalProps> = ({
           scriptResult: effectiveScriptOutput.result,
           locations: channelLocations,
           characters: channelCharacters,
-          groupingMode
+          groupingMode,
+          useKenBurnsForStaticSilent
         });
 
         let stepOut;
@@ -411,9 +427,9 @@ export const OfflineWave1Modal: React.FC<OfflineWave1ModalProps> = ({
             version: nextVersion,
             status: 'draft' as const,
             inherited: false,
-            notes: `[Offline Wave 1] ${shortStepLabel(singleAgentId)} (${groupingMode})`,
+            notes: `[Offline Wave 1] ${shortStepLabel(singleAgentId)} (${groupingMode}${useKenBurnsForStaticSilent ? '+kb' : ''})`,
             contextSent: '',
-            inputHash: `${singleAgentId}_off_${effectiveScriptOutput.version}_${groupingMode}_${turns.length}`,
+            inputHash: `${singleAgentId}_off_${effectiveScriptOutput.version}_${groupingMode}_${useKenBurnsForStaticSilent ? 'kb' : 'vid'}_${turns.length}`,
             basedOn: {
               ...(item.basedOn || {}),
               script: effectiveScriptOutput.version,
@@ -453,6 +469,7 @@ export const OfflineWave1Modal: React.FC<OfflineWave1ModalProps> = ({
     channelCharacters,
     styleLock,
     groupingMode,
+    useKenBurnsForStaticSilent,
     transitionDefault,
     ownerId,
     platformId,
@@ -471,11 +488,24 @@ export const OfflineWave1Modal: React.FC<OfflineWave1ModalProps> = ({
   const handleToggleGrouping = (nextMode: OfflineGroupingMode) => {
     if (nextMode === groupingMode || isEnriching || isSaving || isGeneratingOffline) return;
     setGroupingMode(nextMode);
+    setUseKenBurnsForStaticSilent(nextMode === 'quota_saver');
     if (enrichedOverrides.image_gen || enrichedOverrides.video_gen) {
       setEnrichedOverrides({});
       setEnrichNotice({
         type: 'warning',
         text: 'Đã tái sinh đồng bộ lại theo chế độ gom lượt mới (bản AI enrich trước đó được reset để tránh lệch shot_code).'
+      });
+    }
+  };
+
+  const handleToggleUseKenBurns = (nextVal: boolean) => {
+    if (nextVal === useKenBurnsForStaticSilent || isEnriching || isSaving || isGeneratingOffline) return;
+    setUseKenBurnsForStaticSilent(nextVal);
+    if (enrichedOverrides.image_gen || enrichedOverrides.video_gen) {
+      setEnrichedOverrides({});
+      setEnrichNotice({
+        type: 'warning',
+        text: 'Đã cập nhật chế độ Ken Burns cho shot câm tĩnh (reset bản AI enrich để đồng bộ 1-1).'
       });
     }
   };
@@ -765,6 +795,11 @@ export const OfflineWave1Modal: React.FC<OfflineWave1ModalProps> = ({
         <div className="space-y-2">
           <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-[#1C222D] px-3 py-2 rounded-lg border border-slate-200 dark:border-[#2A3240]">
             <span><strong>Tổng clip:</strong> {clips.length}</span>
+            {clips.some((c) => c.render_mode === 'static_ken_burns') && (
+              <span className="text-sky-700 dark:text-sky-300 font-medium">
+                Video AI: {clips.filter((c) => c.render_mode !== 'static_ken_burns').length} · Ken Burns: {clips.filter((c) => c.render_mode === 'static_ken_burns').length}
+              </span>
+            )}
             <span><strong>Cần AI hoàn thiện *En:</strong> {meta?.needsEnPolish ?? 0}</span>
             {meta?.translationEngine && (
               <span className="text-slate-500 dark:text-slate-400">
@@ -781,7 +816,9 @@ export const OfflineWave1Modal: React.FC<OfflineWave1ModalProps> = ({
             {clips.map((clip, i) => {
               const dur = Number(clip.duration_sec) || 0;
               const isSilent = clip.speech_mode === 'silent';
-              const isLong = !isSilent && dur > 7.5;
+              const isKenBurns = clip.render_mode === 'static_ken_burns';
+              const wordCount = String(clip.spoken_line_vi || '').trim().split(/\s+/).filter(Boolean).length;
+              const isLong = !isSilent && (groupingMode === 'quota_saver' ? wordCount > 26 : dur > 7.5);
               return (
                 <div key={i} className="p-3 rounded-lg border border-slate-200 dark:border-[#2A3240] bg-white dark:bg-[#161B22] space-y-1">
                   <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -790,9 +827,14 @@ export const OfflineWave1Modal: React.FC<OfflineWave1ModalProps> = ({
                     <span className={isSilent ? 'text-amber-700 dark:text-amber-300 font-medium' : 'text-emerald-700 dark:text-emerald-300'}>
                       {isSilent ? 'SILENT (bỏ TTS)' : String(clip.speaker_code || '')}
                     </span>
+                    {isKenBurns && (
+                      <span className="text-sky-700 dark:text-sky-300 text-[11px] font-medium">
+                        • Ken Burns ảnh tĩnh (bỏ render AI)
+                      </span>
+                    )}
                     {isLong && (
                       <span className="text-amber-700 dark:text-amber-300 text-[11px] font-medium">
-                        • Thoại đơn dài &gt; 7.5s
+                        • {groupingMode === 'quota_saver' ? `Thoại dài > 26 từ (${wordCount} từ)` : 'Thoại đơn dài > 7.5s'}
                       </span>
                     )}
                   </div>
@@ -967,34 +1009,60 @@ export const OfflineWave1Modal: React.FC<OfflineWave1ModalProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl bg-slate-50 dark:bg-[#1C222D] border border-slate-200 dark:border-[#2A3240]">
                 <div className="flex flex-wrap items-center gap-3">
                   {!(mode === 'single' && singleAgentId === 'qa') && (
-                    <div className="flex items-center gap-1.5 text-xs">
-                      <span className="text-slate-600 dark:text-slate-400 font-medium">Gom lượt:</span>
-                      <div className="inline-flex rounded-lg border border-slate-300 dark:border-[#394457] overflow-hidden bg-white dark:bg-[#0D1117]">
-                        <button
-                          type="button"
-                          disabled={isEnriching || isSaving || isGeneratingOffline}
-                          onClick={() => handleToggleGrouping('smart_turn')}
-                          className={`px-2.5 py-1.5 font-medium transition-colors ${
-                            groupingMode === 'smart_turn'
-                              ? 'bg-emerald-600 text-white'
-                              : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1F2631]'
-                          }`}
-                        >
-                          Smart Turn (≤ 8.0s)
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isEnriching || isSaving || isGeneratingOffline}
-                          onClick={() => handleToggleGrouping('one_line_per_shot')}
-                          className={`px-2.5 py-1.5 font-medium border-l border-slate-300 dark:border-[#394457] transition-colors ${
-                            groupingMode === 'one_line_per_shot'
-                              ? 'bg-emerald-600 text-white'
-                              : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1F2631]'
-                          }`}
-                        >
-                          1 dòng = 1 shot
-                        </button>
+                    <div className="flex flex-wrap items-center gap-2.5 text-xs">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-slate-600 dark:text-slate-400 font-medium">Gom lượt:</span>
+                        <div className="inline-flex rounded-lg border border-slate-300 dark:border-[#394457] overflow-hidden bg-white dark:bg-[#0D1117]">
+                          <button
+                            type="button"
+                            disabled={isEnriching || isSaving || isGeneratingOffline}
+                            onClick={() => handleToggleGrouping('smart_turn')}
+                            className={`px-2.5 py-1.5 font-medium transition-colors ${
+                              groupingMode === 'smart_turn'
+                                ? 'bg-emerald-600 text-white'
+                                : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1F2631]'
+                            }`}
+                          >
+                            Chuẩn (smart_turn)
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isEnriching || isSaving || isGeneratingOffline}
+                            onClick={() => handleToggleGrouping('quota_saver')}
+                            className={`px-2.5 py-1.5 font-medium border-l border-slate-300 dark:border-[#394457] transition-colors ${
+                              groupingMode === 'quota_saver'
+                                ? 'bg-emerald-600 text-white'
+                                : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1F2631]'
+                            }`}
+                          >
+                            Tiết kiệm lượt video (≤ 26 từ/clip)
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isEnriching || isSaving || isGeneratingOffline}
+                            onClick={() => handleToggleGrouping('one_line_per_shot')}
+                            className={`px-2.5 py-1.5 font-medium border-l border-slate-300 dark:border-[#394457] transition-colors ${
+                              groupingMode === 'one_line_per_shot'
+                                ? 'bg-emerald-600 text-white'
+                                : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1F2631]'
+                            }`}
+                          >
+                            1 dòng = 1 shot
+                          </button>
+                        </div>
                       </div>
+                      {groupingMode === 'quota_saver' && (
+                        <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={useKenBurnsForStaticSilent}
+                            disabled={isEnriching || isSaving || isGeneratingOffline}
+                            onChange={(e) => handleToggleUseKenBurns(e.target.checked)}
+                            className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                          />
+                          <span>Dùng Ken Burns ảnh tĩnh cho shot câm ít chuyển động</span>
+                        </label>
+                      )}
                     </div>
                   )}
 
@@ -1104,32 +1172,49 @@ export const OfflineWave1Modal: React.FC<OfflineWave1ModalProps> = ({
 
               {/* Metrics strip */}
               {stats && !(mode === 'single' && singleAgentId === 'qa') && (
-                <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 text-center">
-                  <div className="p-2 rounded-lg border border-slate-200 dark:border-[#2A3240]">
-                    <div className="text-[10px] uppercase text-slate-500">Số cảnh</div>
-                    <div className="text-sm font-bold font-mono">{stats.totalScenes}</div>
-                  </div>
-                  <div className="p-2 rounded-lg border border-slate-200 dark:border-[#2A3240]">
-                    <div className="text-[10px] uppercase text-slate-500">Số shot</div>
-                    <div className="text-sm font-bold font-mono">{stats.totalShots}</div>
-                  </div>
-                  <div className="p-2 rounded-lg border border-slate-200 dark:border-[#2A3240]">
-                    <div className="text-[10px] uppercase text-slate-500">SILENT</div>
-                    <div className="text-sm font-bold font-mono">{stats.silentShots}</div>
-                  </div>
-                  <div className="p-2 rounded-lg border border-slate-200 dark:border-[#2A3240]">
-                    <div className="text-[10px] uppercase text-slate-500">Thoại &gt; 7.5s</div>
-                    <div className={`text-sm font-bold font-mono ${stats.longSingleLines > 0 ? 'text-amber-600 dark:text-amber-400' : ''}`}>
-                      {stats.longSingleLines}
+                <div className="space-y-2">
+                  {groupingMode === 'quota_saver' && baselineOneLineCount > 0 && (() => {
+                    const aiVideoCount = stats.videoShots ?? stats.totalShots - (stats.kenBurnsShots || 0);
+                    const savedCount = Math.max(0, baselineOneLineCount - aiVideoCount);
+                    return (
+                      <div className="px-3 py-1.5 rounded-lg bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/30 text-xs text-emerald-800 dark:text-emerald-200 font-medium">
+                        {aiVideoCount} clip video
+                        {(stats.kenBurnsShots || 0) > 0 ? ` + ${stats.kenBurnsShots} Ken Burns` : ''}
+                        {savedCount > 0
+                          ? ` (tiết kiệm ${savedCount} lượt so với ${baselineOneLineCount} clip gốc · giữ 100% lời thoại)`
+                          : ` (so với ${baselineOneLineCount} clip gốc · giữ 100% lời thoại)`}
+                      </div>
+                    );
+                  })()}
+                  <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 text-center">
+                    <div className="p-2 rounded-lg border border-slate-200 dark:border-[#2A3240]">
+                      <div className="text-[10px] uppercase text-slate-500">Số cảnh</div>
+                      <div className="text-sm font-bold font-mono">{stats.totalScenes}</div>
                     </div>
-                  </div>
-                  <div className="p-2 rounded-lg border border-slate-200 dark:border-[#2A3240]">
-                    <div className="text-[10px] uppercase text-slate-500">Thời lượng</div>
-                    <div className="text-sm font-bold font-mono">~{stats.estimatedDurationSec}s</div>
-                  </div>
-                  <div className="p-2 rounded-lg border border-slate-200 dark:border-[#2A3240]">
-                    <div className="text-[10px] uppercase text-slate-500">Cần *En</div>
-                    <div className="text-sm font-bold font-mono">{stats.needsEnPolish}</div>
+                    <div className="p-2 rounded-lg border border-slate-200 dark:border-[#2A3240]">
+                      <div className="text-[10px] uppercase text-slate-500">Số shot</div>
+                      <div className="text-sm font-bold font-mono">{stats.totalShots}</div>
+                    </div>
+                    <div className="p-2 rounded-lg border border-slate-200 dark:border-[#2A3240]">
+                      <div className="text-[10px] uppercase text-slate-500">SILENT</div>
+                      <div className="text-sm font-bold font-mono">{stats.silentShots}</div>
+                    </div>
+                    <div className="p-2 rounded-lg border border-slate-200 dark:border-[#2A3240]">
+                      <div className="text-[10px] uppercase text-slate-500">
+                        {groupingMode === 'quota_saver' ? 'Thoại > 26 từ' : 'Thoại > 7.5s'}
+                      </div>
+                      <div className={`text-sm font-bold font-mono ${stats.longSingleLines > 0 && groupingMode !== 'quota_saver' ? 'text-amber-600 dark:text-amber-400' : ''}`}>
+                        {stats.longSingleLines}
+                      </div>
+                    </div>
+                    <div className="p-2 rounded-lg border border-slate-200 dark:border-[#2A3240]">
+                      <div className="text-[10px] uppercase text-slate-500">Thời lượng</div>
+                      <div className="text-sm font-bold font-mono">~{stats.estimatedDurationSec}s</div>
+                    </div>
+                    <div className="p-2 rounded-lg border border-slate-200 dark:border-[#2A3240]">
+                      <div className="text-[10px] uppercase text-slate-500">Cần *En</div>
+                      <div className="text-sm font-bold font-mono">{stats.needsEnPolish}</div>
+                    </div>
                   </div>
                 </div>
               )}

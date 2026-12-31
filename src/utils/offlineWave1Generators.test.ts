@@ -4,20 +4,29 @@ import {
   buildOfflineTurnsFromScript,
   buildSafeCharacterPromptEn,
   chunkShotsForEnrich,
+  countWords,
   createStableOfflineChainIds,
+  enforceFramingRulesForShot,
   extractPhysicalLocationDescriptionVi,
   generateOfflineProductionChain,
   generateOfflineQaResult,
   hasVietnameseDiacritics,
+  isEligibleForStaticKenBurns,
   mapStageDirectionAndEmotionToEnglish,
+  QUOTA_SAVER_MAX_WORDS_PER_CLIP,
   runSequentialShotEnrich,
   sanitizeToneEn,
   wrapCaptionMaxTwoLines,
   type OfflineGeneratedMeta
 } from './offlineWave1Generators';
+import { syncImageAndVideoStoryboards } from './cleanFrameStoryboard';
+import { buildMultiPlatformExternalRenderPack } from './sceneConsistencyEngine';
+import { getMuseWorkflowTemplate } from '../config/museExportTemplates';
 import {
   buildGenderMapFromCharacters,
+  CACHE_SCHEMA_VERSION,
   clearTranslateOfflineCache,
+  normalizePronounsByCast,
   postprocessEnTranslation,
   preprocessViTextForTranslation,
   repairPronounsByCharGender,
@@ -1653,6 +1662,10 @@ Cảnh 3:
     repairPronounsByCharGender('CHAR_14 checked herself. CHAR_12 clutched his belly and stared at he.', gMap),
     'CHAR_14 checked himself. CHAR_12 clutched her belly and stared at she.'
   );
+  assert.equal(
+    repairPronounsByCharGender('CHAR_16 pushes the bowl back towards her', new Map([['CHAR_16', 'male']])),
+    'CHAR_16 pushes the bowl back towards her'
+  );
 
   // sanitizeToneEn làm sạch từ nối lặp đầu câu
   assert.equal(sanitizeToneEn('a murmur of reverence'), 'murmur of reverence');
@@ -1701,7 +1714,7 @@ Cảnh 3:
             scene_no: 1,
             speaker_code: 'CHAR_13',
             speaker_name: 'Bà Tuyết',
-            emotion_tone: 'Lạnh lùng và áp đặt', // chưa có trong EMOTION_DICTIONARY
+            emotion_tone: 'Cung kính và sắc lạnh', // chưa có trong EMOTION_DICTIONARY_VI
             stage_direction: 'Bà Tuyết quay mặt đi giấu nỗi sợ.',
             line_vi: 'Cấm bước ra khỏi cửa.'
           },
@@ -1709,7 +1722,7 @@ Cảnh 3:
             scene_no: 1,
             speaker_code: 'CHAR_14',
             speaker_name: 'Dũng',
-            emotion_tone: 'Dứt khoát và đanh thép', // chưa có trong EMOTION_DICTIONARY
+            emotion_tone: 'Cứng rắn và uy nghiêm', // chưa có trong EMOTION_DICTIONARY_VI
             stage_direction: 'Dũng ôm chặt vai vợ mình.',
             line_vi: 'Con đưa vợ đi ngay!'
           },
@@ -1757,8 +1770,8 @@ Cảnh 3:
           return 'Mr. CHAR_14 has taken off her windbreaker jacket, wearing a light gray t-shirt.';
         }
         if (t.includes('ông CHAR_14')) return 'Mr. CHAR_14 holds her wife tightly.';
-        if (t.includes('Lạnh lùng')) return 'a murmur of reverence, cold and commanding.';
-        if (t.includes('Dứt khoát')) return 'in a decisive and commanding tone.';
+        if (t.includes('Cung kính')) return 'a murmur of reverence, cold and commanding.';
+        if (t.includes('Cứng rắn')) return 'in a decisive and commanding tone.';
         if (t.includes('Điềm đạm')) return 'to compose, to reflect.';
         return t;
       });
@@ -1831,3 +1844,790 @@ Cảnh 3:
   }
 });
 
+test('Pha 2: CACHE_SCHEMA_VERSION v2_pronoun_fix, clearTranslateOfflineCache sweeps legacy v1/v2 keys, and normalizePronounsByCast fixes fresh + cache-hit outputs', async () => {
+  assert.equal(CACHE_SCHEMA_VERSION, 'v2_pronoun_fix');
+
+  // Mock localStorage & window to verify legacy key cleanup + window.__clearTranslateCache
+  const store = new Map<string, string>();
+  const mockLocalStorage = {
+    get length() {
+      return store.size;
+    },
+    key(index: number) {
+      return Array.from(store.keys())[index] ?? null;
+    },
+    getItem(k: string) {
+      return store.get(k) ?? null;
+    },
+    setItem(k: string, v: string) {
+      store.set(k, v);
+    },
+    removeItem(k: string) {
+      store.delete(k);
+    },
+    clear() {
+      store.clear();
+    }
+  };
+  const origLocalStorage = (globalThis as { localStorage?: unknown }).localStorage;
+  const origWindow = (globalThis as { window?: unknown }).window;
+  const mockWindow = {} as Record<string, unknown>;
+  (globalThis as { localStorage?: unknown }).localStorage = mockLocalStorage;
+  (globalThis as { window?: unknown }).window = mockWindow;
+
+  try {
+    store.set('channelstudio_vi_en_tr_v1:old_key', 'legacy');
+    store.set('channelstudio_vi_en_tr_v2_pronoun_fix:new_key', 'current');
+    store.set('unrelated_app_key', 'keep_me');
+
+    clearTranslateOfflineCache();
+    assert.equal(store.has('channelstudio_vi_en_tr_v1:old_key'), false);
+    assert.equal(store.has('channelstudio_vi_en_tr_v2_pronoun_fix:new_key'), false);
+    assert.equal(store.has('unrelated_app_key'), true);
+
+    const castSheet = [
+      { code: 'CHAR_12', role_vi: 'Mẹ chồng (nữ, 60 tuổi)', name: 'Bà Lan' },
+      { code: 'CHAR_13', role_vi: 'Bà ngoại (nữ, 58 tuổi)', name: 'Bà Tuyết' },
+      { code: 'CHAR_14', role_vi: 'Người chồng (nam, 30 tuổi)', name: 'Dũng' },
+      { code: 'CHAR_15', role_vi: 'Người vợ (nữ, 28 tuổi)', name: 'Mai' },
+      { code: 'CHAR_16', role_vi: 'Anh chồng (nam, 34 tuổi)', name: 'Phong' }
+    ];
+
+    // Male CHAR_14 possessive & wife invariants
+    assert.equal(
+      normalizePronounsByCast('CHAR_14 wearing her windbreaker', ['CHAR_14'], castSheet, 'CHAR_14'),
+      'CHAR_14 wearing his windbreaker'
+    );
+    assert.equal(
+      normalizePronounsByCast("CHAR_14 held her wife's hand tightly with her other hand", ['CHAR_14', 'CHAR_15'], castSheet, 'CHAR_14'),
+      "CHAR_14 held his wife's hand tightly with his other hand"
+    );
+    assert.equal(
+      normalizePronounsByCast('CHAR_14 helped her wife stand up', ['CHAR_14', 'CHAR_15'], castSheet, 'CHAR_14'),
+      'CHAR_14 helped his wife stand up'
+    );
+    assert.equal(
+      normalizePronounsByCast('CHAR_14 has taken off her windbreaker', ['CHAR_14'], castSheet, 'CHAR_14'),
+      'CHAR_14 has taken off his windbreaker'
+    );
+    assert.equal(
+      normalizePronounsByCast('CHAR_16 slammed her hand on the table, gritting her teeth', ['CHAR_16'], castSheet, 'CHAR_16'),
+      'CHAR_16 slammed his hand on the table, gritting his teeth'
+    );
+
+    // Female characters keep "her"
+    for (const fCode of ['CHAR_12', 'CHAR_13', 'CHAR_15']) {
+      assert.equal(
+        normalizePronounsByCast(`${fCode} lowered her head and wiped her tears`, [fCode], castSheet, fCode),
+        `${fCode} lowered her head and wiped her tears`
+      );
+    }
+
+    // Self-target repeated code & inverted leading subject pronoun
+    assert.equal(
+      normalizePronounsByCast('CHAR_15 mocked CHAR_15', ['CHAR_15'], castSheet, 'CHAR_15'),
+      'CHAR_15 mocked herself'
+    );
+    assert.equal(
+      normalizePronounsByCast('she mocked CHAR_15 across the table', ['CHAR_16', 'CHAR_15'], castSheet, 'CHAR_16'),
+      'he mocked CHAR_15 across the table'
+    );
+
+    // Verify normalization runs on BOTH fresh fetch AND cache hit in generateOfflineProductionChain
+    const chars: ChannelCharacter[] = [
+      {
+        id: 'c14',
+        ownerId: 'uid_test',
+        channelId: 'chan_test',
+        code: 'CHAR_14',
+        name: 'Dũng',
+        roleVi: 'Người chồng (nam, 30 tuổi)',
+        visualDnaVi: 'Nam 30 tuổi',
+        visualDnaEn: '30-year-old Vietnamese man',
+        defaultOutfitEn: 'navy windbreaker jacket',
+        voiceAccentVi: 'Giọng miền Bắc',
+        isLocked: true,
+        createdAt: '2026-12-30T00:00:00.000Z',
+        updatedAt: '2026-12-30T00:00:00.000Z',
+        schemaVersion: 1
+      },
+      {
+        id: 'c15',
+        ownerId: 'uid_test',
+        channelId: 'chan_test',
+        code: 'CHAR_15',
+        name: 'Mai',
+        roleVi: 'Người vợ (nữ, 28 tuổi)',
+        visualDnaVi: 'Nữ 28 tuổi',
+        visualDnaEn: '28-year-old Vietnamese woman',
+        defaultOutfitEn: 'dusty-pink blouse',
+        voiceAccentVi: 'Giọng miền Bắc',
+        isLocked: true,
+        createdAt: '2026-12-30T00:00:00.000Z',
+        updatedAt: '2026-12-30T00:00:00.000Z',
+        schemaVersion: 1
+      }
+    ];
+    const locs: ChannelLocation[] = [
+      {
+        id: 'l4',
+        ownerId: 'uid_test',
+        channelId: 'chan_test',
+        code: 'LOC_04',
+        nameVi: 'Phòng ăn',
+        settingDnaVi: 'Phòng ăn gia đình',
+        settingDnaEn: 'Vietnamese home dining room',
+        lightingTimeEn: 'Soft midday daylight',
+        keyPropsEn: 'dining table',
+        colorPaletteEn: 'warm ivory',
+        isLocked: true,
+        createdAt: '2026-12-30T00:00:00.000Z',
+        updatedAt: '2026-12-30T00:00:00.000Z',
+        schemaVersion: 1
+      }
+    ];
+    const scriptOut: AgentOutput = {
+      ...SAMPLE_SCRIPT_OUTPUT,
+      id: 'script_p2_cache',
+      result: {
+        core: {
+          raw_convert_meta: {
+            sceneLocations: [{ scene_no: 1, location_code: 'LOC_04', scene_heading: 'CẢNH 1 - TRƯA', is_direct_to_camera: false }]
+          }
+        },
+        platform: {
+          dialogue_lines: [
+            {
+              scene_no: 1,
+              speaker_code: 'CHAR_14',
+              speaker_name: 'Dũng',
+              emotion_tone: 'quyết đoán',
+              stage_direction: 'Dũng nắm chặt tay vợ bằng tay kia.',
+              line_vi: 'Mình ra ở riêng.'
+            },
+            {
+              scene_no: 1,
+              speaker_code: 'CHAR_15',
+              speaker_name: 'Mai',
+              emotion_tone: 'buồn bã',
+              stage_direction: 'Mai cúi mặt xuống mâm cơm.',
+              line_vi: 'Em nghe anh.'
+            }
+          ]
+        },
+        assumptions: [],
+        verify_next: [],
+        sources: []
+      }
+    };
+
+    const origFetch = globalThis.fetch;
+    try {
+      setTranslateEnvForTest({ url: 'https://mock.gas.local/exec', secret: 'sec' });
+      let fetchCalls = 0;
+      globalThis.fetch = (async (_url, init) => {
+        fetchCalls += 1;
+        const body = JSON.parse(String(init?.body || '{}')) as { texts?: string[] };
+        const translated = (body.texts || []).map((t) => {
+          if (t.includes('CHAR_14')) return "CHAR_14 held her wife's hand tightly with her other hand.";
+          if (t.includes('CHAR_15')) return 'CHAR_15 lowered her head over the meal tray.';
+          return t;
+        });
+        return new Response(JSON.stringify({ ok: true, translated }), { status: 200 });
+      }) as typeof fetch;
+
+      // Run 1: fresh translation
+      const chain1 = await generateOfflineProductionChain({
+        item: SAMPLE_ITEM,
+        ownerId: 'uid_test',
+        channelId: 'chan_test',
+        platformId: 'tiktok',
+        scriptOutput: scriptOut,
+        existingOutputs: [scriptOut],
+        characters: chars,
+        locations: locs,
+        groupingMode: 'one_line_per_shot'
+      });
+      assert.equal(fetchCalls, 1);
+
+      // Run 2: cache hit (no new fetch)
+      const chain2 = await generateOfflineProductionChain({
+        item: SAMPLE_ITEM,
+        ownerId: 'uid_test',
+        channelId: 'chan_test',
+        platformId: 'tiktok',
+        scriptOutput: scriptOut,
+        existingOutputs: [scriptOut],
+        characters: chars,
+        locations: locs,
+        groupingMode: 'one_line_per_shot'
+      });
+      assert.equal(fetchCalls, 1, 'Second run should reuse cache without re-fetching');
+
+      for (const chain of [chain1, chain2]) {
+        const imgs = (chain.imageGen.result.platform?.scene_images || []) as Array<Record<string, unknown>>;
+        const clips = (chain.videoGen.result.platform?.scene_clips || []) as Array<Record<string, unknown>>;
+        assert.match(String(imgs[0].base_prompt_en), /held his wife's hand tightly with his other hand/i);
+        assert.doesNotMatch(String(imgs[0].base_prompt_en), /her wife|her other hand/i);
+        assert.match(String(clips[0].motion_prompt_en), /held his wife's hand tightly with his other hand/i);
+        assert.doesNotMatch(String(clips[0].motion_prompt_en), /her wife|her other hand/i);
+        assert.match(String(imgs[1].base_prompt_en), /lowered her head/i);
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+      setTranslateEnvForTest(null);
+      clearTranslateOfflineCache();
+    }
+  } finally {
+    (globalThis as { localStorage?: unknown }).localStorage = origLocalStorage;
+    (globalThis as { window?: unknown }).window = origWindow;
+  }
+});
+
+test('Pha 2: EMOTION_DICTIONARY_VI diacritics, TV-behind-subject spatial orientation, Master Anchor clustering, framing validator, cover two-shot, and compound caption wrap', async () => {
+  // 1. Diacritic-preserving EMOTION_DICTIONARY_VI (thương != thường, buồn != buông)
+  assert.equal(mapStageDirectionAndEmotionToEnglish('', 'coi thường').emotionEn, 'mocking and dismissive');
+  assert.equal(mapStageDirectionAndEmotionToEnglish('', 'buông bỏ').emotionEn, 'stern and firm');
+  assert.equal(mapStageDirectionAndEmotionToEnglish('', 'quát lớn').emotionEn, 'angry and confrontational');
+  assert.equal(mapStageDirectionAndEmotionToEnglish('', 'thương con').emotionEn, 'sorrowful and heartfelt');
+  assert.equal(mapStageDirectionAndEmotionToEnglish('', 'buồn bã').emotionEn, 'sorrowful and heartfelt');
+
+  // 2. TV-behind-subject spatial orientation in preprocessing
+  const tvPrep = preprocessViTextForTranslation({
+    textVi: 'Phong ngồi đầu bàn phía tivi, tivi sáng phía sau.',
+    speakerCode: 'CHAR_16',
+    activeScriptCharacters: [
+      {
+        id: 'c16',
+        ownerId: 'u',
+        channelId: 'c',
+        code: 'CHAR_16',
+        name: 'Phong',
+        roleVi: 'anh trai (nam)',
+        visualDnaVi: 'nam 34 tuổi',
+        visualDnaEn: '34-year-old Vietnamese man',
+        defaultOutfitEn: 'white tank top',
+        voiceAccentVi: 'Giọng miền Bắc',
+        isLocked: true,
+        createdAt: '',
+        updatedAt: '',
+        schemaVersion: 1
+      }
+    ]
+  });
+  assert.match(tvPrep, /directly behind him in the background/i);
+  assert.doesNotMatch(tvPrep, /facing the television/i);
+
+  // 3. Framing validator (3G, pure spoken insert_detail, 3F, 4C, solo downgrade)
+  assert.equal(
+    enforceFramingRulesForShot({
+      cameraAngle: 'insert_detail',
+      isSilent: false,
+      stageDirectionVi: 'Mai đặt đũa xuống mâm cơm, tay run nhẹ.',
+      presentCount: 1,
+      sceneParticipantCount: 3
+    }),
+    'medium_shot'
+  );
+  assert.equal(
+    enforceFramingRulesForShot({
+      cameraAngle: 'insert_detail',
+      isSilent: false,
+      stageDirectionVi: 'Mai nhìn thẳng.',
+      presentCount: 1,
+      sceneParticipantCount: 2
+    }),
+    'medium_closeup'
+  );
+  assert.equal(
+    enforceFramingRulesForShot({
+      cameraAngle: 'closeup_reaction',
+      isSilent: true,
+      stageDirectionVi: 'Mai cầm túi xách đứng dậy bước đi.',
+      presentCount: 1,
+      sceneParticipantCount: 3
+    }),
+    'medium_shot'
+  );
+  assert.equal(
+    enforceFramingRulesForShot({
+      cameraAngle: 'medium_two_shot',
+      isSilent: false,
+      stageDirectionVi: 'Tuấn mở cửa chính bước ra ngoài.',
+      presentCount: 2,
+      sceneParticipantCount: 3
+    }),
+    'medium_wide'
+  );
+  assert.equal(
+    enforceFramingRulesForShot({
+      cameraAngle: 'medium_two_shot',
+      isSilent: false,
+      stageDirectionVi: '',
+      presentCount: 1,
+      sceneParticipantCount: 2
+    }),
+    'medium_closeup'
+  );
+
+  // 4. Master Anchor clustering across Scenes 1–4 sharing (LOC_04, 'Trưa') and new anchor at Scene 5 (LOC_05)
+  const chars: ChannelCharacter[] = [
+    {
+      id: 'c15',
+      ownerId: 'uid_test',
+      channelId: 'chan_test',
+      code: 'CHAR_15',
+      name: 'Mai',
+      roleVi: 'Vợ (nữ, 28 tuổi)',
+      visualDnaVi: 'Nữ 28 tuổi',
+      visualDnaEn: '28-year-old Vietnamese woman',
+      defaultOutfitEn: 'dusty-pink blouse',
+      voiceAccentVi: 'Giọng miền Bắc',
+      isLocked: true,
+      createdAt: '',
+      updatedAt: '',
+      schemaVersion: 1
+    },
+    {
+      id: 'c16',
+      ownerId: 'uid_test',
+      channelId: 'chan_test',
+      code: 'CHAR_16',
+      name: 'Phong',
+      roleVi: 'Anh chồng (nam, 34 tuổi)',
+      visualDnaVi: 'Nam 34 tuổi',
+      visualDnaEn: '34-year-old Vietnamese man',
+      defaultOutfitEn: 'white tank top',
+      voiceAccentVi: 'Giọng miền Bắc',
+      isLocked: true,
+      createdAt: '',
+      updatedAt: '',
+      schemaVersion: 1
+    },
+    {
+      id: 'c17',
+      ownerId: 'uid_test',
+      channelId: 'chan_test',
+      code: 'CHAR_17',
+      name: 'Tuấn',
+      roleVi: 'Chồng (nam, 30 tuổi)',
+      visualDnaVi: 'Nam 30 tuổi',
+      visualDnaEn: '30-year-old Vietnamese man',
+      defaultOutfitEn: 'navy-blue t-shirt',
+      voiceAccentVi: 'Giọng miền Bắc',
+      isLocked: true,
+      createdAt: '',
+      updatedAt: '',
+      schemaVersion: 1
+    }
+  ];
+  const locs: ChannelLocation[] = [
+    {
+      id: 'l4',
+      ownerId: 'uid_test',
+      channelId: 'chan_test',
+      code: 'LOC_04',
+      nameVi: 'Phòng khách kiêm bàn ăn',
+      settingDnaVi: 'Phòng khách kiêm bàn ăn',
+      settingDnaEn: 'Vietnamese living and dining room',
+      lightingTimeEn: 'Soft midday daylight',
+      keyPropsEn: 'marble dining table',
+      colorPaletteEn: 'warm ivory',
+      isLocked: true,
+      createdAt: '',
+      updatedAt: '',
+      schemaVersion: 1
+    },
+    {
+      id: 'l5',
+      ownerId: 'uid_test',
+      channelId: 'chan_test',
+      code: 'LOC_05',
+      nameVi: 'Hiên trước',
+      settingDnaVi: 'Hiên trước cửa chính',
+      settingDnaEn: 'Vietnamese front porch',
+      lightingTimeEn: 'Soft outdoor daylight',
+      keyPropsEn: 'wooden main door',
+      colorPaletteEn: 'warm plaster',
+      isLocked: true,
+      createdAt: '',
+      updatedAt: '',
+      schemaVersion: 1
+    }
+  ];
+  const multiSceneScript: AgentOutput = {
+    ...SAMPLE_SCRIPT_OUTPUT,
+    id: 'script_p2_anchor',
+    result: {
+      core: {
+        raw_convert_meta: {
+          sceneLocations: [
+            { scene_no: 1, location_code: 'LOC_04', scene_heading: 'CẢNH 1 - TRƯA', is_direct_to_camera: false },
+            { scene_no: 2, location_code: 'LOC_04', scene_heading: 'CẢNH 2 - TRƯA', is_direct_to_camera: false },
+            { scene_no: 3, location_code: 'LOC_04', scene_heading: 'CẢNH 3 - TRƯA', is_direct_to_camera: false },
+            { scene_no: 4, location_code: 'LOC_04', scene_heading: 'CẢNH 4 - TRƯA', is_direct_to_camera: false },
+            { scene_no: 5, location_code: 'LOC_05', scene_heading: 'CẢNH 5 - TRƯA', is_direct_to_camera: false }
+          ]
+        }
+      },
+      platform: {
+        dialogue_lines: [
+          { scene_no: 1, speaker_code: 'CHAR_16', speaker_name: 'Phong', emotion_tone: 'coi thường', stage_direction: 'Phong chỉ tay về phía bếp.', line_vi: 'Đàn bà xuống bếp ăn.' },
+          { scene_no: 2, speaker_code: 'CHAR_15', speaker_name: 'Mai', emotion_tone: 'bình tĩnh', stage_direction: 'Mai đứng yên.', line_vi: 'Em cũng là người trong nhà.' },
+          { scene_no: 3, speaker_code: 'CHAR_17', speaker_name: 'Tuấn', emotion_tone: 'buông bỏ', stage_direction: 'Tuấn nhìn Phong.', line_vi: 'Mình dọn ra ở riêng đi.' },
+          { scene_no: 4, speaker_code: 'CHAR_16', speaker_name: 'Phong', emotion_tone: 'quát lớn', stage_direction: 'Phong đập bàn.', line_vi: 'Đi luôn đi!' },
+          { scene_no: 5, speaker_code: 'CHAR_15', speaker_name: 'Mai', emotion_tone: 'nhẹ nhàng', stage_direction: 'Mai nắm tay Tuấn.', line_vi: 'Mình đi thôi anh.' }
+        ]
+      },
+      assumptions: [],
+      verify_next: [],
+      sources: []
+    }
+  };
+
+  const turns = buildOfflineTurnsFromScript({
+    scriptResult: multiSceneScript.result,
+    characters: chars,
+    locations: locs,
+    groupingMode: 'one_line_per_shot'
+  });
+  const byCode = new Map(turns.map((t) => [t.shotCode, t]));
+  assert.equal(byCode.get('1A')?.isSceneAnchor, true);
+  assert.equal(byCode.get('1A')?.cameraAngle, 'establishing_wide');
+  for (const code of ['2A', '3A', '4A']) {
+    assert.equal(byCode.get(code)?.isSceneAnchor, false, `${code} must share 1A Master Anchor`);
+    assert.notEqual(byCode.get(code)?.cameraAngle, 'establishing_wide', `${code} must not reset establishing_wide`);
+    assert.ok(byCode.get(code)?.cameraAngle, `${code} cameraAngle must be defined`);
+  }
+  assert.equal(byCode.get('5A')?.isSceneAnchor, true);
+  assert.equal(byCode.get('5A')?.cameraAngle, 'establishing_wide');
+
+  // 5. cover_image picks top 2 opposing characters in a dramatic medium two-shot
+  const chain = await generateOfflineProductionChain({
+    item: SAMPLE_ITEM,
+    ownerId: 'uid_test',
+    channelId: 'chan_test',
+    platformId: 'tiktok',
+    scriptOutput: multiSceneScript,
+    existingOutputs: [multiSceneScript],
+    characters: chars,
+    locations: locs,
+    groupingMode: 'one_line_per_shot'
+  });
+  const cover = (chain.imageGen.result.platform?.cover_image || {}) as Record<string, unknown>;
+  const coverPrompt = String(cover.base_prompt_en || '');
+  assert.match(coverPrompt, /dramatic medium two-shot/i);
+  assert.match(coverPrompt, /facing off against/i);
+  assert.match(coverPrompt, /CHAR_16/);
+  assert.match(coverPrompt, /CHAR_15/);
+  assert.deepEqual(cover.characters_present, ['CHAR_16', 'CHAR_15']);
+
+  // 6. wrapCaptionMaxTwoLines preserves unbreakable Vietnamese compounds
+  const wrapped1 = wrapCaptionMaxTwoLines('Hai vợ chồng mình sẽ quyết định ra ở riêng sớm thôi', 30).split('\n');
+  assert.ok(!wrapped1.some((line) => line.endsWith(' ra ở') || line.startsWith('riêng')), `Should not split "ra ở riêng": ${JSON.stringify(wrapped1)}`);
+  const wrapped2 = wrapCaptionMaxTwoLines('Ngôi nhà này tuy nhỏ nhưng tình thương vẫn lớn hơn nhiều', 32).split('\n');
+  assert.ok(!wrapped2.some((line) => line.endsWith(' lớn') && !line.endsWith(' lớn hơn')), `Should not split "lớn hơn": ${JSON.stringify(wrapped2)}`);
+});
+
+test('quota_saver mode (<=26 words) merges exact 5 same-speaker pairs (29 -> 24 video, 23 with static Ken Burns), keeps 100% verbatim dialogue, protects 1A/3F/4C, and syncs Flow & Muse AI v2.2', async () => {
+  const chars: ChannelCharacter[] = [
+    {
+      id: 'c15',
+      ownerId: 'uid_test',
+      channelId: 'chan_test',
+      code: 'CHAR_15',
+      name: 'Mai',
+      roleVi: 'nữ, 28 tuổi — vợ Phong',
+      visualDnaVi: 'Nữ 28 tuổi, gương mặt hiền lành khắc khổ, tóc buộc thấp',
+      visualDnaEn: '28-year-old Vietnamese woman, gentle kind face, weathered humble features, low tied black hair',
+      defaultOutfitEn: 'worn dusty-pink puff-sleeve blouse, gray fabric trousers, beige sandals',
+      voiceAccentVi: 'Giọng miền Bắc',
+      voiceAccentEn: 'Northern Vietnamese accent',
+      isLocked: true,
+      createdAt: '',
+      updatedAt: ''
+    },
+    {
+      id: 'c16',
+      ownerId: 'uid_test',
+      channelId: 'chan_test',
+      code: 'CHAR_16',
+      name: 'Phong',
+      roleVi: 'nam, 34 tuổi — chồng Mai',
+      visualDnaVi: 'Nam 34 tuổi, dáng đậm, mặt gia trưởng',
+      visualDnaEn: '34-year-old Vietnamese man, sturdy build, stern face',
+      defaultOutfitEn: 'white sleeveless tank top, black fabric trousers',
+      voiceAccentVi: 'Giọng miền Bắc',
+      voiceAccentEn: 'Northern Vietnamese accent',
+      isLocked: true,
+      createdAt: '',
+      updatedAt: ''
+    },
+    {
+      id: 'c17',
+      ownerId: 'uid_test',
+      channelId: 'chan_test',
+      code: 'CHAR_17',
+      name: 'Tuấn',
+      roleVi: 'nam, 30 tuổi — em trai Phong',
+      visualDnaVi: 'Nam 30 tuổi, hiền, thẳng tính',
+      visualDnaEn: '30-year-old Vietnamese man, honest humble features',
+      defaultOutfitEn: 'loose navy-blue t-shirt, black cotton shorts, black sandals',
+      voiceAccentVi: 'Giọng miền Bắc',
+      voiceAccentEn: 'Northern Vietnamese accent',
+      isLocked: true,
+      createdAt: '',
+      updatedAt: ''
+    }
+  ];
+
+  const locs: ChannelLocation[] = [
+    {
+      id: 'l4',
+      ownerId: 'uid_test',
+      channelId: 'chan_test',
+      code: 'LOC_04',
+      nameVi: 'Phòng khách nhà cấp 4 nông thôn',
+      settingDnaVi: 'Phòng khách nhà cấp 4, bàn ăn đá trắng vân xám chân đồng giữa phòng',
+      settingDnaEn: 'modest rural Vietnamese living room featuring white marble dining table with gray veins and gold-bronze legs',
+      lightingTimeEn: 'natural daylight through window',
+      keyPropsEn: 'dining table, rice bowls',
+      colorPaletteEn: 'warm neutral',
+      negativeTraitsEn: '',
+      isLocked: true,
+      createdAt: '',
+      updatedAt: ''
+    },
+    {
+      id: 'l5',
+      ownerId: 'uid_test',
+      channelId: 'chan_test',
+      code: 'LOC_05',
+      nameVi: 'Hiên trước cửa chính',
+      settingDnaVi: 'Hiên trước cửa chính ngoài trời dưới mái hiên',
+      settingDnaEn: 'front porch under eaves outside the main doorway',
+      lightingTimeEn: 'natural daylight',
+      keyPropsEn: 'wooden front door, stone steps',
+      colorPaletteEn: 'muted daylight',
+      negativeTraitsEn: '',
+      isLocked: true,
+      createdAt: '',
+      updatedAt: ''
+    }
+  ];
+
+  // Exact 29-line dialogue script matching scenes 1–5 with the 5 mergeable same-speaker pairs:
+  // 2E+2F, 2G+2H, 3A+3B, 3D+3E, 3H+3I; plus 1A complex anchor, 2J static silent, 3F/4C moving silent.
+  const lines = [
+    // Scene 1 (4 lines: 1A..1D) — 1A has complex action (pushing bowl) so 1A+1B must NOT merge!
+    { scene_no: 1, speaker_code: 'CHAR_16', speaker_name: 'Phong', emotion_tone: 'gia trưởng', stage_direction: 'Mai đặt bát cơm và kéo ghế ngồi xuống, Phong đẩy mạnh bát cơm lại về phía cô.', line_vi: 'Ai cho cô ngồi chung mâm?' },
+    { scene_no: 1, speaker_code: 'CHAR_16', speaker_name: 'Phong', emotion_tone: 'coi thường', stage_direction: '', line_vi: 'Đàn bà thì xuống bếp.' },
+    { scene_no: 1, speaker_code: 'CHAR_15', speaker_name: 'Mai', emotion_tone: 'ngạc nhiên buồn', stage_direction: 'Mai nhìn Phong sững sờ.', line_vi: 'Em cũng là vợ anh mà.' },
+    { scene_no: 1, speaker_code: 'CHAR_17', speaker_name: 'Tuấn', emotion_tone: 'đồng tình', stage_direction: 'Tuấn cúi mặt né tránh.', line_vi: 'Chị xuống bếp cho xong.' },
+    // Scene 2 (10 lines: 2A..2J) — pairs: 2E+2F (same speaker), 2G+2H (slam table + angry + 20 words!), 2J static silent
+    { scene_no: 2, speaker_code: 'CHAR_15', speaker_name: 'Mai', emotion_tone: 'bình tĩnh', stage_direction: 'Mai ngồi thẳng.', line_vi: 'Em nấu cả bữa cơm này.' },
+    { scene_no: 2, speaker_code: 'CHAR_17', speaker_name: 'Tuấn', emotion_tone: 'hùa theo', stage_direction: 'Tuấn gắp thức ăn.', line_vi: 'Thôi chị cứ nghe anh đi.' },
+    { scene_no: 2, speaker_code: 'CHAR_16', speaker_name: 'Phong', emotion_tone: 'hống hách', stage_direction: 'Phong chỉ tay.', line_vi: 'Nhà này tôi quyết định.' },
+    { scene_no: 2, speaker_code: 'CHAR_15', speaker_name: 'Mai', emotion_tone: 'nhẹ nhàng', stage_direction: 'Mai cầm đôi đũa.', line_vi: 'Em cũng đi làm kiếm tiền.' },
+    { scene_no: 2, speaker_code: 'CHAR_16', speaker_name: 'Phong', emotion_tone: 'lạnh lùng', stage_direction: 'Phong khoanh tay.', line_vi: 'Tiền cô kiếm được bao nhiêu.' },
+    { scene_no: 2, speaker_code: 'CHAR_16', speaker_name: 'Phong', emotion_tone: 'mỉa mai', stage_direction: '', line_vi: 'Đừng kể công trong nhà này.' },
+    { scene_no: 2, speaker_code: 'CHAR_16', speaker_name: 'Phong', emotion_tone: 'bình thường', stage_direction: 'Phong đập tay mạnh xuống bàn rồi đứng dậy quát.', line_vi: 'Đàn bà thì biết điều đi.' },
+    { scene_no: 2, speaker_code: 'CHAR_16', speaker_name: 'Phong', emotion_tone: 'tức giận quát lớn', stage_direction: '', line_vi: 'Không ngồi chung mâm với đàn ông là phép tắc nhà này từ xưa rồi.' },
+    { scene_no: 2, speaker_code: 'CHAR_15', speaker_name: 'Mai', emotion_tone: 'tủm tủi', stage_direction: 'Mai siết tay run.', line_vi: 'Anh chưa bao giờ tôn trọng em.' },
+    { scene_no: 2, speaker_code: 'SILENT', speaker_name: 'Hành động', emotion_tone: 'nghẹn ngào', stage_direction: 'Mai mắt đỏ hoe, lặng lẽ đặt đũa xuống bát rồi nhìn thẳng Phong.', line_vi: '' },
+    // Scene 3 (9 lines: 3A..3I) — pairs: 3A+3B, 3D+3E, 3H+3I; 3F moving silent (grab bag/go to door!)
+    { scene_no: 3, speaker_code: 'CHAR_15', speaker_name: 'Mai', emotion_tone: 'điềm tĩnh', stage_direction: 'Mai nhìn hai anh em.', line_vi: 'Bữa cơm hôm nay ngon lắm.' },
+    { scene_no: 3, speaker_code: 'CHAR_15', speaker_name: 'Mai', emotion_tone: 'cứng rắn', stage_direction: '', line_vi: 'Nhưng em không nuốt nổi nữa.' },
+    { scene_no: 3, speaker_code: 'CHAR_16', speaker_name: 'Phong', emotion_tone: 'thách thức', stage_direction: 'Phong nhếch mép.', line_vi: 'Không ăn thì thôi vậy.' },
+    { scene_no: 3, speaker_code: 'CHAR_15', speaker_name: 'Mai', emotion_tone: 'bình tĩnh', stage_direction: 'Mai đứng bên bàn.', line_vi: 'Em sống vì cái nhà này.' },
+    { scene_no: 3, speaker_code: 'CHAR_15', speaker_name: 'Mai', emotion_tone: 'nghiêm nghị', stage_direction: '', line_vi: 'Nhưng em không phải người ở.' },
+    { scene_no: 3, speaker_code: 'SILENT', speaker_name: 'Hành động', emotion_tone: 'dứt khoát', stage_direction: 'Mai đứng dậy đi tới cửa chính lấy túi vải đeo lên vai.', line_vi: '' },
+    { scene_no: 3, speaker_code: 'CHAR_17', speaker_name: 'Tuấn', emotion_tone: 'lo lắng', stage_direction: 'Tuấn ngoái nhìn.', line_vi: 'Chị định đi đâu bây giờ?' },
+    { scene_no: 3, speaker_code: 'CHAR_16', speaker_name: 'Phong', emotion_tone: 'bực tức', stage_direction: 'Phong gằn giọng.', line_vi: 'Cứ để cô ta đi đi.' },
+    { scene_no: 3, speaker_code: 'CHAR_16', speaker_name: 'Phong', emotion_tone: 'coi thường', stage_direction: '', line_vi: 'Rồi tối cũng tự mò về.' },
+    // Scene 4 (4 lines: 4A..4D) — 4C moving silent (open door & leave!)
+    { scene_no: 4, speaker_code: 'CHAR_15', speaker_name: 'Mai', emotion_tone: 'lạnh lùng', stage_direction: 'Mai quay đầu nhìn Phong.', line_vi: 'Anh giữ phép tắc đó đi.' },
+    { scene_no: 4, speaker_code: 'CHAR_16', speaker_name: 'Phong', emotion_tone: 'gắt gỏng', stage_direction: 'Phong quay mặt.', line_vi: 'Bước ra khỏi nhà đừng về!' },
+    { scene_no: 4, speaker_code: 'SILENT', speaker_name: 'Hành động', emotion_tone: 'lặng lẽ', stage_direction: 'Mai mở cửa chính bước ra ngoài rồi khép cửa lại sau lưng.', line_vi: '' },
+    { scene_no: 4, speaker_code: 'CHAR_17', speaker_name: 'Tuấn', emotion_tone: 'hối hận', stage_direction: 'Tuấn ngồi thẫn thờ.', line_vi: 'Anh ơi hay là gọi chị.' },
+    // Scene 5 (2 lines: 5A..5B)
+    { scene_no: 5, speaker_code: 'CHAR_15', speaker_name: 'Mai', emotion_tone: 'nhẹ nhõm', stage_direction: 'Mai bước xuống bậc thềm dưới hiên.', line_vi: 'Từ nay em sống cho mình.' },
+    { scene_no: 5, speaker_code: 'CHAR_15', speaker_name: 'Mai', emotion_tone: 'kiên quyết', stage_direction: 'Mai nhìn thẳng về phía trước.', line_vi: 'Em sẽ không quay lại đâu.' }
+  ];
+  assert.equal(lines.length, 29);
+
+  const scriptOutput: AgentOutput = {
+    ...SAMPLE_SCRIPT_OUTPUT,
+    result: {
+      core: {
+        raw_convert_meta: {
+          sceneLocations: [
+            { scene_no: 1, location_code: 'LOC_04', time_label: 'Trưa' },
+            { scene_no: 2, location_code: 'LOC_04', time_label: 'Trưa' },
+            { scene_no: 3, location_code: 'LOC_04', time_label: 'Trưa' },
+            { scene_no: 4, location_code: 'LOC_04', time_label: 'Trưa' },
+            { scene_no: 5, location_code: 'LOC_05', time_label: 'Trưa' }
+          ]
+        }
+      },
+      platform: { dialogue_lines: lines },
+      assumptions: [],
+      verify_next: [],
+      sources: []
+    }
+  };
+
+  // Static Ken Burns eligibility checks directly
+  assert.equal(isEligibleForStaticKenBurns('Mai mắt đỏ hoe, lặng lẽ đặt đũa xuống bát rồi nhìn thẳng Phong.', 'nghẹn ngào'), true);
+  assert.equal(isEligibleForStaticKenBurns('Mai đứng dậy đi tới cửa chính lấy túi vải đeo lên vai.', 'dứt khoát'), false);
+  assert.equal(isEligibleForStaticKenBurns('Mai mở cửa chính bước ra ngoài rồi khép cửa lại sau lưng.', 'lặng lẽ'), false);
+
+  // 1) one_line_per_shot baseline = 29; smart_turn remains backward compatible
+  const oneLineTurns = buildOfflineTurnsFromScript({
+    scriptResult: scriptOutput.result,
+    locations: locs,
+    characters: chars,
+    groupingMode: 'one_line_per_shot'
+  });
+  assert.equal(oneLineTurns.length, 29);
+
+  const smartTurns = buildOfflineTurnsFromScript({
+    scriptResult: scriptOutput.result,
+    locations: locs,
+    characters: chars,
+    groupingMode: 'smart_turn'
+  });
+  assert.ok(smartTurns.every((t) => !t.renderMode), 'smart_turn must never emit static_ken_burns');
+
+  // 2) quota_saver without Ken Burns = 24 clips (exact 5 pairs merged, 1A+1B NOT merged!)
+  const quotaNoKbTurns = buildOfflineTurnsFromScript({
+    scriptResult: scriptOutput.result,
+    locations: locs,
+    characters: chars,
+    groupingMode: 'quota_saver',
+    useKenBurnsForStaticSilent: false
+  });
+  assert.equal(quotaNoKbTurns.length, 24, `Expected 24 clips, got ${quotaNoKbTurns.length}`);
+  assert.equal(quotaNoKbTurns.filter((t) => t.sourceLineCount === 2).length, 5);
+  assert.equal(quotaNoKbTurns[0].shotCode, '1A');
+  assert.equal(quotaNoKbTurns[0].sourceLineCount, 1, '1A complex Cluster Master must NOT merge with 1B');
+  assert.equal(quotaNoKbTurns[0].combinedLineVi, lines[0].line_vi);
+
+  // 3) Verbatim 100% spoken text preservation
+  const originalSpokenJoined = lines.map((l) => l.line_vi.trim()).filter(Boolean).join(' ');
+  const quotaSpokenJoined = quotaNoKbTurns.map((t) => t.combinedLineVi.trim()).filter(Boolean).join(' ');
+  assert.equal(quotaSpokenJoined, originalSpokenJoined);
+
+  // Verify every merged clip is <= 26 words and <= 8.5s
+  for (const t of quotaNoKbTurns) {
+    if (!t.isSilent) {
+      assert.ok(countWords(t.combinedLineVi) <= QUOTA_SAVER_MAX_WORDS_PER_CLIP, `${t.shotCode} exceeded 26 words`);
+      assert.ok(t.estimatedDurationSec <= 8.5, `${t.shotCode} exceeded 8.5s`);
+    }
+  }
+
+  // 4) quota_saver WITH Ken Burns (default true) = 24 total shots (23 AI video + 1 static_ken_burns)
+  const chain = await generateOfflineProductionChain({
+    item: {
+      ...SAMPLE_ITEM,
+      topic: 'Chồng không cho vợ ngồi chung mâm với đàn ông trong nhà và cái kết'
+    },
+    ownerId: 'uid_test',
+    channelId: 'chan_test',
+    platformId: 'tiktok',
+    scriptOutput,
+    existingOutputs: [scriptOutput],
+    characters: chars,
+    locations: locs,
+    groupingMode: 'quota_saver'
+  });
+
+  assert.equal(chain.useKenBurnsForStaticSilent, true);
+  assert.equal(chain.stats.totalShots, 24);
+  assert.equal(chain.stats.kenBurnsShots, 1);
+  assert.equal(chain.stats.videoShots, 23);
+  assert.equal(chain.stats.longSingleLines, 0, 'Merged 20-26w clips must NOT trigger red long-line warning');
+
+  const kbTurns = chain.turns.filter((t) => t.renderMode === 'static_ken_burns');
+  assert.equal(kbTurns.length, 1);
+  // 2E+2F merged (1 shift), 2G+2H merged (1 shift) -> old 2J becomes 2H
+  assert.equal(kbTurns[0].sceneNo, 2);
+  assert.match(kbTurns[0].stageDirectionVi, /đặt đũa/i);
+
+  // Moving SILENT shots (scene 3 & scene 4) MUST remain 'video'
+  const scene3Silent = chain.turns.find((t) => t.sceneNo === 3 && t.isSilent)!;
+  const scene4Silent = chain.turns.find((t) => t.sceneNo === 4 && t.isSilent)!;
+  assert.ok(!scene3Silent.renderMode || scene3Silent.renderMode === 'video');
+  assert.ok(!scene4Silent.renderMode || scene4Silent.renderMode === 'video');
+
+  // 5) Merged 2G+2H (now shot 2F) preserves table-slam stand-up + higher intensity angry tone + >=3s
+  const mergedSlam = chain.turns.find((t) => /đập tay mạnh xuống bàn/.test(t.stageDirectionVi))!;
+  assert.equal(mergedSlam.sourceLineCount, 2);
+  assert.equal(mergedSlam.mappedEmotionEn, 'angry and confrontational');
+  assert.ok(mergedSlam.estimatedDurationSec >= 3.0);
+  assert.ok(countWords(mergedSlam.combinedLineVi) >= 20);
+
+  // 6) Sync 6a <-> 6b & verify BOTH Google Flow/Whisk AND Muse AI v2.2 + PHẦN 5
+  const synced = syncImageAndVideoStoryboards(
+    JSON.stringify(chain.imageGen.result),
+    JSON.stringify(chain.videoGen.result)
+  );
+  assert.equal(synced.imageStatus.ok, true);
+  assert.equal(synced.videoStatus.ok, true);
+  assert.equal(synced.videoStatus.matchedCount, 24);
+  assert.equal(synced.videoStatus.mismatchWarningVi, undefined);
+
+  const sceneBible = synced.imageStatus.ok ? synced.imageStatus.sceneBible : [];
+
+  const musePack = buildMultiPlatformExternalRenderPack({
+    topicTitle: 'Chồng không cho vợ ngồi chung mâm với đàn ông trong nhà và cái kết',
+    frames: synced.frames,
+    characters: chars,
+    sceneBible,
+    aspectRatio: '9:16',
+    format: 'muse_ai',
+    museExportMode: 'agent_workflow',
+    motionAudioMode: 'veo3_native_lipsync',
+    includeMusePhase5PostSpec: true
+  });
+
+  const flowPack = buildMultiPlatformExternalRenderPack({
+    topicTitle: 'Chồng không cho vợ ngồi chung mâm với đàn ông trong nhà và cái kết',
+    frames: synced.frames,
+    characters: chars,
+    sceneBible,
+    aspectRatio: '9:16',
+    format: 'google_flow',
+    motionAudioMode: 'veo3_native_lipsync'
+  });
+
+  const museShotCodes = musePack.shots.filter((s) => s.sceneNumber !== null).map((s) => s.shotCode);
+  const flowShotCodes = flowPack.shots.filter((s) => s.sceneNumber !== null).map((s) => s.shotCode);
+  assert.deepEqual(museShotCodes, flowShotCodes);
+  assert.equal(museShotCodes.length, 24);
+
+  // Static Ken Burns shot in Muse AI & Google Flow emits SKIP VIDEO GEN instead of AI motion prompt
+  const kbShotCode = kbTurns[0].shotCode;
+  assert.match(musePack.sectionTexts.part4Shots, new RegExp(`\\(${kbShotCode}\\)[^\\n]*\\[STATIC_KEN_BURNS\\]`));
+  assert.match(musePack.sectionTexts.part4Shots, /\[SKIP VIDEO GEN — STATIC KEN BURNS FROM START FRAME\]/);
+  assert.match(flowPack.sectionTexts.part4Shots, /\[SKIP VIDEO GEN — STATIC KEN BURNS FROM START FRAME\]/);
+  assert.match(musePack.part5PostProductionSpec || '', new RegExp(`${kbShotCode} \\| target 3\\.0–3\\.5s \\| static_ken_burns`));
+  assert.match(musePack.part5PostProductionSpec || '', /ffmpeg zoompan/i);
+
+  // Merged slam+20w shot gets brisk pacing in Muse AI + tight_dialogue with opening impact SFX in PHẦN 5
+  const slamMuseShot = musePack.shots.find((s) => s.shotCode === mergedSlam.shotCode)!;
+  assert.match(
+    slamMuseShot.motionPromptEn,
+    /Starts speaking immediately on frame 1 with brisk, crisp natural pacing and zero dead air to finish the full line cleanly\./
+  );
+  assert.match(
+    musePack.part5PostProductionSpec || '',
+    new RegExp(`${mergedSlam.shotCode} \\| target \\d+(?:\\.\\d+)?s \\| tight_dialogue \\| next: clean cut \\(opening SFX: physical impact\\)`)
+  );
+  assert.match(musePack.part5PostProductionSpec || '', /split 20–26 word lines by punctuation\/clause/);
+
+  // Workflow template v2.2 documents Ken Burns skip & ffmpeg zoompan
+  const tplV22 = getMuseWorkflowTemplate({ includePhase5: true });
+  assert.match(tplV22, /SKIP VIDEO GEN — STATIC KEN BURNS FROM START FRAME/);
+  assert.match(tplV22, /ffmpeg zoompan/);
+});

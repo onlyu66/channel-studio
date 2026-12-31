@@ -7,12 +7,16 @@ import {
   SCHEMA_VERSION
 } from '../types/domain';
 import { CleanSceneFrame, mapCleanFrameToChannelSlotKey } from './cleanFrameStoryboard';
-import { buildShotContinuityPlan, MAX_IMAGE_CONDITIONING_REFS } from './characterContinuity';
+import { buildShotContinuityPlan, MAX_IMAGE_CONDITIONING_REFS, resolveConcreteLocationSpec } from './characterContinuity';
+import { enforceFramingRulesForShot, mapStageDirectionAndEmotionToEnglish } from './offlineWave1Generators';
+import { parseRawScreenplay } from './rawScreenplayConverter';
+import { normalizePronounsByCast } from './translateOfflineService';
 import {
   applyVisionFixPatchToPromptEn,
   buildCharacterVoiceDnaEn,
   buildEmptyLocationPlatePromptEn,
   buildEnvironmentOnlyStyleLock,
+  buildGoogleFlowIngredientRecipe,
   buildMasterStyleAnchorPromptEn,
   buildMasterStyleLockBlockEn,
   buildMultiPlatformExternalRenderPack,
@@ -20,6 +24,7 @@ import {
   detectDialectDriftRisksForNativeAudio,
   detectLexicalDialectMismatch,
   extractAutoSyncLocationsFromOutputs,
+  extractShortUpperOutfitEn,
   hasDynamicCameraMovement,
   inferAccentEnFromVoiceVi,
   isPanickedOrHesitantDeliveryTone,
@@ -29,9 +34,12 @@ import {
   resolvePreviousShotAnchor,
   sanitizeSpeakingVerbsForNativeAudioAction,
   sanitizeSpeakingVerbsForSilentRender,
+  stripDuplicateStyleTail,
+  stripMismatchedEnvironmentStyleClauses,
   stripSceneSpecificPropsForEmptyPlate,
   stripWardrobeColorComparisonsFromPalette,
-  validateContinuityAuditPayload
+  validateContinuityAuditPayload,
+  VEO3_SHORT_STYLE_ANCHOR_EN
 } from './sceneConsistencyEngine';
 
 const SAMPLE_CHARACTERS: ChannelCharacter[] = [
@@ -291,8 +299,11 @@ test('buildMultiPlatformExternalRenderPack generates valid 4-part packs for Goog
   assert.match(flowPack.sectionTexts.part2Locations, /EMPTY LOCATION ESTABLISHING PLATE/);
   assert.match(flowPack.sectionTexts.part3StyleLock, /Kodak Portra 400/);
   assert.equal(flowPack.shots[0].flowRecipe.flowMode, 'ingredients_to_video');
-  assert.equal(flowPack.shots[1].flowRecipe.flowMode, 'frames_to_video');
-  assert.match(flowPack.shots[1].flowRecipe.instructionVi, /Frames-to-Video/);
+  assert.ok(flowPack.shots[0].flowRecipe.ingredients.length <= 3);
+  // 1A (establishing_wide) -> 2A (closeup_reaction) is an angle cut, so Flow uses Ingredients to Video / Whisk (<= 3)
+  assert.equal(flowPack.shots[1].flowRecipe.flowMode, 'ingredients_to_video');
+  assert.ok(flowPack.shots[1].flowRecipe.ingredients.length <= 3);
+  assert.match(flowPack.shots[1].flowRecipe.instructionVi, /Ingredients to Video/);
   assert.match(flowPack.shots[1].motionPromptEn, /Smooth handheld pan/);
   assert.match(flowPack.shots[1].imagePromptEn, /Keep terracotta mug on the right side/);
 
@@ -463,10 +474,10 @@ test('Dual-Mode Lip-Sync: Veo 3 Native Audio injects speaker, Vietnamese dialogu
   assert.equal(veoPack.motionAudioMode, 'veo3_native_lipsync');
 
   const shot1Veo = veoPack.shots[0];
-  assert.match(shot1Veo.motionPromptEn, /DIALOGUE & LIP-SYNC \(NATIVE AUDIO\): CHAR_01 \(Minh Anh\)/);
+  assert.match(shot1Veo.motionPromptEn, /DIALOGUE & LIP-SYNC \(NATIVE AUDIO\): CHAR_01 \(Minh Anh, [^)]+\)/);
   assert.match(shot1Veo.motionPromptEn, /speaks directly in Vietnamese/);
   assert.match(shot1Veo.motionPromptEn, /"Em mang báo cáo tài chính quý này cho anh rồi nè\."/);
-  assert.match(shot1Veo.motionPromptEn, /LISTENER LOCK: CHAR_02 listens attentively with mouth naturally closed/);
+  assert.match(shot1Veo.motionPromptEn, /LISTENER LOCK: CHAR_02 \(Tuấn, [^)]+\) listens attentively with mouth naturally closed/);
   assert.match(shot1Veo.motionPromptEn, /Strictly zero on-screen subtitles, zero burned-in captions/);
 
   const shot2Veo = veoPack.shots[1];
@@ -487,9 +498,9 @@ test('Dual-Mode Lip-Sync: Veo 3 Native Audio injects speaker, Vietnamese dialogu
   });
 
   const shot1Dub = dubPack.shots[0];
-  assert.match(shot1Dub.motionPromptEn, /EXTERNAL LIP-SYNC READY: CHAR_01 \(Minh Anh\)/);
+  assert.match(shot1Dub.motionPromptEn, /EXTERNAL LIP-SYNC READY: CHAR_01 \(Minh Anh, [^)]+\)/);
   assert.match(shot1Dub.motionPromptEn, /mouth area well-lit and completely unobstructed/);
-  assert.match(shot1Dub.motionPromptEn, /LISTENER LOCK: CHAR_02 listens quietly with mouth naturally closed/);
+  assert.match(shot1Dub.motionPromptEn, /LISTENER LOCK: CHAR_02 \(Tuấn, [^)]+\) listens quietly with mouth naturally closed/);
   assert.ok(shot1Dub.dialogueCue);
   assert.equal(shot1Dub.dialogueCue?.speakerCode, 'CHAR_01');
   assert.match(shot1Dub.dialogueCue?.cueTextVi || '', /Em mang báo cáo tài chính/);
@@ -521,9 +532,9 @@ test('Dual-Mode Lip-Sync: Veo 3 Native Audio injects speaker, Vietnamese dialogu
   });
 
   const overriddenShot = overridePack.shots[0];
-  assert.match(overriddenShot.motionPromptEn, /DIALOGUE & LIP-SYNC \(NATIVE AUDIO\): CHAR_02 \(Tuấn\)/);
+  assert.match(overriddenShot.motionPromptEn, /DIALOGUE & LIP-SYNC \(NATIVE AUDIO\): CHAR_02 \(Tuấn, [^)]+\)/);
   assert.match(overriddenShot.motionPromptEn, /"Cảm ơn em, để anh xem ngay bây giờ nhé\."/);
-  assert.match(overriddenShot.motionPromptEn, /LISTENER LOCK: CHAR_01 listens attentively/);
+  assert.match(overriddenShot.motionPromptEn, /LISTENER LOCK: CHAR_01 \(Minh Anh, [^)]+\) listens attentively/);
   assert.equal(overriddenShot.speechSpec?.durationSec, 6);
 });
 
@@ -706,7 +717,7 @@ test('Character ↔ Scene ↔ Dialogue Sync: Step 4 dialogue_lines, unpadded/nam
   const shot1A = pack.shots[0];
   assert.equal(shot1A.speechSpec?.speakerCode, 'CHAR_01');
   assert.equal(shot1A.speechSpec?.speakerName, 'Minh Anh');
-  assert.match(shot1A.motionPromptEn, /DIALOGUE & LIP-SYNC \(NATIVE AUDIO\): CHAR_01 \(Minh Anh\)/);
+  assert.match(shot1A.motionPromptEn, /DIALOGUE & LIP-SYNC \(NATIVE AUDIO\): CHAR_01 \(Minh Anh, [^)]+\)/);
   assert.match(shot1A.motionPromptEn, /LISTENER LOCK: CHAR_02/);
 
   // Shot 1B -> CHAR_02 Tuấn resolved from Step 4 dialogue_lines AND bidirectionally synced into 1B's scene & image prompt!
@@ -717,7 +728,7 @@ test('Character ↔ Scene ↔ Dialogue Sync: Step 4 dialogue_lines, unpadded/nam
   assert.equal(shot1B.speechSpec?.speakerAutoSyncedToScene, true);
   assert.deepEqual(shot1B.matchedCharacterCodes, ['CHAR_01', 'CHAR_02']);
   assert.match(shot1B.imagePromptEn, /- CHAR_02: 30-year-old Vietnamese man/);
-  assert.match(shot1B.motionPromptEn, /DIALOGUE & LIP-SYNC \(NATIVE AUDIO\): CHAR_02 \(Tuấn\)/);
+  assert.match(shot1B.motionPromptEn, /DIALOGUE & LIP-SYNC \(NATIVE AUDIO\): CHAR_02 \(Tuấn, [^)]+\)/);
   assert.match(shot1B.motionPromptEn, /LISTENER LOCK: CHAR_01/);
   assert.match(shot1B.motionPromptEn, /Keep CHAR_01, CHAR_02 face, hair, and outfit/);
 
@@ -726,7 +737,7 @@ test('Character ↔ Scene ↔ Dialogue Sync: Step 4 dialogue_lines, unpadded/nam
   assert.deepEqual(shot2A.matchedCharacterCodes, ['CHAR_01', 'CHAR_02']);
   assert.equal(shot2A.speechSpec?.speakerCode, 'CHAR_02');
   assert.equal(shot2A.speechSpec?.speakerName, 'Tuấn');
-  assert.match(shot2A.motionPromptEn, /DIALOGUE & LIP-SYNC \(NATIVE AUDIO\): CHAR_02 \(Tuấn\)/);
+  assert.match(shot2A.motionPromptEn, /DIALOGUE & LIP-SYNC \(NATIVE AUDIO\): CHAR_02 \(Tuấn, [^)]+\)/);
   assert.match(shot2A.motionPromptEn, /LISTENER LOCK: CHAR_01/);
 
   // Case 2: Prefix stripping ("Tuấn: Cảm ơn em nhé!") + unpadded code ("CHAR_2") + Narrator lock ("NARRATOR")
@@ -1568,7 +1579,1502 @@ test('sanitizeSpeakingVerbsForNativeAudioAction & buildSyncedMotionPromptEn smoo
   assert.match(silentInNativePrompt, /^CHAR_01 speaks sharply across the room\./);
 });
 
+test('Pha 3: Empty Plate forwards settingDnaVi, strips urban style clauses & duplicate style blocks, Veo 3 uses short anchor sentence, Google Flow caps <= 3 Ingredients with cluster Master & strict mode split, and binds dynamic upper_outfit', () => {
+  const urbanStyleLock: ChannelStyleLock = {
+    ...SAMPLE_STYLE_LOCK,
+    enabled: true,
+    visualStyleEn: 'Naturalistic Vietnamese TV drama in authentic middle-class Vietnamese urban home interiors',
+    cameraLensEn: '35mm cinema lens',
+    lightingColorGradeEn: 'warm natural daylight, balanced contrast, realistic film grain and authentic natural skin textures across every single frame in the episode'
+  };
 
+  // 1. LOC_05 Empty Plate forwards settingDnaVi -> includes "closed wooden main door", strips urban style clause
+  const loc05: ChannelLocation = {
+    id: 'loc_05',
+    ownerId: 'uid_1',
+    channelId: 'ch_1',
+    code: 'LOC_05',
+    nameVi: 'Hiên trước cửa chính',
+    settingDnaVi: 'Hiên ngoài, cửa chính đã khép, bậc thềm gạch cũ',
+    settingDnaEn: '',
+    lightingTimeEn: 'Soft natural outdoor daylight under porch eaves',
+    keyPropsEn: '',
+    colorPaletteEn: 'warm plaster, muted tile gray',
+    isLocked: true,
+    createdAt: '',
+    updatedAt: '',
+    schemaVersion: SCHEMA_VERSION
+  };
+  const loc05Plate = buildEmptyLocationPlatePromptEn(loc05, {
+    styleLock: urbanStyleLock,
+    aspectRatio: '16:9',
+    format: 'google_flow'
+  });
+  assert.match(loc05Plate, /closed wooden main door/i);
+  assert.doesNotMatch(loc05Plate, /urban home interiors/i);
+  assert.doesNotMatch(loc05Plate, /sofa|teapot/i);
 
+  // Urban style clause IS preserved for genuinely urban indoor locations
+  assert.match(
+    stripMismatchedEnvironmentStyleClauses(urbanStyleLock.visualStyleEn, {
+      nameVi: 'Căn hộ chung cư hiện đại',
+      settingDnaEn: 'Modern city apartment living room'
+    }),
+    /urban home interiors/i
+  );
 
+  // 2. stripDuplicateStyleTail keeps at most 1 MASTER STYLE & COLOR LOCK block
+  const duplicated = 'Frame content.\n\nMASTER STYLE & COLOR LOCK:\nVisual Style: Natural.\n\nMASTER STYLE & COLOR LOCK:\nVisual Style: Natural.';
+  const deduped = stripDuplicateStyleTail(duplicated, 'Visual Style: Natural.');
+  assert.equal((deduped.match(/MASTER STYLE & COLOR LOCK:/g) || []).length, 1);
+
+  // 3. Dynamic upper_outfit extraction matches Mai / Phong / Tuấn
+  const mai: ChannelCharacter = {
+    id: 'c15',
+    ownerId: 'uid_1',
+    channelId: 'ch_1',
+    code: 'CHAR_15',
+    name: 'Mai',
+    roleVi: 'Vợ',
+    visualDnaVi: 'Nữ 28 tuổi',
+    visualDnaEn: '28-year-old Vietnamese woman',
+    defaultOutfitEn: 'worn dusty-pink puff-sleeve blouse, gray trousers, beige sandals',
+    voiceAccentVi: 'Giọng miền Bắc',
+    isLocked: true,
+    createdAt: '',
+    updatedAt: '',
+    schemaVersion: SCHEMA_VERSION
+  };
+  const phong: ChannelCharacter = {
+    id: 'c16',
+    ownerId: 'uid_1',
+    channelId: 'ch_1',
+    code: 'CHAR_16',
+    name: 'Phong',
+    roleVi: 'Anh chồng',
+    visualDnaVi: 'Nam 34 tuổi',
+    visualDnaEn: '34-year-old Vietnamese man',
+    defaultOutfitEn: 'white sleeveless tank top, black fabric trousers',
+    voiceAccentVi: 'Giọng miền Bắc',
+    isLocked: true,
+    createdAt: '',
+    updatedAt: '',
+    schemaVersion: SCHEMA_VERSION
+  };
+  const tuan: ChannelCharacter = {
+    id: 'c17',
+    ownerId: 'uid_1',
+    channelId: 'ch_1',
+    code: 'CHAR_17',
+    name: 'Tuấn',
+    roleVi: 'Chồng',
+    visualDnaVi: 'Nam 30 tuổi',
+    visualDnaEn: '30-year-old Vietnamese man',
+    defaultOutfitEn: 'navy-blue t-shirt, dark jeans',
+    voiceAccentVi: 'Giọng miền Bắc',
+    isLocked: true,
+    createdAt: '',
+    updatedAt: '',
+    schemaVersion: SCHEMA_VERSION
+  };
+  assert.equal(extractShortUpperOutfitEn(mai), 'dusty-pink blouse');
+  assert.equal(extractShortUpperOutfitEn(phong), 'white tank top');
+  assert.equal(extractShortUpperOutfitEn(tuan), 'navy-blue t-shirt');
+
+  // 4. End-to-end Google Flow / Whisk Pack:
+  //    - 1A Master (3 chars + LOC_04) -> <= 3 [NV_nói, NV2, LOC_04], no STYLE_LOCK image
+  //    - 2B Child 2-person same cluster -> [ANCHOR_1A, NV_nói, NV_nghe] (no LOC_04, no STYLE_LOCK)
+  //    - 3C Child 1-person same cluster -> [ANCHOR_1A, NV_nói]
+  //    - 3D Continuous adjacent same loc + same char + same angle -> frames_to_video (<= 3)
+  //    - 4A reverse_shot -> resolvePreviousShotAnchor === null & ingredients_to_video
+  //    - 5A LOC_05 -> resolvePreviousShotAnchor === null (cannot cross LOC_04 -> LOC_05)
+  const loc04: ChannelLocation = {
+    id: 'loc_04',
+    ownerId: 'uid_1',
+    channelId: 'ch_1',
+    code: 'LOC_04',
+    nameVi: 'Phòng khách kiêm bàn ăn nhà cấp 4',
+    settingDnaVi: 'Nhà cấp 4 nông thôn, bàn ăn đá trắng vân xám, mâm cơm, tivi treo tường',
+    settingDnaEn: 'rural Vietnamese single-story house dining area with white-and-gray marble dining table and wall-mounted television',
+    lightingTimeEn: 'Soft midday daylight',
+    keyPropsEn: 'marble dining table, meal tray',
+    colorPaletteEn: 'warm ivory, oak',
+    isLocked: true,
+    createdAt: '',
+    updatedAt: '',
+    schemaVersion: SCHEMA_VERSION
+  };
+
+  const clusterFrames: CleanSceneFrame[] = [
+    {
+      id: 's1a',
+      kind: 'scene',
+      sceneNumber: 1,
+      shotCode: '1A',
+      isSceneAnchor: true,
+      label: 'Cảnh 1A',
+      aspectRatio: '9:16',
+      cameraAngle: 'establishing_wide',
+      locationId: 'LOC_04',
+      charactersPresent: ['CHAR_15', 'CHAR_16', 'CHAR_17'],
+      basePromptEn: 'CHAR_16 points at the kitchen while CHAR_15 and CHAR_17 sit at the dining table.',
+      cleanPrompt: 'CHAR_16 points at the kitchen while CHAR_15 and CHAR_17 sit at the dining table.',
+      excludedFields: [],
+      videoPrompt: {
+        durationSec: 5,
+        cameraMovement: 'Static wide',
+        motionPromptEn: 'CHAR_16 leans forward across the dining table.',
+        cleanMotionPrompt: 'CHAR_16 leans forward across the dining table.',
+        speechMode: 'on_camera_lipsync',
+        speakerCode: 'CHAR_16',
+        spokenLineVi: 'Đàn bà xuống bếp ngồi.',
+        excludedFields: []
+      }
+    },
+    {
+      id: 's2b',
+      kind: 'scene',
+      sceneNumber: 2,
+      shotCode: '2B',
+      isSceneAnchor: false,
+      label: 'Cảnh 2B',
+      aspectRatio: '9:16',
+      cameraAngle: 'medium_two_shot',
+      locationId: 'LOC_04',
+      charactersPresent: ['CHAR_15', 'CHAR_17'],
+      basePromptEn: 'CHAR_15 looks calmly at CHAR_17.',
+      cleanPrompt: 'CHAR_15 looks calmly at CHAR_17.',
+      excludedFields: [],
+      videoPrompt: {
+        durationSec: 5,
+        cameraMovement: 'Gentle push-in',
+        motionPromptEn: 'CHAR_15 calmly speaks beside CHAR_17.',
+        cleanMotionPrompt: 'CHAR_15 calmly speaks beside CHAR_17.',
+        speechMode: 'on_camera_lipsync',
+        speakerCode: 'CHAR_15',
+        spokenLineVi: 'Em cũng là người trong nhà này.',
+        excludedFields: []
+      }
+    },
+    {
+      id: 's3c',
+      kind: 'scene',
+      sceneNumber: 3,
+      shotCode: '3C',
+      isSceneAnchor: false,
+      label: 'Cảnh 3C',
+      aspectRatio: '9:16',
+      cameraAngle: 'closeup_reaction',
+      locationId: 'LOC_04',
+      charactersPresent: ['CHAR_17'],
+      basePromptEn: 'CHAR_17 sits silently thinking.',
+      cleanPrompt: 'CHAR_17 sits silently thinking.',
+      excludedFields: [],
+      videoPrompt: {
+        durationSec: 4,
+        cameraMovement: 'Static hold',
+        motionPromptEn: 'CHAR_17 lowers his chopsticks slowly.',
+        cleanMotionPrompt: 'CHAR_17 lowers his chopsticks slowly.',
+        speechMode: 'on_camera_lipsync',
+        speakerCode: 'CHAR_17',
+        spokenLineVi: 'Mình ra ở riêng.',
+        excludedFields: []
+      }
+    },
+    {
+      id: 's3d',
+      kind: 'scene',
+      sceneNumber: 3,
+      shotCode: '3D',
+      isSceneAnchor: false,
+      label: 'Cảnh 3D',
+      aspectRatio: '9:16',
+      cameraAngle: 'closeup_reaction',
+      locationId: 'LOC_04',
+      charactersPresent: ['CHAR_17'],
+      basePromptEn: 'CHAR_17 continues speaking firmly.',
+      cleanPrompt: 'CHAR_17 continues speaking firmly.',
+      excludedFields: [],
+      videoPrompt: {
+        durationSec: 4,
+        cameraMovement: 'Subtle push-in',
+        motionPromptEn: 'CHAR_17 lifts his gaze steadily.',
+        cleanMotionPrompt: 'CHAR_17 lifts his gaze steadily.',
+        speechMode: 'on_camera_lipsync',
+        speakerCode: 'CHAR_17',
+        spokenLineVi: 'Anh quyết rồi.',
+        excludedFields: []
+      }
+    },
+    {
+      id: 's4a',
+      kind: 'scene',
+      sceneNumber: 4,
+      shotCode: '4A',
+      isSceneAnchor: false,
+      label: 'Cảnh 4A',
+      aspectRatio: '9:16',
+      cameraAngle: 'reverse_shot',
+      locationId: 'LOC_04',
+      charactersPresent: ['CHAR_16'],
+      basePromptEn: 'Reverse shot of CHAR_16 glaring angrily.',
+      cleanPrompt: 'Reverse shot of CHAR_16 glaring angrily.',
+      excludedFields: [],
+      videoPrompt: {
+        durationSec: 4,
+        cameraMovement: 'Static',
+        motionPromptEn: 'CHAR_16 slams the table.',
+        cleanMotionPrompt: 'CHAR_16 slams the table.',
+        speechMode: 'on_camera_lipsync',
+        speakerCode: 'CHAR_16',
+        spokenLineVi: 'Đi đi!',
+        excludedFields: []
+      }
+    },
+    {
+      id: 's5a',
+      kind: 'scene',
+      sceneNumber: 5,
+      shotCode: '5A',
+      isSceneAnchor: true,
+      label: 'Cảnh 5A',
+      aspectRatio: '9:16',
+      cameraAngle: 'establishing_wide',
+      locationId: 'LOC_05',
+      charactersPresent: ['CHAR_15', 'CHAR_17'],
+      basePromptEn: 'CHAR_15 and CHAR_17 step onto the porch outside the closed wooden main door.',
+      cleanPrompt: 'CHAR_15 and CHAR_17 step onto the porch outside the closed wooden main door.',
+      excludedFields: [],
+      videoPrompt: {
+        durationSec: 5,
+        cameraMovement: 'Slow pull-back',
+        motionPromptEn: 'CHAR_15 holds CHAR_17 hand on the porch.',
+        cleanMotionPrompt: 'CHAR_15 holds CHAR_17 hand on the porch.',
+        speechMode: 'silent',
+        spokenLineVi: '',
+        excludedFields: []
+      }
+    }
+  ];
+
+  // resolvePreviousShotAnchor rules
+  assert.equal(resolvePreviousShotAnchor(clusterFrames[4], clusterFrames), null, 'reverse_shot must not chain previous shot');
+  assert.equal(resolvePreviousShotAnchor(clusterFrames[5], clusterFrames), null, 'Cannot cross LOC_04 -> LOC_05');
+  assert.equal(resolvePreviousShotAnchor(clusterFrames[3], clusterFrames)?.shotCode, '3C');
+
+  const pack = buildMultiPlatformExternalRenderPack({
+    topicTitle: 'Chồng không cho vợ ngồi chung mâm',
+    frames: clusterFrames,
+    characters: [mai, phong, tuan],
+    channelLocations: [loc04, loc05],
+    styleLock: urbanStyleLock,
+    aspectRatio: '9:16',
+    format: 'google_flow',
+    motionAudioMode: 'veo3_native_lipsync',
+    chainPreviousShot: true
+  });
+
+  // Hard cap <= 3 & no STYLE_LOCK image on ANY shot
+  for (const shot of pack.shots) {
+    assert.ok(shot.flowRecipe.ingredients.length <= 3, `${shot.shotCode} exceeded 3 Ingredients`);
+    assert.ok(!shot.flowRecipe.ingredients.some((i) => i.kind === 'style'), `${shot.shotCode} must drop STYLE_LOCK image`);
+    assert.doesNotMatch(shot.imagePromptEn, /urban home interiors/i, `${shot.shotCode} must strip urban style on rural/porch LOC`);
+    assert.equal((shot.imagePromptEn.match(/MASTER STYLE & COLOR LOCK:/g) || []).length, 1, `${shot.shotCode} must have exactly 1 Style Lock block`);
+    assert.ok(shot.motionPromptEn.includes(VEO3_SHORT_STYLE_ANCHOR_EN), `${shot.shotCode} Veo 3 prompt must use exact short anchor sentence`);
+    assert.doesNotMatch(shot.motionPromptEn, /authentic natural skin textures across every single frame/i, `${shot.shotCode} Veo 3 prompt must drop full Style Lock`);
+  }
+
+  // Shot 1A Master: dùng chung tiêu chí lượt thoại cao nhất với COVER (CHAR_17 có 2 lượt ở 3C/3D, CHAR_16 speaker 1A có 1 lượt)
+  assert.equal(pack.shots[0].flowRecipe.flowMode, 'ingredients_to_video');
+  assert.deepEqual(pack.shots[0].flowRecipe.ingredients.map((i) => i.code), ['CHAR_16', 'CHAR_17', 'LOC_04']);
+  assert.match(pack.shots[0].flowRecipe.instructionVi, /CHAR_15/);
+
+  // Shot 2B Child 2-person sharing cluster anchor 1A: [ANCHOR_1A, CHAR_15, CHAR_17] (no LOC_04)
+  assert.equal(pack.shots[1].flowRecipe.flowMode, 'ingredients_to_video');
+  assert.deepEqual(pack.shots[1].flowRecipe.ingredients.map((i) => i.code), ['ANCHOR_1A', 'CHAR_15', 'CHAR_17']);
+
+  // Shot 3C Child 1-person sharing cluster anchor 1A: [ANCHOR_1A, CHAR_17]
+  assert.equal(pack.shots[2].flowRecipe.flowMode, 'ingredients_to_video');
+  assert.deepEqual(pack.shots[2].flowRecipe.ingredients.map((i) => i.code), ['ANCHOR_1A', 'CHAR_17']);
+
+  // Shot 3D Continuous adjacent same loc + same char + same angle -> frames_to_video
+  assert.equal(pack.shots[3].flowRecipe.flowMode, 'frames_to_video');
+  assert.deepEqual(pack.shots[3].flowRecipe.ingredients.map((i) => i.code), ['PREV_3C', 'CHAR_17']);
+
+  // Shot 4A reverse_shot -> ingredients_to_video with ANCHOR_1A
+  assert.equal(pack.shots[4].flowRecipe.flowMode, 'ingredients_to_video');
+  assert.deepEqual(pack.shots[4].flowRecipe.ingredients.map((i) => i.code), ['ANCHOR_1A', 'CHAR_16']);
+
+  // Shot 5A new location LOC_05 -> Master shot [CHAR_15, CHAR_17, LOC_05], no previousShotCode
+  assert.equal(pack.shots[5].flowRecipe.flowMode, 'ingredients_to_video');
+  assert.equal(pack.shots[5].previousShotCode, null);
+  assert.deepEqual(pack.shots[5].flowRecipe.ingredients.map((i) => i.code), ['CHAR_15', 'CHAR_17', 'LOC_05']);
+
+  // Dynamic upper_outfit in DIALOGUE & LIP-SYNC and LISTENER LOCK
+  assert.match(pack.shots[0].motionPromptEn, /DIALOGUE & LIP-SYNC \(NATIVE AUDIO\): CHAR_16 \(Phong, white tank top\)/);
+  assert.match(pack.shots[0].motionPromptEn, /LISTENER LOCK: CHAR_15 \(Mai, dusty-pink blouse\), CHAR_17 \(Tuấn, navy-blue t-shirt\)/);
+  assert.match(pack.shots[1].motionPromptEn, /DIALOGUE & LIP-SYNC \(NATIVE AUDIO\): CHAR_15 \(Mai, dusty-pink blouse\)/);
+  assert.match(pack.shots[1].motionPromptEn, /LISTENER LOCK: CHAR_17 \(Tuấn, navy-blue t-shirt\)/);
+
+  // Unit check direct call to buildGoogleFlowIngredientRecipe with 3+ chars & styleLock enabled
+  const directRecipe = buildGoogleFlowIngredientRecipe({
+    matchedCharacters: [mai, phong, tuan],
+    matchedLocation: { id: 'LOC_04', nameVi: 'Phòng khách', settingDnaEn: 'dining room', lightingTimeEn: 'daylight' },
+    styleLock: urbanStyleLock
+  });
+  assert.equal(directRecipe.ingredients.length, 3);
+  assert.ok(!directRecipe.ingredients.some((i) => i.kind === 'style'));
+});
+
+test('5 real-world bug fixes: exact Mai/Tuấn parse & legacy repair, male pronoun elimination, 3F/4C framing sync, \\n\\n + Part 3/LOC_05 style strip + no curtains + marble table, emotion priority, and 1A opposing pair', () => {
+  // 1a. Parse exact verbatim Mai & Tuấn strings with (age, role) parens
+  const parsed = parseRawScreenplay({
+    rawText: [
+      'Tên video: Chồng không cho vợ ngồi chung mâm với đàn ông trong nhà và cái kết',
+      'NHÂN VẬT:',
+      '- Mai (28 tuổi, vợ): khuôn mặt hiền lành có nét khắc khổ, tóc đen dài buộc thấp đơn giản, mặc áo kiểu hồng đất tay bồng đã cũ, tay áo hơi nhăn và quần vải ống suông xám tro giản dị, dép quai hậu be nhạt đã sờn.',
+      '- Phong (30 tuổi, chồng): mặc áo ba lỗ trắng.',
+      '- Tuấn (29 tuổi, em trai chồng): mặc áo phông xanh than dáng rộng.',
+      'CẢNH 1:',
+      '- Mai: Anh ơi.'
+    ].join('\n'),
+    existingCharacters: [],
+    existingLocations: [],
+    channelId: 'ch_1',
+    ownerId: 'uid_1',
+    itemId: 'item_1'
+  });
+  const pMai = parsed.characters.find((c) => c.name === 'Mai')!;
+  const pTuan = parsed.characters.find((c) => c.name === 'Tuấn')!;
+  assert.equal(pMai.detectedGender, 'female');
+  assert.equal(pMai.detectedAge, 28);
+  assert.match(pMai.visualDnaEn, /28-year-old Vietnamese woman/i);
+  assert.match(pMai.visualDnaEn, /gentle kind face/i);
+  assert.match(pMai.visualDnaEn, /weathered humble features/i);
+  assert.doesNotMatch(pMai.visualDnaEn, /stern sharp facial features/i);
+  assert.match(pMai.visualDnaEn, /low tied black hair/i);
+  assert.match(pMai.defaultOutfitEn, /worn dusty-pink puff-sleeve blouse/i);
+  assert.match(pMai.defaultOutfitEn, /worn pale-beige sandals/i);
+  assert.equal(pTuan.detectedGender, 'male');
+  assert.equal(pTuan.detectedAge, 29);
+  assert.match(pTuan.defaultOutfitEn, /loose navy-blue t-shirt/i);
+
+  // 1b. Legacy saved records (Mai only gray trousers + conflicting face, Tuấn only t-shirt, LOC_04 dirty title)
+  const legacyMai: ChannelCharacter = {
+    id: 'c_mai',
+    ownerId: 'u1',
+    channelId: 'ch1',
+    code: 'CHAR_15',
+    name: 'Mai',
+    roleVi: 'Vợ, 28 tuổi',
+    visualDnaVi:
+      'khuôn mặt hiền lành có nét khắc khổ, tóc đen dài buộc thấp đơn giản, mặc áo kiểu hồng đất tay bồng đã cũ, tay áo hơi nhăn và quần vải ống suông xám tro giản dị, dép quai hậu be nhạt đã sờn.',
+    visualDnaEn: '28-year-old Vietnamese woman, gentle kind face, stern sharp facial features',
+    defaultOutfitEn: 'gray fabric trousers',
+    signaturePropsEn: '',
+    negativeTraitsEn: '',
+    isLocked: true,
+    createdAt: '',
+    updatedAt: ''
+  };
+  const legacyPhong: ChannelCharacter = {
+    id: 'c_phong',
+    ownerId: 'u1',
+    channelId: 'ch1',
+    code: 'CHAR_16',
+    name: 'Phong',
+    roleVi: 'Chồng, 30 tuổi',
+    visualDnaVi: 'nam 30 tuổi, gia trưởng, mặc áo ba lỗ trắng',
+    visualDnaEn: '30-year-old Vietnamese man, stern expression',
+    defaultOutfitEn: 'white sleeveless tank top, gray shorts',
+    signaturePropsEn: '',
+    negativeTraitsEn: '',
+    isLocked: true,
+    createdAt: '',
+    updatedAt: ''
+  };
+  const legacyTuan: ChannelCharacter = {
+    id: 'c_tuan',
+    ownerId: 'u1',
+    channelId: 'ch1',
+    code: 'CHAR_17',
+    name: 'Tuấn',
+    roleVi: 'Em trai chồng, 29 tuổi',
+    visualDnaVi: 'nam 29 tuổi, mặc áo phông xanh than dáng rộng',
+    visualDnaEn: '29-year-old Vietnamese man',
+    defaultOutfitEn: 't-shirt, dark jeans',
+    signaturePropsEn: '',
+    negativeTraitsEn: '',
+    isLocked: true,
+    createdAt: '',
+    updatedAt: ''
+  };
+
+  const legacyLoc04: ChannelLocation = {
+    id: 'l_04',
+    ownerId: 'u1',
+    channelId: 'ch1',
+    code: 'LOC_04',
+    nameVi: 'Phòng khách gia đình (Cảnh 5: Hiên trước cửa chính)',
+    settingDnaVi: 'Phòng khách nhà cấp 4 nông thôn, bàn ăn đá trắng vân xám chân đồng, mâm cơm, tivi bật, tủ gỗ gần cửa',
+    settingDnaEn: '',
+    lightingTimeEn: '',
+    keyPropsEn: '',
+    colorPaletteEn: 'warm natural wood, white marble',
+    negativeTraitsEn: '',
+    isLocked: true,
+    createdAt: '',
+    updatedAt: ''
+  };
+  const legacyLoc05: ChannelLocation = {
+    id: 'l_05',
+    ownerId: 'u1',
+    channelId: 'ch1',
+    code: 'LOC_05',
+    nameVi: 'Hiên trước cửa chính',
+    settingDnaVi: 'hiên ngoài cửa chính đã khép, Trưa cuối tuần',
+    settingDnaEn: '',
+    lightingTimeEn: '',
+    keyPropsEn: '',
+    colorPaletteEn: '',
+    negativeTraitsEn: '',
+    isLocked: true,
+    createdAt: '',
+    updatedAt: ''
+  };
+
+  const styleLock: ChannelStyleLock = {
+    enabled: true,
+    styleNameVi: 'Phim gia đình Việt',
+    visualStyleEn:
+      'Photorealistic contemporary Vietnamese family TV drama set in authentic middle-class Vietnamese urban home interiors with warm wooden dining furniture and tidy lived-in Vietnamese kitchen and living room details',
+    cameraLensEn: '35mm cinema lens, natural eye-level perspective',
+    lightingColorGradeEn: 'soft natural household interior lighting, balanced warm film grade',
+    negativeStyleEn: 'cartoon, anime',
+    updatedAt: '2026-01-01T00:00:00Z'
+  };
+
+  const makeFrame = (overrides: Partial<CleanSceneFrame>): CleanSceneFrame => ({
+    id: overrides.shotCode || 'f1',
+    kind: 'scene',
+    sceneNumber: 1,
+    shotCode: '1A',
+    label: overrides.shotCode || '1A',
+    aspectRatio: '16:9',
+    basePromptEn: '',
+    cleanPrompt: '',
+    charactersPresent: [],
+    locationId: 'LOC_04',
+    cameraAngle: 'establishing_wide',
+    isSceneAnchor: false,
+    excludedFields: [],
+    videoPrompt: null,
+    ...overrides
+  });
+
+  const frames: CleanSceneFrame[] = [
+    makeFrame({
+      id: 'f_1A',
+      sceneNumber: 1,
+      shotCode: '1A',
+      isSceneAnchor: true,
+      cameraAngle: 'establishing_wide',
+      charactersPresent: ['CHAR_15', 'CHAR_17', 'CHAR_16'],
+      basePromptEn:
+        'Wide establishing shot, CHAR_16 sits with the lit television directly behind her in the background, Photorealistic contemporary Vietnamese family TV drama, natural film grain, balanced headroom and clear lower frame for 1 to 3 characters, clean composition',
+      videoPrompt: {
+        motionPromptEn: 'CHAR_16 gestures sharply across the table.',
+        cleanMotionPrompt: 'CHAR_16 gestures sharply across the table.',
+        charactersPresent: ['CHAR_15', 'CHAR_17', 'CHAR_16'],
+        excludedFields: [],
+        cameraMovement: 'static tripod',
+        durationSec: 5,
+        speechMode: 'on_camera_lipsync',
+        speakerCode: 'CHAR_16',
+        spokenLineVi: 'Mâm này chỉ đàn ông ngồi thôi!'
+      }
+    }),
+    makeFrame({
+      id: 'f_2B',
+      sceneNumber: 2,
+      shotCode: '2B',
+      cameraAngle: 'medium_two_shot',
+      charactersPresent: ['CHAR_17', 'CHAR_15'],
+      basePromptEn: 'Medium shot, CHAR_17 siding with her older brother at the table',
+      videoPrompt: {
+        motionPromptEn: 'CHAR_17 looks away, siding with her older brother.',
+        cleanMotionPrompt: 'CHAR_17 looks away, siding with her older brother.',
+        charactersPresent: ['CHAR_17', 'CHAR_15'],
+        excludedFields: [],
+        cameraMovement: 'static',
+        durationSec: 5,
+        speechMode: 'on_camera_lipsync',
+        speakerCode: 'CHAR_17',
+        spokenLineVi: 'Anh em nói đúng đấy chị ạ.'
+      }
+    }),
+    makeFrame({
+      id: 'f_2G',
+      sceneNumber: 2,
+      shotCode: '2G',
+      cameraAngle: 'closeup_reaction',
+      charactersPresent: ['CHAR_16'],
+      basePromptEn: 'CHAR_16 slammed her hand on the table angrily',
+      videoPrompt: {
+        motionPromptEn: 'CHAR_16 slammed her hand on the table angrily.',
+        cleanMotionPrompt: 'CHAR_16 slammed her hand on the table angrily.',
+        charactersPresent: ['CHAR_16'],
+        excludedFields: [],
+        cameraMovement: 'static',
+        durationSec: 5,
+        speechMode: 'on_camera_lipsync',
+        speakerCode: 'CHAR_16',
+        spokenLineVi: 'Cô im đi!'
+      }
+    }),
+    makeFrame({
+      id: 'f_3F',
+      sceneNumber: 3,
+      shotCode: '3F',
+      cameraAngle: 'medium_two_shot',
+      charactersPresent: ['CHAR_15'],
+      basePromptEn: 'CHAR_15 pushes the rice bowl aside and turns toward the door to grab her bag'
+    }),
+    makeFrame({
+      id: 'f_3G',
+      sceneNumber: 3,
+      shotCode: '3G',
+      cameraAngle: 'medium_two_shot',
+      charactersPresent: ['CHAR_16'],
+      basePromptEn: 'CHAR_16 gritted her teeth, her hands clenched tightly on the table',
+      videoPrompt: {
+        motionPromptEn: 'CHAR_16 gritted her teeth, her hands clenched tightly on the table.',
+        cleanMotionPrompt: 'CHAR_16 gritted her teeth, her hands clenched tightly on the table.',
+        charactersPresent: ['CHAR_16'],
+        excludedFields: [],
+        cameraMovement: 'static',
+        durationSec: 5,
+        speechMode: 'on_camera_lipsync',
+        speakerCode: 'CHAR_16',
+        spokenLineVi: 'Bước ra khỏi nhà này đừng quay lại!'
+      }
+    }),
+    makeFrame({
+      id: 'f_4C',
+      sceneNumber: 4,
+      shotCode: '4C',
+      cameraAngle: 'medium_wide',
+      charactersPresent: ['CHAR_15', 'CHAR_16'],
+      basePromptEn: 'Medium wide shot, CHAR_15 opens the door while CHAR_16 remains seated'
+    }),
+    makeFrame({
+      id: 'f_5A',
+      sceneNumber: 5,
+      shotCode: '5A',
+      isSceneAnchor: true,
+      locationId: 'LOC_05',
+      cameraAngle: 'medium_two_shot',
+      charactersPresent: ['CHAR_15'],
+      basePromptEn: 'Medium shot, CHAR_15 steps onto the quiet porch outside'
+    })
+  ];
+
+  const pack = buildMultiPlatformExternalRenderPack({
+    topicTitle: 'Chồng không cho vợ ngồi chung mâm',
+    frames,
+    characters: [legacyMai, legacyPhong, legacyTuan],
+    channelLocations: [legacyLoc04, legacyLoc05],
+    styleLock,
+    aspectRatio: '16:9',
+    format: 'google_flow',
+    motionAudioMode: 'veo3_native_lipsync'
+  });
+
+  // 1. Legacy repair verified in Part 1 & Veo 3
+  assert.match(pack.sectionTexts.part1Characters, /worn dusty-pink puff-sleeve blouse/i);
+  assert.match(pack.sectionTexts.part1Characters, /low tied black hair/i);
+  assert.match(pack.sectionTexts.part1Characters, /worn pale-beige sandals/i);
+  assert.doesNotMatch(pack.sectionTexts.part1Characters, /soft ivory cotton blouse with clean collar/i);
+  assert.doesNotMatch(pack.sectionTexts.part1Characters, /stern sharp facial features/i);
+  assert.match(pack.sectionTexts.part1Characters, /loose navy-blue t-shirt/i);
+  assert.match(pack.shots[0].motionPromptEn, /CHAR_15 \(Mai, dusty-pink blouse\)/i);
+
+  // 2. Part 2 LOC_04 clean title, no window curtains fallback, exact marble table phrasing
+  assert.doesNotMatch(pack.sectionTexts.part2Locations, /\(Cảnh 5: Hiên trước cửa chính\)/i);
+  assert.doesNotMatch(pack.sectionTexts.part2Locations, /filtering through sheer window curtains/i);
+  assert.match(pack.sectionTexts.part2Locations, /white marble dining table with gray veins and gold-bronze legs/i);
+
+  // 3. Part 3 & LOC_05 / 5A strip mismatched urban / indoor dining furniture style clauses
+  assert.doesNotMatch(pack.sectionTexts.part3StyleLock, /urban home interiors/i);
+  const shot5A = pack.shots.find((s) => s.shotCode === '5A')!;
+  assert.doesNotMatch(shot5A.imagePromptEn, /warm wooden dining furniture/i);
+  assert.doesNotMatch(shot5A.imagePromptEn, /kitchen and living room details/i);
+  assert.doesNotMatch(shot5A.imagePromptEn, /household interior lighting/i);
+
+  // 4. Male pronoun leaks eliminated in BOTH Keyframe & Motion Prompt
+  const shot1A = pack.shots.find((s) => s.shotCode === '1A')!;
+  const shot2B = pack.shots.find((s) => s.shotCode === '2B')!;
+  const shot2G = pack.shots.find((s) => s.shotCode === '2G')!;
+  const shot3G = pack.shots.find((s) => s.shotCode === '3G')!;
+  assert.match(shot1A.imagePromptEn, /directly behind the table in the background/i);
+  assert.match(shot2B.imagePromptEn, /siding with his older brother/i);
+  assert.match(shot2B.motionPromptEn, /siding with his older brother/i);
+  assert.match(shot2G.imagePromptEn, /CHAR_16 slammed his hand on the table/i);
+  assert.match(shot2G.motionPromptEn, /CHAR_16 slammed his hand on the table/i);
+  assert.match(shot3G.imagePromptEn, /CHAR_16 gritted his teeth, his hands clenched tightly/i);
+  assert.match(shot3G.motionPromptEn, /CHAR_16 gritted his teeth, his hands clenched tightly/i);
+
+  // 5. Part 4 keeps \n\n breaks and removes duplicate TV drama style inside SCENE & ACTION
+  assert.match(shot1A.imagePromptEn, /\n\nCHARACTERS IN FRAME/);
+  assert.match(shot1A.imagePromptEn, /\n\nLOCKED ENVIRONMENT/);
+  assert.match(shot1A.imagePromptEn, /\n\nCAMERA & BLOCKING/);
+  assert.match(shot1A.imagePromptEn, /\n\nMASTER STYLE & COLOR LOCK/);
+  assert.match(shot1A.imagePromptEn, /\n\nADDITIONAL AVOID RULES/);
+  const sceneActionPart = shot1A.imagePromptEn.split('\n\nCHARACTERS IN FRAME')[0];
+  assert.doesNotMatch(sceneActionPart, /balanced headroom and clear lower frame for 1 to 3 characters/i);
+
+  // 6. 3F SILENT framing lifted & 4C CAMERA & BLOCKING synced to medium_wide
+  assert.equal(
+    enforceFramingRulesForShot({
+      cameraAngle: 'closeup_reaction',
+      isSilent: true,
+      stageDirectionVi: 'đẩy bát cơm, quay người đi ra cửa lấy túi',
+      presentCount: 1,
+      sceneParticipantCount: 3
+    }),
+    'medium_wide'
+  );
+  const shot4C = pack.shots.find((s) => s.shotCode === '4C')!;
+  assert.match(shot4C.imagePromptEn, /CAMERA & BLOCKING:\nFraming: Medium-wide shot/i);
+  assert.doesNotMatch(shot4C.imagePromptEn, /Waist-up medium group shot/i);
+
+  // 7. Emotion priority (bức xúc, chua chát, châm biếm) & 1A primary opposing pair Ingredients
+  const emo1D = mapStageDirectionAndEmotionToEnglish('', 'bức xúc, tủi thân');
+  assert.notEqual(emo1D.emotionEn, 'sorrowful and heartfelt');
+  assert.equal(emo1D.emotionEn, 'frustrated and indignant');
+  const emo2C = mapStageDirectionAndEmotionToEnglish('', 'chua chát, châm biếm, điềm tĩnh');
+  assert.notEqual(emo2C.emotionEn, 'calm and gentle');
+  assert.equal(emo2C.emotionEn, 'bitter and sarcastic');
+
+  // 1A Ingredients prioritize primary opposing pair (CHAR_16 + CHAR_15 + LOC_04), omitting secondary CHAR_17
+  assert.deepEqual(
+    shot1A.flowRecipe.ingredients.map((i) => i.code),
+    ['CHAR_16', 'CHAR_15', 'LOC_04']
+  );
+
+  // Direct normalizePronounsByCast check on mixed-cast 2B clause
+  assert.equal(
+    normalizePronounsByCast(
+      'CHAR_17 siding with her older brother',
+      ['CHAR_17', 'CHAR_15'],
+      [legacyMai, legacyPhong, legacyTuan],
+      'CHAR_17'
+    ),
+    'CHAR_17 siding with his older brother'
+  );
+});
+
+test('86. Round-2 regression: Part 4 outfit/face re-sync, standalone tone_en male pronouns, LOC_04 marble upgrade, LOC_05 porch lighting & commas, 1A opposing pair & stale 4C framing', () => {
+  const makeChar = (overrides: Partial<ChannelCharacter> & Pick<ChannelCharacter, 'id' | 'code' | 'name'>): ChannelCharacter => ({
+    ownerId: 'u1',
+    channelId: 'ch1',
+    roleVi: '',
+    visualDnaVi: '',
+    visualDnaEn: '',
+    defaultOutfitEn: '',
+    signaturePropsEn: '',
+    negativeTraitsEn: '',
+    voiceAccentVi: 'Miền Bắc',
+    voiceAccentEn: 'Northern Vietnamese accent',
+    voiceStyleVi: '',
+    isLocked: true,
+    createdAt: '',
+    updatedAt: '',
+    ...overrides
+  });
+  const makeFrame = (overrides: Partial<CleanSceneFrame>): CleanSceneFrame => ({
+    id: overrides.shotCode || 'r2_f',
+    kind: 'scene',
+    sceneNumber: 1,
+    shotCode: '1A',
+    label: overrides.shotCode || '1A',
+    aspectRatio: '16:9',
+    basePromptEn: '',
+    cleanPrompt: '',
+    charactersPresent: [],
+    locationId: 'LOC_04',
+    cameraAngle: 'establishing_wide',
+    isSceneAnchor: false,
+    excludedFields: [],
+    videoPrompt: null,
+    ...overrides
+  });
+
+  const legacyMai = makeChar({
+    id: 'c_15',
+    code: 'CHAR_15',
+    name: 'Mai',
+    roleVi: 'Vợ',
+    visualDnaVi:
+      'Người phụ nữ 28 tuổi, khuôn mặt hiền lành có nét khắc khổ, tóc đen dài buộc thấp, mặc áo kiểu hồng đất tay bồng đã cũ, quần vải ống suông xám tro, dép quai hậu be nhạt đã sờn',
+    visualDnaEn: '28-year-old Vietnamese woman, gentle kind face, stern sharp facial features',
+    defaultOutfitEn: 'gray fabric trousers',
+    signaturePropsEn: ''
+  });
+  const legacyPhong = makeChar({
+    id: 'c_16',
+    code: 'CHAR_16',
+    name: 'Phong',
+    roleVi: 'Chồng',
+    visualDnaVi: 'Người đàn ông 32 tuổi, gương mặt gia trưởng, mặc áo sơ mi trắng',
+    visualDnaEn: '32-year-old Vietnamese man, stern paternalistic face',
+    defaultOutfitEn: 'white button-up shirt',
+    signaturePropsEn: ''
+  });
+  const legacyTuan = makeChar({
+    id: 'c_17',
+    code: 'CHAR_17',
+    name: 'Tuấn',
+    roleVi: 'Em trai chồng',
+    visualDnaVi: 'Người đàn ông 29 tuổi, mặc áo phông xanh than dáng rộng',
+    visualDnaEn: '29-year-old Vietnamese man, smug smirk',
+    defaultOutfitEn: 't-shirt',
+    signaturePropsEn: ''
+  });
+
+  const loc04GenericMarble: ChannelLocation = {
+    id: 'loc_04_m',
+    ownerId: 'u1',
+    channelId: 'ch1',
+    code: 'LOC_04',
+    nameVi: 'Phòng khách kiêm phòng ăn nhà cấp 4 (Cảnh 5: Hiên trước cửa chính)',
+    settingDnaVi: 'Phòng khách kiêm phòng ăn, nổi bật bàn ăn đá trắng vân xám chân đồng',
+    settingDnaEn: 'modest Vietnamese dining room with modern family dining table and ceramic tiled floors',
+    lightingTimeEn: 'Soft diffused natural window daylight balanced with warm practical household interior lighting',
+    keyPropsEn: '',
+    colorPaletteEn: 'warm beige, light gray',
+    negativeTraitsEn: '',
+    isLocked: false,
+    createdAt: '',
+    updatedAt: ''
+  };
+  const loc05PorchDirty: ChannelLocation = {
+    id: 'loc_05_p',
+    ownerId: 'u1',
+    channelId: 'ch1',
+    code: 'LOC_05',
+    nameVi: 'Hiên trước cửa chính',
+    settingDnaVi: 'Hiên trước cửa chính ngoài trời, nền gạch men',
+    settingDnaEn: 'modest front porch outside main entrance with ceramic tiled floors,, practical everyday Vietnamese attire',
+    lightingTimeEn: 'Soft diffused natural window daylight balanced with warm practical household interior lighting, consistent white balance',
+    keyPropsEn: '',
+    colorPaletteEn: 'soft daylight neutral',
+    negativeTraitsEn: '',
+    isLocked: false,
+    createdAt: '',
+    updatedAt: ''
+  };
+
+  const styleLock: ChannelStyleLock = {
+    enabled: true,
+    styleNameVi: 'Rural Drama',
+    visualStyleEn:
+      'Photorealistic contemporary Vietnamese family TV drama, warm wooden dining furniture, tidy lived-in Vietnamese kitchen and living room details, Soft diffused natural window daylight balanced with warm practical household interior lighting, consistent white balance',
+    cameraLensEn: '50mm natural lens',
+    lightingColorGradeEn: 'Soft diffused natural window daylight balanced with warm practical household interior lighting',
+    negativeStyleEn: 'text, watermark',
+    updatedAt: '2026-01-01T00:00:00Z'
+  };
+
+  const frames: CleanSceneFrame[] = [
+    makeFrame({
+      id: 'r2_1A',
+      sceneNumber: 1,
+      shotCode: '1A',
+      isSceneAnchor: true,
+      locationId: 'LOC_04',
+      cameraAngle: 'medium_wide',
+      charactersPresent: ['CHAR_15', 'CHAR_16', 'CHAR_17'],
+      basePromptEn:
+        'Medium wide shot, CHAR_15 (28-year-old Vietnamese woman, gentle kind face, stern sharp facial features, wearing gray fabric trousers) stands holding dishes beside CHAR_16 (32-year-old Vietnamese man) with the lit television directly behind her in the background, while CHAR_17 (29-year-old Vietnamese man, wearing t-shirt) watches',
+      videoPrompt: {
+        motionPromptEn: 'CHAR_17 glances toward CHAR_15 at the table.',
+        cleanMotionPrompt: 'CHAR_17 glances toward CHAR_15 at the table.',
+        charactersPresent: ['CHAR_15', 'CHAR_16', 'CHAR_17'],
+        excludedFields: [],
+        cameraMovement: 'static',
+        durationSec: 5,
+        speechMode: 'on_camera_lipsync',
+        // Cố tình để em trai chồng làm speakerCode ở 1A để test ưu tiên cặp đối lập chính
+        speakerCode: 'CHAR_17',
+        spokenLineVi: 'Mâm này hết chỗ rồi chị ơi.'
+      }
+    }),
+    makeFrame({
+      id: 'r2_2B',
+      sceneNumber: 2,
+      shotCode: '2B',
+      locationId: 'LOC_04',
+      cameraAngle: 'closeup_reaction',
+      charactersPresent: ['CHAR_17', 'CHAR_15'],
+      basePromptEn: 'CHAR_17 (29-year-old Vietnamese man, wearing t-shirt) smirks, siding with her older brother',
+      videoPrompt: {
+        motionPromptEn: 'CHAR_17 speaks mockingly, siding with her older brother.',
+        cleanMotionPrompt: 'CHAR_17 speaks mockingly, siding with her older brother.',
+        charactersPresent: ['CHAR_17', 'CHAR_15'],
+        excludedFields: [],
+        cameraMovement: 'static',
+        durationSec: 5,
+        speechMode: 'on_camera_lipsync',
+        speakerCode: 'CHAR_17',
+        deliveryToneEn: 'smug, siding with her older brother',
+        spokenLineVi: 'Đúng đấy, anh tôi nói có sai đâu!'
+      }
+    }),
+    makeFrame({
+      id: 'r2_2G',
+      sceneNumber: 2,
+      shotCode: '2G',
+      locationId: 'LOC_04',
+      cameraAngle: 'medium_two_shot',
+      charactersPresent: ['CHAR_16', 'CHAR_15'],
+      basePromptEn: 'CHAR_16 slammed her hand on the table and jumped up glaring at CHAR_15',
+      videoPrompt: {
+        motionPromptEn: 'CHAR_16 slammed her hand on the table and jumped up.',
+        cleanMotionPrompt: 'CHAR_16 slammed her hand on the table and jumped up.',
+        charactersPresent: ['CHAR_16', 'CHAR_15'],
+        excludedFields: [],
+        cameraMovement: 'static',
+        durationSec: 5,
+        speechMode: 'on_camera_lipsync',
+        speakerCode: 'CHAR_16',
+        spokenLineVi: 'Cô im đi!'
+      }
+    }),
+    makeFrame({
+      id: 'r2_3G',
+      sceneNumber: 3,
+      shotCode: '3G',
+      locationId: 'LOC_04',
+      cameraAngle: 'medium_two_shot',
+      charactersPresent: ['CHAR_16', 'CHAR_15'],
+      basePromptEn: 'CHAR_16 gritted her teeth, her hands clenched tightly on the table across from CHAR_15',
+      videoPrompt: {
+        motionPromptEn: 'CHAR_16 gritted her teeth, her hands clenched tightly on the table.',
+        cleanMotionPrompt: 'CHAR_16 gritted her teeth, her hands clenched tightly on the table.',
+        charactersPresent: ['CHAR_16', 'CHAR_15'],
+        excludedFields: [],
+        cameraMovement: 'static',
+        durationSec: 5,
+        speechMode: 'on_camera_lipsync',
+        speakerCode: 'CHAR_16',
+        spokenLineVi: 'Bước ra khỏi nhà tôi!'
+      }
+    }),
+    makeFrame({
+      id: 'r2_4C',
+      sceneNumber: 4,
+      shotCode: '4C',
+      locationId: 'LOC_04',
+      // Cố tình lưu cameraAngle cũ là medium_two_shot trong DB dù basePromptEn là Medium wide shot
+      cameraAngle: 'medium_two_shot',
+      charactersPresent: ['CHAR_15', 'CHAR_16'],
+      basePromptEn: 'Medium wide shot, CHAR_15 walks toward the doorway past CHAR_16'
+    }),
+    makeFrame({
+      id: 'r2_5A',
+      sceneNumber: 5,
+      shotCode: '5A',
+      isSceneAnchor: true,
+      locationId: 'LOC_05',
+      cameraAngle: 'medium_two_shot',
+      charactersPresent: ['CHAR_15'],
+      basePromptEn: 'Medium shot, CHAR_15 steps out onto the front porch'
+    })
+  ];
+
+  const pack = buildMultiPlatformExternalRenderPack({
+    topicTitle: 'Round 2 fixes',
+    frames,
+    characters: [legacyMai, legacyPhong, legacyTuan],
+    channelLocations: [loc04GenericMarble, loc05PorchDirty],
+    styleLock,
+    aspectRatio: '16:9',
+    format: 'google_flow',
+    motionAudioMode: 'veo3_native_lipsync'
+  });
+
+  const shot1A = pack.shots.find((s) => s.shotCode === '1A')!;
+  const shot2B = pack.shots.find((s) => s.shotCode === '2B')!;
+  const shot2G = pack.shots.find((s) => s.shotCode === '2G')!;
+  const shot3G = pack.shots.find((s) => s.shotCode === '3G')!;
+  const shot4C = pack.shots.find((s) => s.shotCode === '4C')!;
+  const shot5A = pack.shots.find((s) => s.shotCode === '5A')!;
+
+  // Bug 1: Part 4 CHARACTERS IN FRAME & SCENE & ACTION synced with Part 1
+  assert.match(shot1A.imagePromptEn, /worn dusty-pink puff-sleeve blouse, gray fabric trousers/i);
+  assert.match(shot1A.imagePromptEn, /low tied black hair/i);
+  assert.match(shot1A.imagePromptEn, /worn pale-beige sandals/i);
+  assert.match(shot1A.imagePromptEn, /loose navy-blue t-shirt/i);
+  assert.doesNotMatch(shot1A.imagePromptEn, /stern sharp facial features/i);
+  const sceneAction1A = shot1A.imagePromptEn.split('\n\nCHARACTERS IN FRAME')[0];
+  assert.match(sceneAction1A, /worn dusty-pink puff-sleeve blouse/i);
+  assert.match(sceneAction1A, /loose navy-blue t-shirt/i);
+  assert.doesNotMatch(sceneAction1A, /stern sharp facial features/i);
+
+  // Bug 2: Male pronoun leaks fixed in 1A, 2B (including standalone tone_en in DIALOGUE!), 2G, 3G + explicit gender field
+  assert.match(shot1A.imagePromptEn, /directly behind the table in the background/i);
+  assert.match(shot2B.imagePromptEn, /siding with his older brother/i);
+  assert.match(shot2B.motionPromptEn, /siding with his older brother/i);
+  assert.doesNotMatch(shot2B.motionPromptEn, /siding with her older brother/i);
+  assert.match(shot2G.imagePromptEn, /CHAR_16 slammed his hand on the table/i);
+  assert.match(shot2G.motionPromptEn, /CHAR_16 slammed his hand on the table/i);
+  assert.match(shot3G.imagePromptEn, /CHAR_16 gritted his teeth, his hands clenched tightly/i);
+  assert.match(shot3G.motionPromptEn, /CHAR_16 gritted his teeth, his hands clenched tightly/i);
+  assert.equal(
+    normalizePronounsByCast(
+      'siding with her older brother',
+      ['CHAR_99'],
+      [{ code: 'CHAR_99', name: 'Anh X', gender: 'nam' }],
+      'CHAR_99'
+    ),
+    'siding with his older brother'
+  );
+
+  // Bug 3: Part 2 LOC_04 upgraded to white marble dining table + warm wooden dining furniture stripped
+  assert.match(pack.sectionTexts.part2Locations, /white marble dining table with gray veins and gold-bronze legs/i);
+  assert.doesNotMatch(shot1A.imagePromptEn, /warm wooden dining furniture/i);
+
+  // Bug 4: LOC_05 / 5A porch lighting complete (no truncated warm practical, no window daylight, no double commas)
+  assert.doesNotMatch(pack.sectionTexts.part2Locations, /,,/);
+  assert.doesNotMatch(shot5A.imagePromptEn, /,,/);
+  assert.doesNotMatch(shot5A.imagePromptEn, /warm practical(?=[,.;]|$)/i);
+  assert.doesNotMatch(shot5A.imagePromptEn, /window daylight/i);
+  assert.match(shot5A.imagePromptEn, /Soft natural outdoor daylight and gentle shade under porch eaves/i);
+
+  // Bug 5: 1A Master still picks primary opposing pair by dialogue turns even if CHAR_17 is speakerCode; 4C CAMERA & BLOCKING synced to medium_wide
+  assert.deepEqual(
+    shot1A.flowRecipe.ingredients.map((i) => i.code),
+    ['CHAR_16', 'CHAR_15', 'LOC_04']
+  );
+  assert.match(shot4C.imagePromptEn, /CAMERA & BLOCKING:\nFraming: Medium-wide shot/i);
+  assert.doesNotMatch(shot4C.imagePromptEn, /Waist-up medium group shot/i);
+});
+
+test('87. Root-cause fixes: male chars mentioning vợ/mẹ stay male, identity fallback, neutral TV behind table, dialogue-turn 1A opposing pair, and marble table with comma in LOC_04 Part 2', () => {
+  const makeChar = (overrides: Partial<ChannelCharacter> & Pick<ChannelCharacter, 'id' | 'code' | 'name'>): ChannelCharacter => ({
+    ownerId: 'u1',
+    channelId: 'ch1',
+    roleVi: '',
+    visualDnaVi: '',
+    visualDnaEn: '',
+    defaultOutfitEn: '',
+    signaturePropsEn: '',
+    negativeTraitsEn: '',
+    voiceAccentVi: 'Miền Bắc',
+    voiceAccentEn: 'Northern Vietnamese accent',
+    voiceStyleVi: '',
+    isLocked: true,
+    createdAt: '',
+    updatedAt: '',
+    ...overrides
+  });
+  const makeFrame = (overrides: Partial<CleanSceneFrame>): CleanSceneFrame => ({
+    id: overrides.shotCode || 'r3_f',
+    kind: 'scene',
+    sceneNumber: 1,
+    shotCode: '1A',
+    label: overrides.shotCode || '1A',
+    aspectRatio: '16:9',
+    basePromptEn: '',
+    cleanPrompt: '',
+    charactersPresent: [],
+    locationId: 'LOC_04',
+    cameraAngle: 'establishing_wide',
+    isSceneAnchor: false,
+    excludedFields: [],
+    videoPrompt: null,
+    ...overrides
+  });
+
+  // Cố tình mô tả CHAR_16 và CHAR_17 có nhắc tới "vợ"/"mẹ" trong roleVi & visualDnaVi (root cause cũ khiến explicitFemale thắng!)
+  const charMai = makeChar({
+    id: 'r3_15',
+    code: 'CHAR_15',
+    name: 'Mai',
+    roleVi: 'Nhân vật chính',
+    visualDnaVi: 'Người phụ nữ 28 tuổi hiền lành',
+    visualDnaEn: '28-year-old Vietnamese woman, gentle kind face',
+    defaultOutfitEn: 'worn dusty-pink puff-sleeve blouse, gray fabric trousers'
+  });
+  const charPhong = makeChar({
+    id: 'r3_16',
+    code: 'CHAR_16',
+    name: 'Phong',
+    roleVi: 'Chồng gia trưởng, hay mắng vợ',
+    visualDnaVi: 'Người đàn ông 32 tuổi, hay bắt nạt vợ trước mặt cả nhà',
+    visualDnaEn: '32-year-old Vietnamese man, glaring at his wife with stern brows',
+    defaultOutfitEn: 'white button-up shirt'
+  });
+  const charTuan = makeChar({
+    id: 'r3_17',
+    code: 'CHAR_17',
+    name: 'Tuấn',
+    roleVi: 'Em trai chồng, bênh anh xem thường vợ anh',
+    visualDnaVi: 'Người đàn ông 29 tuổi, hay nghe lời mẹ và anh trai',
+    visualDnaEn: '29-year-old Vietnamese man, smug smirk',
+    defaultOutfitEn: 'loose navy-blue t-shirt'
+  });
+
+  const loc04CommaMarble: ChannelLocation = {
+    id: 'r3_loc04',
+    ownerId: 'u1',
+    channelId: 'ch1',
+    code: 'LOC_04',
+    nameVi: 'Phòng khách kiêm phòng ăn nhà cấp 4',
+    settingDnaVi: 'Phòng khách kiêm phòng ăn, nổi bật bàn ăn mặt đá marble trắng vân xám, chân vàng đồng và tivi treo tường',
+    settingDnaEn: '',
+    lightingTimeEn: 'Soft natural indoor daylight',
+    keyPropsEn: '',
+    colorPaletteEn: 'warm beige, white marble',
+    negativeTraitsEn: '',
+    isLocked: true,
+    createdAt: '',
+    updatedAt: ''
+  };
+
+  // Kiểm tra identity field + chữ "Nam" viết hoa
+  assert.equal(
+    normalizePronounsByCast(
+      'CHAR_88 slammed her hand on the table.',
+      ['CHAR_88'],
+      [{ code: 'CHAR_88', name: 'Dũng', identity: '30-year-old Vietnamese man' }],
+      'CHAR_88'
+    ),
+    'CHAR_88 slammed his hand on the table.'
+  );
+  assert.equal(
+    normalizePronounsByCast(
+      'siding with her older brother',
+      ['CHAR_89'],
+      [{ code: 'CHAR_89', name: 'Tuấn', gender: 'Nam' }],
+      'CHAR_89'
+    ),
+    'siding with his older brother'
+  );
+
+  // Thứ tự mảng charactersPresent trên 1A cố tình đặt [CHAR_16, CHAR_17, CHAR_15]
+  // nhưng lượt thoại cao nhất là CHAR_15 (3 lượt) & CHAR_16 (3 lượt) vs CHAR_17 (1 lượt)
+  const frames: CleanSceneFrame[] = [
+    makeFrame({
+      id: 'r3_1A',
+      sceneNumber: 1,
+      shotCode: '1A',
+      isSceneAnchor: true,
+      locationId: 'LOC_04',
+      cameraAngle: 'medium_wide',
+      charactersPresent: ['CHAR_16', 'CHAR_17', 'CHAR_15'],
+      basePromptEn:
+        'Medium wide shot, CHAR_16 seated at the table with the lit television directly behind her in the background, CHAR_17 beside him, CHAR_15 standing opposite',
+      videoPrompt: {
+        motionPromptEn: 'CHAR_16 sits tensely with the television directly behind her in the background.',
+        cleanMotionPrompt: 'CHAR_16 sits tensely with the television directly behind her in the background.',
+        charactersPresent: ['CHAR_16', 'CHAR_17', 'CHAR_15'],
+        excludedFields: [],
+        cameraMovement: 'static',
+        durationSec: 5,
+        speechMode: 'on_camera_lipsync',
+        speakerCode: 'CHAR_16',
+        spokenLineVi: 'Mâm này chỉ đàn ông ngồi!'
+      }
+    }),
+    makeFrame({
+      id: 'r3_2B',
+      sceneNumber: 2,
+      shotCode: '2B',
+      locationId: 'LOC_04',
+      cameraAngle: 'closeup_reaction',
+      charactersPresent: ['CHAR_17'],
+      basePromptEn: 'CHAR_17 smirks, siding with her older brother',
+      videoPrompt: {
+        motionPromptEn: 'CHAR_17 speaks mockingly, siding with her older brother.',
+        cleanMotionPrompt: 'CHAR_17 speaks mockingly, siding with her older brother.',
+        charactersPresent: ['CHAR_17'],
+        excludedFields: [],
+        cameraMovement: 'static',
+        durationSec: 5,
+        speechMode: 'on_camera_lipsync',
+        speakerCode: 'CHAR_17',
+        deliveryToneEn: 'smug, siding with her older brother',
+        spokenLineVi: 'Anh em nói đúng mà!'
+      }
+    }),
+    makeFrame({
+      id: 'r3_2G',
+      sceneNumber: 2,
+      shotCode: '2G',
+      locationId: 'LOC_04',
+      cameraAngle: 'closeup_reaction',
+      charactersPresent: ['CHAR_16'],
+      basePromptEn: 'CHAR_16 slammed her hand on the table and jumped up',
+      videoPrompt: {
+        motionPromptEn: 'CHAR_16 slammed her hand on the table and jumped up.',
+        cleanMotionPrompt: 'CHAR_16 slammed her hand on the table and jumped up.',
+        charactersPresent: ['CHAR_16'],
+        excludedFields: [],
+        cameraMovement: 'static',
+        durationSec: 5,
+        speechMode: 'on_camera_lipsync',
+        speakerCode: 'CHAR_16',
+        spokenLineVi: 'Cô im đi!'
+      }
+    }),
+    makeFrame({
+      id: 'r3_3G',
+      sceneNumber: 3,
+      shotCode: '3G',
+      locationId: 'LOC_04',
+      cameraAngle: 'closeup_reaction',
+      charactersPresent: ['CHAR_16'],
+      basePromptEn: 'CHAR_16 gritted her teeth, her hands clenched tightly on the table',
+      videoPrompt: {
+        motionPromptEn: 'CHAR_16 gritted her teeth, her hands clenched tightly on the table.',
+        cleanMotionPrompt: 'CHAR_16 gritted her teeth, her hands clenched tightly on the table.',
+        charactersPresent: ['CHAR_16'],
+        excludedFields: [],
+        cameraMovement: 'static',
+        durationSec: 5,
+        speechMode: 'on_camera_lipsync',
+        speakerCode: 'CHAR_16',
+        spokenLineVi: 'Bước ra khỏi nhà này!'
+      }
+    }),
+    makeFrame({
+      id: 'r3_3H',
+      sceneNumber: 3,
+      shotCode: '3H',
+      locationId: 'LOC_04',
+      cameraAngle: 'closeup_reaction',
+      charactersPresent: ['CHAR_15'],
+      basePromptEn: 'CHAR_15 stands firm looking straight ahead',
+      videoPrompt: {
+        motionPromptEn: 'CHAR_15 speaks calmly.',
+        cleanMotionPrompt: 'CHAR_15 speaks calmly.',
+        charactersPresent: ['CHAR_15'],
+        excludedFields: [],
+        cameraMovement: 'static',
+        durationSec: 5,
+        speechMode: 'on_camera_lipsync',
+        speakerCode: 'CHAR_15',
+        spokenLineVi: 'Tôi không nhịn nữa.'
+      }
+    }),
+    makeFrame({
+      id: 'r3_3I',
+      sceneNumber: 3,
+      shotCode: '3I',
+      locationId: 'LOC_04',
+      cameraAngle: 'closeup_reaction',
+      charactersPresent: ['CHAR_15'],
+      basePromptEn: 'CHAR_15 picks up her bag',
+      videoPrompt: {
+        motionPromptEn: 'CHAR_15 picks up her bag.',
+        cleanMotionPrompt: 'CHAR_15 picks up her bag.',
+        charactersPresent: ['CHAR_15'],
+        excludedFields: [],
+        cameraMovement: 'static',
+        durationSec: 5,
+        speechMode: 'on_camera_lipsync',
+        speakerCode: 'CHAR_15',
+        spokenLineVi: 'Tôi đi đây.'
+      }
+    })
+  ];
+
+  const pack = buildMultiPlatformExternalRenderPack({
+    topicTitle: 'Round 3 root-cause fixes',
+    frames,
+    characters: [charPhong, charTuan, charMai],
+    channelLocations: [loc04CommaMarble],
+    aspectRatio: '16:9',
+    format: 'google_flow',
+    motionAudioMode: 'veo3_native_lipsync'
+  });
+
+  const shot1A = pack.shots.find((s) => s.shotCode === '1A')!;
+  const shot2B = pack.shots.find((s) => s.shotCode === '2B')!;
+  const shot2G = pack.shots.find((s) => s.shotCode === '2G')!;
+  const shot3G = pack.shots.find((s) => s.shotCode === '3G')!;
+
+  // 1. Neutral TV background + zero male `her` leaks in 2B / 2G / 3G (Keyframe, Motion, DIALOGUE)
+  assert.match(shot1A.imagePromptEn, /directly behind the table in the background/i);
+  assert.match(shot1A.motionPromptEn, /directly behind the table in the background/i);
+  assert.doesNotMatch(shot2B.imagePromptEn, /\bher\b/i);
+  assert.doesNotMatch(shot2B.motionPromptEn, /\bher\b/i);
+  assert.doesNotMatch(shot2G.imagePromptEn, /\bslammed her hand\b/i);
+  assert.doesNotMatch(shot2G.motionPromptEn, /\bslammed her hand\b/i);
+  assert.doesNotMatch(shot3G.imagePromptEn, /\bgritted her teeth\b|\bher hands\b/i);
+  assert.doesNotMatch(shot3G.motionPromptEn, /\bgritted her teeth\b|\bher hands\b/i);
+
+  // 2. 1A selects opposing pair by dialogue turns (CHAR_16 + CHAR_15 + LOC_04), never CHAR_17
+  assert.deepEqual(
+    shot1A.flowRecipe.ingredients.map((i) => i.code),
+    ['CHAR_16', 'CHAR_15', 'LOC_04']
+  );
+
+  // 3. Part 2 LOC_04 preserves exact marble table material despite comma & 'mặt đá marble trắng'
+  assert.match(
+    pack.sectionTexts.part2Locations,
+    /white marble dining table with gray veins and gold-bronze legs/i
+  );
+  assert.doesNotMatch(pack.sectionTexts.part2Locations, /\bfamily dining table\b/i);
+});
+
+test('88. Round-4 regressions: LOC_05 no dining table, LOC_04 idempotent marble table, mixed-gender keeps towards her, and 1A/3G recover real motion action', () => {
+  const makeChar = (overrides: Partial<ChannelCharacter> & Pick<ChannelCharacter, 'id' | 'code' | 'name'>): ChannelCharacter => ({
+    ownerId: 'u1',
+    channelId: 'ch1',
+    roleVi: '',
+    visualDnaVi: '',
+    visualDnaEn: '',
+    defaultOutfitEn: '',
+    signaturePropsEn: '',
+    negativeTraitsEn: '',
+    voiceAccentVi: 'Miền Bắc',
+    voiceAccentEn: 'Northern Vietnamese accent',
+    voiceStyleVi: '',
+    isLocked: true,
+    createdAt: '',
+    updatedAt: '',
+    ...overrides
+  });
+  const makeFrame = (overrides: Partial<CleanSceneFrame>): CleanSceneFrame => ({
+    id: overrides.shotCode || 'r4_f',
+    kind: 'scene',
+    sceneNumber: 1,
+    shotCode: '1A',
+    label: overrides.shotCode || '1A',
+    aspectRatio: '16:9',
+    basePromptEn: '',
+    cleanPrompt: '',
+    charactersPresent: [],
+    locationId: 'LOC_04',
+    cameraAngle: 'establishing_wide',
+    isSceneAnchor: false,
+    excludedFields: [],
+    videoPrompt: null,
+    ...overrides
+  });
+
+  const charMai = makeChar({
+    id: 'r4_15',
+    code: 'CHAR_15',
+    name: 'Mai',
+    roleVi: 'Vợ',
+    visualDnaVi: 'Người phụ nữ 28 tuổi hiền lành',
+    visualDnaEn: '28-year-old Vietnamese woman',
+    defaultOutfitEn: 'worn dusty-pink puff-sleeve blouse, gray fabric trousers'
+  });
+  const charPhong = makeChar({
+    id: 'r4_16',
+    code: 'CHAR_16',
+    name: 'Phong',
+    roleVi: 'Chồng gia trưởng',
+    visualDnaVi: 'Người đàn ông 32 tuổi',
+    visualDnaEn: '32-year-old Vietnamese man',
+    defaultOutfitEn: 'white button-up shirt'
+  });
+
+  // 1a. LOC_05 outside porch must NEVER contain dining table / marble even if style guide mentions dining table
+  const loc05Porch: ChannelLocation = {
+    id: 'r4_loc05',
+    ownerId: 'u1',
+    channelId: 'ch1',
+    code: 'LOC_05',
+    nameVi: 'Hiên trước cửa chính',
+    settingDnaVi: 'hiên ngoài cửa chính đã khép, Trưa cuối tuần',
+    settingDnaEn: '',
+    lightingTimeEn: '',
+    keyPropsEn: '',
+    colorPaletteEn: 'neutral daylight',
+    negativeTraitsEn: '',
+    isLocked: true,
+    createdAt: '',
+    updatedAt: ''
+  };
+  // 1b. LOC_04 empty settingDnaEn -> must emit marble phrase ONCE, never "white marble white marble"
+  const loc04EmptyEn: ChannelLocation = {
+    id: 'r4_loc04_empty',
+    ownerId: 'u1',
+    channelId: 'ch1',
+    code: 'LOC_04',
+    nameVi: 'Phòng khách kiêm phòng ăn nhà cấp 4',
+    settingDnaVi: 'Phòng khách kiêm phòng ăn, nổi bật bàn ăn mặt đá marble trắng vân xám, chân vàng đồng',
+    settingDnaEn: '',
+    lightingTimeEn: '',
+    keyPropsEn: '',
+    colorPaletteEn: 'warm beige',
+    negativeTraitsEn: '',
+    isLocked: true,
+    createdAt: '',
+    updatedAt: ''
+  };
+  // 1c. Legacy already-duplicated LOC_04 string -> must deduplicate cleanly
+  const loc04AlreadyDup: ChannelLocation = {
+    ...loc04EmptyEn,
+    id: 'r4_loc04_dup',
+    settingDnaEn:
+      'Vietnamese dining room, featuring white marble white marble dining table with gray veins and gold-bronze legs with gray veins and gold-bronze legs'
+  };
+
+  const specDup = resolveConcreteLocationSpec({
+    id: 'LOC_04',
+    nameVi: loc04AlreadyDup.nameVi,
+    settingDnaVi: loc04AlreadyDup.settingDnaVi,
+    settingDnaEn: loc04AlreadyDup.settingDnaEn,
+    lightingTimeEn: ''
+  });
+  assert.doesNotMatch(specDup.settingDnaEn, /white marble\s+white marble/i);
+  assert.equal(
+    (specDup.settingDnaEn.match(/with gray veins and gold-bronze legs/gi) || []).length,
+    1
+  );
+
+  // 2. Direct mixed-gender normalizePronounsByCast check: preserve "towards her", fix "her hand" -> "his hand"
+  assert.equal(
+    normalizePronounsByCast(
+      'CHAR_16 pushes the bowl back towards her',
+      ['CHAR_16', 'CHAR_15'],
+      [charPhong, charMai],
+      'CHAR_16'
+    ),
+    'CHAR_16 pushes the bowl back towards her'
+  );
+  assert.equal(
+    normalizePronounsByCast(
+      'CHAR_16 pushes the bowl back towards his',
+      ['CHAR_16', 'CHAR_15'],
+      [charPhong, charMai],
+      'CHAR_16'
+    ),
+    'CHAR_16 pushes the bowl back towards her'
+  );
+  assert.equal(
+    normalizePronounsByCast(
+      'CHAR_16 reaches out and forcefully pushes the bowl back towards her.',
+      ['CHAR_16', 'CHAR_15'],
+      [charPhong, charMai],
+      'CHAR_16'
+    ),
+    'CHAR_16 reaches out and forcefully pushes the bowl back towards her.'
+  );
+  assert.equal(
+    normalizePronounsByCast(
+      'CHAR_16 slammed her hand on the table and glaring at her sharply.',
+      ['CHAR_16', 'CHAR_15'],
+      [charPhong, charMai],
+      'CHAR_16'
+    ),
+    'CHAR_16 slammed his hand on the table and glaring at her sharply.'
+  );
+
+  const frames: CleanSceneFrame[] = [
+    makeFrame({
+      id: 'r4_1A',
+      sceneNumber: 1,
+      shotCode: '1A',
+      isSceneAnchor: true,
+      locationId: 'LOC_04',
+      cameraAngle: 'medium_wide',
+      charactersPresent: ['CHAR_16', 'CHAR_15'],
+      basePromptEn: 'Medium wide shot, CHAR_16 and CHAR_15, sitting tensely on the wooden chair',
+      videoPrompt: {
+        motionPromptEn:
+          'Slow gentle push-in on CHAR_16 speaking naturally (stern, Northern Vietnamese accent), CHAR_16 reaches out and forcefully pushes the bowl back towards her, realistic lip movement and blinking, stable lighting',
+        cleanMotionPrompt:
+          'CHAR_16 reaches out and forcefully pushes the bowl back towards her.',
+        charactersPresent: ['CHAR_16', 'CHAR_15'],
+        excludedFields: [],
+        cameraMovement: 'Slow gentle push-in',
+        durationSec: 5,
+        speechMode: 'on_camera_lipsync',
+        speakerCode: 'CHAR_16',
+        spokenLineVi: 'Cô ngồi bàn khác đi!'
+      }
+    }),
+    makeFrame({
+      id: 'r4_3G',
+      sceneNumber: 3,
+      shotCode: '3G',
+      locationId: 'LOC_04',
+      cameraAngle: 'medium_two_shot',
+      charactersPresent: ['CHAR_16', 'CHAR_15'],
+      basePromptEn: 'Medium shot, CHAR_16, holding a small personal prop in tight focus',
+      videoPrompt: {
+        motionPromptEn:
+          'Subtle tense handheld push-in on CHAR_16 speaking naturally (furious, Northern Vietnamese accent), CHAR_16 gritted his teeth with clenched fists on the table, realistic lip movement and blinking, stable lighting',
+        cleanMotionPrompt: 'CHAR_16 gritted his teeth with clenched fists on the table.',
+        charactersPresent: ['CHAR_16', 'CHAR_15'],
+        excludedFields: [],
+        cameraMovement: 'Subtle tense handheld push-in',
+        durationSec: 5,
+        speechMode: 'on_camera_lipsync',
+        speakerCode: 'CHAR_16',
+        spokenLineVi: 'Đừng thách thức tôi!'
+      }
+    }),
+    makeFrame({
+      id: 'r4_5A',
+      sceneNumber: 5,
+      shotCode: '5A',
+      isSceneAnchor: true,
+      locationId: 'LOC_05',
+      cameraAngle: 'medium_two_shot',
+      charactersPresent: ['CHAR_15'],
+      basePromptEn: 'Medium shot, CHAR_15 steps onto the quiet front porch'
+    })
+  ];
+
+  const pack = buildMultiPlatformExternalRenderPack({
+    topicTitle: 'Round 4 regression fixes',
+    frames,
+    characters: [charPhong, charMai],
+    channelLocations: [loc04EmptyEn, loc05Porch],
+    aspectRatio: '16:9',
+    format: 'google_flow',
+    motionAudioMode: 'veo3_native_lipsync',
+    visualStyleGuide: 'Vietnamese drama with white marble dining table'
+  });
+
+  const shot1A = pack.shots.find((s) => s.shotCode === '1A')!;
+  const shot3G = pack.shots.find((s) => s.shotCode === '3G')!;
+  const shot5A = pack.shots.find((s) => s.shotCode === '5A')!;
+
+  // 1. LOC_05 has NO dining table / marble; LOC_04 has marble phrase EXACTLY ONCE
+  const loc05Plate = pack.locations.find((l) => l.code === 'LOC_05')!;
+  const loc04Plate = pack.locations.find((l) => l.code === 'LOC_04')!;
+  assert.doesNotMatch(loc05Plate.emptyPlatePromptEn, /dining table|marble/i);
+  assert.doesNotMatch(shot5A.imagePromptEn, /dining table|marble/i);
+  assert.doesNotMatch(loc04Plate.emptyPlatePromptEn, /white marble\s+white marble/i);
+  const loc04ArchSection =
+    loc04Plate.emptyPlatePromptEn
+      .split('LOCKED ARCHITECTURE & FURNITURE:\n')[1]
+      ?.split('\n\n')[0] || '';
+  assert.equal(
+    (loc04ArchSection.match(/white marble dining table with gray veins and gold-bronze legs/gi) || []).length,
+    1
+  );
+
+  // 2. 1A Motion & Keyframe preserve "towards her"
+  assert.match(shot1A.motionPromptEn, /pushes the bowl back towards her\b/i);
+  assert.doesNotMatch(shot1A.motionPromptEn, /towards his\b/i);
+  assert.match(shot1A.imagePromptEn, /pushes the bowl back towards her\b/i);
+
+  // 3. 1A & 3G SCENE & ACTION recovered real actions (no wooden chair / no small personal prop)
+  const sceneAction1A = shot1A.imagePromptEn.split('\n\nCHARACTERS IN FRAME')[0];
+  const sceneAction3G = shot3G.imagePromptEn.split('\n\nCHARACTERS IN FRAME')[0];
+  assert.doesNotMatch(sceneAction1A, /sitting tensely on the wooden chair/i);
+  assert.doesNotMatch(sceneAction3G, /small personal prop/i);
+  assert.match(sceneAction3G, /gritted his teeth with clenched fists/i);
+});
 

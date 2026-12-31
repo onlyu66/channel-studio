@@ -519,3 +519,66 @@ test('sfxCue "impact" sets action_tail only on non-dialogue non-final shots, kee
   assert.equal(cutSheet.rows[2].transitionToNextVi, null);
 });
 
+test('compactHookTitleVi preserves "Chồng không cho vợ ngồi chung mâm", 3B tone "striking directly at pride" does NOT trigger physical impact SFX, and strong action + dialogue enforces 3s floor', () => {
+  assert.equal(
+    compactHookTitleVi('Chồng không cho vợ ngồi chung mâm với đàn ông trong nhà và cái kết'),
+    'Chồng không cho vợ ngồi chung mâm'
+  );
+  assert.equal(
+    compactHookTitleVi('Chồng không cho vợ ngồi chung mâm và cái kết'),
+    'Chồng không cho vợ ngồi chung mâm'
+  );
+
+  const shot3B: MultiPlatformShotEntry = {
+    ...makeShot({
+      shotCode: '3B',
+      sceneNumber: 3,
+      locationId: 'LOC_04',
+      durationSec: 4,
+      speechMode: 'on_camera_lipsync',
+      speakerCode: 'CHAR_15',
+      spokenLineVi: 'Anh lo nổi cả nhà này sao?',
+      motionPromptEn:
+        'CHAR_15 holds steady eye contact. Single speaker CHAR_15 speaks in consistent Northern Vietnamese accent (consistent voice timbre across shots, striking directly at pride): "Anh lo nổi cả nhà này sao?".'
+    })
+  };
+
+  const shot2G: MultiPlatformShotEntry = {
+    ...makeShot({
+      shotCode: '2G',
+      sceneNumber: 2,
+      locationId: 'LOC_04',
+      durationSec: 2,
+      speechMode: 'on_camera_lipsync',
+      speakerCode: 'CHAR_16',
+      spokenLineVi: 'Cô cút ngay!',
+      motionPromptEn: 'CHAR_16 stands up abruptly and slams his hand down.'
+    }),
+    rawActionTextEn: 'CHAR_16 stands up abruptly and slams his hand down.'
+  };
+
+  const shot4C: MultiPlatformShotEntry = {
+    ...makeShot({
+      shotCode: '4C',
+      sceneNumber: 4,
+      locationId: 'LOC_04',
+      durationSec: 3,
+      speechMode: 'silent',
+      motionPromptEn: 'CHAR_15 closes the door firmly.'
+    }),
+    rawActionTextEn: 'CHAR_15 đóng cửa bước ra ngoài.'
+  };
+
+  const spec = buildMusePart5PostProductionSpec({
+    aspectRatio: '9:16',
+    hookTitle: 'Chồng không cho vợ ngồi chung mâm với đàn ông trong nhà và cái kết',
+    shots: [shot2G, shot3B, shot4C]
+  });
+
+  assert.match(spec, /HOOK TITLE \(0\.0s–3\.0s\): "Chồng không cho vợ ngồi chung mâm"/);
+  assert.match(spec, /2G \| target 3s \| action_tail \| next: Cut on Action \+ SFX \(physical impact \/ prop sound\)/);
+  assert.match(spec, /3B \| target 4s \| tight_dialogue \| next: clean cut/);
+  assert.doesNotMatch(spec, /3B \|.*(?:action_tail|physical impact)/);
+  assert.match(spec, /4C \| target 3s \| action_tail \| next: end hold \+ fade out/);
+});
+

@@ -24,6 +24,7 @@ import {
   groupFramesBySceneWithAnchors,
   isNarratorSpeakerToken,
   normalizeCharacterNameForMatch,
+  repairLegacyCharacterRecord,
   resolveCharacterByCodeAndName,
   resolveCharacterFromPool,
   resolveCharactersForFrame,
@@ -33,9 +34,11 @@ import {
   sanitizeConflictingTvGlowLighting,
   sanitizeEnglishPromptSegment,
   stripInteractiveHandheldPropsFromFixedSet,
+  stripLocationSceneNotes,
   stripTrailingPeriod,
   transliterateCharacterNamesToAscii
 } from './characterContinuity';
+import { normalizePronounsByCast } from './translateOfflineService';
 import {
   getMuseWorkflowTemplate,
   MUSE_EXPORT_MODE_STORAGE_KEY,
@@ -140,6 +143,9 @@ export interface MultiPlatformShotEntry {
   museReferenceMappingEn?: string;
   imagePromptEn: string;
   motionPromptEn: string;
+  rawActionTextEn?: string;
+  isStateAnchor?: boolean;
+  renderMode?: 'video' | 'static_ken_burns';
   effectiveVoiceAccentEn?: string;
   sfxCue?: VideoEditorSfxCue;
   speechSpec: ClipSpeechResolution | null;
@@ -470,6 +476,9 @@ export function mergeChannelLocationsWithSceneBible(params: {
       effectiveSceneBible.push({
         id: code,
         nameVi: preferSaved ? saved.nameVi : rawLoc.nameVi || saved.nameVi,
+        ...(saved.settingDnaVi || rawLoc.settingDnaVi
+          ? { settingDnaVi: preferSaved ? saved.settingDnaVi || rawLoc.settingDnaVi : rawLoc.settingDnaVi || saved.settingDnaVi }
+          : {}),
         settingDnaEn: preferSaved
           ? saved.settingDnaEn || rawLoc.settingDnaEn
           : rawLoc.settingDnaEn || saved.settingDnaEn,
@@ -506,6 +515,7 @@ export function mergeChannelLocationsWithSceneBible(params: {
       effectiveSceneBible.push({
         id: code,
         nameVi: loc.nameVi,
+        ...(loc.settingDnaVi ? { settingDnaVi: loc.settingDnaVi } : {}),
         settingDnaEn: loc.settingDnaEn,
         lightingTimeEn: loc.lightingTimeEn || '',
         keyPropsEn: loc.keyPropsEn,
@@ -544,6 +554,190 @@ export function mergeChannelLocationsWithSceneBible(params: {
   };
 }
 
+export const VEO3_SHORT_STYLE_ANCHOR_EN =
+  'Preserve exact lighting, room architecture, natural Vietnamese TV drama color grade, and locked character outfits from the first frame.';
+
+const RURAL_OR_OUTDOOR_LOC_RE =
+  /nhà\s*cấp\s*(?:4|bốn)|nha\s*cap\s*(?:4|bon)|nông\s*thôn|nong\s*thon|làng\s*quê|lang\s*que|\brural\b|\bvillage\b|\bcountryside\b|hiên(?:\s*trước|\s*nhà)?|mái\s*hiên|hien(?:\s*truoc|\s*nha)?|mai\s*hien|bậc\s*thềm|\bporch\b|\bveranda\b|\beaves\b|sân\s*trước|sân\s*nhà|san\s*truoc|san\s*nha|ngoài\s*trời|ngoai\s*troi|ngõ\s*nhỏ|đường\s*làng|\bcourtyard\b|\boutdoor\b|\bexterior\b|\bgarden\b|\bstreet\b/i;
+
+const SEMI_OUTDOOR_OR_PORCH_LOC_RE =
+  /hiên(?:\s*trước|\s*nhà)?|mái\s*hiên|hien(?:\s*truoc|\s*nha)?|mai\s*hien|bậc\s*thềm|\bporch\b|\bveranda\b|\beaves\b|sân\s*trước|san\s*truoc|ngoài\s*trời|ngoai\s*troi|ngõ\s*nhỏ|đường\s*làng|\bcourtyard\b|\boutdoor\b|\bexterior\b|\bgarden\b|\bstreet\b/i;
+
+const URBAN_INTERIOR_STYLE_CLAUSE_RE =
+  /\b(?:authentic\s+)?(?:middle-?class\s+)?(?:modern\s+|contemporary\s+)?(?:vietnamese\s+)?urban\s+(?:home|apartment|house|residential)?\s*interiors?\b|\b(?:modern|contemporary)\s+(?:vietnamese\s+)?apartment\s+interiors?\b|\bcity\s+apartment\s+interiors?\b/gi;
+
+const INDOOR_FURNITURE_STYLE_CLAUSE_RE =
+  /\b(?:warm\s+)?wooden\s+dining\s+furniture\b|\b(?:white\s+)?marble\s+dining\s+table(?:\s+with\s+gray\s+veins(?:\s+and\s+gold-bronze\s+legs)?)?\b|\b(?:family\s+|wooden\s+|wood\s+|dining\s+)table\b|\btidy\s+lived-in\s+vietnamese\s+kitchen\s+and\s+living\s+room\s+details\b|\blived-in\s+vietnamese\s+kitchen\s+and\s+living\s+room\s+details\b|\bkitchen\s+and\s+living\s+room\s+details\b|\bhousehold\s+interior\s+lighting\b|\b(?:authentic\s+)?(?:middle-?class\s+)?(?:modern\s+|contemporary\s+)?(?:vietnamese\s+)?(?:home|house|residential)\s+interiors?\b|\bsoft\s+natural\s+household\s+interior\s+lighting\b/gi;
+
+const MARBLE_OR_GLASS_TABLE_LOC_RE =
+  /\bmarble\b|bàn\s*(?:ăn\s*)?đá|đá\s*trắng|mặt\s*kính|\bglass\s+(?:dining\s+)?table\b/i;
+
+const WOODEN_DINING_FURNITURE_STYLE_CLAUSE_RE =
+  /\b(?:warm\s+)?wooden\s+dining\s+furniture\b/gi;
+
+const FULL_INDOOR_WINDOW_DAYLIGHT_CLAUSE_RE =
+  /soft\s+diffused\s+natural\s+window\s+daylight\s+balanced\s+with\s+warm\s+practical(?:\s+household\s+interior\s+lighting)?|natural\s+window\s+daylight\s+balanced\s+with\s+warm\s+practical(?:\s+household\s+interior\s+lighting)?|soft\s+natural\s+directional\s+window\s+daylight\s+with\s+balanced\s+warm\s+highlights|soft\s+diffused\s+natural\s+window\s+daylight/gi;
+
+/**
+ * Gỡ các cụm style đô thị/căn hộ bị lệch khi bối cảnh thực tế là nhà cấp 4 nông thôn, hiên trước hoặc ngoài trời.
+ * - Riêng bối cảnh bán ngoài trời/hiên (LOC_05, 5A/5B): thay trọn mệnh đề đèn cửa sổ trong nhà bằng ánh sáng hiên tự nhiên
+ *   (tránh cụt câu `warm practical,`), gỡ cụm nội thất bàn ăn/bếp trong nhà.
+ * - Riêng bối cảnh có bàn đá trắng/marble/mặt kính (LOC_04): gỡ `warm wooden dining furniture` để không bị vẽ thành bàn gỗ.
+ */
+export function stripMismatchedEnvironmentStyleClauses(
+  styleText?: string | null,
+  location?: {
+    nameVi?: string | null;
+    settingDnaVi?: string | null;
+    settingDnaEn?: string | null;
+  } | null
+): string {
+  const raw = String(styleText || '').trim();
+  if (!raw || !location) return raw;
+  const locText = [location.nameVi, location.settingDnaVi, location.settingDnaEn]
+    .filter(Boolean)
+    .join(' ');
+  const isRuralOrOutdoor = Boolean(locText && RURAL_OR_OUTDOOR_LOC_RE.test(locText));
+  const isSemiOutdoorOrPorch = Boolean(locText && SEMI_OUTDOOR_OR_PORCH_LOC_RE.test(locText));
+  const hasMarbleOrGlassTable = Boolean(locText && MARBLE_OR_GLASS_TABLE_LOC_RE.test(locText));
+  if (!isRuralOrOutdoor && !isSemiOutdoorOrPorch && !hasMarbleOrGlassTable) {
+    return raw.replace(/\s*,\s*,+/g, ', ').trim();
+  }
+
+  let next = raw;
+  if (isRuralOrOutdoor || isSemiOutdoorOrPorch) {
+    next = next.replace(URBAN_INTERIOR_STYLE_CLAUSE_RE, '');
+  }
+  if (isSemiOutdoorOrPorch) {
+    // Thay trọn mệnh đề ánh sáng trong nhà trước khi xóa từ khóa con để không bao giờ còn cụt `warm practical,`
+    next = next.replace(
+      FULL_INDOOR_WINDOW_DAYLIGHT_CLAUSE_RE,
+      'Soft natural outdoor daylight and gentle shade under porch eaves'
+    );
+    next = next.replace(INDOOR_FURNITURE_STYLE_CLAUSE_RE, '');
+    next = next.replace(/\bwarm\s+practical(?=[,.;:]|$)/gi, '');
+    next = next.replace(/\bwindow\s+daylight\b/gi, 'outdoor daylight under porch eaves');
+  }
+  if (hasMarbleOrGlassTable) {
+    next = next.replace(WOODEN_DINING_FURNITURE_STYLE_CLAUSE_RE, '');
+  }
+  return next
+    .replace(/\b(?:set\s+in|featuring)\s+(?:with|and|in)\b/gi, '')
+    .replace(/\b(?:set\s+in|in|of|across|featuring|with|and)\s*(?=[,.;:]|$)/gi, '')
+    .replace(/:\s*,\s*/g, ': ')
+    .replace(/\s*,\s*,+/g, ', ')
+    .replace(/^[ \t]*[,;]+[ \t]*/gm, '')
+    .replace(/[ \t]+([,.;:])/g, '$1')
+    .replace(/([,:;])\s*([.;])/g, '$2')
+    .replace(/\.{2,}/g, '.')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+}
+
+const REPEATED_DRAMA_STYLE_IN_ACTION_RE =
+  /,?\s*Photorealistic\s+contemporary\s+Vietnamese\s+family\s+TV\s+drama\b[\s\S]*?(?:balanced\s+headroom\s+and\s+clear\s+lower\s+frame\s+for\s+1\s+to\s+3\s+characters|clean\s+composition)\s*,?/gi;
+
+/**
+ * Tránh lặp lại khối `MASTER STYLE & COLOR LOCK` hoặc đoạn style giống hệt đã nằm ở cuối Keyframe Prompt,
+ * đồng thời giữ nguyên tuyệt đối các ngắt đoạn `\n\n` giữa các khối.
+ */
+export function stripDuplicateStyleTail(promptText: string, styleBlockEn: string): string {
+  const raw = String(promptText || '').trim();
+  const block = String(styleBlockEn || '').trim();
+  if (!raw) return raw;
+
+  let cleaned = raw;
+  // Chỉ giữ duy nhất lần xuất hiện đầu tiên nếu chuỗi chứa > 1 tiêu đề MASTER STYLE & COLOR LOCK
+  const headerRe = /MASTER STYLE & COLOR LOCK:\s*/g;
+  const matches = Array.from(cleaned.matchAll(headerRe));
+  if (matches.length > 1 && matches[1].index !== undefined) {
+    cleaned = cleaned.slice(0, matches[1].index).trim();
+  }
+
+  // Nếu Part 4 đã có khối MASTER STYLE & COLOR LOCK, dọn cụm style TV drama dài bị lặp ngay bên trong SCENE & ACTION
+  if (matches.length >= 1) {
+    const firstHeaderIdx = matches[0].index ?? 0;
+    const beforeStyleLock = cleaned.slice(0, firstHeaderIdx);
+    const fromStyleLock = cleaned.slice(firstHeaderIdx);
+    const strippedActionStyle = beforeStyleLock.replace(
+      REPEATED_DRAMA_STYLE_IN_ACTION_RE,
+      ', '
+    );
+    cleaned = `${strippedActionStyle
+      .replace(/,\s*,+/g, ', ')
+      .replace(/,\s*\./g, '.')
+      .replace(/\s+([,.;:])/g, '$1')}${fromStyleLock}`;
+  }
+
+  if (block) {
+    const normBlock = stripTrailingPeriod(block).replace(/\s+/g, ' ').trim();
+    if (normBlock.length >= 24) {
+      const escaped = normBlock.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const dupRe = new RegExp(`(?:[.,; \\t]*)${escaped}\\.?`, 'gi');
+      let seen = false;
+      cleaned = cleaned.replace(dupRe, (match) => {
+        if (!seen) {
+          seen = true;
+          return match;
+        }
+        return '';
+      });
+    }
+  }
+  return cleaned
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/\.{2,}/g, '.')
+    .trim();
+}
+
+/**
+ * Trích động cụm áo trên ngắn gọn (3–5 từ màu + kiểu áo) từ nhân vật để bind vào
+ * Veo 3 `DIALOGUE & LIP-SYNC` và `LISTENER LOCK` (không hardcode).
+ */
+export function extractShortUpperOutfitEn(
+  character?: (Pick<ChannelCharacter, 'defaultOutfitEn'> & { upperOutfitEn?: string }) | null
+): string {
+  if (!character) return '';
+  const source = sanitizeEnglishPromptSegment(
+    character.upperOutfitEn || character.defaultOutfitEn || ''
+  );
+  if (!source) return '';
+
+  // Lấy mệnh đề áo đầu tiên (trước quần/váy/giày/dép/phụ kiện dưới)
+  const clauses = source
+    .split(/[,;]+|\s+(?:and|with|paired\s+with|over)\s+/i)
+    .map((c) => c.trim())
+    .filter(Boolean);
+  const lowerBodyRe =
+    /\b(?:trousers?|pants?|jeans?|shorts?|skirts?|leggings?|sandals?|shoes?|slippers?|sneakers?|boots?|heels?|socks?|belt|wristwatch|watch|bracelet|ring|anklet|bag|purse|backpack|apron)\b/i;
+  const upperGarmentRe =
+    /\b(?:blouse|shirt|t-?shirt|tee|tank\s+top|singlet|polo|sweater|cardigan|jacket|coat|blazer|vest|hoodie|tunic|ao\s*dai|dress|pajama\s+top|top)\b/i;
+
+  const picked =
+    clauses.find((c) => upperGarmentRe.test(c) && !lowerBodyRe.test(c)) ||
+    clauses.find((c) => upperGarmentRe.test(c)) ||
+    clauses.find((c) => !lowerBodyRe.test(c)) ||
+    '';
+  if (!picked) return '';
+
+  let concise = picked
+    .replace(/^(?:a|an|the|wearing|dressed\s+in)\s+/i, '')
+    .replace(/\b(?:worn|old|slightly\s+faded|faded|simple|plain|neat|clean|casual|modest|humble|everyday|comfortable|loose|fitted|cotton|linen|silk|polyester|fabric)\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  // Nếu vẫn > 3 từ, lược bỏ tính từ tay áo để khớp chuẩn ngắn gọn (vd: "dusty-pink puff-sleeve blouse" -> "dusty-pink blouse", "white sleeveless tank top" -> "white tank top")
+  if (concise.split(/\s+/).length >= 3) {
+    concise = concise
+      .replace(/\b(?:puff[- ]sleeve|short[- ]sleeve|long[- ]sleeve|sleeveless|button[- ]up|button[- ]down|round[- ]neck|crew[- ]neck|v[- ]neck|collared)\b/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+  const words = concise.split(/\s+/).filter(Boolean);
+  return words.slice(0, 5).join(' ');
+}
+
 export function buildMasterStyleLockBlockEn(styleLock?: ChannelStyleLock | null): {
   active: boolean;
   styleBlockEn: string;
@@ -576,14 +770,28 @@ export function buildMasterStyleLockBlockEn(styleLock?: ChannelStyleLock | null)
 export function buildMasterStyleAnchorPromptEn(
   styleLock: ChannelStyleLock,
   aspectRatio: SupportedAspectRatio = '16:9',
-  options?: { museAiMode?: boolean }
+  options?: {
+    museAiMode?: boolean;
+    locations?: Array<{ nameVi?: string | null; settingDnaVi?: string | null; settingDnaEn?: string | null }>;
+  }
 ): string {
   const museAiMode = Boolean(options?.museAiMode);
   const { styleBlockEn, negativeStyleEn } = buildMasterStyleLockBlockEn({
     ...styleLock,
     enabled: true
   });
-  const envSafeStyleDesc = stripTrailingPeriod(buildEnvironmentOnlyStyleLock(styleBlockEn));
+  let envSafeStyleDesc = stripTrailingPeriod(buildEnvironmentOnlyStyleLock(styleBlockEn));
+  if (options?.locations && options.locations.length > 0) {
+    const ruralLoc = options.locations.find((loc) => {
+      const locText = [loc.nameVi, loc.settingDnaVi, loc.settingDnaEn].filter(Boolean).join(' ');
+      return Boolean(locText && RURAL_OR_OUTDOOR_LOC_RE.test(locText));
+    });
+    if (ruralLoc) {
+      envSafeStyleDesc = stripTrailingPeriod(
+        stripMismatchedEnvironmentStyleClauses(envSafeStyleDesc, ruralLoc)
+      );
+    }
+  }
   const baseDesc = envSafeStyleDesc
     ? `${envSafeStyleDesc}.`
     : 'Cinematic naturalistic photography, 35mm film lens, balanced warm tungsten and soft natural daylight, refined film grain.';
@@ -817,7 +1025,7 @@ export function buildEmptyLocationPlatePromptEn(
   location: Pick<
     ChannelLocation,
     'code' | 'nameVi' | 'settingDnaEn' | 'lightingTimeEn' | 'keyPropsEn' | 'colorPaletteEn' | 'negativeTraitsEn'
-  >,
+  > & Partial<Pick<ChannelLocation, 'settingDnaVi'>>,
   options?: {
     styleLock?: ChannelStyleLock | null;
     visualStyleGuide?: string;
@@ -827,21 +1035,32 @@ export function buildEmptyLocationPlatePromptEn(
 ): string {
   const aspectRatio = options?.aspectRatio || '16:9';
   const format = options?.format || 'standard';
+  const envSafeVisualGuide = stripMismatchedEnvironmentStyleClauses(
+    options?.visualStyleGuide,
+    location
+  );
+  const preCleanedSettingEn = stripSceneSpecificPropsForEmptyPlate(location.settingDnaEn || '');
+  const preCleanedPropsEn = stripSceneSpecificPropsForEmptyPlate(location.keyPropsEn || '');
   const concrete = resolveConcreteLocationSpec(
     {
       id: normalizeLocationCode(location.code),
       nameVi: location.nameVi,
-      settingDnaEn: location.settingDnaEn,
+      settingDnaVi: location.settingDnaVi,
+      settingDnaEn: preCleanedSettingEn,
       lightingTimeEn: location.lightingTimeEn || '',
-      keyPropsEn: location.keyPropsEn,
+      keyPropsEn: preCleanedPropsEn,
       colorPaletteEn: location.colorPaletteEn
     },
-    options?.visualStyleGuide
+    envSafeVisualGuide
   );
 
   const styleInfo = buildMasterStyleLockBlockEn(options?.styleLock);
+  const envSafeStyleBlock = stripMismatchedEnvironmentStyleClauses(
+    styleInfo.styleBlockEn,
+    location
+  );
   const cleanGuide = !styleInfo.active
-    ? stripTrailingPeriod(sanitizeEnglishPromptSegment(options?.visualStyleGuide))
+    ? stripTrailingPeriod(sanitizeEnglishPromptSegment(envSafeVisualGuide))
     : '';
   const negLocation = stripTrailingPeriod(sanitizeEnglishPromptSegment(location.negativeTraitsEn));
   const combinedNeg = [negLocation, stripTrailingPeriod(styleInfo.negativeStyleEn)]
@@ -853,17 +1072,25 @@ export function buildEmptyLocationPlatePromptEn(
     )
   );
   const cleanSetting = stripTrailingPeriod(
-    stripSceneSpecificPropsForEmptyPlate(concrete.settingDnaEn)
-  );
-  const envSafeLighting = stripTrailingPeriod(buildEnvironmentOnlyStyleLock(concrete.lightingTimeEn));
+    stripMismatchedEnvironmentStyleClauses(
+      stripSceneSpecificPropsForEmptyPlate(concrete.settingDnaEn),
+      location
+    )
+  ).replace(/\s*,\s*,+/g, ', ');
+  const envSafeLighting = stripTrailingPeriod(
+    stripMismatchedEnvironmentStyleClauses(
+      buildEnvironmentOnlyStyleLock(concrete.lightingTimeEn),
+      location
+    )
+  ).replace(/\s*,\s*,+/g, ', ');
   const cleanLighting = envSafeLighting || (concrete.lightingTimeEn ? 'Balanced natural ambient lighting' : '');
   const cleanPalette = stripWardrobeColorComparisonsFromPalette(concrete.colorPaletteEn);
 
   const style_lock_environment_only = buildEnvironmentOnlyStyleLock(
     styleInfo.active
       ? format === 'muse_ai'
-        ? sanitizeConflictingTvGlowLighting(styleInfo.styleBlockEn).text
-        : styleInfo.styleBlockEn
+        ? sanitizeConflictingTvGlowLighting(envSafeStyleBlock).text
+        : envSafeStyleBlock
       : format === 'muse_ai'
         ? sanitizeConflictingTvGlowLighting(cleanGuide).text
         : cleanGuide
@@ -938,9 +1165,10 @@ export function buildEmptyLocationPlatePromptEn(
 }
 
 /**
- * Tìm khung hình ngay liền trước (`N-1`) trong trình tự storyboard khi bật chế độ "Bám sát cảnh liền trước".
- * - Không lấy Cover làm cảnh trước.
- * - Không tự tham chiếu chính mình hoặc trùng với Scene Master Anchor (`1A`) của góc phụ (`1B`).
+ * Tìm khung hình NGAY LIỀN KỀ (`idx - 1`) trong trình tự storyboard khi bật chế độ "Bám sát cảnh liền trước".
+ * - Chặn nhảy cóc (`2B -> 1E`, `5B -> 4C`).
+ * - Chặn băng qua location khác (`5A` ở `LOC_05` -> `4C` ở `LOC_04`).
+ * - Không lấy `anchorFrame` hoặc chính mình; trả `null` trên `reverse_shot` đổi góc ngược.
  */
 export function resolvePreviousShotAnchor(
   frame: CleanSceneFrame,
@@ -948,6 +1176,7 @@ export function resolvePreviousShotAnchor(
   anchorFrame?: CleanSceneFrame | null
 ): CleanSceneFrame | null {
   if (frame.kind !== 'scene' || frame.sceneNumber === null) return null;
+  if (frame.cameraAngle === 'reverse_shot') return null;
 
   const orderedScenes = allFrames
     .filter((f) => f.kind === 'scene')
@@ -961,13 +1190,61 @@ export function resolvePreviousShotAnchor(
   const idx = orderedScenes.findIndex((f) => f.id === frame.id);
   if (idx <= 0) return null;
 
-  for (let i = idx - 1; i >= 0; i--) {
-    const candidate = orderedScenes[i];
-    if (candidate.id === frame.id) continue;
-    if (anchorFrame && candidate.id === anchorFrame.id) continue;
-    return candidate;
+  const candidate = orderedScenes[idx - 1];
+  if (!candidate || candidate.id === frame.id) return null;
+  if (anchorFrame && candidate.id === anchorFrame.id) return null;
+
+  const curLoc = frame.locationId ? normalizeLocationCode(frame.locationId) : '';
+  const prevLoc = candidate.locationId ? normalizeLocationCode(candidate.locationId) : '';
+  if (curLoc && prevLoc && curLoc !== prevLoc) return null;
+
+  return candidate;
+}
+
+const MAX_GOOGLE_FLOW_INGREDIENTS = 3;
+
+const SECONDARY_BYSTANDER_ROLE_RE =
+  /(?:^|[\s,;(])(?:em\s*trai|em\s*gái|cháu|bạn|hàng\s*xóm|khách|người\s*qua\s*đường|brother-in-law|sister-in-law|younger\s+brother|younger\s+sister|bystander|guest|neighbor)(?=$|[\s,;)])/iu;
+
+const PRIMARY_OPPOSING_ROLE_RE =
+  /(?:^|[\s,;(])(?:vợ|chồng|con\s*dâu|mẹ\s*chồng|bố\s*chồng|cha\s*chồng|wife|husband|daughter-in-law|mother-in-law|father-in-law|lead|protagonist|antagonist)(?=$|[\s,;)])/iu;
+
+function prioritizeCharactersForIngredients(
+  matchedCharacters: ChannelCharacter[],
+  speakerCode?: string,
+  preferOpposingPair = false,
+  dialogueTurnCountByChar?: Map<string, number>
+): ChannelCharacter[] {
+  const spkUpper = String(speakerCode || '').trim().toUpperCase();
+  if (preferOpposingPair && matchedCharacters.length >= 3) {
+    // Master shot có ≥ 3 nhân vật (trần 2 slot nhân vật + 1 LOC_xx):
+    // dùng CHUNG tiêu chí với COVER — ưu tiên cặp đối lập chính (không phải vai phụ/em trai)
+    // có số lượt thoại cao nhất, bất kể roleVi có ghi rõ hay không.
+    return [...matchedCharacters].sort((a, b) => {
+      const score = (ch: ChannelCharacter): number => {
+        const code = ch.code.trim().toUpperCase();
+        const roleText = `${ch.roleVi || ''} ${ch.visualDnaVi || ''}`;
+        const isSecondary = SECONDARY_BYSTANDER_ROLE_RE.test(roleText);
+        const isPrimary = PRIMARY_OPPOSING_ROLE_RE.test(roleText);
+        const isSpeaker = Boolean(spkUpper && code === spkUpper);
+        const turns = dialogueTurnCountByChar?.get(code) || 0;
+        // Phải xét vai phụ TRƯỚC vai chính vì "Em trai chồng" / "Em gái vợ" có chứa chữ "chồng"/"vợ"
+        const roleTier = isSecondary ? 0 : isPrimary ? 1000 : 500;
+        return roleTier + turns * 10 + (isSpeaker ? 1 : 0);
+      };
+      return score(b) - score(a);
+    });
   }
-  return null;
+
+  const baseSorted = [...matchedCharacters];
+  if (!spkUpper) return baseSorted;
+  const idx = baseSorted.findIndex((c) => c.code.trim().toUpperCase() === spkUpper);
+  if (idx <= 0) return baseSorted;
+  return [
+    baseSorted[idx],
+    ...baseSorted.slice(0, idx),
+    ...baseSorted.slice(idx + 1)
+  ];
 }
 
 export function buildGoogleFlowIngredientRecipe(params: {
@@ -978,38 +1255,34 @@ export function buildGoogleFlowIngredientRecipe(params: {
   prevShotFrame?: CleanSceneFrame | null;
   isChildShot?: boolean;
   anchorFrame?: CleanSceneFrame | null;
+  speakerCode?: string;
+  isContinuousFramesToVideo?: boolean;
+  dialogueTurnCountByChar?: Map<string, number>;
 }): GoogleFlowIngredientRecipe {
   const {
     matchedCharacters,
     matchedLocation,
     hasLocationPlate = false,
-    styleLock,
     prevShotFrame = null,
     isChildShot = false,
-    anchorFrame = null
+    anchorFrame = null,
+    speakerCode,
+    isContinuousFramesToVideo,
+    dialogueTurnCountByChar
   } = params;
 
+  const useFramesToVideo = Boolean(
+    prevShotFrame && (isContinuousFramesToVideo !== undefined ? isContinuousFramesToVideo : true)
+  );
+  const preferOpposingPair = !useFramesToVideo && !isChildShot && Boolean(matchedLocation);
+  const orderedChars = prioritizeCharactersForIngredients(
+    matchedCharacters,
+    speakerCode,
+    preferOpposingPair,
+    dialogueTurnCountByChar
+  );
   const ingredients: GoogleFlowIngredientRecipe['ingredients'] = [];
-
-  if (prevShotFrame) {
-    const prevCode = prevShotFrame.shotCode || `${prevShotFrame.sceneNumber}A`;
-    ingredients.push({
-      kind: 'prev_frame',
-      code: `PREV_${prevCode}`,
-      labelVi: `Khung hình cảnh trước (${prevCode})`,
-      labelEn: `Previous Scene Frame (${prevCode})`
-    });
-  } else if (isChildShot && anchorFrame) {
-    const anchorCode = anchorFrame.shotCode || `${anchorFrame.sceneNumber}A`;
-    ingredients.push({
-      kind: 'prev_frame',
-      code: `ANCHOR_${anchorCode}`,
-      labelVi: `Ảnh Neo Master (${anchorCode})`,
-      labelEn: `Scene Master Anchor (${anchorCode})`
-    });
-  }
-
-  for (const ch of matchedCharacters.slice(0, 3)) {
+  const pushCharIngredient = (ch: ChannelCharacter) => {
     const cleanName = typeof ch.name === 'string' && ch.name.trim() ? ch.name.trim() : '';
     ingredients.push({
       kind: 'character',
@@ -1017,45 +1290,87 @@ export function buildGoogleFlowIngredientRecipe(params: {
       labelVi: cleanName ? `${ch.code} (${cleanName})` : ch.code,
       labelEn: `${ch.code} Character Sheet`
     });
-  }
+  };
 
-  if (matchedLocation) {
+  // Trần cứng <= 3 Ingredients (KHÔNG gắn ảnh STYLE_LOCK — giữ mô tả style trong text prompt)
+  if (useFramesToVideo && prevShotFrame) {
+    // Chế độ nối tiếp Frames-to-Video / SceneBuilder: khung cuối clip trước + tối đa 2 nhân vật
+    const prevCode = prevShotFrame.shotCode || `${prevShotFrame.sceneNumber}A`;
     ingredients.push({
-      kind: 'location',
-      code: matchedLocation.id,
-      labelVi: `${matchedLocation.id} (${matchedLocation.nameVi}${hasLocationPlate ? ' · Đã có ảnh trống' : ''})`,
-      labelEn: `${matchedLocation.id} Empty Location Plate`
+      kind: 'prev_frame',
+      code: `PREV_${prevCode}`,
+      labelVi: `Khung hình cảnh trước (${prevCode})`,
+      labelEn: `Previous Scene Frame (${prevCode})`
     });
-  }
-
-  if (styleLock?.enabled) {
+    for (const ch of orderedChars.slice(0, MAX_GOOGLE_FLOW_INGREDIENTS - 1)) {
+      pushCharIngredient(ch);
+    }
+  } else if (isChildShot && anchorFrame) {
+    // Shot con cùng cụm Master: [Ảnh Neo Master, NV_nói, NV_nghe] hoặc [Ảnh Neo Master, NV_nói] (bỏ LOC_xx & Style)
+    const anchorCode = anchorFrame.shotCode || `${anchorFrame.sceneNumber}A`;
     ingredients.push({
-      kind: 'style',
-      code: 'STYLE_LOCK',
-      labelVi: `Neo Phong cách (${styleLock.styleNameVi || 'Kênh'})`,
-      labelEn: 'Channel Master Style Anchor'
+      kind: 'prev_frame',
+      code: `ANCHOR_${anchorCode}`,
+      labelVi: `Ảnh Neo Master (${anchorCode})`,
+      labelEn: `Scene Master Anchor (${anchorCode})`
     });
+    for (const ch of orderedChars.slice(0, MAX_GOOGLE_FLOW_INGREDIENTS - 1)) {
+      pushCharIngredient(ch);
+    }
+  } else {
+    // Shot Master đầu cụm bối cảnh: tối đa 3 ảnh [NV1, NV2, LOC_xx]
+    const charCap = matchedLocation
+      ? MAX_GOOGLE_FLOW_INGREDIENTS - 1
+      : MAX_GOOGLE_FLOW_INGREDIENTS;
+    for (const ch of orderedChars.slice(0, charCap)) {
+      pushCharIngredient(ch);
+    }
+    if (matchedLocation) {
+      ingredients.push({
+        kind: 'location',
+        code: matchedLocation.id,
+        labelVi: `${matchedLocation.id} (${matchedLocation.nameVi}${hasLocationPlate ? ' · Đã có ảnh trống' : ''})`,
+        labelEn: `${matchedLocation.id} Empty Location Plate`
+      });
+    }
   }
 
-  const flowMode: GoogleFlowIngredientRecipe['flowMode'] =
-    prevShotFrame ? 'frames_to_video' : 'ingredients_to_video';
+  const clampedIngredients = ingredients.slice(0, MAX_GOOGLE_FLOW_INGREDIENTS);
+  const includedCharCodes = new Set(
+    clampedIngredients.filter((i) => i.kind === 'character').map((i) => i.code.toUpperCase())
+  );
+  const omittedCharCodes = orderedChars
+    .map((c) => c.code.toUpperCase())
+    .filter((code) => !includedCharCodes.has(code));
 
-  const codesSummaryVi = ingredients.map((i) => i.labelVi).join(' + ');
-  const codesSummaryEn = ingredients.map((i) => i.code).join(' + ');
+  const flowMode: GoogleFlowIngredientRecipe['flowMode'] = useFramesToVideo
+    ? 'frames_to_video'
+    : 'ingredients_to_video';
+
+  const codesSummaryVi = clampedIngredients.map((i) => i.labelVi).join(' + ');
+  const codesSummaryEn = clampedIngredients.map((i) => i.code).join(' + ');
+  const omittedNoteVi =
+    omittedCharCodes.length > 0
+      ? ` (mô tả thêm ${omittedCharCodes.join(', ')} bằng text để giữ trần ≤ 3 Ingredients)`
+      : '';
+  const omittedNoteEn =
+    omittedCharCodes.length > 0
+      ? ` (describe ${omittedCharCodes.join(', ')} in text to stay within the 3-Ingredient cap)`
+      : '';
 
   const instructionVi =
     flowMode === 'frames_to_video'
-      ? `Chế độ Google Flow Frames-to-Video / SceneBuilder: Nạp ${codesSummaryVi} để nối liền mạch từ cảnh trước.`
-      : `Chế độ Google Flow Ingredients to Video / Whisk: Đính kèm ${codesSummaryVi || 'Prompt thuần'}.`;
+      ? `Chế độ Google Flow Frames-to-Video / SceneBuilder: Nạp ${codesSummaryVi} để nối liền mạch từ cảnh trước${omittedNoteVi}.`
+      : `Chế độ Google Flow Ingredients to Video / Whisk (≤ 3 ảnh): Đính kèm ${codesSummaryVi || 'Prompt thuần'}${omittedNoteVi}.`;
 
   const instructionEn =
     flowMode === 'frames_to_video'
-      ? `Google Flow Frames-to-Video / SceneBuilder: Attach ${codesSummaryEn} to maintain continuous visual transition.`
-      : `Google Flow Ingredients to Video / Whisk: Attach ${codesSummaryEn || 'Text prompt only'}.`;
+      ? `Google Flow Frames-to-Video / SceneBuilder: Attach ${codesSummaryEn} to maintain continuous visual transition${omittedNoteEn}.`
+      : `Google Flow Ingredients to Video / Whisk (max 3): Attach ${codesSummaryEn || 'Text prompt only'}${omittedNoteEn}.`;
 
   return {
     flowMode,
-    ingredients,
+    ingredients: clampedIngredients,
     instructionVi,
     instructionEn
   };
@@ -1500,12 +1815,20 @@ export function resolveEffectiveClipSpeech(params: {
     .map((c) => c.code.trim().toUpperCase())
     .filter((code) => !speakerCode || code !== speakerCode);
 
-  const deliveryToneEn =
+  const rawDeliveryToneEn =
     sanitizeEnglishPromptSegment(
       speechOverride?.deliveryToneEn !== undefined
         ? speechOverride.deliveryToneEn
         : vp.deliveryToneEn
     ) || 'natural, warm conversational tone with expressive facial cadence';
+  const deliveryToneEn = speakerCode
+    ? normalizePronounsByCast(
+        rawDeliveryToneEn,
+        [speakerCode],
+        speakerChar ? [speakerChar, ...characterPool] : characterPool,
+        speakerCode
+      )
+    : rawDeliveryToneEn;
 
   const effectiveSpoken = speechMode === 'silent' ? '' : cleanSpokenLine;
   const pacing = estimateVietnameseSpeechPacing(effectiveSpoken, durationSec);
@@ -1766,6 +2089,206 @@ function truncateToWordRange(
     }
   }
   return `${sliced.replace(/[,;:\s.]+$/, '')}.`;
+}
+
+const DANGLING_PHRASE_TAIL_WORDS_RE =
+  /(?:\s+\b(?:to|with|at|as|the|a|an|of|in|on|for|by|from|into|onto|and|or|but|who|that|which|while|very|so|his|her|their|its|my|our|your|is|are|was|were|be|being|been|towards?|toward))+$/i;
+
+const MUSE_ACTIVE_ACTION_SENTENCE_RE =
+  /\b(?:CHAR_\d+|sets?|puts?|places?|reaches?|pushes?|shoves?|pulls?|slams?|slaps?|hits?|bangs?|pounds?|throws?|hurls?|drops?|stands?|jumps?|springs?|bolts?|grits?|clenches?|opens?|closes?|shuts?|walks?|steps?|turns?|picks?|grabs?|hands?|lifts?|points?|stares?|glares?|looks?|leans?|nods?|shakes?|wipes?|cries?|kneels?|storms?|leaves?|exits?)\b/i;
+
+const MUSE_CAMERA_PREFIX_RE =
+  /^(?:(?:(?:very|really|slightly|subtly)\s+)?(?:slow|gentle|subtle|smooth|steady|tense|handheld|slight|cinematic|deliberate)\s+){0,3}(?:push[- ]?in|pull[- ]?(?:out|back)|dolly(?:[- ]?in|[- ]?out)?|zoom[- ]?in|pan(?:ning)?|tilt(?:ing)?|tracking\s+shot)(?:\s+(?:on|toward|towards|across|to)\s+(?:CHAR_\d+|the\s+[a-z]+))?/i;
+
+const MUSE_CLIMAX_ACTION_RE =
+  /\b(?:slung|slings?|slinging|pushes?|pushed|shoves?|shoved|slams?|slammed|slamming|slaps?|slapped|hits?|bangs?|banged|pounds?|pounded|throws?|threw|hurls?|hurled|drops?|dropped|sets?\s+(?:\w+\s+){0,3}down|pulls?\s+up|pulled\s+up|stands?\s+up|stood\s+up|jumps?\s+up|jumped\s+up|springs?\s+up|sprang\s+up|bolts?\s+up|bolted\s+up|reaches?\s+(?:out|for)|reached\s+(?:out|for)|picks?\s+up|picked\s+up|opens?|opened|closes?|closed|closing|shuts?|shut|walks?|walked|steps?|stepped|storms?|stormed|leaves?|left|exits?|exited|exiting|stood\s+motionless|standing\s+motionless|sat\s+silently|sits?\s+silently|grits?|gritted|clenches?|clenched|wipes?|wiped|cries?|cried|kneels?|knelt|hands?|handed|grabs?|grabbed|puts?\s+on|takes?\s+off|removes?|removed)\b/i;
+
+const MUSE_STATIC_SETUP_SENTENCE_RE =
+  /\b(?:marble\s+dining\s+table|wooden\s+dining\s+table|dining\s+table\s+with|tiled\s+floors?|living\s+room|kitchen|porch\s+under|lighting|warm\s+practical|background\s+shows|room\s+features|interior\s+features|features\s+a|sits?\s+(?:behind|at|beside|to\s+the)|seated\s+(?:behind|at|beside|on)|frame\s+left|frame\s+right)\b/i;
+
+function stripDanglingPhraseTail(text: string): string {
+  let out = String(text || '').replace(/[,;:\s.]+$/, '').trim();
+  while (out && DANGLING_PHRASE_TAIL_WORDS_RE.test(out)) {
+    const next = out.replace(DANGLING_PHRASE_TAIL_WORDS_RE, '').replace(/[,;:\s.]+$/, '').trim();
+    if (!next || next === out) break;
+    out = next;
+  }
+  return out;
+}
+
+/**
+ * Rút gọn hành động cho Muse AI Video Motion Prompt mà:
+ * - Luôn giữ tiền tố chuyển động máy quay (VD: `Slow gentle push-in on CHAR_16`).
+ * - Bỏ các câu mô tả tĩnh/vị trí nội thất vì Start Frame đã khóa sẵn.
+ * - Ưu tiên giữ trọn câu chứa động từ hành động cao trào (`pushes`, `slams`, `walks`, `opens`, `stood motionless`, `sat silently`...)
+ *   và giữ cả 2 vế cho shot câm có từ 2 hành động chuyển tiếp như `4C` (rời nhà + người ở lại đứng lặng).
+ */
+function selectCompactMuseActionEn(actionEn: string, maxWords = 45): string {
+  const cleaned = String(actionEn || '').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return '';
+  const totalWords = cleaned.split(/\s+/).filter(Boolean);
+  if (totalWords.length <= maxWords) return cleaned;
+
+  const cameraPrefixMatch = cleaned.match(MUSE_CAMERA_PREFIX_RE);
+  const cameraPrefix = cameraPrefixMatch ? cameraPrefixMatch[0].replace(/[,;:\s.]+$/, '').trim() : '';
+
+  const sentences = cleaned
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (sentences.length > 1) {
+    const scored = sentences.map((s, idx) => {
+      const hasClimax = MUSE_CLIMAX_ACTION_RE.test(s);
+      const hasBasicAction = !hasClimax && MUSE_ACTIVE_ACTION_SENTENCE_RE.test(s);
+      const isStatic = MUSE_STATIC_SETUP_SENTENCE_RE.test(s);
+      let score = 0;
+      if (hasClimax) score += 10;
+      else if (hasBasicAction && !isStatic) score += 3;
+      if (isStatic && !hasClimax) score -= 5;
+      // Ưu tiên nhẹ câu không dính mô tả phòng tĩnh (VD câu hành động rời cửa mở đầu `4C`)
+      if (hasClimax && !isStatic) score += 2;
+      return { s, idx, score, hasClimax };
+    });
+
+    const climaxSentences = scored.filter((item) => item.hasClimax);
+    const chosenItems =
+      climaxSentences.length > 0
+        ? climaxSentences
+        : scored.filter((item) => item.score > 0);
+
+    if (chosenItems.length > 0) {
+      const picked: Array<{ s: string; idx: number }> = [];
+      let usedWords = cameraPrefix ? cameraPrefix.split(/\s+/).filter(Boolean).length : 0;
+      // Khi có ≥ 2 câu hành động/chuyển tiếp thực sự (bỏ qua mô tả phòng tĩnh), mở ngân sách 68 từ để giữ đủ cả 2 vế như 4C
+      const effectiveBudget =
+        climaxSentences.length >= 2 ? Math.max(maxWords, 68) : Math.max(maxWords, 56);
+
+      // Ưu tiên chọn các câu điểm cao nhất trước (không dính tả phòng), sau đó sắp lại theo thứ tự gốc
+      const byPriority = [...chosenItems].sort((a, b) => b.score - a.score || b.idx - a.idx);
+      for (const item of byPriority) {
+        const w = item.s.split(/\s+/).filter(Boolean).length;
+        if (picked.length === 0) {
+          picked.push({ s: item.s, idx: item.idx });
+          usedWords += w;
+        } else if (usedWords + w <= effectiveBudget) {
+          picked.push({ s: item.s, idx: item.idx });
+          usedWords += w;
+        }
+      }
+      picked.sort((a, b) => a.idx - b.idx);
+
+      let joined = picked.map((p) => p.s).join(' ').trim();
+      if (
+        cameraPrefix &&
+        !joined.toLowerCase().startsWith(cameraPrefix.toLowerCase().slice(0, 14))
+      ) {
+        joined = `${cameraPrefix}. ${joined}`;
+      }
+      return joined;
+    }
+  }
+
+  // Fallback: nếu chỉ là 1 câu dài có chứa hành động cao trào ở vế sau, giữ tiền tố camera + vế hành động chính (nhưng chỉ khi rút gọn được ≤ maxWords)
+  const climaxClauseMatch = cleaned.match(
+    /(?:^|,\s*)((?:as\s+)?CHAR_\d+[^.;]*?(?:pushes?|pushed|shoves?|shoved|slams?|slammed|slaps?|slapped|opens?|opened|closes?|closed|walks?|walked|stood\s+motionless|sat\s+silently|reaches?\s+(?:out|for)|picks?\s+up|grits?|gritted|clenches?|clenched)[^.;]*)/i
+  );
+  if (climaxClauseMatch && climaxClauseMatch[1]) {
+    const climaxClause = stripDanglingPhraseTail(climaxClauseMatch[1]);
+    if (climaxClause) {
+      const prefixPart =
+        cameraPrefix && !climaxClause.toLowerCase().startsWith(cameraPrefix.toLowerCase().slice(0, 12))
+          ? `${cameraPrefix}. `
+          : '';
+      const candidate = `${prefixPart}${climaxClause}`;
+      const candWords = candidate.split(/\s+/).filter(Boolean).length;
+      if (candWords < totalWords.length && candWords <= maxWords + 8) {
+        return `${candidate}.`;
+      }
+    }
+  }
+
+  // Fallback cuối: cắt theo ranh giới câu/mệnh đề và dọn giới từ/mạo từ cụt cuối câu
+  const sliced = totalWords.slice(0, maxWords).join(' ');
+  const minCut = Math.floor(sliced.length * 0.6);
+  const bestCut = Math.max(sliced.lastIndexOf('.'), sliced.lastIndexOf(';'), sliced.lastIndexOf(','));
+  if (bestCut > minCut) {
+    const rolled = stripDanglingPhraseTail(sliced.slice(0, bestCut));
+    if (rolled) return `${rolled}.`;
+  }
+  const cleanCut = stripDanglingPhraseTail(sliced);
+  return cleanCut ? `${cleanCut}.` : truncateToWordRange(cleaned, maxWords, { preferSentenceBoundary: true });
+}
+
+/**
+ * Rút gọn cụm `delivery_tone_en` cho Muse AI theo ranh giới dấu phẩy / mệnh đề trọn vẹn:
+ * - Không bao giờ cắt cứng giữa cụm giới từ/mạo từ (tránh `go along with the crowd, to`, `siding with his`, `acting entitled as the`, `striking directly at`).
+ * - Giữ tối đa 2–3 mệnh đề/tính từ gọn gàng, sạch sẽ.
+ */
+function compactMuseToneEn(rawTone?: string | null): string {
+  const cleaned = String(rawTone || '')
+    .replace(/\s+/g, ' ')
+    .replace(/\.+$/, '')
+    .trim();
+  if (!cleaned) return '';
+
+  const segments = cleaned
+    .split(/\s*[,;—–]\s*/)
+    .map((seg) => stripDanglingPhraseTail(seg))
+    .filter(Boolean);
+  if (segments.length === 0) return '';
+
+  const picked: string[] = [];
+  let usedWords = 0;
+  for (const seg of segments) {
+    const w = seg.split(/\s+/).filter(Boolean).length;
+    if (picked.length === 0) {
+      // Giữ trọn mệnh đề đầu tiên nếu ≤ 10 từ; nếu quá dài mới lược phần phụ sau 'to'/'which'/'that'
+      if (w <= 10) {
+        picked.push(seg);
+        usedWords += w;
+      } else {
+        const sub = stripDanglingPhraseTail(
+          seg.split(/\s+(?:to|which|that|so\s+that|in\s+order\s+to)\s+/i)[0] || seg
+        );
+        picked.push(sub);
+        usedWords += sub.split(/\s+/).filter(Boolean).length;
+      }
+      continue;
+    }
+    if (picked.length >= 3) break;
+    // Giữ thêm mệnh đề sau nếu tổng vẫn gọn (≤ 9 từ) và là mệnh đề trọn vẹn
+    if (usedWords + w <= 9) {
+      picked.push(seg);
+      usedWords += w;
+    }
+  }
+
+  return stripDanglingPhraseTail(picked.join(', '));
+}
+
+const STATE_ANCHOR_KIND_RULES: Array<{ kind: string; re: RegExp }> = [
+  {
+    kind: 'standing',
+    re: /đứng\s*bật\s*dậy|bật\s*dậy|\b(?:jumps?\s+up|jumped\s+up|springs?\s+up|sprang\s+up|bolts?\s+up|bolted\s+up|stands?\s+up\s+(?:abruptly|suddenly|sharply)|stood\s+up\s+(?:abruptly|suddenly|sharply)|rises?\s+(?:abruptly|suddenly)|rose\s+(?:abruptly|suddenly))\b/i
+  },
+  {
+    kind: 'bag',
+    re: /đeo\s*túi|cầm\s*túi|xách\s*túi|lấy\s*(?:chiếc\s*)?túi|với\s*tay\s*lấy\s*(?:chiếc\s*)?túi|\b(?:reaching\s+for|reaches?\s+for|reached\s+for|picks?\s+up|picked\s+up|grabs?|grabbed|puts?\s+on|wearing|carries?|carrying)\s+(?:a\s+|her\s+|his\s+|the\s+)?(?:\w+\s+){0,2}(?:bag|purse|handbag|backpack|satchel)\b/i
+  },
+  {
+    kind: 'jacket',
+    re: /cởi\s*áo\s*khoác|tháo\s*áo\s*khoác|\b(?:takes?\s+off|took\s+off|removes?|removed|puts?\s+on)\s+(?:a\s+|her\s+|his\s+|the\s+)?(?:\w+\s+)?(?:jacket|coat|outerwear)\b/i
+  },
+  {
+    kind: 'apron',
+    re: /cởi\s*tạp\s*dề|tháo\s*tạp\s*dề|\b(?:takes?\s+off|took\s+off|removes?|removed|unties?|untied)\s+(?:a\s+|her\s+|his\s+|the\s+)?(?:\w+\s+)?apron\b/i
+  }
+];
+
+function detectPersistentStateAnchorKinds(text?: string | null): string[] {
+  const raw = String(text || '').trim();
+  if (!raw) return [];
+  return STATE_ANCHOR_KIND_RULES.filter((rule) => rule.re.test(raw)).map((rule) => rule.kind);
 }
 
 function buildMuseReferenceMappingEn(params: {
@@ -2424,8 +2947,18 @@ const SILENT_ACTING_ADVERB_MAP: Record<string, string> = {
   resolutely: 'resolute',
   reproachfully: 'reproachful',
   anxiously: 'anxious',
-  slowly: 'deliberate'
+  slowly: 'deliberate',
+  naturally: 'natural',
+  loudly: 'intense',
+  heatedly: 'heated',
+  bluntly: 'blunt',
+  forcefully: 'forceful',
+  aggressively: 'aggressive',
+  furiously: 'furious'
 };
+
+const EXPLOSIVE_OR_SHOUTING_TONE_RE =
+  /\b(?:angry|angrily|shouting|shouts?|yelling|yells?|hot-tempered|loud|loudly|confrontational|furious|furiously|scolding|harsh|harshly|heated|explosive|aggressive|bitter|stern)\b/i;
 
 const NON_ACTING_ADVERBS = new Set([
   'only',
@@ -2559,9 +3092,15 @@ export function sanitizeSpeakingVerbsForSilentRender(
  * bảo toàn tâm lý/biểu cảm nhân vật và tuyệt đối KHÔNG chèn từ khóa câm lặng (`silent`/`non-verbally`)
  * để không mâu thuẫn với câu khóa thoại chính ở phía sau.
  */
-export function sanitizeSpeakingVerbsForNativeAudioAction(actionEn: string): string {
+export function sanitizeSpeakingVerbsForNativeAudioAction(
+  actionEn: string,
+  options?: { deliveryToneEn?: string }
+): string {
   const raw = String(actionEn || '').trim();
   if (!raw) return '';
+  const isExplosiveTone = EXPLOSIVE_OR_SHOUTING_TONE_RE.test(
+    `${options?.deliveryToneEn || ''} ${raw}`
+  );
 
   let out = raw
     // 1. Dọn cụm chuyển cảnh thoại cũ & cụm unobstructed lips dư thừa trong action mở đầu
@@ -2623,10 +3162,18 @@ export function sanitizeSpeakingVerbsForNativeAudioAction(actionEn: string): str
       'looks intently at $1'
     )
     // 5. Xử lý "speaks/speaking + <adverb>" (VD "speaking dismissively", "speaks sharply")
+    //    Riêng "speaking naturally" trên cảnh quát/tức giận không được biến thành "restrained expression".
     .replace(
       /\b(speaks?|speaking|talks?|talking|says?|answers?|replies?|responds?)\s+([a-z]+ly)\b/gi,
       (_full, verb: string, adv: string, offset: number, source: string) => {
         const isGerund = verb.toLowerCase().endsWith('ing');
+        const lowerAdv = adv.toLowerCase();
+        if (lowerAdv === 'naturally') {
+          if (isExplosiveTone) {
+            return isGerund ? 'speaking with visible intensity' : 'speaks with visible intensity';
+          }
+          return isGerund ? 'speaking naturally' : 'speaks naturally';
+        }
         const adj = mapSpeakingAdverbToAdjective(adv);
         if (!adj) {
           return isGerund ? 'reacting intently' : 'holds a focused look';
@@ -2640,18 +3187,34 @@ export function sanitizeSpeakingVerbsForNativeAudioAction(actionEn: string): str
           : `holds ${article} ${adj} ${noun}`;
       }
     )
-    // 6. Động từ nói đơn lẻ còn sót
+    // 6. Động từ nói đơn lẻ còn sót (giữ nguyên cụm tự nhiên "speaking in a harsh ..." / "speaks in a ...")
     .replace(
-      /\b(speaks?|speaking|talks?|talking|explains?|explaining|asks?|asking)\b/gi,
+      /\b(speaks?|speaking|talks?|talking|explains?|explaining|asks?|asking)\b(?!\s+in\s+(?:an?|the)\b|\s+naturally\b|\s+with\s+visible\s+intensity\b)/gi,
       (_m, verb: string) => {
         const isGerund = verb.toLowerCase().endsWith('ing');
         return isGerund ? 'reacting intently' : 'holds a focused look';
       }
     );
 
-  // Dọn khoảng trắng và dấu câu dư sau khi làm mượt
+  // Nếu cảnh mang cảm xúc quát/giận dữ, tuyệt đối không để lọt cụm "restrained expression"
+  if (isExplosiveTone) {
+    out = out
+      .replace(/\breacting\s+with\s+a\s+restrained\s+expression\b/gi, 'reacting with visible intensity')
+      .replace(/\bholds\s+a\s+restrained\s+expression\b/gi, 'holds an intense expression');
+  }
+
+  // Dọn khoảng trắng và dấu câu dư sau khi làm mượt (tuyệt đối không biến "go along with" -> "go along and")
   out = out
-    .replace(/(\bwith\s+[^,.;]+?)\s+with\s+/gi, '$1 and ')
+    .replace(/(\bwith\s+[^,.;]+?)\s+with\s+/gi, (match, left: string) => {
+      if (
+        /\b(?:along|agree|agreeing|side|siding|deal|dealing|cope|coping|stay|staying|live|living|go|going|come|coming|meet|meeting|share|sharing|talk|talking|speak|speaking|argue|arguing|angry|frustrated|upset|pleased|happy|disappointed|satisfied)\s*$/i.test(
+          left
+        )
+      ) {
+        return match;
+      }
+      return `${left} and `;
+    })
     .replace(/\s+([,.;])/g, '$1')
     .replace(/(?:,\s*){2,}/g, ', ')
     .replace(/\b(?:and|with)\s*(?=[,.;]|$)/gi, '')
@@ -2776,9 +3339,13 @@ export function buildSyncedMotionPromptEn(params: {
             sanitizeSpeakingVerbsForSilentRender(baseSafeAction, { mode: audioMode })
           )
         : isMuseNativeOnCameraSpeech
-          ? stripTrailingPeriod(sanitizeSpeakingVerbsForNativeAudioAction(baseSafeAction))
+          ? stripTrailingPeriod(
+              sanitizeSpeakingVerbsForNativeAudioAction(baseSafeAction, {
+                deliveryToneEn: speech?.deliveryToneEn
+              })
+            )
           : baseSafeAction;
-    const compactAction = truncateToWordRange(safeAction, 45, { preferSentenceBoundary: true });
+    const compactAction = selectCompactMuseActionEn(safeAction, 45);
     const charCodes = effectiveMotionChars.map((c) => c.code).join(', ');
     const hasMultipleCharacters =
       Math.max(
@@ -2829,24 +3396,87 @@ export function buildSyncedMotionPromptEn(params: {
       ? 'Quiet indoor room tone only, no dialogue audio, no birdsong, no background music.'
       : 'Quiet indoor room tone only, no dialogue audio, no birdsong, no rain sound, no background music.';
 
-    let audioClause = isIndoorQuiet
-      ? indoorSilentRoomTone
-      : 'Audio: natural quiet room ambience only, no dialogue, mouths closed or subtle natural reaction.';
+    const locTextForPorch = [
+      matchedLocation?.nameVi,
+      matchedLocation?.settingDnaEn,
+      matchedLocation?.lightingTimeEn
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .replace(INCIDENTAL_EXTERIOR_VIEW_RE, ' ');
+    const isSemiOutdoorOrPorch =
+      !isIndoorQuiet &&
+      Boolean(locTextForPorch && SEMI_OUTDOOR_OR_PORCH_LOC_RE.test(locTextForPorch));
+    const porchSilentRoomTone =
+      'Clean natural outdoor porch ambiance only, no dialogue, no loud traffic, no birdsong, no background music, mouths closed or subtle natural reaction.';
+    const porchVoRoomTone =
+      'Clean natural outdoor porch ambiance only, no dialogue, no loud traffic, no birdsong, no background music, all characters keep mouths naturally closed for off-camera narration.';
+    const porchDialogueRoomTone =
+      'Clean natural outdoor porch ambiance only, crisp dialogue, no loud traffic, no birdsong, no background music.';
+    const porchExternalLipSyncRoomTone =
+      'Clean natural outdoor porch ambiance only, no dialogue audio, no loud traffic, no birdsong, no background music.';
+
+    let audioClause = isSemiOutdoorOrPorch
+      ? porchSilentRoomTone
+      : isIndoorQuiet
+        ? indoorSilentRoomTone
+        : 'Audio: natural quiet room ambience only, no dialogue, mouths closed or subtle natural reaction.';
 
     if (audioMode === 'veo3_native_lipsync' && speech) {
       const singleLine = enforceSingleSpeakerLine(speech.spokenLineVi);
       if (speech.speechMode === 'on_camera_lipsync' && singleLine) {
         const speakerTag = speech.speakerCode || 'the speaker';
-        const othersClosedSuffix = hasMultipleCharacters ? ' Others keep mouths closed.' : '';
+        const formatMuseCharWithOutfit = (
+          codeRaw: string,
+          style: 'parens' | 'inline' = 'parens'
+        ): string => {
+          const codeUpper = String(codeRaw || '').trim().toUpperCase();
+          const chObj =
+            (codeUpper ? resolveCharacterFromPool(codeUpper, allCharacters || []) : null) ||
+            effectiveMotionChars.find((c) => c.code.trim().toUpperCase() === codeUpper) ||
+            matchedCharacters.find((c) => c.code.trim().toUpperCase() === codeUpper) ||
+            null;
+          const shortOutfit = extractShortUpperOutfitEn(chObj).replace(/[.,;:]+$/g, '').trim();
+          if (!codeUpper) return '';
+          if (!shortOutfit) return codeUpper;
+          return style === 'inline'
+            ? `${codeUpper} in ${shortOutfit}`
+            : `${codeUpper} (in ${shortOutfit})`;
+        };
+        const speakerLabelForSpeech =
+          hasMultipleCharacters && speech.speakerCode
+            ? formatMuseCharWithOutfit(speech.speakerCode, 'parens') || speakerTag
+            : speakerTag;
+        const listenerOutfitLabels = hasMultipleCharacters
+          ? (speech.listenerCodes.length > 0
+              ? speech.listenerCodes
+              : effectiveMotionChars
+                  .map((c) => c.code.trim().toUpperCase())
+                  .filter((c) => c && c !== (speech.speakerCode || '').trim().toUpperCase())
+            )
+              .map((code) => formatMuseCharWithOutfit(code, 'inline'))
+              .filter(Boolean)
+          : [];
+        const othersClosedSuffix = hasMultipleCharacters
+          ? listenerOutfitLabels.length > 0
+            ? ` Others (${listenerOutfitLabels.join(', ')}) keep mouths closed.`
+            : ' Others keep mouths closed.'
+          : '';
         const resolvedAccentEn = resolveEffectiveMuseVoiceAccentEn({
           museVoiceAccent,
           characterVoiceAccentEn: speakerAccentEn,
           voiceoverSpeakingStylePrompt
         });
         const dedupedTone = stripDuplicateAccentFromToneEn(speech.deliveryToneEn);
-        const compactTone = dedupedTone
-          ? truncateToWordRange(dedupedTone, 6).replace(/\.$/, '')
-          : '';
+        const normalizedTone = speech.speakerCode
+          ? normalizePronounsByCast(
+              dedupedTone,
+              [speech.speakerCode],
+              allCharacters && allCharacters.length > 0 ? allCharacters : effectiveMotionChars,
+              speech.speakerCode
+            )
+          : dedupedTone;
+        const compactTone = normalizedTone ? compactMuseToneEn(normalizedTone) : '';
         const voiceDnaEn = buildCharacterVoiceDnaEn(speakerCharObj);
         const voiceDnaSentence = voiceDnaEn ? ` Voice DNA (${speakerTag}: ${voiceDnaEn}).` : '';
 
@@ -2855,7 +3485,7 @@ export function buildSyncedMotionPromptEn(params: {
           estimateVietnameseSpeechPacing(singleLine, effectiveDurationSec).wordCount ||
           speech.pacing?.wordCount ||
           0;
-        const needsBriskPacing = effectiveWordCount > 20 || effectiveDurationSec > 8;
+        const needsBriskPacing = effectiveWordCount >= 20 || effectiveDurationSec > 8;
         const isPanickedOrHesitant =
           !needsBriskPacing && isPanickedOrHesitantDeliveryTone(compactTone);
         const pacingSentence = needsBriskPacing
@@ -2879,21 +3509,25 @@ export function buildSyncedMotionPromptEn(params: {
           const bracketContent = compactTone
             ? `consistent voice timbre across shots, ${compactTone}`
             : 'consistent voice timbre across shots';
-          speechSentence = `Single speaker ${speakerTag} speaks in consistent ${resolvedAccentEn} (${bracketContent}): "${singleLine}".${othersClosedSuffix} ${pacingSentence}${voiceDnaSentence}${antiDriftLockSentence}`;
+          speechSentence = `Single speaker ${speakerLabelForSpeech} speaks in consistent ${resolvedAccentEn} (${bracketContent}): "${singleLine}".${othersClosedSuffix} ${pacingSentence}${voiceDnaSentence}${antiDriftLockSentence}`;
         } else {
           const bracketContent = compactTone
             ? `consistent ${speech.languageLabelEn} voice accent and timbre across all shots, ${compactTone}`
             : `consistent ${speech.languageLabelEn} voice accent and timbre across all shots`;
-          speechSentence = `Single speaker ${speakerTag} speaks in ${speech.languageLabelEn} (${bracketContent}): "${singleLine}".${othersClosedSuffix} ${pacingSentence}${voiceDnaSentence}${antiDriftLockSentence}`;
+          speechSentence = `Single speaker ${speakerLabelForSpeech} speaks in ${speech.languageLabelEn} (${bracketContent}): "${singleLine}".${othersClosedSuffix} ${pacingSentence}${voiceDnaSentence}${antiDriftLockSentence}`;
         }
 
-        audioClause = isIndoorQuiet
-          ? `${speechSentence} ${indoorDialogueRoomTone}`
-          : speechSentence;
+        audioClause = isSemiOutdoorOrPorch
+          ? `${speechSentence} ${porchDialogueRoomTone}`
+          : isIndoorQuiet
+            ? `${speechSentence} ${indoorDialogueRoomTone}`
+            : speechSentence;
       } else if (speech.speechMode === 'off_camera_voiceover') {
-        audioClause = isIndoorQuiet
-          ? indoorVoRoomTone
-          : 'Natural quiet room ambience only, all characters keep mouths naturally closed for off-camera narration.';
+        audioClause = isSemiOutdoorOrPorch
+          ? porchVoRoomTone
+          : isIndoorQuiet
+            ? indoorVoRoomTone
+            : 'Natural quiet room ambience only, all characters keep mouths naturally closed for off-camera narration.';
       }
     } else if (audioMode === 'external_dubbing' && speech) {
       if (speech.speechMode === 'on_camera_lipsync' && speech.spokenLineVi) {
@@ -2902,17 +3536,23 @@ export function buildSyncedMotionPromptEn(params: {
           ? '; listeners stay quiet with mouths closed.'
           : '.';
         const baseDubbing = `${speakerTag} keeps face and mouth unobstructed with relaxed neutral lips ready for external lip-sync${listenersSuffix}`;
-        audioClause = isIndoorQuiet
-          ? `${baseDubbing} ${indoorExternalLipSyncRoomTone}`
-          : baseDubbing;
+        audioClause = isSemiOutdoorOrPorch
+          ? `${baseDubbing} ${porchExternalLipSyncRoomTone}`
+          : isIndoorQuiet
+            ? `${baseDubbing} ${indoorExternalLipSyncRoomTone}`
+            : baseDubbing;
       } else if (speech.speechMode === 'off_camera_voiceover') {
-        audioClause = isIndoorQuiet
-          ? indoorVoRoomTone
-          : 'Natural quiet room ambience only, no dialogue, all characters keep mouths naturally closed for off-camera narration.';
+        audioClause = isSemiOutdoorOrPorch
+          ? porchVoRoomTone
+          : isIndoorQuiet
+            ? indoorVoRoomTone
+            : 'Natural quiet room ambience only, no dialogue, all characters keep mouths naturally closed for off-camera narration.';
       } else {
-        audioClause = isIndoorQuiet
-          ? indoorSilentRoomTone
-          : 'Natural quiet room ambience only, no dialogue, mouths closed or subtle natural reaction.';
+        audioClause = isSemiOutdoorOrPorch
+          ? porchSilentRoomTone
+          : isIndoorQuiet
+            ? indoorSilentRoomTone
+            : 'Natural quiet room ambience only, no dialogue, mouths closed or subtle natural reaction.';
       }
     }
 
@@ -2934,11 +3574,26 @@ export function buildSyncedMotionPromptEn(params: {
     );
   } else if (speech) {
     const escapedDialogue = enforceSingleSpeakerLine(speech.spokenLineVi);
+    const formatCharWithUpperOutfit = (codeRaw: string, fallbackName?: string): string => {
+      const codeUpper = String(codeRaw || '').trim().toUpperCase();
+      const chObj =
+        (codeUpper ? resolveCharacterFromPool(codeUpper, allCharacters || []) : null) ||
+        effectiveMotionChars.find((c) => c.code.trim().toUpperCase() === codeUpper) ||
+        matchedCharacters.find((c) => c.code.trim().toUpperCase() === codeUpper) ||
+        null;
+      const nameText = (fallbackName || chObj?.name || '').trim();
+      const shortOutfit = extractShortUpperOutfitEn(chObj);
+      const innerParts = [nameText, shortOutfit].filter(Boolean);
+      if (!codeUpper) return nameText || 'the speaking character';
+      return innerParts.length > 0 ? `${codeUpper} (${innerParts.join(', ')})` : codeUpper;
+    };
+
     const speakerLabel = speech.speakerCode
-      ? speech.speakerName
-        ? `${speech.speakerCode} (${speech.speakerName})`
-        : speech.speakerCode
+      ? formatCharWithUpperOutfit(speech.speakerCode, speech.speakerName || undefined)
       : 'the speaking character';
+    const listenersLabel = speech.listenerCodes
+      .map((code) => formatCharWithUpperOutfit(code))
+      .join(', ');
 
     if (audioMode === 'veo3_native_lipsync') {
       if (speech.speechMode === 'on_camera_lipsync' && escapedDialogue) {
@@ -2948,7 +3603,7 @@ export function buildSyncedMotionPromptEn(params: {
         );
         if (speech.listenerCodes.length > 0) {
           parts.push(
-            `LISTENER LOCK: ${speech.listenerCodes.join(', ')} listens attentively with mouth naturally closed, no overlapping speech, subtle eye contact and authentic reaction.`
+            `LISTENER LOCK: ${listenersLabel} listens attentively with mouth naturally closed, no overlapping speech, subtle eye contact and authentic reaction.`
           );
         }
         parts.push(
@@ -2972,7 +3627,7 @@ export function buildSyncedMotionPromptEn(params: {
         );
         if (speech.listenerCodes.length > 0) {
           parts.push(
-            `LISTENER LOCK: ${speech.listenerCodes.join(', ')} listens quietly with mouth naturally closed and natural reactions.`
+            `LISTENER LOCK: ${listenersLabel} listens quietly with mouth naturally closed and natural reactions.`
           );
         }
         parts.push('Zero on-screen text, zero subtitles, smooth physical motion.');
@@ -2998,9 +3653,19 @@ export function buildSyncedMotionPromptEn(params: {
     parts.push(`Continuity state: ${cleanCont}.`);
   }
   if (styleInfo.active) {
-    parts.push(styleInfo.styleBlockEn);
+    parts.push(VEO3_SHORT_STYLE_ANCHOR_EN);
   }
-  return normalizeJoinedPeriodsPreservingQuotedEllipsis(parts.filter(Boolean).join(' '));
+  const finalMotionRaw = normalizeJoinedPeriodsPreservingQuotedEllipsis(
+    parts.filter(Boolean).join(' ')
+  );
+  const castPoolForPronouns =
+    allCharacters && allCharacters.length > 0 ? allCharacters : effectiveMotionChars;
+  return normalizePronounsByCast(
+    finalMotionRaw,
+    effectiveMotionChars.map((c) => c.code),
+    castPoolForPronouns,
+    speech?.speakerCode || undefined
+  );
 }
 
 /**
@@ -3120,19 +3785,38 @@ export function buildMultiPlatformExternalRenderPack(params: {
     }
   }
 
+  // Tự động vá ngược hồ sơ nhân vật & bối cảnh cũ đã lưu trong DB/localStorage trước khi đóng gói
+  const repairedPool: ChannelCharacter[] = unifiedPool.map((ch) =>
+    repairLegacyCharacterRecord(ch)
+  );
+  const repairedLocationsInput: ChannelLocation[] = channelLocations.map((loc) => ({
+    ...loc,
+    nameVi: stripLocationSceneNotes(loc.nameVi) || loc.nameVi,
+    ...(loc.settingDnaVi
+      ? { settingDnaVi: stripLocationSceneNotes(loc.settingDnaVi) }
+      : {})
+  }));
+  const repairedSceneBibleInput: SceneBibleEntry[] = sceneBible.map((sb) => ({
+    ...sb,
+    nameVi: stripLocationSceneNotes(sb.nameVi) || sb.nameVi,
+    ...(sb.settingDnaVi
+      ? { settingDnaVi: stripLocationSceneNotes(sb.settingDnaVi) }
+      : {})
+  }));
+
   const mergedCast: ChannelCharacter[] =
     hasAuthoritativeCastSheet && authoritativeCastCodes.size > 0
-      ? unifiedPool.filter(
+      ? repairedPool.filter(
           (ch) =>
             authoritativeCastCodes.has(ch.code.trim().toUpperCase()) ||
             explicitFrameCodes.has(ch.code.trim().toUpperCase())
         )
-      : unifiedPool;
+      : repairedPool;
 
   const { effectiveSceneBible, locationByCode, displayedLocations } =
     mergeChannelLocationsWithSceneBible({
-      channelLocations,
-      sceneBibleFallback: sceneBible,
+      channelLocations: repairedLocationsInput,
+      sceneBibleFallback: repairedSceneBibleInput,
       frames,
       visualStyleGuide,
       imageOutputUpdatedAt
@@ -3174,16 +3858,21 @@ export function buildMultiPlatformExternalRenderPack(params: {
   }));
 
   const locEntries = displayedLocations.map((loc) => {
+    const envSafeLocVisualStyle = stripMismatchedEnvironmentStyleClauses(
+      effectiveVisualStyle,
+      loc
+    );
     const concrete = resolveConcreteLocationSpec(
       {
         id: loc.code,
         nameVi: loc.nameVi,
-        settingDnaEn: loc.settingDnaEn,
+        settingDnaVi: loc.settingDnaVi,
+        settingDnaEn: stripSceneSpecificPropsForEmptyPlate(loc.settingDnaEn || ''),
         lightingTimeEn: loc.lightingTimeEn || '',
-        keyPropsEn: loc.keyPropsEn,
+        keyPropsEn: stripSceneSpecificPropsForEmptyPlate(loc.keyPropsEn || ''),
         colorPaletteEn: loc.colorPaletteEn
       },
-      effectiveVisualStyle
+      envSafeLocVisualStyle
     );
     const locLightingCheck = isMuseAi
       ? sanitizeConflictingTvGlowLighting(concrete.lightingTimeEn)
@@ -3221,12 +3910,22 @@ export function buildMultiPlatformExternalRenderPack(params: {
     };
   });
 
-  const effectiveStyleLockBlockEn = isMuseAi
+  const ruralOrOutdoorLocation = displayedLocations.find((loc) => {
+    const locText = [loc.nameVi, loc.settingDnaVi, loc.settingDnaEn].filter(Boolean).join(' ');
+    return Boolean(locText && RURAL_OR_OUTDOOR_LOC_RE.test(locText));
+  });
+  const baseStyleBlockEn = isMuseAi
     ? sanitizeConflictingTvGlowLighting(styleInfo.styleBlockEn).text
     : styleInfo.styleBlockEn;
+  const effectiveStyleLockBlockEn = ruralOrOutdoorLocation
+    ? stripMismatchedEnvironmentStyleClauses(baseStyleBlockEn, ruralOrOutdoorLocation)
+    : baseStyleBlockEn;
 
   const rawStyleAnchorPromptEn = styleLock
-    ? buildMasterStyleAnchorPromptEn(styleLock, aspectRatio, { museAiMode: isMuseAi })
+    ? buildMasterStyleAnchorPromptEn(styleLock, aspectRatio, {
+        museAiMode: isMuseAi,
+        locations: displayedLocations
+      })
     : '';
   const effectiveStyleAnchorPromptEn =
     isMuseAi && rawStyleAnchorPromptEn
@@ -3247,9 +3946,36 @@ export function buildMultiPlatformExternalRenderPack(params: {
     anchorByScene.set(s.sceneNumber, s.anchorFrame);
   }
 
+  // Cụm Master Anchor liên tiếp theo (location_code, isSceneAnchor):
+  // Nếu Cảnh 1–4 cùng ngồi LOC_04 và chỉ 1A có isSceneAnchor === true -> toàn bộ 1B..4C dùng chung anchorFrame = 1A.
+  // Khi sang LOC_05 (5A) hoặc có isSceneAnchor === true mới -> bắt đầu anchor cụm mới.
+  const orderedSceneFramesForCluster = frames
+    .filter((f) => f.kind === 'scene' && f.sceneNumber !== null)
+    .sort((a, b) => {
+      const sa = a.sceneNumber ?? 0;
+      const sb = b.sceneNumber ?? 0;
+      if (sa !== sb) return sa - sb;
+      return String(a.shotCode || '').localeCompare(String(b.shotCode || ''));
+    });
+  const clusterAnchorByFrameId = new Map<string, CleanSceneFrame>();
+  let activeClusterAnchor: CleanSceneFrame | null = null;
+  let activeClusterLoc = '';
+  for (const sf of orderedSceneFramesForCluster) {
+    const sfLoc = sf.locationId ? normalizeLocationCode(sf.locationId) : '';
+    const locChanged = Boolean(sfLoc && activeClusterLoc && sfLoc !== activeClusterLoc);
+    if (!activeClusterAnchor || sf.isSceneAnchor === true || locChanged) {
+      activeClusterAnchor = sf;
+      activeClusterLoc = sfLoc || activeClusterLoc;
+    } else if (!activeClusterLoc && sfLoc) {
+      activeClusterLoc = sfLoc;
+    }
+    clusterAnchorByFrameId.set(sf.id, activeClusterAnchor);
+  }
+
   const sceneShotCounter = new Map<number, number>();
   // Theo dõi các nhân vật đã tháo/không mặc tạp dề theo từng bối cảnh (LOC_XX) xuyên suốt các shot kế tiếp
   const removedApronByLocation = new Map<string, Set<string>>();
+  const seenStateAnchorByLocation = new Map<string, Set<string>>();
 
   const shots: MultiPlatformShotEntry[] = frames.map((frame) => {
     const slotKey = mapSlotKey ? mapSlotKey(frame) : frame.id;
@@ -3262,7 +3988,7 @@ export function buildMultiPlatformExternalRenderPack(params: {
 
     const anchorFrame =
       frame.kind === 'scene' && frame.sceneNumber !== null
-        ? anchorByScene.get(frame.sceneNumber) || null
+        ? clusterAnchorByFrameId.get(frame.id) || anchorByScene.get(frame.sceneNumber) || null
         : null;
     const isChildShot =
       frame.kind === 'scene' &&
@@ -3282,7 +4008,7 @@ export function buildMultiPlatformExternalRenderPack(params: {
     const initialMatchedCharacters = resolveCharactersForFrame({
       frame,
       anchorFrame,
-      characters: unifiedPool,
+      characters: repairedPool,
       castSheetFallback,
       hasAuthoritativeCastSheet,
       imageOutputUpdatedAt
@@ -3294,7 +4020,7 @@ export function buildMultiPlatformExternalRenderPack(params: {
     const speechSpec = resolveEffectiveClipSpeech({
       frame,
       matchedCharacters: initialMatchedCharacters,
-      allCharacters: unifiedPool,
+      allCharacters: repairedPool,
       scriptDialogueLines,
       shotIndexInScene,
       speechOverride,
@@ -3311,7 +4037,7 @@ export function buildMultiPlatformExternalRenderPack(params: {
         : !speechSpec
           ? resolveScriptOnCameraSpeakerCodesForFrame({
               frame,
-              allCharacters: unifiedPool,
+              allCharacters: repairedPool,
               scriptDialogueLines,
               shotIndexInScene
             })
@@ -3322,7 +4048,7 @@ export function buildMultiPlatformExternalRenderPack(params: {
         ? resolveCharactersForFrame({
             frame,
             anchorFrame,
-            characters: unifiedPool,
+            characters: repairedPool,
             castSheetFallback,
             hasAuthoritativeCastSheet,
             imageOutputUpdatedAt,
@@ -3368,7 +4094,7 @@ export function buildMultiPlatformExternalRenderPack(params: {
     const baseShot = buildExternalRenderPromptForFrame({
       frame,
       anchorFrame,
-      characters: unifiedPool,
+      characters: repairedPool,
       castSheetFallback,
       hasAuthoritativeCastSheet,
       imageOutputUpdatedAt,
@@ -3405,6 +4131,15 @@ export function buildMultiPlatformExternalRenderPack(params: {
       : undefined;
 
     let imagePromptEn = baseShot.promptEn;
+    const envSafeShotStyleBlock = stripMismatchedEnvironmentStyleClauses(
+      effectiveStyleLockBlockEn,
+      matchedChannelLocation || matchedLocation
+    );
+    imagePromptEn = stripMismatchedEnvironmentStyleClauses(
+      imagePromptEn,
+      matchedChannelLocation || matchedLocation
+    );
+
     if (format === 'midjourney_video') {
       const additions: string[] = [];
       if (cleanContinuityNoteEn) {
@@ -3443,9 +4178,10 @@ export function buildMultiPlatformExternalRenderPack(params: {
       if (
         !isMuseAgentWorkflow &&
         styleInfo.active &&
+        envSafeShotStyleBlock &&
         !imagePromptEn.includes('MASTER STYLE & COLOR LOCK')
       ) {
-        extraBlocks.push(`MASTER STYLE & COLOR LOCK:\n${effectiveStyleLockBlockEn}`);
+        extraBlocks.push(`MASTER STYLE & COLOR LOCK:\n${envSafeShotStyleBlock}`);
       }
       if (prevShotFrame) {
         const prevCode = prevShotFrame.shotCode || `${prevShotFrame.sceneNumber}A`;
@@ -3456,13 +4192,30 @@ export function buildMultiPlatformExternalRenderPack(params: {
         extraBlocks.push(`CONTINUITY NOTE:\n${stripTrailingPeriod(cleanContinuityNoteEn)}.`);
       }
       const prefix = museReferenceMappingEn ? `${museReferenceMappingEn}\n\n` : '';
-      imagePromptEn = `${prefix}${imagePromptEn}${extraBlocks.length > 0 ? `\n\n${extraBlocks.join('\n\n')}` : ''}`
+      let museImgRaw = `${prefix}${imagePromptEn}${extraBlocks.length > 0 ? `\n\n${extraBlocks.join('\n\n')}` : ''}`
         .replace(/\.{2,}/g, '.')
         .trim();
+      // Khi Muse AI đã có INHERITED LOCKS hoặc MASTER STYLE & COLOR LOCK, dọn cụm TV drama dài lặp trong SCENE & ACTION
+      if (
+        /INHERITED LOCKS:[^\n]*Style\s*&\s*Lighting:/i.test(museImgRaw) ||
+        /MASTER STYLE & COLOR LOCK:/i.test(museImgRaw)
+      ) {
+        museImgRaw = museImgRaw.replace(REPEATED_DRAMA_STYLE_IN_ACTION_RE, ', ');
+      }
+      // Gộp dấu phẩy kép `,,` và khoảng trắng dư trước dấu câu (khớp Google Flow)
+      museImgRaw = museImgRaw
+        .replace(/\s*,\s*,+/g, ', ')
+        .replace(/,\s*\./g, '.')
+        .replace(/[ \t]+([,.;:])/g, '$1');
+      imagePromptEn = stripDuplicateStyleTail(museImgRaw, envSafeShotStyleBlock);
     } else {
       const extraBlocks: string[] = [];
-      if (styleInfo.active && !imagePromptEn.includes('MASTER STYLE & COLOR LOCK')) {
-        extraBlocks.push(`MASTER STYLE & COLOR LOCK:\n${styleInfo.styleBlockEn}`);
+      if (
+        styleInfo.active &&
+        envSafeShotStyleBlock &&
+        !imagePromptEn.includes('MASTER STYLE & COLOR LOCK')
+      ) {
+        extraBlocks.push(`MASTER STYLE & COLOR LOCK:\n${envSafeShotStyleBlock}`);
       }
       if (prevShotFrame) {
         const prevCode = prevShotFrame.shotCode || `${prevShotFrame.sceneNumber}A`;
@@ -3478,7 +4231,43 @@ export function buildMultiPlatformExternalRenderPack(params: {
       if (extraBlocks.length > 0) {
         imagePromptEn = `${imagePromptEn}\n\n${extraBlocks.join('\n\n')}`;
       }
-      imagePromptEn = imagePromptEn.replace(/\.{2,}/g, '.');
+      imagePromptEn = stripDuplicateStyleTail(
+        imagePromptEn.replace(/\.{2,}/g, '.'),
+        envSafeShotStyleBlock
+      );
+    }
+
+    // Tách rạch ròi Frames-to-Video / SceneBuilder vs Ingredients to Video / Whisk:
+    // Frames-to-Video CHỈ bật khi nối tiếp liền kề trực tiếp (prevShotFrame), cùng location,
+    // cùng nhân vật chính và cùng góc máy (không phải cú cắt đổi góc hay reverse_shot).
+    const prevPrimaryChar = prevShotFrame?.charactersPresent?.[0]?.trim().toUpperCase() || '';
+    const curPrimaryChar =
+      (speechSpec?.speakerCode || matchedCharacters[0]?.code || '').trim().toUpperCase();
+    const isSamePrimaryChar =
+      !prevPrimaryChar || !curPrimaryChar || prevPrimaryChar === curPrimaryChar;
+    const isSameCameraAngle =
+      Boolean(prevShotFrame) &&
+      frame.cameraAngle !== 'reverse_shot' &&
+      (!frame.cameraAngle ||
+        !prevShotFrame?.cameraAngle ||
+        frame.cameraAngle === prevShotFrame.cameraAngle);
+    const isContinuousFramesToVideo = Boolean(
+      prevShotFrame && isSamePrimaryChar && isSameCameraAngle
+    );
+
+    const dialogueTurnCountByChar = new Map<string, number>();
+    for (const dLine of scriptDialogueLines || []) {
+      const code = String(dLine.speakerCode || '').trim().toUpperCase();
+      if (/^CHAR_\d+$/.test(code)) {
+        dialogueTurnCountByChar.set(code, (dialogueTurnCountByChar.get(code) || 0) + 1);
+      }
+    }
+    for (const fr of frames) {
+      if (fr.videoPrompt?.speechMode === 'silent') continue;
+      const code = String(fr.videoPrompt?.speakerCode || '').trim().toUpperCase();
+      if (/^CHAR_\d+$/.test(code)) {
+        dialogueTurnCountByChar.set(code, (dialogueTurnCountByChar.get(code) || 0) + 1);
+      }
     }
 
     const flowRecipe = buildGoogleFlowIngredientRecipe({
@@ -3489,17 +4278,28 @@ export function buildMultiPlatformExternalRenderPack(params: {
           matchedChannelLocation?.referencePlateDriveFileId
       ),
       styleLock,
-      prevShotFrame,
+      prevShotFrame: isContinuousFramesToVideo ? prevShotFrame : null,
       isChildShot,
-      anchorFrame
+      anchorFrame,
+      speakerCode: speechSpec?.speakerCode || undefined,
+      isContinuousFramesToVideo,
+      dialogueTurnCountByChar
     });
 
     const dialogueCue = buildClipDialogueCue(speechSpec, baseShot.shotCode);
 
+    // Bước hậu xử lý đại từ bắt buộc cuối cùng cho Keyframe Prompt (bao gồm cả kết quả cũ/cache hit)
+    imagePromptEn = normalizePronounsByCast(
+      imagePromptEn,
+      baseShot.matchedCharacterCodes,
+      repairedPool,
+      speechSpec?.speakerCode || undefined
+    );
+
     const motionPromptEn = buildSyncedMotionPromptEn({
       frame,
       matchedCharacters,
-      allCharacters: unifiedPool,
+      allCharacters: repairedPool,
       scriptDialogueLines,
       shotIndexInScene,
       matchedLocation,
@@ -3537,6 +4337,11 @@ export function buildMultiPlatformExternalRenderPack(params: {
       });
     }
 
+    const isStaticKenBurns =
+      frame.kind !== 'cover' &&
+      (frame.renderMode === 'static_ken_burns' ||
+        frame.videoPrompt?.renderMode === 'static_ken_burns');
+
     return {
       frameId: frame.id,
       slotKey,
@@ -3554,6 +4359,37 @@ export function buildMultiPlatformExternalRenderPack(params: {
       ...(museReferenceMappingEn ? { museReferenceMappingEn } : {}),
       imagePromptEn,
       motionPromptEn,
+      ...(isStaticKenBurns ? { renderMode: 'static_ken_burns' as const } : {}),
+      rawActionTextEn: [
+        frame.videoPrompt?.motionPromptEn,
+        frame.videoPrompt?.cleanMotionPrompt,
+        frame.basePromptEn
+      ]
+        .filter(Boolean)
+        .join('. '),
+      ...(isMuseAi && frame.kind !== 'cover'
+        ? (() => {
+            const stateText = [
+              frame.basePromptEn,
+              frame.cleanPrompt,
+              frame.spatialBlocking,
+              frame.outfitOverrideEn,
+              frame.videoPrompt?.motionPromptEn,
+              frame.videoPrompt?.cleanMotionPrompt
+            ]
+              .filter(Boolean)
+              .join('. ');
+            const kinds = detectPersistentStateAnchorKinds(stateText);
+            if (kinds.length === 0) return {};
+            const locSeen = seenStateAnchorByLocation.get(locKey) || new Set<string>();
+            const newKinds = kinds.filter((k) => !locSeen.has(k));
+            if (newKinds.length === 0) return {};
+            // Chỉ gắn [STATE_ANCHOR] ở mốc khởi đầu đổi trạng thái mới (tránh gắn lại cho shot cuối cùng của bối cảnh)
+            for (const k of newKinds) locSeen.add(k);
+            seenStateAnchorByLocation.set(locKey, locSeen);
+            return { isStateAnchor: true };
+          })()
+        : {}),
       ...(effectiveVoiceAccentEn !== undefined ? { effectiveVoiceAccentEn } : {}),
       speechSpec,
       dialogueCue
@@ -3687,6 +4523,21 @@ export function buildMultiPlatformExternalRenderPack(params: {
       }
     }
 
+    const buildStaticKenBurnsSkipText = (shot: MultiPlatformShotEntry): string => {
+      const rawDur = shot.speechSpec?.durationSec;
+      const durSec =
+        typeof rawDur === 'number' && Number.isFinite(rawDur) && rawDur > 0
+          ? Math.max(3.0, Math.min(3.5, Math.round(rawDur * 10) / 10))
+          : 3.2;
+      const hintSource = `${shot.rawActionTextEn || ''} ${shot.continuityNote || ''} ${shot.label || ''}`.toLowerCase();
+      const ambientSfx = /chopstick|đũa|dua/.test(hintSource)
+        ? 'ambient SFX: soft clink of chopsticks set down on ceramic bowl, quiet room tone, no dialogue'
+        : /breath|thở|tho\b/.test(hintSource)
+          ? 'ambient SFX: subtle quiet breathing and natural room tone, no dialogue'
+          : 'ambient SFX: subtle natural room tone, no dialogue';
+      return `[SKIP VIDEO GEN — STATIC KEN BURNS FROM START FRAME]\nUse locked Start Frame (${shot.shotCode}) as still image (do NOT burn an AI video render). Apply smooth 3–5% slow zoom-in via ffmpeg zoompan over ${durSec}s (30fps CFR), ${ambientSfx}.`;
+    };
+
     shots.forEach((shot, idx) => {
       const charTag =
         shot.matchedCharacterCodes.length > 0
@@ -3694,13 +4545,18 @@ export function buildMultiPlatformExternalRenderPack(params: {
           : '';
       const locTag = shot.matchedLocation ? ` | Bối cảnh: ${shot.matchedLocation.id}` : '';
       const prevTag = shot.previousShotCode ? ` | Bám cảnh trước: ${shot.previousShotCode}` : '';
+      const isStaticKb = shot.renderMode === 'static_ken_burns';
 
       if (format === 'muse_ai') {
+        const stateAnchorTag = shot.isStateAnchor ? ' [STATE_ANCHOR]' : '';
+        const kbTag = isStaticKb ? ' [STATIC_KEN_BURNS]' : '';
         const blocks = [
-          `\n[${idx + 1}. ${shot.label} (${shot.shotCode}) | ${aspectRatio}${charTag}${locTag}${prevTag}]`,
+          `\n[${idx + 1}. ${shot.label} (${shot.shotCode}) | ${aspectRatio}${charTag}${locTag}${prevTag}${stateAnchorTag}${kbTag}]`,
           `[MUSE AI IMAGE PROMPT]\n${shot.imagePromptEn}`
         ];
-        if (shot.motionPromptEn) {
+        if (isStaticKb) {
+          blocks.push(buildStaticKenBurnsSkipText(shot));
+        } else if (shot.motionPromptEn) {
           const motionHeader =
             motionAudioMode === 'silent_render'
               ? '[MUSE AI VIDEO MOTION PROMPT — SILENT RENDER]'
@@ -3714,12 +4570,15 @@ export function buildMultiPlatformExternalRenderPack(params: {
         }
         part4Lines.push(blocks.join('\n'));
       } else if (format === 'google_flow') {
+        const kbTag = isStaticKb ? ' [STATIC_KEN_BURNS]' : '';
         const blocks = [
-          `\n[${idx + 1}. ${shot.label} (${shot.shotCode}) | ${aspectRatio}${charTag}${locTag}${prevTag}]`,
+          `\n[${idx + 1}. ${shot.label} (${shot.shotCode}) | ${aspectRatio}${charTag}${locTag}${prevTag}${kbTag}]`,
           `>> ${shot.flowRecipe.instructionVi}`,
           `[KEYFRAME / FIRST-FRAME PROMPT]\n${shot.imagePromptEn}`
         ];
-        if (shot.motionPromptEn) {
+        if (isStaticKb) {
+          blocks.push(buildStaticKenBurnsSkipText(shot));
+        } else if (shot.motionPromptEn) {
           blocks.push(
             motionAudioMode === 'silent_render'
               ? `[GOOGLE FLOW / VIDEO MOTION PROMPT — SILENT RENDER]\n${shot.motionPromptEn}`
@@ -3733,11 +4592,14 @@ export function buildMultiPlatformExternalRenderPack(params: {
         }
         part4Lines.push(blocks.join('\n'));
       } else if (format === 'midjourney_video') {
+        const kbTag = isStaticKb ? ' [STATIC_KEN_BURNS]' : '';
         const blocks = [
-          `\n[${idx + 1}. ${shot.label} (${shot.shotCode}) | ${aspectRatio}${charTag}${locTag}${prevTag}]`,
+          `\n[${idx + 1}. ${shot.label} (${shot.shotCode}) | ${aspectRatio}${charTag}${locTag}${prevTag}${kbTag}]`,
           `[MIDJOURNEY IMAGE PROMPT]\n${shot.imagePromptEn}`
         ];
-        if (shot.motionPromptEn) {
+        if (isStaticKb) {
+          blocks.push(buildStaticKenBurnsSkipText(shot));
+        } else if (shot.motionPromptEn) {
           blocks.push(
             motionAudioMode === 'silent_render'
               ? `[VIDEO AI MOTION PROMPT — SILENT RENDER]\n${shot.motionPromptEn}`
@@ -3790,15 +4652,30 @@ export function buildMultiPlatformExternalRenderPack(params: {
     (s) =>
       s.sceneNumber !== null &&
       s.shotCode.trim().toUpperCase() !== 'COVER' &&
-      Boolean(s.motionPromptEn)
+      (Boolean(s.motionPromptEn) || s.renderMode === 'static_ken_burns')
   );
   const hasPart5 = Boolean(
     includeMusePhase5PostSpec && isMuseAgentWorkflow && hasTimelineVideoClips
   );
+  const effectiveHookForPart5 = (() => {
+    const rawHook = (hookTitle !== undefined ? hookTitle : topicTitle) || '';
+    const rawTopic = (topicTitle || '').trim();
+    const trimmedHook = rawHook.trim();
+    if (
+      trimmedHook &&
+      rawTopic &&
+      rawTopic.toLowerCase().startsWith(trimmedHook.toLowerCase()) &&
+      trimmedHook.split(/\s+/).length <= 6 &&
+      rawTopic.split(/\s+/).length > trimmedHook.split(/\s+/).length
+    ) {
+      return rawTopic;
+    }
+    return rawHook;
+  })();
   const part5PostProductionSpec = hasPart5
     ? buildMusePart5PostProductionSpec({
         aspectRatio,
-        hookTitle: hookTitle !== undefined ? hookTitle : topicTitle,
+        hookTitle: effectiveHookForPart5,
         coldOpenNote,
         shots,
         backgroundMusic,

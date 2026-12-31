@@ -19,6 +19,7 @@ import {
   TEXT_NEGATIVE_GUARD,
   VIDEO_NEGATIVE_GUARD
 } from './cleanFrameStoryboard';
+import { normalizePronounsByCast } from './translateOfflineService';
 
 export const MAX_IMAGE_CONDITIONING_REFS = 4;
 export const MAX_VIDEO_CONDITIONING_REFS = 6;
@@ -40,6 +41,15 @@ export const CAMERA_ANGLE_PRESETS: Record<CameraAngleId, CameraAnglePreset> = {
       'Wide establishing master shot showing the entire environment layout, full character bodies, exact lighting direction, and clear left-to-right spatial positions',
     continuityNoteEn:
       'Establishes the canonical 180-degree spatial axis, set geometry, props, and wardrobe for all subsequent angles.'
+  },
+  medium_wide: {
+    id: 'medium_wide',
+    labelVi: 'Trung toàn cảnh (Medium Wide)',
+    shortLabelVi: 'Trung toàn cảnh',
+    promptHintEn:
+      'Medium-wide shot capturing full upper-to-lower body movement and surrounding room/doorway context while preserving character screen positions and eye-lines',
+    continuityNoteEn:
+      'Preserve exact doorway/furniture geometry, screen positions, and eye-lines from the Scene Master Anchor.'
   },
   medium_two_shot: {
     id: 'medium_two_shot',
@@ -121,6 +131,7 @@ export function normalizeCameraAngleId(raw?: string | null): CameraAngleId {
     return 'closeup_reaction';
   }
   if (key.includes('reverse')) return 'reverse_shot';
+  if (key.includes('medium_wide') || key.includes('med_wide')) return 'medium_wide';
   if (key.includes('two') || key.includes('medium')) return 'medium_two_shot';
   if (key.includes('low')) return 'low_angle';
   if (key.includes('high') || key.includes('top')) return 'high_angle';
@@ -529,13 +540,13 @@ export function stripLowerBodyGarmentsForPortrait(outfitEn?: string | null): str
 }
 
 const BELOW_CHEST_ACCESSORY_RE =
-  /\b(?:shoulder\s+bags?|crossbody\s+bags?|tote\s+bags?|handbags?|messenger\s+bags?|clutch\s+bags?|canvas\s+bags?|plastic\s+bags?|bags?|backpacks?|purses?|satchels?|briefcases?|suitcases?|wallets?|belts?|waistbands?|waist\s+pouches?|fanny\s+packs?|aprons?)\b/i;
+  /\b(?:shoulder\s+bags?|crossbody\s+bags?|tote\s+bags?|handbags?|messenger\s+bags?|clutch\s+bags?|canvas\s+bags?|plastic\s+bags?|bags?|backpacks?|purses?|satchels?|briefcases?|suitcases?|wallets?|belts?|waistbands?|waist\s+pouches?|fanny\s+packs?|aprons?|wristwatch(?:es)?|watch(?:es)?|bracelets?|bangles?|rings?|anklets?)\b/i;
 
 const HEAD_NECK_ACCESSORY_RE =
   /\b(?:glasses|spectacles|eyeglasses|sunglasses|hairpins?|hair\s+clips?|headscarf|scarf|scarves|shawls?|earrings?|studs?|necklaces?|pendants?|chokers?|collar\s+pins?|brooches?|headbands?|combs?|hats?|caps?|non\s+la)\b/i;
 
 const INLINE_BELOW_CHEST_ACCESSORY_RE =
-  /\s+(?:with|and|plus)\s+[^,;]*?\b(?:shoulder\s+bags?|crossbody\s+bags?|tote\s+bags?|handbags?|messenger\s+bags?|clutch\s+bags?|canvas\s+bags?|plastic\s+bags?|bags?|backpacks?|purses?|satchels?|briefcases?|suitcases?|wallets?|belts?|waistbands?|waist\s+pouches?|fanny\s+packs?|aprons?)\b[^,;]*/gi;
+  /\s+(?:with|and|plus)\s+[^,;]*?\b(?:shoulder\s+bags?|crossbody\s+bags?|tote\s+bags?|handbags?|messenger\s+bags?|clutch\s+bags?|canvas\s+bags?|plastic\s+bags?|bags?|backpacks?|purses?|satchels?|briefcases?|suitcases?|wallets?|belts?|waistbands?|waist\s+pouches?|fanny\s+packs?|aprons?|wristwatch(?:es)?|watch(?:es)?|bracelets?|bangles?|rings?|anklets?)\b[^,;]*/gi;
 
 /**
  * Lọc bỏ túi xách/thắt lưng/phụ kiện dưới ngực khi xuất PHẦN 1 (Phần A — CD cận mặt),
@@ -1209,6 +1220,173 @@ export function synthesizeDefaultVisualProfile(params: {
 }
 
 /**
+ * Gỡ xung đột tính từ khuôn mặt (VD: "gentle kind face, stern sharp facial features" do bản cũ dịch nhầm "có nét khắc khổ").
+ */
+export function sanitizeConflictingFacialTraitsEn(
+  visualDnaEn?: string | null,
+  visualDnaVi?: string | null
+): string {
+  let text = String(visualDnaEn || '').trim();
+  if (!text) return '';
+  const hasGentle = /\bgentle\s+kind\s+face\b/i.test(text);
+  const hasSternSharp = /\bstern\s+sharp\s+facial\s+features\b/i.test(text);
+  const viLower = String(visualDnaVi || '').toLocaleLowerCase('vi-VN');
+  const hasWeatheredVi = /khắc\s*khổ|lam\s*lũ|tần\s*tảo|chịu\s*thương\s*chịu\s*khó/.test(viLower);
+
+  if (hasGentle && hasSternSharp) {
+    text = text.replace(
+      /\bstern\s+sharp\s+facial\s+features\b/gi,
+      hasWeatheredVi ? 'weathered humble features' : ''
+    );
+    text = text
+      .replace(/\s*,\s*,+/g, ', ')
+      .replace(/^,\s*|\s*,\s*$/g, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+  }
+  return text;
+}
+
+const LEGACY_COLOR_VI_EN: Array<[string, string]> = [
+  ['xanh\\s*than', 'navy-blue'],
+  ['hồng\\s*đất', 'dusty-pink'],
+  ['be\\s*nhạt', 'pale-beige'],
+  ['xám\\s*tro|xám\\s*nhạt|xám', 'gray'],
+  ['trắng\\s*ngà', 'off-white'],
+  ['trắng', 'white'],
+  ['đen', 'black'],
+  ['be', 'beige'],
+  ['nâu\\s*đậm', 'dark brown'],
+  ['nâu', 'brown'],
+  ['xanh\\s*lá', 'green'],
+  ['xanh\\s*dương', 'blue']
+];
+
+function extractLegacyColorEn(clause: string): string {
+  for (const [pat, en] of LEGACY_COLOR_VI_EN) {
+    if (new RegExp(`(?:^|[\\s,.;:!?()\\-/])(?:${pat})(?=$|[\\s,.;:!?()\\-/])`, 'iu').test(clause)) {
+      return en;
+    }
+  }
+  return '';
+}
+
+/**
+ * Tự động vá ngược các bản ghi nhân vật cũ đã lưu trong DB/localStorage nếu bị mất màu/dáng áo,
+ * tóc buộc thấp, dép hoặc dính xung đột khuôn mặt ("gentle kind face, stern sharp facial features").
+ * Không đụng vào hồ sơ hoàn chỉnh đã có đủ mô tả.
+ */
+export function repairLegacyCharacterRecord<
+  T extends Pick<
+    ChannelCharacter,
+    'name' | 'code' | 'visualDnaEn' | 'visualDnaVi' | 'defaultOutfitEn' | 'signaturePropsEn'
+  > & { roleVi?: string; upperOutfitEn?: string; hairEn?: string; footwearEn?: string }
+>(character: T): T {
+  const viRaw = String(character.visualDnaVi || '').normalize('NFC');
+  const viLower = viRaw.toLocaleLowerCase('vi-VN');
+  const repairedDnaEn = sanitizeConflictingFacialTraitsEn(character.visualDnaEn, viRaw);
+
+  let nextDnaEn = repairedDnaEn;
+  let nextOutfitEn = String(character.defaultOutfitEn || '').trim();
+  let nextUpperEn = String(character.upperOutfitEn || '').trim();
+  let nextHairEn = String(character.hairEn || '').trim();
+  let nextFootwearEn = String(character.footwearEn || '').trim();
+
+  if (viLower) {
+    // 1. Khôi phục tóc đen buộc thấp nếu bản ghi cũ làm rơi
+    const lowTiedMatch = viLower.match(/tóc(?:\s+\p{L}+){0,3}\s*buộc\s*thấp/iu);
+    if (lowTiedMatch && !/\blow\s+tied(?:\s+black)?\s+hair\b/i.test(nextDnaEn)) {
+      const hairPhrase = /đen/i.test(lowTiedMatch[0]) ? 'low tied black hair' : 'low tied hair';
+      nextHairEn = nextHairEn || hairPhrase;
+      nextDnaEn = nextDnaEn ? `${stripTrailingPeriod(nextDnaEn)}, ${hairPhrase}` : hairPhrase;
+    }
+
+    // 2. Quét mệnh đề trang phục gốc từ visualDnaVi để bổ sung phần áo/dép bị rơi
+    const clauses = viLower
+      .split(/[,;]+|\s+(?:và|cùng)\s+/iu)
+      .map((s) => s.replace(/^(?:đang\s+)?(?:mặc|đi|mang|xỏ)\s+/iu, '').trim())
+      .filter(Boolean);
+
+    const hasUpperInOutfit =
+      /\b(?:blouse|shirt|t-?shirt|tee|jacket|coat|dress|sweater|cardigan|tank\s+top|hoodie|top)\b/i.test(
+        nextOutfitEn
+      );
+    const hasFootwearInOutfit =
+      /\b(?:sandals?|slippers?|shoes?|sneakers?|heels?|boots?|loafers?)\b/i.test(nextOutfitEn);
+
+    const recoveredTops: string[] = [];
+    const recoveredFootwear: string[] = [];
+    let upgradedTshirt = '';
+
+    for (const clause of clauses) {
+      const color = extractLegacyColorEn(clause);
+      const prefix = color ? `${color} ` : '';
+      const worn = /(?:^|[\s,.;:!?()\-/])(?:cũ|bạc\s*màu|sờn)(?=$|[\s,.;:!?()\-/])/u.test(clause)
+        ? 'worn '
+        : '';
+      if (/áo\s*kiểu/.test(clause) && !hasUpperInOutfit) {
+        const puff = /tay\s*bồng/.test(clause) ? 'puff-sleeve ' : '';
+        recoveredTops.push(`${worn}${prefix}${puff}blouse`.replace(/\s{2,}/g, ' ').trim());
+      } else if (/áo\s*(?:phông|thun)/.test(clause)) {
+        const fit = /dáng\s*rộng|form\s*rộng|rộng\s*rãi/.test(clause) ? 'loose ' : '';
+        const candidate = `${worn}${fit}${prefix}t-shirt`.replace(/\s{2,}/g, ' ').trim();
+        if (!hasUpperInOutfit) {
+          recoveredTops.push(candidate);
+        } else if (
+          /\bt-shirt\b/i.test(nextOutfitEn) &&
+          color &&
+          !nextOutfitEn.toLowerCase().includes(color.toLowerCase())
+        ) {
+          upgradedTshirt = candidate;
+        }
+      } else if (/áo\s*sơ\s*mi/.test(clause) && !hasUpperInOutfit) {
+        recoveredTops.push(`${worn}${prefix}collared button-up shirt`.replace(/\s{2,}/g, ' ').trim());
+      } else if (/dép(?:\s*(?:quai\s*hậu|lê|nhựa|tông|kẹp))?/.test(clause) && !hasFootwearInOutfit) {
+        recoveredFootwear.push(`${worn}${prefix}sandals`.replace(/\s{2,}/g, ' ').trim());
+      }
+    }
+
+    if (upgradedTshirt) {
+      nextOutfitEn = nextOutfitEn.replace(/\b(?:loose\s+)?t-shirt\b/i, upgradedTshirt);
+      if (!nextUpperEn || /\bt-shirt\b/i.test(nextUpperEn)) {
+        nextUpperEn = upgradedTshirt;
+      }
+    }
+
+    if (recoveredTops.length > 0) {
+      const topJoined = Array.from(new Set(recoveredTops)).join(', ');
+      nextOutfitEn = nextOutfitEn ? `${topJoined}, ${nextOutfitEn}` : topJoined;
+      if (!nextUpperEn) nextUpperEn = topJoined;
+    } else if (!nextUpperEn && hasUpperInOutfit) {
+      const firstUpper = nextOutfitEn
+        .split(/[,;]+/)
+        .map((p) => p.trim())
+        .find((p) =>
+          /\b(?:blouse|shirt|t-?shirt|tee|jacket|coat|dress|sweater|cardigan|tank\s+top|hoodie)\b/i.test(
+            p
+          )
+        );
+      if (firstUpper) nextUpperEn = firstUpper;
+    }
+
+    if (recoveredFootwear.length > 0) {
+      const footJoined = Array.from(new Set(recoveredFootwear)).join(', ');
+      nextOutfitEn = nextOutfitEn ? `${nextOutfitEn}, ${footJoined}` : footJoined;
+      if (!nextFootwearEn) nextFootwearEn = footJoined;
+    }
+  }
+
+  return {
+    ...character,
+    visualDnaEn: nextDnaEn,
+    defaultOutfitEn: nextOutfitEn,
+    ...(nextUpperEn ? { upperOutfitEn: nextUpperEn } : {}),
+    ...(nextHairEn ? { hairEn: nextHairEn } : {}),
+    ...(nextFootwearEn ? { footwearEn: nextFootwearEn } : {})
+  };
+}
+
+/**
  * Chuẩn hóa thông số ngoại hình thực tế dùng để bơm vào mọi Prompt (Chân dung, Cơ thể, Cảnh, Video).
  * - Giữ nguyên 100% mô tả thật của người dùng / `cast_sheet` nếu đã có.
  * - Chỉ tự động tổng hợp mô tả cụ thể khi `visualDnaEn` / `visualDnaVi` đang rỗng hoặc là chuỗi placeholder vô nghĩa.
@@ -1254,7 +1432,7 @@ export function resolveConcreteCharacterVisualSpec(
         ? synthesized?.defaultOutfitEn || ''
         : '';
     return {
-      visualDnaEn: cleanEnCandidate,
+      visualDnaEn: sanitizeConflictingFacialTraitsEn(cleanEnCandidate, character.visualDnaVi),
       visualDnaVi: !viIsPlaceholder ? rawVi : cleanEnCandidate,
       defaultOutfitEn: resolvedOutfit,
       signaturePropsEn: cleanPropsCandidate || undefined,
@@ -2586,11 +2764,11 @@ const LOCATION_ARCHETYPES: Array<{
     pattern: /\b(phong khach|sofa|living room|lounge|ban tra)\b/i,
     nameVi: 'Phòng khách gia đình',
     settingDnaEn:
-      'Contemporary Vietnamese home living room with wooden sofa set, low tea table, sheer white curtains over tall windows, and indoor potted plants',
-    lightingTimeEn: 'Soft diffused afternoon daylight filtering through sheer window curtains',
+      'Contemporary Vietnamese home living room with wooden sofa set, low tea table, and indoor potted plants',
+    lightingTimeEn: 'Soft diffused natural indoor daylight',
     keyPropsEn: 'wooden coffee table, porcelain tea set, framed family photos, potted plant',
     colorPaletteEn: 'warm ivory, natural oak, muted sage green',
-    keywords: ['living room', 'sofa', 'lounge', 'curtain', 'phong khach']
+    keywords: ['living room', 'sofa', 'lounge', 'phong khach']
   },
   {
     pattern: /\b(quan ca phe|ca phe|coffee shop|cafe|barista|espresso)\b/i,
@@ -2623,6 +2801,16 @@ const LOCATION_ARCHETYPES: Array<{
     keywords: ['bedroom', 'bed', 'bedside', 'pillow', 'phong ngu']
   },
   {
+    pattern: /\b(hien\s*truoc|hien\s*nha|mai\s*hien|hien|bac\s*them|san\s*truoc|porch|veranda|front\s*porch|doorstep)\b/i,
+    nameVi: 'Hiên trước / Không gian bán ngoài trời',
+    settingDnaEn:
+      'Quiet contemporary Vietnamese semi-outdoor front porch under eaves outside the closed main doorway, tiled porch floor and weathered exterior wall',
+    lightingTimeEn: 'Soft natural outdoor daylight and gentle shade under porch eaves',
+    keyPropsEn: 'closed wooden main door, low porch step, subtle exterior wall detail',
+    colorPaletteEn: 'warm natural plaster, muted tile gray, soft daylight neutral',
+    keywords: ['porch', 'veranda', 'doorstep', 'exterior', 'hien', 'hien truoc', 'mai hien', 'bac them']
+  },
+  {
     pattern: /\b(cho|duong pho|ngoai troi|via he|street|market|outdoor|alley|sidewalk|park)\b/i,
     nameVi: 'Đường phố / Không gian ngoài trời Việt Nam',
     settingDnaEn:
@@ -2644,9 +2832,104 @@ const LOCATION_ARCHETYPES: Array<{
   }
 ];
 
+const LOCATION_SCENE_NOTE_RE =
+  /\s*(?:\(\s*(?:cảnh|phân\s*cảnh|scene)\s*\d+[^)]*\)|\[\s*(?:cảnh|phân\s*cảnh|scene)\s*\d+[^\]]*\])\s*/giu;
+
+const FULL_STYLE_LOCK_SIGNATURE_RE =
+  /\b(?:Visual Style|Camera\s*&\s*Lens|Lighting\s*&\s*Color\s*Grade|MASTER\s*STYLE)\s*:/i;
+
+export function stripLocationSceneNotes(text?: string | null): string {
+  return String(text || '')
+    .normalize('NFC')
+    .replace(LOCATION_SCENE_NOTE_RE, ' ')
+    .replace(/\s+([,.;:])/g, '$1')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[,;.\-\s]+|[,;.\-\s]+$/g, '')
+    .trim();
+}
+
+function synthesizeLocationDetailsFromVi(rawVi: string): {
+  settingEn: string;
+  propsEn: string;
+  isPorch: boolean;
+  isNight: boolean;
+} {
+  const cleaned = stripLocationSceneNotes(rawVi).toLocaleLowerCase('vi-VN');
+  const norm = normalizeCharacterNameForMatch(cleaned);
+  const isPorch = /\b(hien\s*truoc|hien\s*nha|mai\s*hien|hien|bac\s*them|san\s*truoc|porch|veranda|doorstep)\b/i.test(norm);
+  const hasDayCue = /\b(trua|sang|chieu|ban\s*ngay|nang|binh\s*minh|cuoi\s*tuan|daylight|noon|morning|afternoon)\b/i.test(norm);
+  const hasNightCue = /\b(dem|toi|khuya|giao\s*thua|night|midnight|evening)\b/i.test(norm);
+  const isNight = hasNightCue && !/\b(trua|sang|ban\s*ngay|nang)\b/i.test(norm) ? true : hasDayCue ? false : false;
+
+  const archParts: string[] = [];
+  const propParts: string[] = [];
+
+  if (isPorch) {
+    archParts.push('semi-outdoor Vietnamese front porch under eaves outside the main doorway');
+    if (/cửa\s*chính.*khép|khép.*cửa\s*chính|cửa\s*đã\s*khép|cửa\s*khép/.test(cleaned)) {
+      propParts.push('closed wooden main door');
+    } else if (/cửa\s*chính/.test(cleaned)) {
+      propParts.push('wooden main entrance door');
+    }
+    if (/bậc\s*thềm/.test(cleaned)) propParts.push('low concrete porch step');
+    if (/hiên\s*ngoài|ngoài\s*hiên/.test(cleaned)) propParts.push('weathered exterior porch wall');
+  } else {
+    if (/nhà\s*cấp\s*4/.test(cleaned)) archParts.push('modest single-story rural Vietnamese house');
+    if (/phòng\s*khách/.test(cleaned)) archParts.push('contemporary Vietnamese home living room');
+    else if (/phòng\s*ăn/.test(cleaned)) archParts.push('contemporary Vietnamese family dining room');
+    else if (/nhà\s*bếp|gian\s*bếp/.test(cleaned)) archParts.push('everyday Vietnamese home kitchen');
+    if (/sàn\s*gạch|nền\s*gạch/.test(cleaned)) archParts.push('ceramic tiled floor');
+  }
+
+  // Nội thất thật trích từ kịch bản — tuyệt đối không ghi đè bằng preset sofa/ấm trà
+  if (!isPorch) {
+    const hasMarbleTableVi =
+      /bàn\s*ăn[\s\S]{0,60}(?:đá\s*(?:marble\s*)?trắng|marble\s*trắng|white\s*marble|đá\s*cẩm\s*thạch|đá\s*hoa\s*cương)/iu.test(
+        cleaned
+      );
+    if (hasMarbleTableVi) {
+      const hasGrayVeins = /vân\s*xám|gray\s*veins?|grey\s*veins?/iu.test(cleaned);
+      const hasBronzeLegs = /chân\s*(?:mạ\s*)?(?:vàng(?:\s*đồng)?|đồng)|gold-?bronze\s*legs?|bronze\s*legs?/iu.test(cleaned);
+      const parts = ['white marble dining table'];
+      if (hasGrayVeins && hasBronzeLegs) {
+        parts.push('with gray veins and gold-bronze legs');
+      } else if (hasGrayVeins) {
+        parts.push('with gray veins');
+      } else if (hasBronzeLegs) {
+        parts.push('with gold-bronze legs');
+      }
+      propParts.push(parts.join(' '));
+    } else if (/bàn\s*ăn/.test(cleaned)) {
+      propParts.push('family dining table');
+    }
+    if (/mâm\s*cơm/.test(cleaned)) propParts.push('Vietnamese meal tray with bowls and chopsticks');
+    if (/tivi|ti\s*vi/.test(cleaned)) propParts.push('wall-mounted television');
+    if (/tủ\s*gỗ[^,.;]*cửa|tủ\s*gỗ/.test(cleaned)) propParts.push('wooden cabinet near the door');
+    if (/sofa\s*gỗ|bộ\s*sofa/.test(cleaned)) propParts.push('wooden sofa set');
+    if (/bàn\s*trà/.test(cleaned)) propParts.push('low tea table');
+  }
+
+  let settingEn = '';
+  if (isPorch) {
+    settingEn = [archParts[0], ...propParts].filter(Boolean).join(', ');
+  } else if (propParts.length > 0) {
+    const baseRoom = archParts.join(' with ') || 'Vietnamese residential interior';
+    settingEn = `${baseRoom}, featuring ${propParts.join(', ')}`;
+  }
+
+  return {
+    settingEn,
+    propsEn: propParts.join(', '),
+    isPorch,
+    isNight
+  };
+}
+
 /**
  * Chuẩn hóa thông số bối cảnh (LOC_XX) thành tiếng Anh thị giác cụ thể 100%,
- * đảm bảo không bao giờ bị rỗng hoặc rò rỉ tiếng Việt vào prompt render.
+ * đảm bảo không bao giờ bị rỗng, không rò rỉ ghi chú `(Cảnh N: ...)`,
+ * ưu tiên nội thất thực từ kịch bản thay vì preset sofa/ấm trà,
+ * và không bao giờ dán nguyên khối MASTER STYLE vào trường LIGHTING & TIME OF DAY.
  */
 export function resolveConcreteLocationSpec(
   location: SceneBibleEntry,
@@ -2657,42 +2940,129 @@ export function resolveConcreteLocationSpec(
   keyPropsEn?: string;
   colorPaletteEn?: string;
 } {
-  const cleanSetting = sanitizeEnglishPromptSegment(location.settingDnaEn);
-  const cleanLight = sanitizeEnglishPromptSegment(location.lightingTimeEn);
+  const cleanSettingRaw = stripLocationSceneNotes(sanitizeEnglishPromptSegment(location.settingDnaEn));
+  const cleanSetting = cleanSettingRaw
+    .replace(/\(\s*front\s*porch[^)]*\)/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[,;.\-\s]+|[,;.\-\s]+$/g, '')
+    .trim();
+  const cleanLightRaw = stripLocationSceneNotes(sanitizeEnglishPromptSegment(location.lightingTimeEn));
+  const cleanLight = FULL_STYLE_LOCK_SIGNATURE_RE.test(cleanLightRaw) ? '' : cleanLightRaw;
   const cleanProps = sanitizeEnglishPromptSegment(location.keyPropsEn);
   const cleanPalette = sanitizeEnglishPromptSegment(location.colorPaletteEn);
-  const cleanStyle = sanitizeEnglishPromptSegment(fallbackVisualStyleGuide);
+  const cleanStyleRaw = sanitizeEnglishPromptSegment(fallbackVisualStyleGuide);
+  const cleanStyle = FULL_STYLE_LOCK_SIGNATURE_RE.test(cleanStyleRaw) ? '' : cleanStyleRaw;
 
+  const cleanNameVi = stripLocationSceneNotes(location.nameVi);
+  const cleanSettingDnaVi = stripLocationSceneNotes(
+    (location as { settingDnaVi?: string }).settingDnaVi || ''
+  );
+  const rawViContext = `${cleanNameVi || ''} ${cleanSettingDnaVi} ${cleanSetting}`;
+  const viSynthesized = synthesizeLocationDetailsFromVi(rawViContext);
   const hintHaystack = normalizeCharacterNameForMatch(
-    `${location.nameVi || ''} ${location.settingDnaEn || ''} ${location.lightingTimeEn || ''}`
+    `${cleanNameVi || ''} ${cleanSettingDnaVi} ${cleanSetting} ${cleanLight}`
   );
   const matchedArch = LOCATION_ARCHETYPES.find((arch) => arch.pattern.test(hintHaystack));
 
   const settingWordCount = (cleanSetting.match(/[A-Za-z]{2,}/g) || []).length;
-  const resolvedSetting =
+  let resolvedSetting =
     cleanSetting.length >= 16 && settingWordCount >= 3
       ? cleanSetting
-      : matchedArch?.settingDnaEn ||
+      : viSynthesized.settingEn ||
+        matchedArch?.settingDnaEn ||
         'Realistic contemporary Vietnamese indoor living space with natural architectural details, warm wood furniture, and authentic everyday atmosphere';
 
+  // Khử trùng lặp nếu dữ liệu cũ từng bị nối kép "white marble white marble dining table ... with gray veins ... with gray veins"
+  resolvedSetting = resolvedSetting
+    .replace(
+      /\bwhite\s+marble\s+white\s+marble\s+dining\s+table(?:\s+with\s+gray\s+veins(?:\s+and\s+gold-bronze\s+legs)?){1,2}/gi,
+      'white marble dining table with gray veins and gold-bronze legs'
+    )
+    .replace(
+      /(with\s+gray\s+veins\s+and\s+gold-bronze\s+legs)(?:\s+\1)+/gi,
+      '$1'
+    );
+
+  const isPorchOrOutdoorLocation =
+    viSynthesized.isPorch ||
+    /\b(porch|veranda|doorstep|courtyard|outdoor|exterior|garden|street|hien|san\s*truoc|ngoai\s*troi|bac\s*them)\b/i.test(
+      `${hintHaystack} ${resolvedSetting}`
+    );
+
+  // Chỉ làm giàu chi tiết bàn ăn đá marble cho bối cảnh NỘI THẤT có nhắc đến bàn ăn / phòng ăn trong chính location này
+  const ownViMentionsMarbleDiningTable =
+    /bàn\s*ăn[\s\S]{0,60}(?:đá\s*(?:marble\s*)?trắng|marble\s*trắng|white\s*marble|đá\s*cẩm\s*thạch|đá\s*hoa\s*cương)|marble\s+(?:dining\s+)?table/iu.test(
+      `${cleanNameVi || ''} ${cleanSettingDnaVi} ${cleanSetting}`
+    );
+  // Kiểm tra idempotent trên `resolvedSetting` (không chỉ `cleanSetting`) để không bao giờ replace lần 2
+  const resolvedAlreadyHasMarble = /\bmarble\b/i.test(resolvedSetting);
+  if (!isPorchOrOutdoorLocation && ownViMentionsMarbleDiningTable && !resolvedAlreadyHasMarble) {
+    const ownViText = `${cleanNameVi || ''} ${cleanSettingDnaVi} ${cleanSetting}`;
+    const hasBronzeLegs = /chân\s*(?:mạ\s*)?(?:vàng(?:\s*đồng)?|đồng)|gold-?bronze|bronze/iu.test(
+      ownViText
+    );
+    const hasGrayVeins = /vân\s*xám|gray\s*veins?|grey\s*veins?/iu.test(ownViText);
+    const marblePhrase =
+      hasGrayVeins && hasBronzeLegs
+        ? 'white marble dining table with gray veins and gold-bronze legs'
+        : hasBronzeLegs
+          ? 'white marble dining table with gold-bronze legs'
+          : 'white marble dining table with gray veins';
+    if (
+      /\b(?:(?:modern|contemporary|warm|wooden|wood|simple|large|round|rectangular)\s+)*(?:family\s+)?dining\s+table\b/i.test(
+        resolvedSetting
+      )
+    ) {
+      resolvedSetting = resolvedSetting.replace(
+        /\b(?:(?:modern|contemporary|warm|wooden|wood|simple|large|round|rectangular)\s+)*(?:family\s+)?dining\s+table\b/i,
+        marblePhrase
+      );
+    } else if (resolvedSetting) {
+      resolvedSetting = `${stripTrailingPeriod(resolvedSetting)}, featuring ${marblePhrase}`;
+    } else {
+      resolvedSetting = marblePhrase;
+    }
+  }
+
   const lightWordCount = (cleanLight.match(/[A-Za-z]{2,}/g) || []).length;
+  const styleWordCount = (cleanStyle.match(/[A-Za-z]{2,}/g) || []).length;
+  const isPorchLocation = isPorchOrOutdoorLocation;
+
+  let defaultContextualLighting =
+    matchedArch?.lightingTimeEn ||
+    'Soft natural directional window daylight with balanced warm highlights and realistic skin tones';
+  if (isPorchLocation) {
+    defaultContextualLighting = viSynthesized.isNight
+      ? 'Warm dim porch light with cool dark night exterior'
+      : 'Soft natural outdoor daylight and gentle shade under porch eaves';
+  } else if (viSynthesized.isNight) {
+    defaultContextualLighting =
+      'Warm overhead indoor light balanced with dark night exterior';
+  }
+
   const resolvedLighting =
     cleanLight.length >= 10 && lightWordCount >= 2
       ? cleanLight
-      : matchedArch?.lightingTimeEn ||
-        (cleanStyle && /\b(light|sunlight|daylight|warm|cool|golden|moody|soft|cinematic|natural)\b/i.test(cleanStyle)
-          ? cleanStyle
-          : 'Soft natural directional window daylight with balanced warm highlights and realistic skin tones');
+      : cleanStyle &&
+          styleWordCount <= 12 &&
+          !FULL_STYLE_LOCK_SIGNATURE_RE.test(cleanStyle) &&
+          /\b(light|sunlight|daylight|warm|cool|golden|moody|soft|natural)\b/i.test(cleanStyle) &&
+          !isPorchLocation
+        ? cleanStyle
+        : defaultContextualLighting;
+
+  const resolvedProps = cleanProps || viSynthesized.propsEn || matchedArch?.keyPropsEn;
+  const resolvedPalette =
+    cleanPalette ||
+    (isPorchLocation
+      ? 'warm natural plaster, muted tile gray, soft daylight neutral'
+      : matchedArch?.colorPaletteEn);
 
   return {
     settingDnaEn: resolvedSetting,
     lightingTimeEn: resolvedLighting,
-    ...(cleanProps || matchedArch?.keyPropsEn
-      ? { keyPropsEn: cleanProps || matchedArch?.keyPropsEn }
-      : {}),
-    ...(cleanPalette || matchedArch?.colorPaletteEn
-      ? { colorPaletteEn: cleanPalette || matchedArch?.colorPaletteEn }
-      : {})
+    ...(resolvedProps ? { keyPropsEn: resolvedProps } : {}),
+    ...(resolvedPalette ? { colorPaletteEn: resolvedPalette } : {})
   };
 }
 
@@ -4259,7 +4629,7 @@ export function buildCharacterPortraitPromptEn(
     | 'defaultOutfitEn'
     | 'signaturePropsEn'
     | 'negativeTraitsEn'
-  > & { roleVi?: string },
+  > & { roleVi?: string; upperOutfitEn?: string },
   options?: {
     format?: ExternalImagePromptFormat;
     visualStyleGuide?: string;
@@ -4271,12 +4641,25 @@ export function buildCharacterPortraitPromptEn(
   const spec = resolveConcreteCharacterVisualSpec(character);
   const neg = stripTrailingPeriod(sanitizeEnglishPromptSegment(character.negativeTraitsEn));
   const rawDna = stripTrailingPeriod(
-    sanitizeEnglishPromptSegment(spec.visualDnaEn) || spec.visualDnaEn
-  );
-  const rawOutfit = stripTrailingPeriod(
-    stripLowerBodyGarmentsForPortrait(
-      sanitizeEnglishPromptSegment(spec.defaultOutfitEn) || spec.defaultOutfitEn
+    sanitizeConflictingFacialTraitsEn(
+      sanitizeEnglishPromptSegment(spec.visualDnaEn) || spec.visualDnaEn,
+      character.visualDnaVi
     )
+  );
+  const strippedTopOutfit = stripLowerBodyGarmentsForPortrait(
+    sanitizeEnglishPromptSegment(spec.defaultOutfitEn) || spec.defaultOutfitEn
+  );
+  const upperFallback = sanitizeEnglishPromptSegment(character.upperOutfitEn);
+  const rawOutfit = stripTrailingPeriod(
+    strippedTopOutfit ||
+      upperFallback ||
+      stripLowerBodyGarmentsForPortrait(
+        synthesizeDefaultVisualProfile({
+          name: character.name,
+          roleVi: character.roleVi,
+          code: character.code
+        }).defaultOutfitEn
+      )
   );
   const rawProps = stripBelowChestAccessoriesForPortrait(
     normalizeMeaningfulPropsEn(spec.signaturePropsEn)
@@ -4400,13 +4783,6 @@ export function buildExternalRenderPromptForFrame(params: {
     visualStyleGuide
   });
 
-  const normalizedAngleId = frame.cameraAngle ? normalizeCameraAngleId(frame.cameraAngle) : null;
-  const framingHintEn = normalizedAngleId
-    ? resolveFramingHintForCharacterCount(normalizedAngleId, matchedCharacters.length)
-    : null;
-  const isTightShot =
-    normalizedAngleId === 'closeup_reaction' || normalizedAngleId === 'insert_detail';
-
   const knownNamePool = [...matchedCharacters, ...characters];
   let baseClean = sanitizeBasePrompt(
     sanitizeEnglishPromptSegment(
@@ -4417,11 +4793,63 @@ export function buildExternalRenderPromptForFrame(params: {
     )
   );
 
+  // 0. Đồng bộ framing thực tế nếu basePromptEn đã ghi rõ "medium wide shot" nhưng cameraAngle cũ lưu sai (VD 4C)
+  let normalizedAngleId = frame.cameraAngle ? normalizeCameraAngleId(frame.cameraAngle) : null;
+  if (
+    /\bmedium[\s-]wide\s+shot\b/i.test(baseClean) &&
+    normalizedAngleId !== 'closeup_reaction' &&
+    normalizedAngleId !== 'insert_detail'
+  ) {
+    normalizedAngleId = 'medium_wide';
+  }
+  const framingHintEn = normalizedAngleId
+    ? resolveFramingHintForCharacterCount(normalizedAngleId, matchedCharacters.length)
+    : null;
+  const isTightShot =
+    normalizedAngleId === 'closeup_reaction' || normalizedAngleId === 'insert_detail';
+
   // 1. Vá bẫy chữ AI trên màn hình điện thoại/sao kê thành 1 mệnh đề tiếng Anh đúng ngữ pháp (không cắt ghép gãy câu)
   baseClean = sanitizePhoneScreenUiParadox(baseClean, Boolean(frame.staticOverlayInPost));
 
   // 2. Đồng bộ text "medium two-shot" trong SCENE & ACTION theo đúng số lượng nhân vật in_frame
   baseClean = syncSceneActionFramingForCharacterCount(baseClean, matchedCharacters.length);
+
+  // 2b. Khôi phục hành động thật từ Motion Prompt (`6b`) nếu `SCENE & ACTION` bị dính câu fallback chung từ ACTION_DICTIONARY
+  //     (đặc biệt lỗi `holding a small personal prop in tight focus` do từ khóa `bàn tay` trên shot medium/wide)
+  const GENERIC_FALLBACK_ACTION_RE =
+    /\b(?:holding a small personal prop in tight focus|sitting tensely on the wooden chair|holding a tense silent pause in the room|furrowed brows with tense stern expression|standing up abruptly in urgency)\b/i;
+  if (GENERIC_FALLBACK_ACTION_RE.test(baseClean)) {
+    const rawMotionSrc = String(frame.videoPrompt?.motionPromptEn || '').trim();
+    let extractedMotionAction = '';
+    if (rawMotionSrc) {
+      extractedMotionAction = rawMotionSrc
+        .split(/\b(?:DIALOGUE & LIP-SYNC|LISTENER LOCK|Clean close-mic|OFF-CAMERA VOICEOVER|SILENT ACTION|EXTERNAL LIP-SYNC|VOICEOVER \/ NON-SPEAKING|Keep\s+CHAR_\d+|Maintain fixed|Continuity state:|Preserve exact lighting)/i)[0]
+        .replace(
+          /^(?:Slow gentle push-in|Steady subtle breathing camera|Subtle tense handheld push-in|Static tripod|Slow pan|Gentle tracking shot|Subtle pull-back|Slow pull-back|Camera\s+[^,]+)\s*(?:,\s*|on\s+)/i,
+          ''
+        )
+        .replace(/\b(CHAR_\d+)\s+speaking\s+naturally\s*(?:\([^)]*\))?\s*,?\s*/i, '$1 ')
+        .replace(/,?\s*(?:realistic lip movement and blinking|ambient natural motion|stable lighting|no dialogue|mouths closed)\s*/gi, '')
+        .replace(/\s{2,}/g, ' ')
+        .replace(/^[,;.\s]+|[,;.\s]+$/g, '')
+        .trim();
+      if (
+        extractedMotionAction.length < 10 ||
+        GENERIC_FALLBACK_ACTION_RE.test(extractedMotionAction)
+      ) {
+        extractedMotionAction = '';
+      }
+    }
+    if (extractedMotionAction) {
+      baseClean = baseClean.replace(GENERIC_FALLBACK_ACTION_RE, extractedMotionAction);
+    } else if (normalizedAngleId !== 'insert_detail') {
+      baseClean = baseClean
+        .replace(/,?\s*\bholding a small personal prop in tight focus\b\s*,?/gi, ', ')
+        .replace(/\s*,\s*,+/g, ', ')
+        .replace(/^[,;\s]+|[,;\s]+$/g, '')
+        .trim();
+    }
+  }
 
   // 3. Trong chế độ Muse AI: dọn cụm ánh sáng TV glow / cooler ambient lọt trong SCENE & ACTION (VD: 2A)
   if (museAiMode) {
@@ -4478,17 +4906,73 @@ export function buildExternalRenderPromptForFrame(params: {
   for (const code of apronStateNow.removedNowCodes) stripApronSet.add(code);
   for (const code of apronStateNow.restoredCodes) stripApronSet.delete(code);
 
-  const characterSpecs = matchedCharacters.map((ch) => {
+  const UPPER_GARMENT_RE =
+    /\b(?:blouse|shirt|t-?shirt|tee|jacket|coat|dress|sweater|cardigan|tank\s+top|hoodie|top)\b/i;
+  const FOOTWEAR_RE =
+    /\b(?:sandals?|slippers?|shoes?|sneakers?|heels?|boots?|loafers?)\b/i;
+  const BARE_COLORLESS_TSHIRT_RE = /\b(?:wearing\s+)?(?:a\s+)?(?:simple\s+|plain\s+|loose\s+)?t-shirt\b/i;
+  const HAS_COLOR_WORD_RE =
+    /\b(?:navy(?:-blue)?|dusty-pink|pale-beige|beige|gray|grey|black|white|off-white|ivory|cream|brown|dark|light|blue|green|red|pink|yellow|orange|purple|maroon|olive|khaki|charcoal|teal)\b/i;
+
+  const mergeSyncedOutfit = (
+    outfitRaw: string,
+    upperRaw: string,
+    footwearRaw: string
+  ): string => {
+    let outfit = stripTrailingPeriod(outfitRaw);
+    const upper = stripTrailingPeriod(upperRaw);
+    const footwear = stripTrailingPeriod(footwearRaw);
+    if (upper) {
+      if (!outfit) {
+        outfit = upper;
+      } else if (!UPPER_GARMENT_RE.test(outfit)) {
+        outfit = `${upper}, ${outfit}`;
+      } else if (
+        /\bt-shirt\b/i.test(outfit) &&
+        /\bt-shirt\b/i.test(upper) &&
+        HAS_COLOR_WORD_RE.test(upper) &&
+        !HAS_COLOR_WORD_RE.test(outfit.match(/(?:[\w-]+\s+){0,2}t-shirt/i)?.[0] || '')
+      ) {
+        outfit = outfit.replace(/\b(?:loose\s+|plain\s+|simple\s+)?t-shirt\b/i, upper);
+      }
+    }
+    if (footwear && !FOOTWEAR_RE.test(outfit)) {
+      outfit = outfit ? `${outfit}, ${footwear}` : footwear;
+    }
+    return stripTrailingPeriod(outfit.replace(/\s*,\s*,+/g, ', ').trim());
+  };
+
+  const characterSpecs = matchedCharacters.map((rawCh) => {
+    const ch = repairLegacyCharacterRecord(
+      rawCh as ChannelCharacter & {
+        upperOutfitEn?: string;
+        hairEn?: string;
+        footwearEn?: string;
+      }
+    );
     const spec = resolveConcreteCharacterVisualSpec(ch);
     const upperCode = ch.code.trim().toUpperCase();
     let cleanDna = stripTrailingPeriod(
-      sanitizeEnglishPromptSegment(spec.visualDnaEn) || spec.visualDnaEn
+      sanitizeConflictingFacialTraitsEn(
+        sanitizeEnglishPromptSegment(spec.visualDnaEn) || spec.visualDnaEn,
+        ch.visualDnaVi
+      )
     );
+    const hairEn = stripTrailingPeriod(sanitizeEnglishPromptSegment(ch.hairEn));
+    if (hairEn && !/\bhair\b/i.test(cleanDna)) {
+      cleanDna = cleanDna ? `${cleanDna}, ${hairEn}` : hairEn;
+    }
+
     const overriddenOutfit =
       outfitOverrideByCode.get(upperCode) ||
       (matchedCharacters.length === 1 ? globalOutfitOverride : '');
     let cleanOutfit = stripTrailingPeriod(
-      overriddenOutfit || sanitizeEnglishPromptSegment(spec.defaultOutfitEn)
+      overriddenOutfit ||
+        mergeSyncedOutfit(
+          sanitizeEnglishPromptSegment(spec.defaultOutfitEn),
+          sanitizeEnglishPromptSegment(ch.upperOutfitEn),
+          sanitizeEnglishPromptSegment(ch.footwearEn)
+        )
     );
     let cleanProps = normalizeMeaningfulPropsEn(spec.signaturePropsEn);
 
@@ -4511,10 +4995,55 @@ export function buildExternalRenderPromptForFrame(params: {
     return {
       code: ch.code,
       name: ch.name,
+      visualDnaVi: ch.visualDnaVi,
+      hairEn,
+      upperOutfitEn: stripTrailingPeriod(sanitizeEnglishPromptSegment(ch.upperOutfitEn)),
+      cleanOutfit,
       summary: stripTrailingPeriod(parts.filter(Boolean).join(', ')),
       negativeTraits: stripTrailingPeriod(sanitizeEnglishPromptSegment(ch.negativeTraitsEn))
     };
   });
+
+  // Đồng bộ lại các cụm mô tả inline `CHAR_XX (...)` cũ bị cache trong SCENE & ACTION
+  // (VD: rơi áo kiểu hồng đất trước quần xám, rơi màu xanh than của t-shirt, thiếu tóc buộc thấp, hoặc còn "stern sharp facial features")
+  for (const spec of characterSpecs) {
+    const codeUpper = spec.code.trim().toUpperCase();
+    const inlineRe = new RegExp(`\\b(${codeUpper})\\s*\\(([^)]{1,420})\\)`, 'gi');
+    baseClean = baseClean.replace(inlineRe, (_full, matchedCode: string, inner: string) => {
+      let updated = sanitizeConflictingFacialTraitsEn(inner, spec.visualDnaVi);
+      if (/\bstern\s+sharp\s+facial\s+features\b/i.test(updated) && /\bgentle\s+kind\s+face\b/i.test(updated)) {
+        updated = updated.replace(/\bstern\s+sharp\s+facial\s+features\b/gi, 'weathered humble features');
+      }
+      if (spec.hairEn && !/\bhair\b/i.test(updated)) {
+        if (/\bwearing\s+/i.test(updated)) {
+          updated = updated.replace(/,?\s*\bwearing\s+/i, `, ${spec.hairEn}, wearing `);
+        } else {
+          updated = `${stripTrailingPeriod(updated)}, ${spec.hairEn}`;
+        }
+      }
+      if (spec.upperOutfitEn && /\bwearing\s+/i.test(updated)) {
+        updated = updated.replace(/(\bwearing\s+)([^;)]+)/i, (_m, prefix: string, outfitPart: string) => {
+          const synced = mergeSyncedOutfit(outfitPart, spec.upperOutfitEn, '');
+          // Nếu bản cũ chỉ có "wearing t-shirt" trơ trụi, luôn ưu tiên cụm đầy đủ có màu/form
+          if (
+            BARE_COLORLESS_TSHIRT_RE.test(outfitPart.trim()) &&
+            !HAS_COLOR_WORD_RE.test(outfitPart) &&
+            HAS_COLOR_WORD_RE.test(spec.upperOutfitEn)
+          ) {
+            return `${prefix}${outfitPart.replace(/\b(?:loose\s+|plain\s+|simple\s+)?t-shirt\b/i, spec.upperOutfitEn)}`;
+          }
+          return `${prefix}${synced}`;
+        });
+      }
+      updated = updated
+        .replace(/\s*,\s*,+/g, ', ')
+        .replace(/\s{2,}/g, ' ')
+        .replace(/^[,;\s]+|[,;\s]+$/g, '')
+        .trim();
+      return `${matchedCode.toUpperCase()} (${updated})`;
+    });
+  }
+  baseClean = sanitizeConflictingFacialTraitsEn(baseClean);
 
   const concreteLoc = matchedLocation
     ? resolveConcreteLocationSpec(matchedLocation, visualStyleGuide)
@@ -4598,13 +5127,19 @@ export function buildExternalRenderPromptForFrame(params: {
       .replace(/\.\s*\./g, '.')
       .replace(/[.,;\s]+$/, '')
       .trim();
+    const rawMjPrompt = `${flatBody} --ar ${aspectRatio} --style raw --no ${noClause.replace(/\s+/g, ' ').trim()}`;
     return {
       frameId: frame.id,
       shotCode,
       label: frame.label,
       matchedCharacterCodes: matchedCharacters.map((c) => c.code),
       matchedLocation,
-      promptEn: `${flatBody} --ar ${aspectRatio} --style raw --no ${noClause.replace(/\s+/g, ' ').trim()}`
+      promptEn: normalizePronounsByCast(
+        rawMjPrompt,
+        matchedCharacters.map((c) => c.code),
+        knownNamePool,
+        frame.videoPrompt?.speakerCode || undefined
+      )
     };
   }
 
@@ -4695,15 +5230,19 @@ export function buildExternalRenderPromptForFrame(params: {
     );
   }
 
+  const finalPromptEn = normalizePronounsByCast(
+    sections.join('\n\n').replace(/\.{2,}/g, '.'),
+    matchedCharacters.map((c) => c.code),
+    knownNamePool,
+    frame.videoPrompt?.speakerCode || undefined
+  );
   return {
     frameId: frame.id,
     shotCode,
     label: frame.label,
     matchedCharacterCodes: matchedCharacters.map((c) => c.code),
     matchedLocation,
-    promptEn: sections
-      .join('\n\n')
-      .replace(/\.{2,}/g, '.')
+    promptEn: finalPromptEn
   };
 }
 
